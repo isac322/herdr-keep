@@ -469,6 +469,10 @@ impl ActivityState {
         matches!(self, Self::Working { .. } | Self::Blocked { .. })
     }
 
+    fn blocks_awaiting_children(&self) -> bool {
+        self.is_busy_for_archive() || matches!(self, Self::Failed { .. } | Self::PlanReady)
+    }
+
     pub fn is_working(&self) -> bool {
         matches!(self, Self::Working { .. })
     }
@@ -1245,12 +1249,6 @@ impl SessionAggregate {
     pub fn created_at(&self) -> i64 {
         self.created_at
     }
-    pub fn updated_at(&self) -> i64 {
-        self.updated_at
-    }
-    pub fn last_activity_at(&self) -> i64 {
-        self.last_activity_at
-    }
     pub fn revision(&self) -> i64 {
         self.revision
     }
@@ -1328,6 +1326,12 @@ impl SessionAggregate {
 
 #[cfg(test)]
 impl SessionAggregate {
+    pub fn updated_at(&self) -> i64 {
+        self.updated_at
+    }
+    pub fn last_activity_at(&self) -> i64 {
+        self.last_activity_at
+    }
     pub fn awaiting_children_since(&self) -> Option<i64> {
         self.awaiting_children_since
     }
@@ -1413,15 +1417,36 @@ impl SessionAggregate {
             && self.awaiting_children_since.is_some()
             && !self.is_own_working_effective(rt)
             && !rt.has_busy_pane
-            && !self.activity.state.is_busy_for_archive()
-            && !matches!(
-                self.activity.state,
-                ActivityState::Failed { .. } | ActivityState::PlanReady
-            )
+            && !self.activity.state.blocks_awaiting_children()
             && rt.children.working > 0
             && rt.children.attention == 0
             && rt.children.failed == 0
             && !rt.has_pending_child_failure
+    }
+
+    fn try_await_children(
+        &mut self,
+        now: i64,
+        live_activity: Option<&ActivityState>,
+        has_working_children: bool,
+        has_attention_or_failed_children: bool,
+    ) -> bool {
+        if !matches!(self.shelf, Shelf::Active { .. })
+            || self.dormancy.is_unloaded()
+            || self.activity.state.blocks_awaiting_children()
+            || live_activity.is_some_and(ActivityState::blocks_awaiting_children)
+            || self.activity.working_left_at.is_some()
+            || !has_working_children
+            || has_attention_or_failed_children
+        {
+            return false;
+        }
+
+        self.awaiting_children_since.get_or_insert(now);
+        self.attention.unread = false;
+        self.attention.seen_turn = self.attention.seen_turn.max(self.attention.last_turn);
+        self.attention.clear_wake();
+        true
     }
 
     pub fn is_working_effective(&self, rt: &LiveRuntime, now_ms: i64) -> bool {
@@ -1876,6 +1901,7 @@ pub struct TransitionCtx {
     pub now_ms: i64,
     pub working_hysteresis_ms: i64,
     pub snooze_wake_policy: SnoozeWakePolicy,
+    pub auto_await_children: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2297,35 +2323,12 @@ pub fn apply_event(
             if !awaiting {
                 next.awaiting_children_since = None;
             } else {
-                let eff_act = live_activity.as_ref().unwrap_or(&state.activity.state);
-                let own_blocked_or_busy = matches!(
-                    eff_act,
-                    ActivityState::Working { .. }
-                        | ActivityState::Blocked { .. }
-                        | ActivityState::Failed { .. }
-                        | ActivityState::PlanReady
-                ) || state.activity.state.is_busy_for_archive()
-                    || matches!(
-                        state.activity.state,
-                        ActivityState::Failed { .. } | ActivityState::PlanReady
-                    )
-                    || state.activity.working_left_at.is_some();
-                if !matches!(state.shelf, Shelf::Active { .. })
-                    || state.dormancy.is_unloaded()
-                    || own_blocked_or_busy
-                    || !has_working_children
-                    || has_attention_or_failed_children
-                {
-                    return Ok(TransitionOutcome {
-                        next: state.clone(),
-                        changed: false,
-                        effects,
-                    });
-                }
-                next.awaiting_children_since = Some(state.awaiting_children_since.unwrap_or(now));
-                next.attention.unread = false;
-                next.attention.seen_turn = next.attention.seen_turn.max(next.attention.last_turn);
-                next.attention.clear_wake();
+                next.try_await_children(
+                    now,
+                    live_activity.as_ref(),
+                    has_working_children,
+                    has_attention_or_failed_children,
+                );
             }
         }
         SessionEvent::MarkUnread { unread } => {
@@ -2844,17 +2847,11 @@ pub fn apply_event(
                     next.awaiting_children_since = None;
                 }
 
+                let mut finished_working = false;
                 if let Some(live_act) = tick.live_activity {
                     let any_working_now = tick.has_working_pane || live_act.is_working();
                     let sig_anchor = live_act.active_anchor();
-                    if any_working_now
-                        || matches!(
-                            live_act,
-                            ActivityState::Blocked { .. }
-                                | ActivityState::Failed { .. }
-                                | ActivityState::PlanReady
-                        )
-                    {
+                    if tick.has_working_pane || live_act.blocks_awaiting_children() {
                         next.awaiting_children_since = None;
                     }
 
@@ -3097,7 +3094,7 @@ pub fn apply_event(
                                     &mut next.shelf,
                                     tick.has_active_children,
                                 );
-                                effects.push(SessionEffect::FinishedWorking);
+                                finished_working = true;
                                 if !tick.tab_active
                                     && !matches!(
                                         next.shelf,
@@ -3129,10 +3126,10 @@ pub fn apply_event(
                     }
                 }
 
-                if tick.max_turn > next.attention.last_turn {
+                let recorded_turn = tick.max_turn > next.attention.last_turn;
+                if recorded_turn {
                     next.attention.last_turn = tick.max_turn;
                     next.last_activity_at = now;
-                    next.awaiting_children_since = None;
                     if tick.tab_active
                         || matches!(next.shelf, Shelf::Settled { .. } | Shelf::Archived { .. })
                     {
@@ -3147,6 +3144,23 @@ pub fn apply_event(
                         next.attention.unread = true;
                     }
                 }
+                // Only engage on a turn edge so a manual opt-out lasts through the current turn.
+                let auto_awaiting = ctx.auto_await_children
+                    && (finished_working || recorded_turn)
+                    && !tick.has_working_pane
+                    && next.try_await_children(
+                        now,
+                        None,
+                        tick.has_working_children,
+                        tick.has_attention_children || tick.child_failed,
+                    );
+                if !auto_awaiting && recorded_turn {
+                    next.awaiting_children_since = None;
+                }
+                // The parent's own work ended either way: refresh its git state now.
+                if finished_working {
+                    effects.push(SessionEffect::FinishedWorking);
+                }
                 if next.awaiting_children_since.is_some() {
                     if !matches!(next.shelf, Shelf::Active { .. })
                         || next.dormancy.is_unloaded()
@@ -3157,6 +3171,8 @@ pub fn apply_event(
                     } else if tick.terminals_ready && !tick.has_working_children {
                         next.awaiting_children_since = None;
                         next.last_activity_at = now;
+                        // Sub-agents may have committed into the same worktree: refresh again.
+                        effects.push(SessionEffect::FinishedWorking);
                         if !tick.tab_active {
                             next.attention.unread = true;
                         }
@@ -3316,6 +3332,7 @@ mod tests {
             now_ms,
             working_hysteresis_ms: 2000,
             snooze_wake_policy: SnoozeWakePolicy::Never,
+            auto_await_children: false,
         }
     }
 
@@ -3451,6 +3468,7 @@ mod tests {
                     now_ms: step_now,
                     working_hysteresis_ms: hyst,
                     snooze_wake_policy: swp,
+                    auto_await_children: false,
                 };
                 let ev = match step["action"].as_str().unwrap() {
                     "snooze_expired" => SessionEvent::SnoozeExpired {
@@ -4031,6 +4049,213 @@ mod tests {
         );
     }
 
+    fn parent_working() -> SessionAggregate {
+        let mut parent =
+            SessionAggregate::new_default("parent", 1_000).with_unread_for_test(false, 1, 2);
+        parent.activity.state = ActivityState::Working {
+            since_ms: 1_000,
+            progress: None,
+            msg: None,
+        };
+        parent.activity.working_since = Some(1_000);
+        parent
+    }
+
+    fn child_working_tick() -> RuntimeTickInput {
+        RuntimeTickInput {
+            live_activity: Some(ActivityState::Done),
+            max_turn: 2,
+            has_live_term: true,
+            terminals_ready: true,
+            has_active_children: true,
+            has_working_children: true,
+            ..Default::default()
+        }
+    }
+
+    fn child_await_ctx(now_ms: i64, auto_await_children: bool) -> TransitionCtx {
+        TransitionCtx {
+            working_hysteresis_ms: 0,
+            auto_await_children,
+            ..ctx(now_ms)
+        }
+    }
+
+    #[test]
+    fn auto_await_children_on_finishing_work_marks_turn_seen_and_still_refreshes_git() {
+        let parent = parent_working().with_wake_for_test(Some(WakeSignal {
+            seq: 1,
+            origin: WakeOrigin::TimerExpired {
+                snoozed_at: 500,
+                until_ms: 900,
+            },
+            woke_at_ms: 900,
+            awaiting_restore_settle: false,
+            restore_grace_until_ms: None,
+        }));
+        let start_ctx = TransitionCtx {
+            auto_await_children: true,
+            ..ctx(2_000)
+        };
+        let grace = apply_event(
+            &parent,
+            SessionEvent::RuntimeTick(Box::new(child_working_tick())),
+            &start_ctx,
+        )
+        .unwrap();
+        assert!(grace.next.awaiting_children_since().is_none());
+
+        let out = apply_event(
+            &grace.next,
+            SessionEvent::RuntimeTick(Box::new(child_working_tick())),
+            &TransitionCtx {
+                now_ms: 4_000,
+                ..start_ctx
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.next.awaiting_children_since(), Some(4_000));
+        assert_eq!(out.next.activity.state, ActivityState::Done);
+        assert!(out.effects.contains(&SessionEffect::FinishedWorking));
+        assert!(!out.next.is_unread());
+        assert_eq!(out.next.seen_turn(), out.next.last_turn());
+        assert!(out.next.wake().is_none());
+    }
+
+    #[test]
+    fn auto_await_children_on_recorded_turn_respects_manual_opt_out_until_next_turn() {
+        let parent =
+            SessionAggregate::new_default("parent", 1_000).with_unread_for_test(true, 1, 1);
+        let tick = child_working_tick();
+        let out = apply_event(
+            &parent,
+            SessionEvent::RuntimeTick(Box::new(tick.clone())),
+            &child_await_ctx(2_000, true),
+        )
+        .unwrap();
+        assert_eq!(out.next.awaiting_children_since(), Some(2_000));
+        assert_eq!(out.next.seen_turn(), 2);
+        assert!(!out.next.is_unread());
+
+        let disabled = apply_event(
+            &out.next,
+            SessionEvent::AwaitChildren {
+                awaiting: false,
+                live_activity: None,
+                has_working_children: true,
+                has_attention_or_failed_children: false,
+            },
+            &child_await_ctx(3_000, true),
+        )
+        .unwrap();
+        let same_turn = apply_event(
+            &disabled.next,
+            SessionEvent::RuntimeTick(Box::new(tick.clone())),
+            &child_await_ctx(4_000, true),
+        )
+        .unwrap();
+        assert!(same_turn.next.awaiting_children_since().is_none());
+
+        let next_turn = apply_event(
+            &same_turn.next,
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                max_turn: 3,
+                ..tick
+            })),
+            &child_await_ctx(5_000, true),
+        )
+        .unwrap();
+        assert_eq!(next_turn.next.awaiting_children_since(), Some(5_000));
+
+        let continuous_wait = apply_event(
+            &next_turn.next,
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                max_turn: 4,
+                ..child_working_tick()
+            })),
+            &child_await_ctx(6_000, true),
+        )
+        .unwrap();
+        assert_eq!(continuous_wait.next.awaiting_children_since(), Some(5_000));
+        assert_eq!(continuous_wait.next.seen_turn(), 4);
+    }
+
+    #[test]
+    fn manual_child_await_mode_keeps_turn_completion() {
+        let out = apply_event(
+            &parent_working(),
+            SessionEvent::RuntimeTick(Box::new(child_working_tick())),
+            &child_await_ctx(2_000, false),
+        )
+        .unwrap();
+        assert!(out.next.awaiting_children_since().is_none());
+        assert!(out.effects.contains(&SessionEffect::FinishedWorking));
+        assert!(out.next.is_unread());
+    }
+
+    #[test]
+    fn auto_await_children_does_not_mask_own_or_child_attention() {
+        for (live_activity, child_attention, child_failed) in [
+            (ActivityState::Done, true, false),
+            (ActivityState::Done, false, true),
+            (
+                ActivityState::Blocked {
+                    kind: BlockedKind::Question,
+                    progress: None,
+                    msg: None,
+                },
+                false,
+                false,
+            ),
+            (ActivityState::PlanReady, false, false),
+        ] {
+            let out = apply_event(
+                &parent_working(),
+                SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                    live_activity: Some(live_activity),
+                    max_turn: 3,
+                    has_attention_children: child_attention,
+                    child_failed,
+                    ..child_working_tick()
+                })),
+                &child_await_ctx(2_000, true),
+            )
+            .unwrap();
+            assert!(out.next.awaiting_children_since().is_none());
+        }
+    }
+
+    #[test]
+    fn auto_await_children_releases_when_children_finish_and_marks_inactive_tab_unread() {
+        let out = apply_event(
+            &parent_working(),
+            SessionEvent::RuntimeTick(Box::new(child_working_tick())),
+            &child_await_ctx(2_000, true),
+        )
+        .unwrap();
+        assert_eq!(out.next.awaiting_children_since(), Some(2_000));
+        for tab_active in [false, true] {
+            let done = apply_event(
+                &out.next,
+                SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                    tab_active,
+                    has_active_children: false,
+                    has_working_children: false,
+                    ..child_working_tick()
+                })),
+                &child_await_ctx(3_000, true),
+            )
+            .unwrap();
+            assert!(done.next.awaiting_children_since().is_none());
+            assert_eq!(done.next.is_unread(), !tab_active);
+            assert!(
+                done.effects.contains(&SessionEffect::FinishedWorking),
+                "children finishing refreshes the parent's git state"
+            );
+        }
+    }
+
     #[test]
     fn await_children_lifecycle_guards_all_rule_escalation_and_shelf_clears() {
         let rt_done_with_working_child = LiveRuntime::from_panes_and_children(
@@ -4393,6 +4618,7 @@ mod tests {
             now_ms: now,
             working_hysteresis_ms: 0,
             snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+            auto_await_children: false,
         };
 
         // 1. Settled with old last_activity_at -> manual unsettle grants a fresh 1-day window.
@@ -4465,6 +4691,7 @@ mod tests {
             now_ms: now + 5 * DAY,
             working_hysteresis_ms: 0,
             snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+            auto_await_children: false,
         };
         let unpinned = apply_event(&pinned, SessionEvent::Pin { pinned: false }, &ctx_5d).unwrap();
         assert_eq!(
@@ -4484,6 +4711,7 @@ mod tests {
             now_ms: now + 30 * DAY,
             working_hysteresis_ms: 0,
             snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+            auto_await_children: false,
         };
         let unarchived = apply_event(
             &archived,
@@ -4533,11 +4761,13 @@ mod tests {
             now_ms: t1,
             working_hysteresis_ms: 0,
             snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+            auto_await_children: false,
         };
         let ctx_t2 = TransitionCtx {
             now_ms: t1 + 5_000,
             working_hysteresis_ms: 0,
             snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+            auto_await_children: false,
         };
 
         let active_woke =

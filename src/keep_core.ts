@@ -70,6 +70,7 @@ import type {
   SessionSnapshot,
   SessionView,
   SnoozePreset,
+  ChildAwaitMode,
   SnoozeWakePolicy,
   ThemePalette,
   TrackedPr,
@@ -143,6 +144,8 @@ import {
   clearSyncTimerProvider,
   hasActiveModTimerEntries,
   bindModTimerContext,
+  OPEN_DIALOGS_KEY,
+  FOCUSED_FIELD_KEY,
   createViewScope,
   getQaFrameCollector,
   setQaScopeMeta,
@@ -163,6 +166,9 @@ import {
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
+  keepKeyboardAfterPress,
+  clearFocusedField,
+  onInputChange,
   setInputFocusTracked,
   isInputFocused,
   anyInputFocused,
@@ -318,7 +324,10 @@ export {
   createStepper,
   AsyncLoader,
   normalizeKey,
+  keepKeyboardAfterPress,
+  clearFocusedField,
   trackInputFocus,
+  onInputChange,
   setInputFocusTracked,
   isInputFocused,
   anyInputFocused,
@@ -412,7 +421,8 @@ const layout = frameLayout;
 const hostSettings = () => frameHostSettings();
 const hostWindow = () => frameRaw("window", _rawHostWindow);
 const hostKeys = () => frameRaw("keys", () => (typeof _rawHostKeys === "function" ? _rawHostKeys() || [] : []));
-const home = () => frameRaw("home", _rawHome);
+export const frameHome = () => frameRaw("home", _rawHome);
+const home = frameHome;
 const appHome = () => frameRaw("appHome", _rawAppHome);
 const shared = (key: string): any => frameShared(key);
 function setShared(key: string, value: unknown): any {
@@ -420,6 +430,60 @@ function setShared(key: string, value: unknown): any {
   invalidateFrameShared(key, value, true);
   return res;
 }
+
+/**
+ * Every shared value settings resolution reads. Resolution runs once per change of these inputs
+ * (compared by value), not once per call: renders read the memoized result.
+ */
+const SETTINGS_INPUT_KEYS = [
+  "keep.settings",
+  "keep.fleetSettings",
+  "keep.localSettingsOverrides",
+  "keep.remoteMachineEffective",
+  "keep.remoteV2Peers",
+  "keep.rpcOutbox",
+] as const;
+
+interface ResolvedSettingsMemo {
+  inputs: string;
+  local: ResolvedKeepSettings;
+  machines: Map<string, ResolvedKeepSettings>;
+}
+
+let _resolvedSettingsMemo: ResolvedSettingsMemo | null = null;
+
+function resolvedSettingsMemo(): ResolvedSettingsMemo {
+  const snap = getActiveFrameSnapshot();
+  const pinned = snap?.core.resolvedSettings as ResolvedSettingsMemo | undefined;
+  if (pinned) return pinned;
+  const inputs = JSON.stringify(SETTINGS_INPUT_KEYS.map((k) => shared(k) ?? null));
+  if (_resolvedSettingsMemo?.inputs !== inputs) {
+    _resolvedSettingsMemo = {
+      inputs,
+      local: brandResolvedSettings(computeLocalSettings(), "local"),
+      machines: new Map(),
+    };
+  }
+  if (snap) snap.core.resolvedSettings = _resolvedSettingsMemo;
+  return _resolvedSettingsMemo;
+}
+
+/** Brands objects that are already fully resolved for one machine key. */
+const _resolvedSettingsMachine = new WeakMap<object, string>();
+
+function brandResolvedSettings<T extends object>(settings: T, machineKey: string): T {
+  _resolvedSettingsMachine.set(settings, machineKey);
+  return settings;
+}
+
+function isResolvedSettingsFor(settings: unknown, machine: string | null | undefined): boolean {
+  return (
+    !!settings &&
+    typeof settings === "object" &&
+    _resolvedSettingsMachine.get(settings as object) === normalizeMachineKey(machine)
+  );
+}
+
 function run(cmd: string, args?: any): any {
   const snap = getActiveFrameSnapshot();
   if (snap && typeof cmd === "string" && cmd.startsWith("layout.")) {
@@ -520,9 +584,14 @@ export function buildShortcutMap(): (action: string, fallback?: string) => strin
   let byAction = _cachedShortcutMap;
   if (!byAction || _cachedShortcutMac !== mac || _cachedShortcutSig !== sig) {
     byAction = new Map<string, string>();
+    // An action with several keys shows the one with the fewest modifiers.
+    const layoutTokens = new Map<string, number>();
     for (const b of list) {
       if (!b?.action || !b?.keys) continue;
       if (b.section === "layout:keep") {
+        const tokens = b.keys.split("-").length;
+        if (tokens > (layoutTokens.get(b.action) ?? Infinity)) continue;
+        layoutTokens.set(b.action, tokens);
         byAction.set(b.action, formatStroke(b.keys, mac));
       } else if (b.section === "global" && !byAction.has(b.action)) {
         byAction.set(b.action, formatStroke(b.keys, mac));
@@ -685,7 +754,7 @@ export function isNewThreadDraftOpen(): boolean {
 }
 
 export function closeNewThreadDraft(overlayId: string | null = null): void {
-  if (overlayId) closeOverlay(overlayId);
+  safeCloseOverlay(overlayId);
 }
 
 export function openNewThreadDialog(props: Record<string, any> = {}): string {
@@ -735,18 +804,21 @@ export function openPrsDialog(props: Record<string, any> = {}): string {
   });
 }
 
+/** The machine switcher in the status bar; its press and its popup must agree on this id to toggle. */
+export const HANDOFF_TRIGGER_ID = "hdr-handoff-btn";
+
 export function openHandoffPopup(
   pressState: { bounds?: any; suppressOpen?: boolean } | null | undefined,
   props: Record<string, any> = {},
   { fromShortcut = false }: { fromShortcut?: boolean } = {}
 ): boolean {
   return toggleAnchoredPopup({
-    triggerId: "hdr-handoff-btn",
+    triggerId: HANDOFF_TRIGGER_ID,
     pressState,
     fromShortcut,
     mod: "keep-handoff",
-    width: 288,
-    align: "right",
+    width: 268,
+    side: "above",
     props,
   });
 }
@@ -824,9 +896,17 @@ export function markPopupClosed(
   });
 }
 
+export function safeCloseOverlay(id: unknown): boolean {
+  if (typeof id === "string" && id.length > 0) {
+    closeOverlay(id);
+    return true;
+  }
+  return false;
+}
+
 export function closePopupAction(popupProps: Record<string, any> | null | undefined, reason = "action"): void {
   markPopupClosed(popupProps?.triggerId, popupProps?.overlay, reason);
-  if (popupProps?.overlay) closeOverlay(popupProps.overlay);
+  safeCloseOverlay(popupProps?.overlay);
   if (
     reason === "escape" &&
     !isSidebarHidden() &&
@@ -843,7 +923,7 @@ export function closeActivePopup(reason = "toggle"): boolean {
   const cur = shared("keep.activePopup") as Record<string, any> | null;
   if (!cur?.open) return false;
   markPopupClosed(cur.triggerId, cur.overlayId, reason);
-  if (cur.overlayId) closeOverlay(cur.overlayId);
+  safeCloseOverlay(cur.overlayId);
   return true;
 }
 
@@ -875,6 +955,7 @@ export function toggleAnchoredPopup({
   mod,
   width = 280,
   align = "left",
+  side = "below",
   props = {},
 }: {
   triggerId: string;
@@ -884,6 +965,12 @@ export function toggleAnchoredPopup({
   mod: string;
   width?: number;
   align?: string;
+  /**
+   * "above" is for triggers at the window's bottom edge. The host only takes a popup's top left, so
+   * the popup spans the whole column over the trigger and the mod draws its card at the bottom of
+   * it. The mod sets that height itself, from `props().columnH`: the host gives it no definite one.
+   */
+  side?: "below" | "above";
   props?: Record<string, any>;
 }): boolean {
   const cur = shared("keep.activePopup") as Record<string, any> | null;
@@ -913,13 +1000,21 @@ export function toggleAnchoredPopup({
   // (centered, under the header bar), as its own keyboard-opened palette and picker do. Any other
   // open without bounds came from a click, so the pointer is where the user is looking.
   const at = popupAnchor(pressState?.bounds, width, align);
+  const z = hostZoom();
+  const columnH = at && side === "above" ? Math.max(0, Math.floor((pressState!.bounds.y - 4 * z - 8) / z)) : 0;
   const overlayId = openOverlay({
     mod,
     kind: "popup",
     frame: "none",
     width,
-    ...(at ? { at } : fromShortcut ? { at: "top", offset: UI.barH + 4 } : {}),
-    props: { ...props, triggerId },
+    ...(at && columnH
+      ? { at: { x: at.x, y: 8 }, height: columnH }
+      : at
+        ? { at }
+        : fromShortcut
+          ? { at: "top", offset: UI.barH + 4 }
+          : {}),
+    props: { ...props, triggerId, ...(columnH ? { columnH } : {}) },
   });
   markPopupOpened(triggerId, overlayId);
   return true;
@@ -1584,7 +1679,7 @@ export function isScratchFolder(
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (/(^|\/)\.(herdr|keep)\/scratch(\/|$)/.test(norm)) return true;
-  const ms = (settings as any)?._resolvedMachineSettings
+  const ms = isResolvedSettingsFor(settings, machine)
     ? settings
     : settings && !settings.machineSettings && !("worktreeBaseDir" in settings)
       ? settings
@@ -1602,7 +1697,7 @@ export function extractWorktreeRepoName(
   if (!norm) return null;
   const wtMatch = norm.match(/\/\.keep-worktrees\/([^/]+)\//);
   if (wtMatch) return wtMatch[1];
-  const ms = (settings as any)?._resolvedMachineSettings ? settings : getMachineSettings(machine, settings);
+  const ms = isResolvedSettingsFor(settings, machine) ? settings : getMachineSettings(machine, settings);
   const rel = matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome);
   if (rel) {
     const first = rel.split("/").filter(Boolean)[0];
@@ -1620,7 +1715,7 @@ export function isManagedWorktreePath(
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (norm.includes("/.keep-worktrees/") || norm.endsWith("/.keep-worktrees")) return true;
-  const ms = (settings as any)?._resolvedMachineSettings ? settings : getMachineSettings(machine, settings);
+  const ms = isResolvedSettingsFor(settings, machine) ? settings : getMachineSettings(machine, settings);
   return matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome) !== null;
 }
 
@@ -2213,17 +2308,6 @@ export async function refreshLocalHostLabel(): Promise<string> {
   return finalLabel || t("common.thisComputer");
 }
 
-export function isTwoLineCard(item: ResolvedSession | null | undefined): boolean {
-  if (!item) return true;
-  const hasBranch = Boolean(item.branch);
-  const hasScratchMachine = !hasBranch && Boolean(item.isScratch && item.machineLabel);
-  const hasPr = Boolean(item.pr && !item.pr.none) || Boolean(item.trackedPrs?.length);
-  const hasDiff = Boolean(hasPr && ((item.pr?.additions || 0) > 0 || (item.pr?.deletions || 0) > 0));
-  const hasExtraTerms = (item.panes?.filter((p: any) => p.terminal).length || 0) > 1;
-  const hasChildren = (item.children?.total || 0) > 0;
-  return !hasBranch && !hasScratchMachine && !hasPr && !hasDiff && !hasExtraTerms && !hasChildren;
-}
-
 export function syncAgentOrder(addresses: string[] | null | undefined): void {
   if (!Array.isArray(addresses)) return;
   const clean = addresses.filter((a) => typeof a === "string" && a.length > 0);
@@ -2252,7 +2336,6 @@ export const OFF_WORKTREE_CLEANUP_DEFAULTS = {
   worktreeOnDelete: false,
   worktreeOnClose: false,
   worktreeOnMerge: false,
-  worktreeAfterDays: null,
   worktreeSettledAfterDays: null,
   worktreeUnchanged: false,
   worktreeKeepWhen: "uncommitted-changes",
@@ -2263,7 +2346,6 @@ export const DEFAULT_WORKTREE_CLEANUP = {
   worktreeOnDelete: true,
   worktreeOnClose: true,
   worktreeOnMerge: false,
-  worktreeAfterDays: null,
   worktreeSettledAfterDays: null,
   worktreeUnchanged: false,
   worktreeKeepWhen: "uncommitted-changes",
@@ -2281,6 +2363,7 @@ const LOCAL_ONLY_PREF_KEYS = new Set([
   "uxHighlightNeedsYou",
   "uxSelectionStyle",
   "uxCompactRows",
+  "uxCompactShelfRows",
   "uxQuietChrome",
   "showRepoFavicons",
   "openFileLinksInPanel",
@@ -2330,6 +2413,7 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
   "snoozeWakePolicy",
+  "childAwaitMode",
   "worktreeCleanup",
   ...PROJECT_OVERRIDE_MAP_KEYS,
   "gitAutoFetchMinutes",
@@ -2355,6 +2439,7 @@ export const FLEET_SYNCED_KEYS = [
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
   "snoozeWakePolicy",
+  "childAwaitMode",
   "worktreeCleanup",
   "gitAutoFetchMinutes",
   "sessionHandoff",
@@ -2378,6 +2463,7 @@ const SCOPE_OVERRIDE_COUNT_KEYS = [
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
   "snoozeWakePolicy",
+  "childAwaitMode",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
@@ -2387,7 +2473,6 @@ const SCOPE_OVERRIDE_COUNT_KEYS = [
   "worktreeCleanup.worktreeOnClose",
   "worktreeCleanup.worktreeOnMerge",
   "worktreeCleanup.worktreeSettledAfterDays",
-  "worktreeCleanup.worktreeAfterDays",
   "worktreeCleanup.worktreeUnchanged",
   "worktreeCleanup.worktreeKeepWhen",
   "settledThreadCleanupAction",
@@ -2429,6 +2514,7 @@ export const MACHINE_SCOPED_KEYS = [
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozeWakePolicy",
+  "childAwaitMode",
 ];
 
 export const MACHINE_OVERRIDE_KEYS = [...MACHINE_SCOPED_KEYS, "snoozePresets", "prPollSeconds", "workingHysteresisMs"];
@@ -2450,6 +2536,7 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   uxHighlightNeedsYou: false,
   uxSelectionStyle: "rail",
   uxCompactRows: false,
+  uxCompactShelfRows: true,
   uxQuietChrome: false,
   showRepoFavicons: true,
   openFileLinksInPanel: true,
@@ -2462,6 +2549,7 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   sidebarAutoSettleKeepPullRequests: false,
   snoozePresets: DEFAULT_SNOOZE_PRESETS,
   snoozeWakePolicy: "never" as SnoozeWakePolicy,
+  childAwaitMode: "auto" as ChildAwaitMode,
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   projectCleanupOverrides: {},
   gitAutoFetchMinutes: 15,
@@ -2539,6 +2627,7 @@ function mergeSettings(raw: unknown): ResolvedKeepSettings {
     s.snoozePresets = DEFAULT_SNOOZE_PRESETS.map((p) => ({ ...p }));
   }
   s.snoozeWakePolicy = r?.snoozeWakePolicy === "on_escalation" ? "on_escalation" : "never";
+  s.childAwaitMode = r?.childAwaitMode === "manual" ? "manual" : "auto";
   if (!Array.isArray(s.projectOrder)) s.projectOrder = [];
   if (!Array.isArray(s.collapsedProjectKeys)) s.collapsedProjectKeys = [];
   const rawShelves = r?.collapsedShelves && typeof r.collapsedShelves === "object" ? r.collapsedShelves : {};
@@ -2757,13 +2846,43 @@ export function getMachineSettings(
   rawSettings: KeepSettings | null = null
 ): ResolvedKeepSettings {
   const mk = normalizeMachineKey(machine);
-  const snap = !rawSettings ? getActiveFrameSnapshot() : null;
+  // Already-resolved settings carry no raw layers to re-merge; read the published resolution.
+  const raw = rawSettings && _resolvedSettingsMachine.has(rawSettings) ? null : rawSettings;
+  const snap = !raw ? getActiveFrameSnapshot() : null;
   if (snap) {
     const cache = snap.core.machineSettings as Map<string, ResolvedKeepSettings> | undefined;
     const hit = cache?.get(mk);
     if (hit) return hit;
   }
-  const s = rawSettings ? mergeSettings(rawSettings) : getSettings();
+  let result: ResolvedKeepSettings;
+  if (raw) {
+    result = computeMachineSettings(mk, raw, mergeSettings(raw));
+  } else {
+    const memo = resolvedSettingsMemo();
+    const hit = mk === "local" ? memo.local : memo.machines.get(mk);
+    if (hit) {
+      result = hit;
+    } else {
+      result = brandResolvedSettings(computeMachineSettings(mk, null, memo.local), mk);
+      memo.machines.set(mk, result);
+    }
+  }
+  if (snap) {
+    let cache = snap.core.machineSettings as Map<string, ResolvedKeepSettings> | undefined;
+    if (!cache) {
+      cache = new Map();
+      snap.core.machineSettings = cache;
+    }
+    cache.set(mk, result);
+  }
+  return result;
+}
+
+function computeMachineSettings(
+  mk: string,
+  rawSettings: KeepSettings | null,
+  s: ResolvedKeepSettings
+): ResolvedKeepSettings {
   let result: ResolvedKeepSettings;
   if (mk === "local") {
     result = s;
@@ -2832,14 +2951,6 @@ export function getMachineSettings(
       result = merged;
     }
   }
-  if (snap) {
-    let cache = snap.core.machineSettings as Map<string, ResolvedKeepSettings> | undefined;
-    if (!cache) {
-      cache = new Map();
-      snap.core.machineSettings = cache;
-    }
-    cache.set(mk, result);
-  }
   return result;
 }
 
@@ -2862,6 +2973,12 @@ export function hasMachineOverride(
 export function getSettings(): ResolvedKeepSettings {
   const snap = getActiveFrameSnapshot();
   if (snap && "settings" in snap.core) return snap.core.settings;
+  const settings = resolvedSettingsMemo().local;
+  if (snap) snap.core.settings = settings;
+  return settings;
+}
+
+function computeLocalSettings(): ResolvedKeepSettings {
   const settings = mergeSettings(shared("keep.settings"));
   const fleet = getExplicitFleetValues();
   const localOv = getLocalMachineOverrides();
@@ -2930,7 +3047,6 @@ export function getSettings(): ResolvedKeepSettings {
       }
     }
   }
-  if (snap) snap.core.settings = settings;
   return settings;
 }
 
@@ -3535,6 +3651,8 @@ const FOCUS_RETAIN_TTL_MS = 8000;
 const FOCUS_VANISH_WINDOW_MS = 4000;
 const FOCUS_VANISH_HOLD_MS = 1200;
 const USER_SELECT_GRACE_MS = 1500;
+const NEW_TAB_GRACE_MS = 5000;
+const SEEN_TABS_CAP = 512;
 const FOCUS_SELECT_THROTTLE_MS = 80;
 const FOCUS_MAX_ATTEMPTS = 8;
 
@@ -3565,6 +3683,102 @@ function paneTabHasLiveTerm(allPanes: any[], allTerms: any[], tabId: string | nu
   if (!tabId || !Array.isArray(allPanes)) return false;
   const termMap = new Map((Array.isArray(allTerms) ? allTerms : []).map((t) => [t.address, t]));
   return allPanes.some((p) => p.tab === tabId && Boolean(p.terminal) && termMap.get(p.terminal)?.state !== "finished");
+}
+
+function collectSpaceTabIds(allSpaces: any[]): string[] {
+  if (!Array.isArray(allSpaces)) return [];
+  const out: string[] = [];
+  for (const sp of allSpaces) {
+    if (!Array.isArray(sp?.tabs)) continue;
+    for (const tb of sp.tabs) {
+      if (tb?.id) out.push(tb.id);
+    }
+  }
+  return out;
+}
+
+function updateSeenAndNewTabs(
+  prev: Record<string, any> | null,
+  curTabIds: string[],
+  now: number
+): {
+  seenTabs: Record<string, true>;
+  recentNewTabs: Record<string, number>;
+  hasSeenBaseline: boolean;
+  changed: boolean;
+} {
+  const prevSeen = prev?.seenTabs && typeof prev.seenTabs === "object" ? (prev.seenTabs as Record<string, true>) : {};
+  const hasBaseline = Boolean(prev?.hasSeenBaseline) || Object.keys(prevSeen).length > 0;
+  const prevRecent =
+    prev?.recentNewTabs && typeof prev.recentNewTabs === "object" ? (prev.recentNewTabs as Record<string, number>) : {};
+
+  let recentNewTabs: Record<string, number> = prevRecent;
+  let recentChanged = false;
+  for (const [id, ts] of Object.entries(prevRecent)) {
+    if (!(typeof ts === "number" && now - ts <= NEW_TAB_GRACE_MS)) {
+      if (!recentChanged) {
+        recentNewTabs = {};
+        for (const [k, v] of Object.entries(prevRecent)) {
+          if (typeof v === "number" && now - v <= NEW_TAB_GRACE_MS) recentNewTabs[k] = v;
+        }
+        recentChanged = true;
+      }
+      break;
+    }
+  }
+
+  let seenTabs: Record<string, true> = prevSeen;
+  let seenChanged = false;
+  if (curTabIds.length > 0) {
+    for (const id of curTabIds) {
+      if (!seenTabs[id]) {
+        if (!seenChanged) {
+          seenTabs = { ...prevSeen };
+          seenChanged = true;
+        }
+        seenTabs[id] = true;
+        if (hasBaseline) {
+          if (!recentChanged) {
+            recentNewTabs = { ...recentNewTabs };
+            recentChanged = true;
+          }
+          recentNewTabs[id] = now;
+        }
+      }
+    }
+    if (seenChanged) {
+      const keys = Object.keys(seenTabs);
+      if (keys.length > SEEN_TABS_CAP) {
+        const keep = new Set<string>(curTabIds);
+        for (const id of Object.keys(recentNewTabs)) keep.add(id);
+        let toDrop = keys.length - SEEN_TABS_CAP;
+        const trimmed: Record<string, true> = {};
+        for (const id of keys) {
+          if (toDrop > 0 && !keep.has(id)) {
+            toDrop--;
+            continue;
+          }
+          trimmed[id] = true;
+        }
+        seenTabs = trimmed;
+      }
+    }
+  }
+
+  const hasSeenBaseline = hasBaseline || curTabIds.length > 0;
+  const changed = seenChanged || recentChanged || hasSeenBaseline !== Boolean(prev?.hasSeenBaseline);
+  return { seenTabs, recentNewTabs, hasSeenBaseline, changed };
+}
+
+function isRecentlyCreatedTab(
+  tabId: string | null | undefined,
+  track: Record<string, any> | null,
+  now = Date.now(),
+  minCreatedAt = 0
+): boolean {
+  if (!tabId) return false;
+  const createdAt = Number(track?.recentNewTabs?.[tabId] || 0);
+  return createdAt > 0 && now - createdAt <= NEW_TAB_GRACE_MS && createdAt >= minCreatedAt;
 }
 
 function isRawSessionUnloaded(
@@ -3608,16 +3822,30 @@ export function trackObservedFocus(
   if (typeof checking === "function" && checking()) return null;
   const curTab = activeFocused?.tab || null;
   const curPanes = Array.isArray(allPanes) ? allPanes : typeof panes === "function" ? panes() : [];
+  const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const curTabHasDormant = paneTabHasDormant(curPanes, curTab);
+  const curTabHasLiveTerm = paneTabHasLiveTerm(curPanes, curTerms, curTab);
+  const curTabIds = collectSpaceTabIds(allSpaces);
   const prev = (shared("keep.focusTrack") as Record<string, any> | null) || null;
   const now = Date.now();
+  const {
+    seenTabs,
+    recentNewTabs,
+    hasSeenBaseline,
+    changed: tabRegistryChanged,
+  } = updateSeenAndNewTabs(prev, curTabIds, now);
   if (prev && prev.currentTab === curTab) {
     const prevWasDormant = Boolean(prev.currentTabHasDormant);
-    if (prevWasDormant !== curTabHasDormant) {
+    const prevHadLiveTerm = Boolean(prev.currentTabHadLiveTerm);
+    if (prevWasDormant !== curTabHasDormant || prevHadLiveTerm !== curTabHasLiveTerm || tabRegistryChanged) {
       const updated = {
         ...prev,
         currentTabHasDormant: curTabHasDormant,
+        currentTabHadLiveTerm: curTabHasLiveTerm,
         currentTabDormantSince: curTabHasDormant ? (!prevWasDormant ? now : (prev.currentTabDormantSince ?? 0)) : null,
+        seenTabs,
+        recentNewTabs,
+        hasSeenBaseline,
       };
       setShared("keep.focusTrack", updated);
       return updated;
@@ -3630,19 +3858,22 @@ export function trackObservedFocus(
     prevTab && Array.isArray(allSpaces) && allSpaces.some((sp) => sp.tabs?.some((tb: any) => tb.id === prevTab))
   );
   const prevTabHasDormant = paneTabHasDormant(curPanes, prevTab);
-  const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const prevTabHasLiveTerm = paneTabHasLiveTerm(curPanes, curTerms, prevTab);
   const prevWasDormant = Boolean(prev?.currentTabHasDormant);
-  const prevDormantSince = Number(prev?.currentTabDormantSince || 0);
-  const justBecameDormantBeforeBounce = Boolean(
-    prevTabHasDormant && prevDormantSince > 0 && now - prevDormantSince < FOCUS_VANISH_HOLD_MS
-  );
+  const prevHadLiveTerm = Boolean(prev?.currentTabHadLiveTerm);
+  const curTabIsNew = Boolean(curTab && recentNewTabs[curTab] && now - recentNewTabs[curTab] <= NEW_TAB_GRACE_MS);
+  const prevTabLostLiveTermWhileDormant = Boolean(prevTabHasDormant && prevHadLiveTerm && !prevTabHasLiveTerm);
   const prevTabBecameDormant = Boolean(
-    prevTab && prevTabHasDormant && (!prevWasDormant || justBecameDormantBeforeBounce || !isRawSessionUnloaded(prevTab))
+    prevTab &&
+      prevTabHasDormant &&
+      (!prevWasDormant || prevTabLostLiveTermWhileDormant || !isRawSessionUnloaded(prevTab))
   );
   const prevTabBecameLive = Boolean(prevTab && prevWasDormant && !prevTabHasDormant && prevTabHasLiveTerm);
   const prevTabVanished = Boolean(
-    prevTab && !pendingDel.has(prevTab) && (!prevTabStillInSpaces || prevTabBecameDormant || prevTabBecameLive)
+    prevTab &&
+      !curTabIsNew &&
+      !pendingDel.has(prevTab) &&
+      (!prevTabStillInSpaces || prevTabBecameDormant || prevTabBecameLive)
   );
   const prevTabTransitionKind = !prevTabVanished
     ? null
@@ -3654,6 +3885,7 @@ export function trackObservedFocus(
   let nextTrack: Record<string, any>;
   if (
     !prevTab &&
+    !curTabIsNew &&
     prev?.prevTab &&
     prev.prevTabVanished &&
     curTab &&
@@ -3663,7 +3895,11 @@ export function trackObservedFocus(
     nextTrack = {
       currentTab: curTab,
       currentTabHasDormant: curTabHasDormant,
+      currentTabHadLiveTerm: curTabHasLiveTerm,
       currentTabDormantSince: curTabHasDormant ? 0 : null,
+      seenTabs,
+      recentNewTabs,
+      hasSeenBaseline,
       prevTab: prev.prevTab,
       prevTabVanished: true,
       prevTabTransitionKind: prev.prevTabTransitionKind || "vanished",
@@ -3674,7 +3910,11 @@ export function trackObservedFocus(
     nextTrack = {
       currentTab: curTab,
       currentTabHasDormant: curTabHasDormant,
+      currentTabHadLiveTerm: curTabHasLiveTerm,
       currentTabDormantSince: curTabHasDormant ? 0 : null,
+      seenTabs,
+      recentNewTabs,
+      hasSeenBaseline,
       prevTab,
       prevTabVanished,
       prevTabTransitionKind,
@@ -3726,6 +3966,16 @@ function shouldRetainFocusForTransition(
   }
   if (track?.prevTab === tabId && track.prevTabVanished && now - (track.changedAt || 0) < FOCUS_VANISH_WINDOW_MS) {
     if (isUserSelectedTab(activeFocused?.tab, track, lastUserSel, now)) {
+      return false;
+    }
+    if (
+      isRecentlyCreatedTab(
+        activeFocused?.tab,
+        track,
+        now,
+        Math.max(Number(track?.prevTabEnteredAt || 0), Number(track?.changedAt || 0) - USER_SELECT_GRACE_MS)
+      )
+    ) {
       return false;
     }
     if (
@@ -3797,8 +4047,18 @@ export function reconcileFocusRetain(
       now - (lastUserSel.at || 0) < 5000 &&
       (lastUserSel.at || 0) >= Math.max(retainEnteredAt, (retain.startedAt || 0) - USER_SELECT_GRACE_MS)
   );
+  const switchedToNewTab = Boolean(
+    activeFocused?.tab &&
+      activeFocused.tab !== retain.tabId &&
+      isRecentlyCreatedTab(
+        activeFocused.tab,
+        track,
+        now,
+        Math.max(retainEnteredAt, (retain.startedAt || 0) - USER_SELECT_GRACE_MS)
+      )
+  );
   const maxed = (retain.attempts || 0) >= FOCUS_MAX_ATTEMPTS;
-  if (expired || deleted || userSelectedElsewhere || maxed) {
+  if (expired || deleted || userSelectedElsewhere || switchedToNewTab || maxed) {
     setShared("keep.focusRetain", null);
     return { active: false, restoring: false, suppressMarkSeen: false };
   }
@@ -5395,6 +5655,15 @@ export function getDaemonPeers(): DaemonPeer[] {
   return res;
 }
 
+export function daemonPeersSignature(peers: any[]): string {
+  return (Array.isArray(peers) ? peers : [])
+    .map(
+      (p) =>
+        `${p?.core_id || ""}:${p?.name || ""}:${p?.state || ""}:${p?.error_code || ""}:${p?.protocol_mismatch ? 1 : 0}`
+    )
+    .join(",");
+}
+
 function mergeSyncedSettingsIntoShared(
   localSynced: Record<string, any> | null,
   remoteMachineSettings: Record<string, any> | null = null,
@@ -6903,6 +7172,8 @@ export function markKeepHeaderMounted(): void {
   if (typeof checking === "function" && checking()) return;
   _headerMountedLocal = true;
   setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
+  setShared(OPEN_DIALOGS_KEY, {});
+  setShared(FOCUSED_FIELD_KEY, null);
 }
 
 export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } = {}): void {
@@ -8115,6 +8386,68 @@ export function hostAlertStatus(
   return { status: "approve", settled };
 }
 
+/**
+ * Whether keep-toast should drop a host "finished" alert from `terminal`: the parent's sub-agents are
+ * still working, so with `childAwaitMode: "auto"` (or a wait turned on by hand) the thread is not done.
+ * Returns the tab to remember, or null to show the alert. Dropping is never lossy: `syncSessionNotices`
+ * announces the parent once its wait ends, or right away if the daemon never starts one.
+ */
+export function holdHostDoneAlert(terminal: string | null | undefined): string | null {
+  if (!terminal) return null;
+  const tabId = findTabForTerminal(terminal);
+  const view = tabId ? rawDomainState().sessions?.[tabId] : null;
+  if (!tabId || !view || view.shelf !== "active" || findChildInSession(view, terminal)) return null;
+  if (view.awaitingChildrenSince != null) return tabId;
+  if (getMachineSettings(view.machine ?? null).childAwaitMode === "manual") return null;
+  const ch = view.children;
+  return ch && ch.working > 0 && ch.attention === 0 && ch.failed === 0 ? tabId : null;
+}
+
+/** Remembers a dropped host alert until the daemon's wait or a Keep notice takes over. */
+export function rememberHeldDoneAlert(tabId: string): void {
+  const held = { ...((shared("keep.heldDoneAlerts") as Record<string, number> | null) || {}) };
+  held[tabId] = Date.now();
+  setShared("keep.heldDoneAlerts", held);
+}
+
+/**
+ * Announces each dropped host alert once its thread is really done: the parent no longer works, the
+ * daemon's wait (if any) has released, and its sub-agents finished, or are still running after the
+ * parent's machine hysteresis + 4s with no wait (another pane kept it busy, or the wait was cleared).
+ * Only alerts keep-toast actually dropped are announced, so a host toast that showed is never repeated.
+ */
+function settleHeldDoneAlerts(
+  sessions: Record<string, SessionView>,
+  now: number
+): { notices: SessionNotice[]; recheckAt: number | null } {
+  const held = (shared("keep.heldDoneAlerts") as Record<string, number> | null) || null;
+  if (!held) return { notices: [], recheckAt: null };
+  const keep: Record<string, number> = {};
+  const notices: SessionNotice[] = [];
+  let recheckAt: number | null = null;
+  for (const [tabId, at] of Object.entries(held)) {
+    const view = sessions?.[tabId];
+    if (!view || view.shelf !== "active") continue;
+    if (view.awaitingChildrenSince != null || view.isWorkingEffective) {
+      keep[tabId] = at;
+      continue;
+    }
+    const waitMs = (Number(getMachineSettings(view.machine ?? null).workingHysteresisMs) || 0) + 4000;
+    const childrenBusy = (view.children?.working || 0) > 0 && !view.children?.attention && !view.children?.failed;
+    if (childrenBusy && now - at < waitMs) {
+      keep[tabId] = at;
+      // Nothing else may change before the deadline: the caller re-runs the sync then.
+      recheckAt = recheckAt == null ? at + waitMs : Math.min(recheckAt, at + waitMs);
+      continue;
+    }
+    notices.push({ tabId, status: "done", subAgent: false, terminal: null });
+  }
+  if (Object.keys(keep).length !== Object.keys(held).length) {
+    setShared("keep.heldDoneAlerts", Object.keys(keep).length ? keep : null);
+  }
+  return { notices, recheckAt };
+}
+
 function findChildInSession(view: SessionView | null | undefined, address: string): ChildAgentView | null {
   if (!view || !address) return null;
   return (
@@ -8397,20 +8730,27 @@ function sameStringMap(a: Record<string, string> | null, b: Record<string, strin
   return ak.every((k) => a[k] === b[k]);
 }
 
-/** Posts `diffSessionNotices` news as toasts, skipping the session the person is looking at. */
-export function syncSessionNotices(): void {
-  if (typeof checking === "function" && checking()) return;
+/**
+ * Posts `diffSessionNotices` news as toasts, skipping the session the person is looking at, plus the
+ * replacements for held host alerts. Returns when to call again if a held alert's deadline can pass
+ * without any state change, or null.
+ */
+export function syncSessionNotices(): number | null {
+  if (typeof checking === "function" && checking()) return null;
   const raw = rawDomainState();
   const prev = (shared("keep.sessionNoticeSeen") as Record<string, string> | null) || null;
   // Nothing synced yet: no baseline to take.
-  if (!prev && Object.keys(raw.sessions).length === 0) return;
-  const { next, notices } = diffSessionNotices(prev, raw.sessions);
+  if (!prev && Object.keys(raw.sessions).length === 0) return null;
+  const { next, notices: changed } = diffSessionNotices(prev, raw.sessions);
   if (!sameStringMap(prev, next)) setShared("keep.sessionNoticeSeen", next);
-  if (!prev || notices.length === 0) return;
+  const { notices: held, recheckAt } = settleHeldDoneAlerts(raw.sessions, Date.now());
+  const notices = [...(prev ? changed : []), ...held];
+  if (notices.length === 0) return recheckAt;
   const f = focused();
   const looking = hostWindow()?.active !== false;
   for (const n of notices) {
-    if (looking && f?.tab === n.tabId && !getUi().projectHomeKey) continue;
+    // A held alert replaces a host toast that already showed, so it posts even on the open tab.
+    if (!held.includes(n) && looking && f?.tab === n.tabId && !getUi().projectHomeKey) continue;
     const view = raw.sessions?.[n.tabId];
     const childAddr =
       n.terminal ||
@@ -8430,7 +8770,7 @@ export function syncSessionNotices(): void {
     const note = {
       title: d.parentTitle ? `${d.title} · ${d.parentTitle}` : d.title,
       body: `${d.phrase} · ${d.place}`,
-      level: status === "fail" ? "error" : "warning",
+      level: status === "fail" ? "error" : status === "done" ? "success" : "warning",
       action: n.terminal
         ? { name: "terminal.show", args: { terminal: n.terminal } }
         : { name: "tab.select", args: { id: n.tabId } },
@@ -8446,6 +8786,7 @@ export function syncSessionNotices(): void {
     // Host notifications carry extra fields through to the toast mod's props; `keep` tells keep-toast which session.
     notify(note as unknown as Parameters<typeof notify>[0]);
   }
+  return recheckAt;
 }
 
 export function formatReasonCode(code: string | null | undefined): string {
@@ -8919,12 +9260,11 @@ export function formatTimeLeft(ms: number): string {
   return remH > 0 ? t("time.dayHour", { d: days, h: remH }) : t("time.day", { n: days });
 }
 
+/** A live working duration at minute resolution ("<1m", "12m", "1h 5m"), so the view redraws once a minute. */
 export function formatDurationCompact(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return t("time.sec", { n: s });
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return m < 60 ? t("time.minSec", { m, s: rem }) : t("time.hourMin", { h: Math.floor(m / 60), m: m % 60 });
+  const m = Math.floor(Math.max(0, ms) / 60000);
+  if (m < 1) return t("time.underMin");
+  return m < 60 ? t("time.min", { n: m }) : t("time.hourMin", { h: Math.floor(m / 60), m: m % 60 });
 }
 
 // =========================================================================
@@ -9911,6 +10251,7 @@ export async function fetchGitDiff(
 ): Promise<{
   cwd: string;
   repoRoot: string | null;
+  repoPrefix?: string;
   statusLines: any[];
   diffLines: any[];
   truncated: boolean;
@@ -9926,6 +10267,7 @@ export async function fetchGitDiff(
       return {
         cwd: res.cwd || target,
         repoRoot: res.repoRoot || null,
+        repoPrefix: typeof res.repoPrefix === "string" ? res.repoPrefix : undefined,
         statusLines: Array.isArray(res.statusLines) ? res.statusLines : [],
         diffLines: Array.isArray(res.diffLines) ? res.diffLines : [],
         truncated: Boolean(res.truncated),
@@ -10877,7 +11219,7 @@ export function getAllProjects(
     let hit = resolvedByMachine.get(mk);
     if (!hit) {
       const base = mk === "local" ? (s as ResolvedKeepSettings) : getMachineSettings(pm, settings);
-      hit = { ...base, _resolvedMachineSettings: true };
+      hit = brandResolvedSettings(base, mk);
       resolvedByMachine.set(mk, hit);
     }
     return hit;
@@ -12304,6 +12646,129 @@ export function canSessionAwaitChildren(session: SessionView | null | undefined)
   );
 }
 
+/** Machine, cwd and the git/PR cache entries a resolved row reads. */
+function resolveSessionLocation(
+  space: { machine?: string | null; folder?: string | null } | null | undefined,
+  session: SessionView,
+  panesOfTab: Array<{ cwd?: string | null; branch?: string | null }>,
+  st: KeepState
+) {
+  const machine = space?.machine ?? session.machine ?? session.snapshot?.machine ?? null;
+  const leadPane = panesOfTab[0] || null;
+  const cwd = session.snapshot?.cwd || leadPane?.cwd || space?.folder || "";
+  const gitInfo =
+    st.gitCache?.[locKey(machine, cwd)] ||
+    st.gitCache?.[locKey(machine, space?.folder)] ||
+    st.gitCache?.[cwd] ||
+    st.gitCache?.[space?.folder || ""] ||
+    null;
+  const branch = session.snapshot?.branch || leadPane?.branch || gitInfo?.branch || null;
+  const pr = branch
+    ? st.prCache?.[prCacheKey(machine, gitInfo?.root || cwd, branch)] ||
+      st.prCache?.[`${gitInfo?.root || cwd}:${branch}`] ||
+      null
+    : null;
+  return { machine, cwd, gitInfo, branch, pr };
+}
+
+interface SessionRowMemoEntry {
+  key: string;
+  item: ResolvedSession;
+}
+
+/**
+ * Per-view memo of resolved rows. A row is recomputed only when its own inputs (tab, space,
+ * panes with their terminals and agents, session view, git/PR entries) change; `epoch` covers
+ * the inputs every row shares (settings, locale, palette, homes).
+ */
+export interface SessionRowMemo {
+  epoch: string;
+  rows: Map<string, SessionRowMemoEntry>;
+  next: Map<string, SessionRowMemoEntry>;
+  spaceJson: Map<unknown, string>;
+  termJson: Map<string, string>;
+  /** Session views keep their identity while `keep.state` is unchanged. */
+  sessionJson: WeakMap<object, string>;
+}
+
+export function createSessionRowMemo(): SessionRowMemo {
+  return {
+    epoch: "",
+    rows: new Map(),
+    next: new Map(),
+    spaceJson: new Map(),
+    termJson: new Map(),
+    sessionJson: new WeakMap(),
+  };
+}
+
+export function beginSessionRowPass(memo: SessionRowMemo, epoch: string): void {
+  if (memo.epoch !== epoch) {
+    memo.epoch = epoch;
+    memo.rows.clear();
+  }
+  memo.next = new Map();
+  memo.spaceJson.clear();
+  memo.termJson.clear();
+}
+
+/** Drops rows for tabs that were not resolved in this pass. */
+export function endSessionRowPass(memo: SessionRowMemo): void {
+  memo.rows = memo.next;
+  memo.next = new Map();
+}
+
+export function resolveSessionViewMemo(
+  memo: SessionRowMemo,
+  ...args: Parameters<typeof resolveSessionView>
+): ResolvedSession {
+  const [tab, space, sessionArg, settings, st, panesOfTab, termMap, agentMap, cArg] = args;
+  const session =
+    sessionArg ||
+    lookupSessionView(st.sessions, tab?.id) ||
+    buildOfflineSyntheticSessionView(tab, space, panesOfTab, termMap, agentMap ?? null);
+  const { gitInfo, pr } = resolveSessionLocation(space, session, panesOfTab, st);
+  let spaceJson = memo.spaceJson.get(space);
+  if (spaceJson === undefined) {
+    spaceJson = JSON.stringify(space ?? null, (k, v) => (k === "tabs" ? undefined : v));
+    memo.spaceJson.set(space, spaceJson);
+  }
+  let panesJson = "";
+  for (const p of panesOfTab) {
+    panesJson += JSON.stringify(p);
+    const addr = p?.terminal;
+    if (!addr) continue;
+    let tj = memo.termJson.get(addr);
+    if (tj === undefined) {
+      tj = JSON.stringify([termMap?.get(addr) ?? null, agentMap?.get(addr) ?? null]);
+      memo.termJson.set(addr, tj);
+    }
+    panesJson += tj;
+  }
+  let sessionJson = memo.sessionJson.get(session);
+  if (sessionJson === undefined) {
+    sessionJson = JSON.stringify(session);
+    memo.sessionJson.set(session, sessionJson);
+  }
+  const key = [
+    JSON.stringify(tab ?? null),
+    spaceJson,
+    panesJson,
+    sessionJson,
+    JSON.stringify(gitInfo),
+    JSON.stringify(pr),
+  ].join("\u0001");
+  const id = String(tab?.id || session.id || "");
+  const hit = memo.rows.get(id);
+  if (hit && hit.key === key) {
+    memo.next.set(id, hit);
+    return hit.item;
+  }
+  const item = resolveSessionView(tab, space, session, settings, st, panesOfTab, termMap, agentMap, cArg);
+  memo.next.set(id, { key, item });
+  return item;
+}
+
 export function resolveSessionView(
   tab: any,
   space: any,
@@ -12366,21 +12831,7 @@ export function resolveSessionView(
           "shell");
   const agent = agentMeta(agentKind, c);
 
-  const machine = space?.machine ?? session.machine ?? session.snapshot?.machine ?? null;
-  const leadPane = panesOfTab[0] || null;
-  const cwd = session.snapshot?.cwd || leadPane?.cwd || space?.folder || "";
-  const gitInfo =
-    st.gitCache?.[locKey(machine, cwd)] ||
-    st.gitCache?.[locKey(machine, space?.folder)] ||
-    st.gitCache?.[cwd] ||
-    st.gitCache?.[space?.folder] ||
-    null;
-  const branch = session.snapshot?.branch || leadPane?.branch || gitInfo?.branch || null;
-  const pr = branch
-    ? st.prCache?.[prCacheKey(machine, gitInfo?.root || cwd, branch)] ||
-      st.prCache?.[`${gitInfo?.root || cwd}:${branch}`] ||
-      null
-    : null;
+  const { machine, cwd, gitInfo, branch, pr } = resolveSessionLocation(space, session, panesOfTab, st);
 
   const isAwaitingChildren = isSessionAwaitingChildren(session);
   const canAwaitChildren = canSessionAwaitChildren(session);
@@ -12571,7 +13022,6 @@ export function resolveSessionView(
     attentionSource: session.primaryAttention?.source || "none",
     detachedFromTab: session.detachedFromTab ?? null,
   };
-  baseItem.twoLine = isTwoLineCard(baseItem);
   return baseItem;
 }
 
@@ -12692,12 +13142,7 @@ export function resolveCleanupRule(settings: KeepSettings | null | undefined, pr
 
 export function isCleanupRuleActive(rule: WorktreeCleanupRule | null | undefined): boolean {
   if (!rule || rule.mode !== "custom") return false;
-  return Boolean(
-    rule.worktreeOnMerge ||
-      rule.worktreeAfterDays != null ||
-      rule.worktreeSettledAfterDays != null ||
-      rule.worktreeUnchanged
-  );
+  return Boolean(rule.worktreeOnMerge || rule.worktreeSettledAfterDays != null || rule.worktreeUnchanged);
 }
 
 export function anyCleanupRuleActive(settings: KeepSettings | null | undefined): boolean {
@@ -13596,6 +14041,168 @@ export async function deleteThread(
   return true;
 }
 
+const THREAD_ORDER_KEY = "keep.sidebarThreads";
+
+interface ThreadOrder {
+  /** Every thread the sidebar lists, including rows inside collapsed groups and shelves. */
+  all: string[];
+  /** The rows on screen, which number keys count. */
+  shown: string[];
+}
+
+/** keep-sidebar publishes its threads, top to bottom, so thread navigation follows the list on screen. */
+export function publishThreadOrder(order: ThreadOrder): void {
+  const prev = shared(THREAD_ORDER_KEY) as ThreadOrder | null | undefined;
+  const same = (a: string[], b: string[]) => a.length === b.length && a.every((id, i) => id === b[i]);
+  if (prev && same(prev.all, order.all) && same(prev.shown, order.shown)) return;
+  setShared(THREAD_ORDER_KEY, order);
+}
+
+/**
+ * Threads in sidebar order. A hidden sidebar stops publishing, so its last order is kept and
+ * threads opened since then go to the end.
+ */
+export function navigableThreadIds(list: keyof ThreadOrder = "all"): string[] {
+  const st = getState();
+  const open = frameSpaces()
+    .flatMap((sp) => (sp.tabs || []) as Array<{ id: string }>)
+    .map((tab) => tab.id)
+    .filter((id) => !isTabPendingDeletion(id));
+  const openSet = new Set(open);
+  const order = shared(THREAD_ORDER_KEY) as ThreadOrder | null | undefined;
+  const listed = (order?.[list] || []).filter((id) => openSet.has(id));
+  if (!isSidebarHidden() || st.ui?.projectFilter) return listed;
+  const known = new Set(order?.all);
+  return [
+    ...listed,
+    ...open.filter((id) => {
+      const shelf = lookupSessionView(st.sessions, id)?.shelf || "active";
+      return !known.has(id) && (shelf === "active" || shelf === "pinned");
+    }),
+  ];
+}
+
+export function stepThread(delta: 1 | -1): void {
+  const ids = navigableThreadIds();
+  if (ids.length === 0) return;
+  const current = resolveFocusedTab().tabId;
+  const at = current ? ids.indexOf(current) : -1;
+  const next = at < 0 ? (delta > 0 ? 0 : ids.length - 1) : (at + delta + ids.length) % ids.length;
+  if (ids[next] !== current || isProjectHomeOpen(getState())) selectThread(ids[next]);
+}
+
+/** Threads that need an answer, and the next one after the current thread. */
+export function nextWaitingThread(): { waiting: number; target: string | null } {
+  const state = getState();
+  const current = frameFocused()?.tab;
+  let waiting = 0;
+  let next: string | null = null;
+  let first: string | null = null;
+  let pastCurrent = !current;
+  // Only tasks requiring attention belong here. Unread completions
+  // remain in the inbox and must not interrupt the next action.
+  if (!state.ui.projectFilter && !state.ui.searchQuery) {
+    for (const space of frameSpaces()) {
+      for (const tab of space.tabs || []) {
+        const session = lookupSessionView(state.sessions, tab.id);
+        if (session?.shelf !== "archived" && session?.primaryAttention?.elevatesInActive) {
+          waiting++;
+          if (tab.id !== current) {
+            first ??= tab.id;
+            if (pastCurrent) next ??= tab.id;
+          }
+        }
+        if (tab.id === current) pastCurrent = true;
+      }
+    }
+  }
+  return { waiting, target: next ?? first };
+}
+
+/** The current thread's top tabs in header order: main terminal, sub-threads, files, split files. */
+function threadTopTabs(): Array<{ active: boolean; open: () => void }> {
+  const st = getState();
+  const f = focused() as Record<string, any> | null;
+  const { tabId } = resolveFocusedTab(f);
+  if (!tabId || isProjectHomeOpen(st)) return [];
+  const stage = getThreadFileStage(tabId);
+  const onFile = stage.mode !== "terminal_full" && stage.focus === "files";
+  const shown = typeof f?.shown === "string" && f.shown ? f.shown : null;
+  const openTerminal = (address: string | null) => () => {
+    if (stage.mode === "file_full") setFileStageMode(tabId, "terminal_full");
+    else setFileStageFocus(tabId, "terminal");
+    showSubAgent(tabId, address);
+  };
+  const children: Array<{ address: string }> = applySubtabOrder(tabId, resolveSubtabChildren(tabId, st));
+  const inSplit = (file: OpenFileTab) =>
+    stage.mode === "split" && stage.splitFiles.includes(fileTabKey(file.path, file.machine));
+  const activeFile = !onFile
+    ? ""
+    : stage.mode === "split" && stage.activeSplitPath
+      ? fileTabKey(stage.activeSplitPath, stage.activeSplitMachine)
+      : fileTabKey(stage.activePath || "", stage.activeMachine);
+  return [
+    { active: !onFile && !shown, open: openTerminal(null) },
+    ...children.map((child) => ({
+      active: !onFile && child.address === shown,
+      open: openTerminal(child.address),
+    })),
+    ...[...stage.files.filter((file) => !inSplit(file)), ...stage.files.filter(inSplit)].map((file) => ({
+      active: fileTabKey(file.path, file.machine) === activeFile,
+      open: () => {
+        activateFileTab(tabId, file.path, file.machine);
+      },
+    })),
+  ];
+}
+
+export function stepTopTab(delta: 1 | -1): void {
+  const tabs = threadTopTabs();
+  if (tabs.length < 2) return;
+  const at = Math.max(
+    0,
+    tabs.findIndex((tab) => tab.active)
+  );
+  tabs[(at + delta + tabs.length) % tabs.length].open();
+}
+
+const NAVIGATION_COMMANDS: Record<string, (cx: KeepCx | null) => void> = {
+  next_thread: () => stepThread(1),
+  prev_thread: () => stepThread(-1),
+  next_tab: () => stepTopTab(1),
+  prev_tab: () => stepTopTab(-1),
+  next_waiting: () => {
+    const { target } = nextWaitingThread();
+    if (target) selectThread(target);
+  },
+  search_threads: (cx) => {
+    if (isSidebarHidden()) toggleLeftSidebar(cx);
+    run("keep-sidebar.focus_search");
+  },
+};
+
+/** Runs a keyboard navigation command; false when `cmd` is not one. */
+export function runNavigationCommand(cmd: string, cx: KeepCx | null = null): boolean {
+  const nth = /^select_(thread|tab)_([1-9])$/.exec(cmd);
+  const command = NAVIGATION_COMMANDS[cmd];
+  if (!nth && !command) return false;
+  const dialogs = Object.keys((shared(OPEN_DIALOGS_KEY) as Record<string, string> | null) || {});
+  if (dialogs.length > 0) {
+    // The new thread dialog picks an agent with the same number keys, unless another dialog covers it.
+    if (nth && dialogs.length === 1 && dialogs[0] === "keep-new-thread") run(`keep-new-thread.quick_agent_${nth[2]}`);
+  } else if (!nth) {
+    command(cx);
+  } else {
+    const index = Number(nth[2]) - 1;
+    if (nth[1] === "tab") threadTopTabs()[index]?.open();
+    else {
+      const id = navigableThreadIds("shown")[index];
+      if (id) selectThread(id);
+    }
+  }
+  return true;
+}
+
 export function selectThread(tabId: string): void {
   const st = getState();
   if (st.ui?.projectHomeKey) {
@@ -13937,7 +14544,7 @@ export function syncHostChrome(
   const hb = shared(HEADER_BOUNDS_KEY) as { x?: number; y?: number; width?: number; height?: number } | null;
   const bannerZoom = hostZoom();
   const wantBannerSig = blockingBannerNeeded
-    ? `${bannerModel.kind}:${bannerModel.problemPeer?.name || ""}:${bannerModel.problemPeer?.state || ""}:${Math.round(hb?.x || 312)}:${Math.round(hb?.y || 46)}:${Math.round(hb?.width || 960)}:${bannerZoom}`
+    ? `${bannerModel.kind}:${bannerModel.problemPeer?.name || ""}:${bannerModel.problemPeer?.state || ""}:${Math.round(hb?.x || 312)}:${Math.round(hb?.y || UI.barH)}:${Math.round(hb?.width || 960)}:${bannerZoom}`
     : "";
   if (!checking() && wantBannerSig !== (gChrome.__keepLastBannerOverlaySig || "")) {
     gChrome.__keepLastBannerOverlaySig = wantBannerSig;
@@ -13952,10 +14559,10 @@ export function syncHostChrome(
         kind: "popup",
         frame: "none",
         width: Math.max(320, Math.round(hb?.width ?? 960)),
-        height: 36,
+        height: UI.dlgFootH,
         at: {
           x: Math.round((hb?.x ?? 312) * z),
-          y: Math.round((hb?.y ?? 46) * z),
+          y: Math.round((hb?.y ?? UI.barH) * z),
         },
       });
     }
@@ -14079,6 +14686,21 @@ export function findLayoutNode(node: any, id: string): Record<string, any> | nul
     if (hit) return hit;
   }
   return null;
+}
+
+/** Gives the keyboard to what covers the thread's area: Project Home, a full-screen file, or its terminal. */
+export function focusThreadContent(tabId: string): void {
+  if (isProjectHomeOpen(getState())) {
+    run("keep-project-home.focus");
+    return;
+  }
+  if (getThreadFileStage(tabId).mode === "file_full") {
+    run("keep-file-viewer.focus");
+    return;
+  }
+  const own = panes().filter((p) => p.tab === tabId);
+  const target = own.find((p) => p.terminal) || own[0];
+  if (target) run("pane.focus", { pane: target.pane });
 }
 
 export function focusActiveTerminalPane(tabId: string | null | undefined): void {
@@ -14366,7 +14988,6 @@ export function renderKeepLayoutRequiredDialog(
   return zedDialogFrame(c, {
     id,
     width: showSecondaryLook ? 480 : 420,
-    height: 184,
     onClose,
     focusHandle,
     onKeyDown: (ev) => {
@@ -14375,7 +14996,7 @@ export function renderKeepLayoutRequiredDialog(
       else if (nk.key === "enter" && nk.unmodified) recoverLayout();
     },
     child: v_flex()
-      .size_full()
+      .w_full()
       .bg(c.popover)
       .overflow_hidden()
       .child(
@@ -14387,16 +15008,7 @@ export function renderKeepLayoutRequiredDialog(
           closeId: `${id}-close`,
         })
       )
-      .child(
-        v_flex()
-          .flex_1()
-          .px(14)
-          .py(12)
-          .gap(6)
-          .bg(c.popover)
-          .justify_center()
-          .child(div().text_size(UI.fsBody).text_color(c.muted).child(bodyText))
-      )
+      .child(div().px(12).pt(8).pb(16).text_size(UI.fsBody).text_color(c.muted).child(bodyText))
       .child(
         zedDlgFoot(c, {
           rightEl: h_flex()
@@ -14408,8 +15020,9 @@ export function renderKeepLayoutRequiredDialog(
               zedBtn(c, {
                 id: `${id}-cancel`,
                 label: t("common.cancel"),
+                variant: "ghost",
                 flush: true,
-                minW: 72,
+                minW: 64,
                 onClick: onClose,
               })
             )
@@ -14419,7 +15032,7 @@ export function renderKeepLayoutRequiredDialog(
                   id: `${id}-look`,
                   label: t("keepLayoutRequired.openLookSettingsBtn"),
                   flush: true,
-                  minW: 132,
+                  minW: 64,
                   onClick: openLookSettings,
                 })
               )
@@ -14428,9 +15041,10 @@ export function renderKeepLayoutRequiredDialog(
               zedBtn(c, {
                 id: `${id}-switch`,
                 label: primaryLabel,
+                kbd: "↵",
                 variant: "primary",
                 flush: true,
-                minW: 136,
+                minW: 64,
                 onClick: recoverLayout,
               })
             ),
@@ -15031,6 +15645,7 @@ export async function handoffPreflight(params: {
   mode?: string | null;
   codeScope?: string | null;
   crossAgentFallback?: boolean | null;
+  targetAgent?: string | null;
   includeGitignored?: string[];
 }): Promise<HandoffPreflightReport> {
   return (await sendDaemonRpc((c) =>
@@ -15041,6 +15656,7 @@ export async function handoffPreflight(params: {
       ...(params.mode ? { mode: params.mode } : {}),
       ...(params.codeScope ? { code_scope: params.codeScope } : {}),
       ...(typeof params.crossAgentFallback === "boolean" ? { cross_agent_fallback: params.crossAgentFallback } : {}),
+      ...(params.targetAgent ? { target_agent: params.targetAgent } : {}),
       ...(Array.isArray(params.includeGitignored) ? { include_gitignored: params.includeGitignored } : {}),
     })
   )) as HandoffPreflightReport;

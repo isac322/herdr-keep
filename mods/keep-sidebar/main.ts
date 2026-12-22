@@ -17,7 +17,6 @@ import {
   getLocalHostLabel,
   isWindowVisible,
   formatLocalMachineScope,
-  isTwoLineCard,
   SCRATCH_PROJECT_KEY,
   formatDurationCompact,
   getSettings,
@@ -25,7 +24,10 @@ import {
   readStateRev,
   mutateUi,
   setUi,
-  resolveSessionView,
+  resolveSessionViewMemo,
+  createSessionRowMemo,
+  beginSessionRowPass,
+  endSessionRowPass,
   resolveEffectiveProject,
   getAllProjects,
   getUnifiedProjects,
@@ -41,10 +43,14 @@ import {
   createViewScope,
   normalizeKey,
   trackInputFocus,
+  clearFocusedField,
+  focusThreadContent,
+  onInputChange,
   isInputFocused,
   flexTruncateText,
   getDaemonStatus,
   getDaemonPeers,
+  daemonPeersSignature,
   normalizeTitleForCacheSig,
   isTabPendingDeletion,
   isSidebarHidden,
@@ -54,6 +60,7 @@ import {
   unpinThread,
   requestSettleThread,
   syncAgentOrder,
+  publishThreadOrder,
   wakeThread,
   dismissWoke,
   awaitChildrenThread,
@@ -108,6 +115,7 @@ import {
   frameFocused as focused,
   frameMachines as machines,
   frameLayout as layout,
+  frameHome as home,
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
@@ -135,12 +143,41 @@ import type {
   ViewScope,
 } from "../../src/keep_types.ts";
 import type { SidebarFlip, SidebarMovePlan, SidebarRowSlot, SidebarUserMove } from "../../src/keep_ui.ts";
+import type { UnifiedProject } from "../../src/keep_core.ts";
 
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
+
+// Upper rows and bottom shelves have independent densities. Pins always use full cards.
+const COMPACT_ROW_H = 42;
+const SINGLE_PROJECT_ROW_H = 38;
+const PROJECT_ROW_H = 58;
+const CARD_PADDING = 8;
+const CARD_LINE_GAP = 2;
+/** Hover actions of a thread row. */
+const ROW_ACTION_SIZE = 28;
+const ROW_ACTION_ICON = 16;
+/** Rail, side padding and icon column: what a card's text column gives up of the sidebar's width. */
+const CARD_TEXT_INSET = 58;
+// Full cards keep one order at every width; the width only decides how many lines they take.
+// Widths are for the default 13px UI font and scale with it.
+type CardTier = "narrow" | "medium" | "wide";
+const CARD_NARROW_BELOW = 300;
+const CARD_WIDE_FROM = 400;
+/** A tier is left this far past the width it was entered at, so a drag along a boundary holds still. */
+const CARD_TIER_SLACK = 10;
+const MOON_SLOT_W = 15;
+
+/** Estimated width of one line of metadata: full em for CJK, a little over half for the rest. */
+function metaTextW(text: string): number {
+  let em = 0;
+  for (const chr of text) em += chr >= "\u1100" ? 1 : 0.55;
+  return em * UI.fsMeta;
+}
 
 /** A planned row motion while it plays; `step` advances on the boundaries from `sidebarMoveMarks`. */
 interface SidebarMove extends SidebarMovePlan {
   seq: number;
+  flightId: number;
   step: number;
   /** The row as it looked where it left from, drawn as the departing ghost. */
   fromItem: ResolvedSession | null;
@@ -152,7 +189,7 @@ interface SidebarMove extends SidebarMovePlan {
   /** The flight's opacity target and the fade duration chosen when that target was set. */
   fade: { visible: boolean; ms: number } | null;
   /** The flight's position target and the travel duration chosen when that target was set. */
-  track: { y: number; h: number; ms: number } | null;
+  track: { y: number; ms: number } | null;
 }
 
 /** Where one row container (top list or a shelf body) sits in the sidebar body this frame. */
@@ -214,8 +251,22 @@ function flatMapSig(obj: unknown): string {
   return out;
 }
 
+function settingsOutboxSig(outboxArr: any[] | null | undefined): string {
+  if (!Array.isArray(outboxArr) || outboxArr.length === 0) return "";
+  let settingsEntries: any[] | null = null;
+  for (let i = 0; i < outboxArr.length; i++) {
+    const entry = outboxArr[i];
+    if (typeof entry?.method === "string" && entry.method.startsWith("settings.")) {
+      if (!settingsEntries) settingsEntries = [];
+      settingsEntries.push(entry);
+    }
+  }
+  return settingsEntries ? JSON.stringify(settingsEntries) : "";
+}
+
 interface SidebarModelCache {
   sig: string;
+  palette: ThemePalette;
   nextTimeTransitionAt: number | null;
   projectsMap: Map<string, SidebarProjectEntry>;
   projectList: SidebarProjectEntry[];
@@ -256,7 +307,8 @@ export default class KeepSidebar extends View {
   _searchLocale!: ReturnType<typeof getActiveLocale>;
   search!: InputState;
   searchQuery!: string;
-  _lastSearchFirstMatch!: ResolvedSession | null;
+  private searchCursor: string | null = null;
+  private searchTarget: string | null = null;
   _scope!: ViewScope | null;
   _localeSyncPending!: boolean;
   hoveredRow!: string | null;
@@ -268,6 +320,9 @@ export default class KeepSidebar extends View {
   _snoozePress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _projMenuPress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _modelCache!: SidebarModelCache | null;
+  _rowMemo = createSessionRowMemo();
+  _spaceProjectMemo = new Map<string, { key: string; proj: ReturnType<typeof resolveEffectiveProject> }>();
+  _unifiedMemo: { key: string; list: UnifiedProject[] } | null = null;
   _syncedOrderedAddrs!: string[] | null;
   viewH!: number;
   viewW!: number;
@@ -299,27 +354,38 @@ export default class KeepSidebar extends View {
   _prevViewH!: number;
   _prevShelfCollapsed!: Record<string, boolean> | null;
   _prevShelfSnapshots!: Record<string, { rows: any[]; contentH: number; allocH: number; scrollY: number }>;
+  _shelfHasUnloaded: Record<string, boolean> = {};
   _closingShelves!: Map<string, { rows: any[]; contentH: number; scrollY: number; cancel: (() => void) | null }>;
   /** Laid-out body height of each bottom shelf (`measureHeight`), so a shelf that fits closes around its rows. */
   _shelfBodyH!: Record<string, number>;
+  private previousTopHeight = 0;
+  private previousShelfHeight = 0;
+  private previousCardHeight = 0;
+  private _cardTier: CardTier = "medium";
   _shelfBatchMs!: number;
   _shelfBatchUntil!: number;
   _scrollEdgeState!: Record<string, { top: boolean; bottom: boolean }>;
   _cancelScrollEdgeTimers!: Array<() => void>;
 
-  createSearchInput() {
-    this._searchLocale = getActiveLocale();
-    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }));
-    this.search.on("change", (_e, c2) => {
-      this.searchQuery = this.search.value();
+  private bindSearch(input: InputState) {
+    onInputChange(input, (_e, c2) => {
+      this.searchQuery = input.value();
+      this.searchCursor = this.searchTarget = null;
+      this.topScroll?.scroll_to_item?.(0);
       setUi({ searchQuery: this.searchQuery });
       c2.notify();
     });
-    this.search.on("submit", () => {
-      if (this._lastSearchFirstMatch) {
-        selectThread(this._lastSearchFirstMatch.tabId);
-      }
+    input.on("submit", () => {
+      if (this.searchTarget && input.value().trim()) selectThread(this.searchTarget);
     });
+  }
+
+  createSearchInput() {
+    this._searchLocale = getActiveLocale();
+    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }), {
+      field: "sidebar-search",
+    });
+    this.bindSearch(this.search);
   }
 
   syncSearchLocale() {
@@ -333,17 +399,9 @@ export default class KeepSidebar extends View {
     try {
       next = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder"), value: prevVal }), {
         initialFocused: wasFocused,
+        field: "sidebar-search",
       });
-      next.on("change", (_e, c2) => {
-        this.searchQuery = next!.value();
-        setUi({ searchQuery: this.searchQuery });
-        c2.notify();
-      });
-      next.on("submit", () => {
-        if (this._lastSearchFirstMatch) {
-          selectThread(this._lastSearchFirstMatch.tabId);
-        }
-      });
+      this.bindSearch(next);
     } catch {
       next?.release?.();
       return;
@@ -368,7 +426,7 @@ export default class KeepSidebar extends View {
     this._projMenuPress = null;
     this._modelCache = null;
     this._syncedOrderedAddrs = null;
-    this._lastSearchFirstMatch = null;
+    this.searchCursor = this.searchTarget = null;
     this.viewH = 0;
     this.viewW = 0;
     this.handle = cx.focus_handle();
@@ -533,6 +591,7 @@ export default class KeepSidebar extends View {
     this._scope?.close();
     this._scope = null;
     this.search?.release();
+    clearFocusedField("sidebar-search");
     this.handle?.release?.();
     this.handle = null;
     this.topScroll?.release();
@@ -655,22 +714,17 @@ export default class KeepSidebar extends View {
     this._moves?.clear();
   }
 
-  /** One tick for live row durations: every second while a working time still shows seconds, else at the
-   *  next whole minute of any shown wait age (or 15s for long runs). */
+  /** One tick for live row durations: at the next whole minute of any shown working time or wait age,
+   *  since both show minutes. */
   syncWorkingTimer(workingItems: ResolvedSession[], waitingItems: ResolvedSession[], now: number, cx: Context) {
     if (checking() || this._closed || (workingItems.length === 0 && waitingItems.length === 0)) {
       this.cancelWorkTick();
       return;
     }
+    const nextMinute = (since: number) => Math.max(120, 60000 - (Math.max(0, now - since) % 60000) + 25);
     let delay = 60000;
-    if (workingItems.length > 0) {
-      const anyShowsSeconds = workingItems.some((item) => Math.max(0, now - item.workingSince) < 3600000);
-      const rem = Math.max(0, now - workingItems[0].workingSince) % 1000;
-      delay = anyShowsSeconds ? Math.max(120, Math.min(1020, 1000 - rem + 25)) : 15000;
-    }
-    for (const item of waitingItems) {
-      delay = Math.min(delay, Math.max(120, 60000 - (Math.max(0, now - item.statusSince) % 60000) + 25));
-    }
+    for (const item of workingItems) delay = Math.min(delay, nextMinute(item.workingSince));
+    for (const item of waitingItems) delay = Math.min(delay, nextMinute(item.statusSince));
     const at = now + delay;
     // A pending tick that fires in time stays; a later one (armed for a wait age before a row started
     // working) is replaced so the working seconds keep counting.
@@ -870,23 +924,50 @@ export default class KeepSidebar extends View {
     return { railColor, bg, borderTopColor, borderBottomColor };
   }
 
-  cardRowHeight(item: ResolvedSession, s: KeepSettings): number {
-    if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
-      return (item.children?.total || 0) > 0 ? 58 : 38;
-    }
-    return (item.twoLine ?? isTwoLineCard(item)) ? 62 : 84;
+  private get titleLineHeight(): number {
+    return Math.max(19, Math.ceil(UI.fsBody * 1.46));
   }
 
-  slimRowHeight(item: ResolvedSession, s: KeepSettings, mode = "slim"): number {
-    const hasSub =
-      (mode === "folder" &&
-        s.boringSidebarMultilineRows &&
-        (Boolean(item.branch) ||
-          Boolean(item.pr && !item.pr.none) ||
-          Boolean(item.trackedPrs?.length) ||
-          item.isUnloaded)) ||
-      (item.children?.total || 0) > 0;
-    return hasSub ? 58 : 38;
+  private cardTierAt(viewW: number): CardTier {
+    if (!(viewW > 0)) return "medium";
+    const w = (viewW * 13) / UI.fsBody;
+    const narrowBelow = CARD_NARROW_BELOW + (this._cardTier === "narrow" ? CARD_TIER_SLACK : 0);
+    const wideFrom = CARD_WIDE_FROM - (this._cardTier === "wide" ? CARD_TIER_SLACK : 0);
+    return w < narrowBelow ? "narrow" : w >= wideFrom ? "wide" : "medium";
+  }
+
+  private get cardTier(): CardTier {
+    this._cardTier = this.cardTierAt(this.viewW);
+    return this._cardTier;
+  }
+
+  private get cardTitleLines(): number {
+    return this.cardTier === "wide" ? 1 : 2;
+  }
+
+  private get cardMetaH(): number {
+    return Math.max(18, Math.ceil(UI.fsMeta * 1.6));
+  }
+
+  private get cardHeight(): number {
+    const metaLines = this.cardTier === "narrow" ? 3 : 2;
+    return (
+      CARD_PADDING * 2 +
+      (this.cardMetaH * metaLines + 2) +
+      this.titleLineHeight * this.cardTitleLines +
+      CARD_LINE_GAP * 2
+    );
+  }
+
+  rowHeight(s: KeepSettings, pinned = false): number {
+    if (pinned) return this.cardHeight;
+    if (s.uxCompactRows) return COMPACT_ROW_H;
+    if (s.boringSidebarEnabled) return s.boringSidebarMultilineRows ? PROJECT_ROW_H : SINGLE_PROJECT_ROW_H;
+    return this.cardHeight;
+  }
+
+  private shelfRowHeight(s: KeepSettings): number {
+    return s.uxCompactShelfRows !== false ? COMPACT_ROW_H : this.cardHeight;
   }
 
   rowNodeFor(
@@ -899,11 +980,13 @@ export default class KeepSidebar extends View {
     inert = false,
     idPrefix = "th-item-"
   ): Element {
-    const recessive = sec === "working";
-    if (sec === "snoozed" || sec === "settled") {
-      return this.slimRow(c, item, s, activeTabId, sec, now, inert, false, recessive, idPrefix);
+    if (sec === "working" || sec === "snoozed" || sec === "settled") {
+      if (sec === "working" && s.uxCompactShelfRows === false) {
+        return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix);
+      }
+      return this.slimRow(c, item, s, activeTabId, sec, now, inert, false, true, idPrefix);
     }
-    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert, false, recessive, idPrefix);
+    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert, false, idPrefix);
   }
 
   /**
@@ -960,21 +1043,43 @@ export default class KeepSidebar extends View {
       this._moveTimers.delete(plan.tabId);
     }
     const seq = ++this._moveSeq;
-    const marks = sidebarMoveMarks(plan);
-    const landAt = plan.kind === "glide" ? Date.now() + marks[2] : null;
-    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem, landAt, fade: null, track: null });
+    // Retarget the native transition from its painted position when a move reverses mid-flight.
+    // Timers still get a fresh sequence so an old landing cannot finish the new move.
+    const prev = this._moves.get(plan.tabId);
+    const continuing = plan.kind === "glide" && prev?.kind === "glide" && prev.step < 3;
+    const move: SidebarMove = {
+      ...plan,
+      seq,
+      flightId: continuing ? prev.flightId : seq,
+      step: continuing ? 1 : 0,
+      fromItem,
+      toItem,
+      landAt: null,
+      fade: null,
+      track: null,
+    };
+    this._moves.set(plan.tabId, move);
+    if (plan.kind !== "glide" || continuing) this.scheduleMove(move, cx);
+  }
+
+  private scheduleMove(move: SidebarMove, cx: Context) {
+    const marks = sidebarMoveMarks(move);
+    // The first frame of a flight is shared with the list. Count travel time from
+    // that frame, including when a previous batch delayed the lift.
+    const elapsed = move.kind === "glide" ? marks[0] : 0;
+    if (move.kind === "glide") move.landAt = Date.now() + marks[2] - elapsed;
     const cancels: Array<() => void> = [];
     marks.forEach((at, idx) => {
+      if (idx < move.step) return;
       const cancel = this._scope?.after(
-        at,
+        at - elapsed,
         () => {
-          const cur = this._moves.get(plan.tabId);
-          if (!cur || cur.seq !== seq) return;
+          if (this._moves.get(move.tabId) !== move) return;
           if (idx === marks.length - 1) {
-            this._moves.delete(plan.tabId);
-            this._moveTimers.delete(plan.tabId);
+            this._moves.delete(move.tabId);
+            this._moveTimers.delete(move.tabId);
           } else {
-            cur.step = idx + 1;
+            move.step = idx + 1;
           }
           this._scope?.notify();
         },
@@ -983,7 +1088,7 @@ export default class KeepSidebar extends View {
       if (cancel) cancels.push(cancel);
     });
     if (cancels.length > 0) {
-      this._moveTimers.set(plan.tabId, cancels);
+      this._moveTimers.set(move.tabId, cancels);
     }
   }
 
@@ -1007,16 +1112,29 @@ export default class KeepSidebar extends View {
     }
     this._flipSeen.clear();
     if (this._flipTimer) return;
+    // Snapshot just the moves drawn in this generation. A later departure needs its
+    // own initial frame, even if a daemon update arrives while this timer is pending.
+    let departures: SidebarMove[] | undefined;
+    for (const move of this._moves.values()) {
+      if (move.kind !== "glide" || move.step !== 0) continue;
+      departures ??= [];
+      departures.push(move);
+    }
     const due = [...this._flips]
       .filter(([, f]) => f.armedAt === null && f.from !== 0)
       .map(([key, f]) => ({ key, gen: f.gen }));
-    if (due.length === 0) return;
+    if (!due.length && !departures) return;
     this._flipTimer =
       this._scope?.after(
         SIDEBAR_MOTION.armMs,
         () => {
           this._flipTimer = null;
           const at = Date.now();
+          if (departures) {
+            for (const move of departures) {
+              if (this._moves.get(move.tabId) === move && move.step === 0) move.step = 1;
+            }
+          }
           for (const { key, gen } of due) {
             const f = this._flips.get(key);
             if (f?.gen === gen && f.armedAt === null) this._flips.set(key, { ...f, armedAt: at });
@@ -1044,7 +1162,7 @@ export default class KeepSidebar extends View {
     key: string,
     y: number,
     h: number,
-    view: { now: number; spring: boolean },
+    view: { c: ThemePalette; now: number; spring: boolean },
     content: Element,
     opts: { shift?: number; opacity?: number | null; fadeMs?: number | null; overlay?: Element | null } = {}
   ): Element {
@@ -1058,7 +1176,10 @@ export default class KeepSidebar extends View {
       .top((flip && flip.armedAt === null ? flip.from : 0) + (opts.shift ?? 0))
       .h(h)
       .overflow_hidden();
-    if (view.spring) layer = layer.spring("top", { response: M.springResponse, damping: M.springDamping });
+    if (view.spring) {
+      // A newly inserted header can sit behind a row while it slides out of the way.
+      layer = layer.bg(view.c.chrome).spring("top", { response: M.springResponse, damping: M.springDamping });
+    }
     layer = layer.child(content);
     if (opts.overlay) layer = layer.child(opts.overlay);
     let slot = div().id(id).relative().w_full().flex_none().h(h);
@@ -1216,7 +1337,7 @@ export default class KeepSidebar extends View {
     return out;
   }
 
-  /** Rows the user moved, drawn in the motion layer while they travel. */
+  /** Draw one inert copy above the lists, resizing when a pin crosses shelves. */
   motionFlights(
     c: ThemePalette,
     s: KeepSettings,
@@ -1243,30 +1364,33 @@ export default class KeepSidebar extends View {
       // Each position target (the first leg, or a destination that moves later on resize or a
       // row change above it) is reached by the landing deadline.
       const y = (flying ? to.absY : from.absY) - layerTop;
-      const h = flying ? to.h : from.h;
-      if (flying && (move.track?.y !== y || move.track?.h !== h)) {
-        move.track = { y, h, ms: fitLeft(M.flightMs) };
+      if (flying && move.track?.y !== y) {
+        move.track = { y, ms: fitLeft(M.flightMs) };
       }
       const travelMs = move.track?.ms ?? M.flightMs;
       const el = div()
-        .id(`sb-fly-${move.tabId}-${move.seq}`)
+        .id(`sb-fly-${move.tabId}-${move.flightId}`)
         .absolute()
         .left(0)
         .right(0)
         .top(y)
-        .h(h)
-        .transition("top", { duration: travelMs, easing: "ease-out" })
-        .transition("height", { duration: Math.min(M.flightResizeMs, travelMs), easing: "ease-out" })
-        .shadow_lg()
+        .h(flying || from.hidden || from.offscreen ? to.h : from.h)
+        .when(from.h !== to.h, (el) => el.transition("height", { duration: travelMs, easing: M.flightEasing }))
+        .transition("top", { duration: travelMs, easing: M.flightEasing })
+        .when(flying, (layer) => layer.shadow_md())
         .opacity(visible ? 1 : 0)
-        .transition("opacity", { duration: move.fade.ms, easing: "ease-in-out" });
+        .transition("opacity", { duration: move.fade.ms, easing: M.flightEasing });
+      // Retain the lifted row until landing rather than replacing its title mid-flight.
+      const source = move.fromItem && !from.hidden && !from.offscreen ? move.fromItem : null;
       out.push(
         el.child(
           div()
             .size_full()
             .overflow_hidden()
             .bg(c.chrome)
-            .child(this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now, true, `th-fly-${toItem.tabId}`))
+            .child(
+              this.rowNodeFor(c, source ?? toItem, source ? from.sec : to.sec, s, activeTabId, now, true, "th-fly-")
+            )
         )
       );
     }
@@ -1325,252 +1449,168 @@ export default class KeepSidebar extends View {
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
     showHostInFolder = false,
-    recessive = false,
     idPrefix = "th-item-"
   ): Element {
-    if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
+    if (!item.pinned && (s.uxCompactRows || s.boringSidebarEnabled)) {
       return this.slimRow(
         c,
         item,
         s,
         activeTabId,
-        item.snoozedActive ? "snoozed" : item.settled ? "settled" : "compact",
+        item.snoozedActive
+          ? "snoozed"
+          : item.settled
+            ? "settled"
+            : inAttn
+              ? "attn"
+              : s.boringSidebarEnabled
+                ? "folder"
+                : "compact",
         now,
         inert,
         showHostInFolder,
-        recessive,
+        false,
         idPrefix
       );
     }
 
+    return this.fullCard(c, item, s, activeTabId, inAttn, now, inert, false, idPrefix);
+  }
+
+  private activeActions(
+    c: ThemePalette,
+    item: ResolvedSession,
+    idPrefix: string,
+    innerId: (id: string) => string
+  ): Element {
+    const snoozeTriggerId = innerId(`ra-snz-${item.tabId}`);
+    const activePopupCard = shared("keep.activePopup") as ActivePopupState | null;
+    const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
+    return zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
+      h_flex()
+        .h(ROW_ACTION_SIZE)
+        .gap(2)
+        .items_center()
+        .when(Boolean(item.isAwaitingChildren || item.canAwaitChildren), (el) =>
+          el.child(
+            zedIconBtn(c, {
+              id: innerId(`ra-await-${item.tabId}`),
+              icon: item.isAwaitingChildren ? "rotate-ccw" : "hourglass",
+              tip: item.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
+              bg: item.isAwaitingChildren ? c.workingSurface : c.raised,
+              color: c.working,
+              hoverBg: c.workingSurface,
+              active: Boolean(item.isAwaitingChildren),
+              activeBg: c.workingSurface,
+              activeColor: c.working,
+              size: ROW_ACTION_SIZE,
+              iconSize: ROW_ACTION_ICON,
+              onClick: () => awaitChildrenThread(item.tabId, !item.isAwaitingChildren),
+            })
+          )
+        )
+        .child(
+          zedIconBtn(c, {
+            id: innerId(`ra-pin-${item.tabId}`),
+            icon: item.pinned ? "pin-off" : "pin",
+            tip: item.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
+            bg: c.raised,
+            active: item.pinned,
+            activeColor: c.fg,
+            size: ROW_ACTION_SIZE,
+            iconSize: ROW_ACTION_ICON,
+            onClick: () => (item.pinned ? unpinThread(item.tabId) : pinThread(item.tabId)),
+          })
+        )
+        .child(
+          zedIconBtn(c, {
+            id: snoozeTriggerId,
+            icon: "alarm-clock",
+            tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
+            bg: c.raised,
+            size: ROW_ACTION_SIZE,
+            iconSize: ROW_ACTION_ICON,
+            onMouseDown: (ev) => {
+              this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
+            },
+            onClick: () => {
+              toggleAnchoredPopup({
+                triggerId: snoozeTriggerId,
+                pressState: this._snoozePress,
+                mod: "keep-snooze",
+                width: UI.popupSnoozeW,
+                align: "left",
+                props: { tabId: item.tabId, title: item.title },
+              });
+              this._snoozePress = null;
+            },
+          })
+        )
+        .child(
+          zedIconBtn(c, {
+            id: innerId(`ra-stl-${item.tabId}`),
+            icon: item.settled ? "rotate-ccw" : "circle-check",
+            tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
+            bg: c.raised,
+            size: ROW_ACTION_SIZE,
+            iconSize: ROW_ACTION_ICON,
+            onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
+          })
+        )
+    );
+  }
+
+  private fullCard(
+    c: ThemePalette,
+    item: ResolvedSession,
+    s: KeepSettings,
+    activeTabId: string | null,
+    inAttn: boolean,
+    now: number,
+    inert: boolean,
+    recessive: boolean,
+    idPrefix: string,
+    /** Status and hover actions of a snoozed or settled card, which differ from an active thread's. */
+    dormantSlot: { status: Element | null; actions: Element | null } | null = null
+  ): Element {
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
     const isRecessive = recessive && !isSel && !isHov;
-    const twoLine = item.twoLine ?? isTwoLineCard(item);
-    const rowH = twoLine ? 62 : 84;
+    const rowH = this.cardHeight;
+    const tier = this.cardTier;
+    const metaH = this.cardMetaH;
+    const titleH = this.titleLineHeight * this.cardTitleLines;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const pr = item.pr && !item.pr.none ? item.pr : null;
-    // This thread's own PRs (what it pushed); the branch PR only shows, dimmed, when there are none. A daemon that
-    // predates tracked PRs sends no list (`null`), and then the branch PR keeps its old full badge.
+    // Only show diff totals when the counts describe a single tracked PR.
     const tracked = sortTrackedPrs(item.trackedPrs);
     const branchPrOwnershipKnown = Array.isArray(item.trackedPrs);
     const lead = tracked[0] || null;
     const leadVis = lead ? prVisual(c, lead) : null;
-    // Diff counts only for a single PR; for several they would not say which one they belong to.
     const diffPr = tracked.length === 1 && lead?.number ? lead : null;
     const diffAdds = diffPr?.additions || 0;
     const diffDels = diffPr?.deletions || 0;
     const projectLabel = item.isScratch
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
-
-    const hostBadge = item.machine
-      ? zedPill(c, { label: item.machine, size: "xs" })
-      : svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim);
-
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
-    const snoozeTriggerId = innerId(`ra-snz-${item.tabId}`);
-    const activePopupCard = shared("keep.activePopup") as ActivePopupState | null;
-    const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
-    const needsYouSlot = (icon: string, color: Color, label: string) => {
-      const waitAge = formatStatusAge(item.statusSince, now);
-      // Only a wait age this render can show (not a motion ghost) keeps the minute tick alive.
-      if (!inert && item.statusSince) this._waitingRows.push(item);
-      return h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I(icon)).w(12).h(12).flex_none().text_color(color))
-        .child(div().text_size(UI.fsSub).font_semibold().text_color(color).child(label))
-        .when(Boolean(waitAge), (el) =>
-          el.child(div().text_size(UI.fsSub).font_medium().text_color(color).opacity(0.72).child(waitAge))
-        );
-    };
-    let rightSlot: Element | null = null;
-    const buildHoverSlot = () =>
-      zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
-        h_flex()
-          .h(24)
-          .gap(2)
-          .items_center()
-          .when(Boolean(item.isAwaitingChildren || item.canAwaitChildren), (el) =>
-            el.child(
-              zedIconBtn(c, {
-                id: innerId(`ra-await-${item.tabId}`),
-                icon: item.isAwaitingChildren ? "rotate-ccw" : "hourglass",
-                tip: item.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
-                bg: item.isAwaitingChildren ? c.workingSurface : c.raised,
-                color: c.working,
-                hoverBg: c.workingSurface,
-                active: Boolean(item.isAwaitingChildren),
-                activeBg: c.workingSurface,
-                activeColor: c.working,
-                size: 24,
-                iconSize: 13,
-                onClick: () => awaitChildrenThread(item.tabId, !item.isAwaitingChildren),
-              })
-            )
-          )
-          .child(
-            zedIconBtn(c, {
-              id: innerId(`ra-pin-${item.tabId}`),
-              icon: item.pinned ? "pin-off" : "pin",
-              tip: item.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
-              bg: c.raised,
-              active: item.pinned,
-              activeColor: c.fg,
-              size: 24,
-              iconSize: 13,
-              onClick: () => (item.pinned ? unpinThread(item.tabId) : pinThread(item.tabId)),
-            })
-          )
-          .child(
-            zedIconBtn(c, {
-              id: snoozeTriggerId,
-              icon: "alarm-clock",
-              tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
-              bg: c.raised,
-              size: 24,
-              iconSize: 13,
-              onMouseDown: (ev) => {
-                this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
-              },
-              onClick: () => {
-                toggleAnchoredPopup({
-                  triggerId: snoozeTriggerId,
-                  pressState: this._snoozePress,
-                  mod: "keep-snooze",
-                  width: UI.popupSnoozeW,
-                  align: "left",
-                  props: { tabId: item.tabId, title: item.title },
-                });
-                this._snoozePress = null;
-              },
-            })
-          )
-          .child(
-            zedIconBtn(c, {
-              id: innerId(`ra-stl-${item.tabId}`),
-              icon: item.settled ? "rotate-ccw" : "circle-check",
-              tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
-              bg: c.raised,
-              size: 24,
-              iconSize: 13,
-              onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
-            })
-          )
-      );
-    if (isHov) {
-      rightSlot = buildHoverSlot();
-    } else if (item.badge?.id === "pending_approval") {
-      rightSlot = needsYouSlot("alert-circle", c.blocked, t("badge.shortApprove"));
-    } else if (item.badge?.id === "awaiting_input") {
-      rightSlot = needsYouSlot("edit", c.indigo, t("badge.shortInput"));
-    } else if (item.badge?.id === "failed") {
-      rightSlot = needsYouSlot("x", c.error, t("badge.shortFail"));
-    } else if (item.badge?.id === "plan_ready") {
-      rightSlot = needsYouSlot("sparkles", c.violet, t("badge.shortPlan"));
-    } else if (!item.isOwnBlocked && (item.children?.attention || 0) > 0) {
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
-        .child(div().text_size(UI.fsSub).font_semibold().text_color(c.blocked).child(t("sidebar.childWaitingBadge")));
-    } else if (
-      item.badge?.id !== "failed" &&
-      ((item.children?.failed || 0) > 0 || (item.recentFailedChildren?.length || 0) > 0)
-    ) {
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
-        .child(div().text_size(UI.fsSub).font_semibold().text_color(c.error).child(t("sidebar.childFailedBadge")));
-    } else if (item.badge?.id === "working") {
-      const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
-        .child(
-          div()
-            .text_size(UI.fsSub)
-            .font_medium()
-            .text_color(isRecessive ? c.dim : c.working)
-            .child(workDur || t("badge.shortWork"))
-        );
-    } else if ((item.children?.working || 0) > 0) {
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
-        .child(
-          div()
-            .text_size(UI.fsSub)
-            .font_medium()
-            .text_color(c.working)
-            .child(t("sidebar.childWorkingBadge", { n: item.children.working }))
-        );
-    } else if (this.isWokeAttention(item)) {
-      rightSlot = zedPill(c, {
-        id: innerId(`ra-woke-${item.tabId}`),
-        label: t("badge.shortWoke"),
-        icon: "bell",
-        tone: "blocked",
-        size: "xs",
-        tooltip: inert ? null : t("sidebar.dismissWokeTip"),
-        onClick: inert ? null : () => dismissWoke(item.tabId),
-      });
-    } else if (canShowUnreadSettlePill(item, inAttn)) {
-      const settleId = innerId(`ra-attn-stl-${item.tabId}`);
-      const onSettlePill = () => requestSettleThread(item.tabId, true, "manual");
-      const basePill = h_flex()
-        .id(settleId)
-        .h(20)
-        .px(7)
-        .bg(c.doneSurface)
-        .items_center()
-        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.done).child(t("common.settle")));
-      rightSlot = inert
-        ? basePill
-        : zedInteractive(basePill.hover((sh) => sh.opacity(0.85)).tooltip(t("sidebar.settleUnreadTip")), {
-            id: settleId,
-            role: "pill",
-            label: t("common.settle"),
-            stopProp: true,
-            onClick: onSettlePill,
-          });
-    } else if (item.badge && item.badge.id !== "sleeping") {
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("check")).w(12).h(12).flex_none().text_color(c.done))
-        .child(
-          div()
-            .text_size(UI.fsSub)
-            .font_medium()
-            .text_color(c.done)
-            .child(age || t("badge.shortDone"))
-        );
-    } else if (item.isUnloaded) {
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("moon")).w(12).h(12).flex_none().text_color(c.dim))
-        .child(flexTruncateText(t("badge.sleeping"), { size: UI.fsSub, color: c.dim, flex: false }));
-    } else {
-      rightSlot = div().h(20).flex().items_center().text_size(UI.fsSub).text_color(c.dim).child(age);
-    }
-
+    const narrowHover = isHov && tier === "narrow";
+    // The hover actions take the right edge from the time; a status that needs an answer stays,
+    // as an icon when the card is narrow.
+    const status = dormantSlot
+      ? dormantSlot.status
+      : isHov && !this.keepsStatusOnHover(item)
+        ? null
+        : this.rowStatus(c, item, now, age, inAttn, inert, isRecessive, narrowHover, innerId, narrowHover);
+    const hoverActions = !isHov
+      ? null
+      : dormantSlot
+        ? dormantSlot.actions
+        : this.activeActions(c, item, idPrefix, innerId);
     const hasDiff = diffAdds > 0 || diffDels > 0;
-    if (!isHov && !inert && getQaFrameCollector()) {
+    if (!dormantSlot && !isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed row actions for QA bridge revealHover without altering GPUI unhovered badges.
-      buildHoverSlot();
+      this.activeActions(c, item, idPrefix, innerId);
     }
     const leadPrEl = leadVis
       ? h_flex()
@@ -1578,7 +1618,9 @@ export default class KeepSidebar extends View {
           .flex_none()
           .gap(3)
           .items_center()
-          .tooltip(trackedPrTooltip(c, tracked))
+          .tooltip(
+            hasDiff ? `${trackedPrTooltip(c, tracked)}\n+${diffAdds} −${diffDels}` : trackedPrTooltip(c, tracked)
+          )
           .child(svg(I(leadVis.icon)).w(11).h(11).flex_none().text_color(leadVis.color))
           .child(div().text_size(UI.fsMeta).font_medium().text_color(leadVis.color).child(leadVis.label))
           .when(tracked.length > 1, (el) =>
@@ -1591,21 +1633,155 @@ export default class KeepSidebar extends View {
           )
       : null;
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
-
     const activeHandoff = getActiveHandoffForTab(item.tabId);
     const hasActiveHandoff = Boolean(activeHandoff && !["completed", "cancelled"].includes(activeHandoff.status));
     const handedOffTarget = item.settled
       ? lookupSessionView(getState().sessions, item.tabId)?.handoffLineage?.toMachine || null
       : null;
 
+    const title = div()
+      .id(innerId(`ra-title-${item.tabId}`))
+      .flex_none()
+      .w_full()
+      .when(tier === "wide", (el) => el.truncate())
+      .when(tier !== "wide", (el) => el.whitespace_normal())
+      .line_height(`${this.titleLineHeight}px`)
+      .text_size(UI.fsBody)
+      .when(isSel || inAttn, (el) => el.font_semibold())
+      .when(!isSel && !inAttn, (el) => el.font_medium())
+      .text_color((item.isUntitled && !item.promotedBranchTitle) || item.isUnloaded || isRecessive ? c.muted : c.fg)
+      .child(item.title);
+    const font = item.promotedBranchTitle && hostCodeFont().family;
+    if (font) title.font_family(font);
+    const branchPrEl =
+      !leadVis && pr
+        ? div()
+            .id(innerId(`ra-bpr-${item.tabId}`))
+            .flex_none()
+            .text_size(UI.fsMeta)
+            // An older daemon does not say which PRs a thread pushed: keep the plain branch badge.
+            .when(branchPrOwnershipKnown, (d) => d.text_color(c.dim).tooltip(t("pr.notOwnedTip")))
+            .when(!branchPrOwnershipKnown, (d) =>
+              d
+                .font_medium()
+                .text_color(prVisual(c, pr).color)
+                .tooltip(`PR #${pr.number}: ${pr.title || ""}`)
+            )
+            .child(`#${pr.number}`)
+        : null;
+    const prEl = dormantSlot ? null : (leadPrEl ?? branchPrEl);
+    const prText = leadVis
+      ? `${leadVis.label}${tracked.length > 1 ? ` +${tracked.length - 1}` : ""}`
+      : pr
+        ? `#${pr.number}`
+        : "";
+    let subText = "";
+    let subDot = c.dim;
+    const ch = item.children;
+    if ((ch?.total || 0) > 0) {
+      const subParts = [t("sidebar.subCount", { n: ch.total })];
+      if ((ch.attention || 0) > 0) {
+        subParts.push(t("sidebar.subAttnTag", { n: ch.attention }));
+        subDot = c.blocked;
+      } else if ((ch.working || 0) > 0) {
+        subParts.push(t("sidebar.subWorkingTag", { n: ch.working }));
+        subDot = c.working;
+      } else if ((ch.failed || 0) > 0) {
+        subParts.push(t("sidebar.subFailedTag", { n: ch.failed }));
+        subDot = c.error;
+      }
+      subText = subParts.join(" · ");
+    }
+    const subEl = subText
+      ? h_flex()
+          .min_w(0)
+          .gap(4)
+          .items_center()
+          .child(div().w(5).h(5).rounded_full().flex_none().bg(subDot))
+          .child(flexTruncateText(subText, { size: UI.fsMeta, color: c.muted, flex: false }))
+      : null;
+
+    const textRoom = (this.viewW > 0 ? this.viewW : 312) - CARD_TEXT_INSET;
+    // A long machine name is cut before it pushes the project or the sub-threads off its line.
+    const machineEl =
+      item.machine && !item.isScratch
+        ? zedPill(c, {
+            id: innerId(`ra-host-${item.tabId}`),
+            label: item.machine,
+            size: "xs",
+            maxW: Math.round(textRoom * (tier === "narrow" && !subText ? 0.62 : 0.45)),
+            tooltip: item.machine,
+          })
+        : null;
+
+    // GPUI cannot shorten the middle of a text, so the branch is cut to the room the line leaves it.
+    const branch = item.promotedBranchTitle ? "" : item.branch || "";
+    const beside =
+      tier === "narrow" ? 0 : (subText ? metaTextW(subText) + 15 : 0) + (prEl ? metaTextW(prText) + 20 : 0);
+    const branchRoom = textRoom - beside - 16;
+    const diffText = !dormantSlot && hasDiff ? `+${diffAdds} −${diffDels}` : "";
+    // Line totals only take room the whole branch name leaves over; the PR tooltip always has them.
+    const showDiff =
+      tier !== "narrow" && Boolean(diffText) && metaTextW(branch) + metaTextW(diffText) + 6 <= branchRoom;
+    const diffEl = showDiff
+      ? h_flex()
+          .flex_none()
+          .gap(4)
+          .text_size(UI.fsMeta)
+          .child(div().text_color(c.diffAdd).child(`+${diffAdds}`))
+          .child(div().text_color(c.diffDel).child(`−${diffDels}`))
+      : null;
+    const branchChars = Math.max(8, Math.floor((branchRoom * branch.length) / Math.max(1, metaTextW(branch))));
+    const metaText = (text: string, color: Color) => flexTruncateText(text, { size: UI.fsMeta, color, flex: false });
+    const branchLine = h_flex()
+      .flex_1()
+      .min_w(0)
+      .overflow_hidden()
+      .gap(5)
+      .items_center()
+      .tooltip([projectLabel, item.branch, item.machineLabel].filter(Boolean).join(" · "))
+      .when(Boolean(item.promotedBranchTitle && item.untitledSubLabel), (el) =>
+        el.child(metaText(item.untitledSubLabel!, c.dim))
+      )
+      .when(Boolean(branch), (el) =>
+        el
+          .child(
+            svg(I(item.isWorktree ? "folder-git" : "git-branch"))
+              .size(12)
+              .flex_none()
+              .text_color(c.dim)
+          )
+          .child(metaText(middleTruncate(branch, branchChars), c.dim))
+      )
+      .when(!item.branch && item.isScratch && Boolean(item.machineLabel), (el) =>
+        el
+          .child(svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim))
+          .child(metaText(item.machineLabel, c.dim))
+      )
+      .when(Boolean(handedOffTarget), (el) => el.child(metaText(`→ @${handedOffTarget}`, c.accentText)));
+    const line = (h: number, children: Array<Element | null>) =>
+      h_flex()
+        .h(h)
+        .flex_none()
+        .gap(6)
+        .items_center()
+        .children(children.filter((el) => el !== null));
+    const leading = (children: Array<Element | null>) =>
+      h_flex()
+        .flex_1()
+        .min_w(0)
+        .overflow_hidden()
+        .gap(6)
+        .items_center()
+        .children(children.filter((el) => el !== null));
+
     const rowEl = zedRailRow(c, {
       id: `${idPrefix}${item.tabId}`,
       railW: 3,
       h: rowH,
       px: 12,
-      py: 7,
+      py: CARD_PADDING,
       col: true,
-      gap: 3,
       railColor,
       bg,
       hoverBg: isSel ? c.selected : c.hover,
@@ -1643,22 +1819,20 @@ export default class KeepSidebar extends View {
             });
           },
       children: [
-        // Line 1: [ProjectIcon] [Pin?] [ProjectDisplayName] ... [Locked 76px Right Rail]
         h_flex()
-          .h(20)
-          .items_center()
-          .justify_between()
-          .gap(6)
+          .w_full()
+          .items_start()
+          .gap(9)
           .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(7)
+            v_flex()
+              .w(22)
+              .flex_none()
               .items_center()
+              .gap(7)
               .child(
                 renderProjectIcon(projectLabel, {
                   isScratch: item.isScratch,
-                  size: 16,
+                  size: 22,
                   c,
                   showFavicons: s.showRepoFavicons !== false,
                   opacity: isRecessive ? 0.72 : 1,
@@ -1667,143 +1841,38 @@ export default class KeepSidebar extends View {
                   faviconMachine: item.projectFaviconMachine,
                   icon: item.projectIcon,
                   seed: item.projectSeed || item.projectKey,
-                })
+                }).tooltip(projectLabel)
               )
-              .when(item.pinned, (el) => el.child(svg(I("pin")).w(12).h(12).flex_none().text_color(c.dim)))
-              .child(flexTruncateText(projectLabel, { size: UI.fsSub, color: c.dim, flex: false }))
+              .child(renderAgentIcon(item.agent, 14, { c, opacity: isRecessive ? 0.72 : 1 }).tooltip(item.agent.name))
           )
           .child(
-            h_flex()
-              .min_w(76)
-              .flex_none()
-              .justify_end()
-              .items_center()
-              .when(Boolean(rightSlot), (el) => el.child(rightSlot!))
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .child(
+                line(metaH + 2, [
+                  leading([
+                    item.pinned ? svg(I("pin")).size(11).flex_none().text_color(c.muted) : null,
+                    metaText(projectLabel, c.muted),
+                    tier === "narrow" ? null : machineEl,
+                  ]),
+                  status,
+                  hoverActions,
+                ])
+              )
+              .child(
+                div()
+                  .w_full()
+                  .flex_none()
+                  .my(CARD_LINE_GAP)
+                  .max_h(titleH)
+                  .overflow_hidden()
+                  .tooltip(item.title)
+                  .child(title)
+              )
+              .child(line(metaH, tier === "narrow" ? [branchLine] : [branchLine, subEl, diffEl, prEl]))
+              .when(tier === "narrow", (el) => el.child(line(metaH, [leading([machineEl, subEl]), diffEl, prEl])))
           ),
-        // Line 2: Single-line Title (+ right Device/Agent when in automatic 2-Line mode)
-        h_flex()
-          .h(24)
-          .items_center()
-          .justify_between()
-          .gap(6)
-          .child(
-            flexTruncateText(item.title, {
-              size: UI.fsBody,
-              weight: isRecessive ? null : "medium",
-              color:
-                item.isUntitled && !item.promotedBranchTitle ? c.dim : item.isUnloaded || isRecessive ? c.muted : c.fg,
-              fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
-            })
-          )
-          .when(twoLine, (el) =>
-            el.child(
-              h_flex()
-                .flex_none()
-                .gap(6)
-                .items_center()
-                .child(hostBadge)
-                .child(renderAgentIcon(item.agent, 17, { c, opacity: isRecessive ? 0.72 : 1 }))
-            )
-          ),
-        // Line 3 (when branch / scratch machineLabel / PR / diff exists):
-        ...(!twoLine
-          ? [
-              h_flex()
-                .h(19)
-                .items_center()
-                .justify_between()
-                .gap(6)
-                .child(
-                  h_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(5)
-                    .items_center()
-                    .when(Boolean(item.promotedBranchTitle && item.untitledSubLabel), (el) =>
-                      el.child(flexTruncateText(item.untitledSubLabel!, { size: UI.fsMeta, color: c.dim, flex: false }))
-                    )
-                    .when(!item.promotedBranchTitle && Boolean(item.branch), (el) =>
-                      el
-                        .when(item.isWorktree, (wEl) =>
-                          wEl.child(svg(I("folder-git")).w(12).h(12).flex_none().text_color(c.dim))
-                        )
-                        .child(
-                          flexTruncateText(middleTruncate(item.branch, 24), {
-                            size: UI.fsMeta,
-                            color: c.dim,
-                            flex: false,
-                          })
-                        )
-                    )
-                    .when(!item.branch && item.isScratch && Boolean(item.machineLabel), (el) =>
-                      el
-                        .child(svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim))
-                        .child(flexTruncateText(item.machineLabel, { size: UI.fsMeta, color: c.dim, flex: false }))
-                    )
-                    .when(Boolean(handedOffTarget), (el) =>
-                      el.child(
-                        flexTruncateText(`→ @${handedOffTarget}`, {
-                          size: UI.fsMeta,
-                          color: c.accentText,
-                          flex: false,
-                        })
-                      )
-                    )
-                    .when((item.children?.total || 0) > 0, (el) => {
-                      const ch = item.children;
-                      const parts = [t("sidebar.subCount", { n: ch.total })];
-                      let dotCol = c.dim;
-                      if ((ch.attention || 0) > 0) {
-                        parts.push(t("sidebar.subAttnTag", { n: ch.attention }));
-                        dotCol = c.blocked;
-                      } else if ((ch.working || 0) > 0) {
-                        parts.push(t("sidebar.subWorkingTag", { n: ch.working }));
-                        dotCol = c.working;
-                      } else if ((ch.failed || 0) > 0) {
-                        parts.push(t("sidebar.subFailedTag", { n: ch.failed }));
-                        dotCol = c.error;
-                      }
-                      return el
-                        .child(div().w(5).h(5).rounded_full().flex_none().bg(dotCol))
-                        .child(flexTruncateText(parts.join(" · "), { size: UI.fsMeta, color: c.muted, flex: false }));
-                    })
-                )
-                .child(
-                  h_flex()
-                    .flex_none()
-                    .gap(6)
-                    .items_center()
-                    .when(hasDiff, (el) =>
-                      el.child(
-                        h_flex()
-                          .gap(4)
-                          .text_size(UI.fsMeta)
-                          .child(div().text_color(c.diffAdd).child(`+${diffAdds}`))
-                          .child(div().text_color(c.diffDel).child(`−${diffDels}`))
-                      )
-                    )
-                    .children(leadPrEl ? [leadPrEl] : [])
-                    .when(!leadVis && Boolean(pr), (el) =>
-                      el.child(
-                        div()
-                          .id(innerId(`ra-bpr-${item.tabId}`))
-                          .text_size(UI.fsMeta)
-                          // An older daemon does not say which PRs a thread pushed: keep the plain branch badge.
-                          .when(branchPrOwnershipKnown, (d) => d.text_color(c.dim).tooltip(t("pr.notOwnedTip")))
-                          .when(!branchPrOwnershipKnown, (d) =>
-                            d
-                              .font_medium()
-                              .text_color(prVisual(c, pr).color)
-                              .tooltip(`PR #${pr.number}: ${pr.title || ""}`)
-                          )
-                          .child(`#${pr.number}`)
-                      )
-                    )
-                    .when(!item.isScratch, (el) => el.child(hostBadge))
-                    .child(renderAgentIcon(item.agent, 17, { c, opacity: isRecessive ? 0.72 : 1 }))
-                ),
-            ]
-          : []),
       ],
     });
     if (!hasActiveHandoff || !activeHandoff) return rowEl;
@@ -1830,6 +1899,129 @@ export default class KeepSidebar extends View {
       );
   }
 
+  /** The unread Settle pill is not kept: the Settle action takes its place. */
+  private keepsStatusOnHover(item: ResolvedSession): boolean {
+    return (
+      this.isWokeAttention(item) ||
+      Boolean(item.isOwnBlocked || item.children?.attention) ||
+      Boolean(item.children?.failed || item.recentFailedChildren?.length) ||
+      ["failed", "plan_ready", "pending_approval", "awaiting_input"].includes(item.badge?.id || "")
+    );
+  }
+
+  private rowStatus(
+    c: ThemePalette,
+    item: ResolvedSession,
+    now: number,
+    age: string,
+    inAttn: boolean,
+    inert: boolean,
+    isRecessive: boolean,
+    compactActions: boolean,
+    innerId: (id: string) => string,
+    iconOnly = false,
+    trailingIcon = false
+  ): Element {
+    const badge = item.badge?.id;
+    const alert = (icon: string, color: Color, surface: Color, label: string) => {
+      const waitAge = formatStatusAge(item.statusSince, now);
+      if (!inert && item.statusSince && !compactActions) this._waitingRows.push(item);
+      return h_flex()
+        .h(20)
+        .flex_none()
+        .px(6)
+        .bg(surface)
+        .gap(4)
+        .items_center()
+        .child(svg(I(icon)).size(12).flex_none().text_color(color))
+        .when(iconOnly, (el) => el.id(innerId(`ra-status-${item.tabId}`)).tooltip(label))
+        .when(!iconOnly, (el) => el.child(div().text_size(UI.fsMeta).font_semibold().text_color(color).child(label)))
+        .when(Boolean(waitAge) && !compactActions, (el) =>
+          el.child(div().text_size(UI.fsMeta).font_medium().text_color(color).opacity(0.8).child(waitAge))
+        );
+    };
+    if (badge === "pending_approval")
+      return alert("alert-circle", c.blocked, c.blockedSurface, t("badge.shortApprove"));
+    if (badge === "awaiting_input") return alert("edit", c.indigo, c.indigoSurface, t("badge.shortInput"));
+    if (badge === "failed") return alert("x", c.error, c.errorSurface, t("badge.shortFail"));
+    if (badge === "plan_ready") return alert("sparkles", c.violet, c.violetSurface, t("badge.shortPlan"));
+    const status = (icon: string, color: Color, label: string) => {
+      const iconEl = svg(I(icon))
+        .size(12)
+        .flex_none()
+        .text_color(color)
+        .when(icon === "spinner", (el) => el.spin(900));
+      const labelEl = div().text_size(UI.fsMeta).font_medium().text_color(color).child(label);
+      const el = h_flex().h(20).flex_none().gap(4).items_center();
+      if (iconOnly) {
+        return el
+          .id(innerId(`ra-status-${item.tabId}`))
+          .tooltip(label)
+          .child(iconEl);
+      }
+      return el.children(trailingIcon ? [labelEl, iconEl] : [iconEl, labelEl]);
+    };
+    if (!item.isOwnBlocked && item.children?.attention)
+      return status("alert-circle", c.blocked, t("sidebar.childWaitingBadge"));
+    if (item.children?.failed || item.recentFailedChildren?.length)
+      return status("x", c.error, t("sidebar.childFailedBadge"));
+    if (badge === "working")
+      return status(
+        "spinner",
+        isRecessive ? c.dim : c.working,
+        item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : t("badge.shortWork")
+      );
+    if (item.children?.working)
+      return status(
+        "spinner",
+        isRecessive ? c.dim : c.working,
+        t("sidebar.childWorkingBadge", { n: item.children.working })
+      );
+    if (this.isWokeAttention(item) && iconOnly && !inert)
+      return zedIconBtn(c, {
+        id: innerId(`ra-woke-${item.tabId}`),
+        icon: "bell",
+        tip: t("sidebar.dismissWokeTip"),
+        bg: c.blockedSurface,
+        color: c.blocked,
+        size: 20,
+        iconSize: 12,
+        onClick: () => dismissWoke(item.tabId),
+      });
+    if (this.isWokeAttention(item))
+      return zedPill(c, {
+        id: innerId(`ra-woke-${item.tabId}`),
+        label: t("badge.shortWoke"),
+        icon: "bell",
+        tone: "blocked",
+        size: "xs",
+        tooltip: inert ? null : t("sidebar.dismissWokeTip"),
+        onClick: inert ? null : () => dismissWoke(item.tabId),
+      });
+    if (canShowUnreadSettlePill(item, inAttn)) {
+      const id = innerId(`ra-attn-stl-${item.tabId}`);
+      const pill = h_flex()
+        .id(id)
+        .h(20)
+        .px(7)
+        .bg(c.doneSurface)
+        .items_center()
+        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.done).child(t("common.settle")));
+      return inert
+        ? pill
+        : zedInteractive(pill.hover((sh) => sh.opacity(0.85)).tooltip(t("sidebar.settleUnreadTip")), {
+            id,
+            role: "pill",
+            label: t("common.settle"),
+            stopProp: true,
+            onClick: () => requestSettleThread(item.tabId, true, "manual"),
+          });
+    }
+    if (badge && badge !== "sleeping") return status("check", c.done, age || t("badge.shortDone"));
+    if (item.isUnloaded) return status("moon", c.dim, t("badge.sleeping"));
+    return div().h(20).flex().items_center().text_size(UI.fsMeta).text_color(c.dim).child(age);
+  }
+
   slimRow(
     c: ThemePalette,
     item: ResolvedSession,
@@ -1840,9 +2032,12 @@ export default class KeepSidebar extends View {
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
     showHostInFolder = false,
-    recessive = false,
+    onShelf = false,
     idPrefix = "th-item-"
   ): Element {
+    const recessive = mode === "working";
+    const compactShelf = onShelf && s.uxCompactShelfRows !== false;
+    const fullShelf = onShelf && !compactShelf;
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
@@ -1878,151 +2073,113 @@ export default class KeepSidebar extends View {
       : null;
 
     let rightSlot: Element | null = null;
+    const dormant = mode === "settled" || mode === "snoozed";
     const buildSlimHoverSlot = () =>
-      zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
-        mode === "snoozed"
-          ? zedIconBtn(c, {
-              id: innerId(`ra-wake-${item.tabId}`),
-              icon: "bell",
-              tip: t("sidebar.wakeThread"),
-              bg: c.raised,
-              activeColor: c.blocked,
-              size: 24,
-              iconSize: 13,
-              onClick: () => wakeThread(item.tabId),
-            })
-          : mode === "settled"
-            ? zedIconBtn(c, {
-                id: innerId(`ra-unstl-${item.tabId}`),
-                icon: "rotate-ccw",
-                tip: t("sidebar.unsettleThread"),
-                bg: c.raised,
-                size: 24,
-                iconSize: 13,
-                onClick: () => requestSettleThread(item.tabId, false, "manual"),
-              })
-            : item.isAwaitingChildren
-              ? h_flex()
-                  .h(20)
-                  .gap(2)
-                  .items_center()
-                  .child(
-                    zedIconBtn(c, {
-                      id: innerId(`ra-await-s-${item.tabId}`),
-                      icon: "rotate-ccw",
-                      tip: t("sidebar.stopAwaitChildren"),
-                      bg: c.workingSurface,
-                      color: c.working,
-                      hoverBg: c.workingSurface,
-                      active: true,
-                      activeBg: c.workingSurface,
-                      activeColor: c.working,
-                      size: 24,
-                      iconSize: 13,
-                      onClick: () => awaitChildrenThread(item.tabId, false),
-                    })
-                  )
-                  .child(
-                    zedIconBtn(c, {
-                      id: innerId(`ra-stl-s-${item.tabId}`),
-                      icon: "circle-check",
-                      tip: t("sidebar.settleThread"),
-                      bg: c.raised,
-                      size: 24,
-                      iconSize: 13,
-                      onClick: () => requestSettleThread(item.tabId, true, "manual"),
-                    })
-                  )
-              : zedIconBtn(c, {
-                  id: innerId(`ra-stl-s-${item.tabId}`),
-                  icon: "circle-check",
-                  tip: t("sidebar.settleThread"),
+      !dormant
+        ? this.activeActions(c, item, idPrefix, innerId)
+        : zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
+            mode === "snoozed"
+              ? zedIconBtn(c, {
+                  id: innerId(`ra-wake-${item.tabId}`),
+                  icon: "bell",
+                  tip: t("sidebar.wakeThread"),
                   bg: c.raised,
-                  size: 24,
-                  iconSize: 13,
-                  onClick: () => requestSettleThread(item.tabId, true, "manual"),
+                  activeColor: c.blocked,
+                  size: ROW_ACTION_SIZE,
+                  iconSize: ROW_ACTION_ICON,
+                  onClick: () => wakeThread(item.tabId),
                 })
+              : zedIconBtn(c, {
+                  id: innerId(`ra-unstl-${item.tabId}`),
+                  icon: "rotate-ccw",
+                  tip: t("sidebar.unsettleThread"),
+                  bg: c.raised,
+                  size: ROW_ACTION_SIZE,
+                  iconSize: ROW_ACTION_ICON,
+                  onClick: () => requestSettleThread(item.tabId, false, "manual"),
+                })
+          );
+    const keepStatus = !dormant && this.keepsStatusOnHover(item);
+    const renderMoonSlot = () => {
+      const reserveMoon = Boolean(this._shelfHasUnloaded[mode] || item.isUnloaded);
+      return div()
+        .id(innerId(`ra-moon-slot-${item.tabId}`))
+        .flex_none()
+        .h(16)
+        .w(reserveMoon ? MOON_SLOT_W : 0)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_end()
+        .opacity(item.isUnloaded ? 1 : 0)
+        .transition("width", { duration: checking() ? 0 : 180, easing: "ease-out" })
+        .transition("opacity", { duration: checking() ? 0 : 140, easing: "ease-out" })
+        .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim));
+    };
+    const tightHover = isHov && this.viewW > 0 && this.viewW < 300;
+    if (isHov && !keepStatus) {
+      rightSlot = fullShelf ? null : buildSlimHoverSlot();
+    } else if (!dormant) {
+      rightSlot = this.rowStatus(
+        c,
+        item,
+        now,
+        age,
+        mode === "attn",
+        inert,
+        compactShelf || isRecessive,
+        isHov || (this.viewW > 0 && this.viewW < 300),
+        innerId,
+        tightHover,
+        compactShelf
       );
-    if (isHov) {
-      rightSlot = buildSlimHoverSlot();
-    } else if (!item.isOwnBlocked && (item.children?.attention || 0) > 0) {
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
-        .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.blocked).child(t("sidebar.childWaitingBadge")));
-    } else if (
-      item.badge?.id !== "failed" &&
-      ((item.children?.failed || 0) > 0 || (item.recentFailedChildren?.length || 0) > 0)
-    ) {
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
-        .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.error).child(t("sidebar.childFailedBadge")));
-    } else if (item.badge?.id === "working") {
-      const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
-        .when(Boolean(workDur), (el) =>
-          el.child(
-            div()
-              .text_size(UI.fsMeta)
-              .font_medium()
-              .text_color(isRecessive ? c.dim : c.working)
-              .child(workDur)
-          )
-        );
-    } else if ((item.children?.working || 0) > 0) {
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
-        .child(
-          div()
-            .text_size(UI.fsMeta)
-            .font_medium()
-            .text_color(c.working)
-            .child(t("sidebar.childWorkingBadge", { n: item.children.working }))
-        );
+      if (isHov && !fullShelf) {
+        rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
+      }
     } else if (mode === "snoozed" && item.snoozedUntil) {
       const leftEl = div()
         .text_size(UI.fsMeta)
-        .text_color(c.blocked)
+        .text_color(compactShelf ? c.dim : c.blocked)
         .child(formatTimeLeft(item.snoozedUntil - now));
-      rightSlot = item.isUnloaded
-        ? h_flex()
-            .gap(4)
-            .items_center()
-            .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
-            .child(leftEl)
-        : leftEl;
+      rightSlot = compactShelf
+        ? h_flex().items_center().child(leftEl).child(renderMoonSlot())
+        : item.isUnloaded
+          ? h_flex()
+              .gap(4)
+              .items_center()
+              .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
+              .child(leftEl)
+          : leftEl;
     } else {
       const ageEl = div().text_size(UI.fsMeta).text_color(c.dim).child(age);
-      rightSlot = item.isUnloaded
-        ? h_flex()
-            .gap(4)
-            .items_center()
-            .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
-            .child(ageEl)
-        : ageEl;
+      rightSlot = compactShelf
+        ? h_flex().items_center().child(ageEl).child(renderMoonSlot())
+        : item.isUnloaded
+          ? h_flex()
+              .gap(4)
+              .items_center()
+              .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
+              .child(ageEl)
+          : ageEl;
     }
     if (!isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
       buildSlimHoverSlot();
     }
-    if (settledBadge && rightSlot) {
-      rightSlot = h_flex().gap(6).items_center().child(settledBadge).child(rightSlot);
+    if (settledBadge) {
+      rightSlot = rightSlot ? h_flex().gap(6).items_center().child(settledBadge).child(rightSlot) : settledBadge;
     }
 
+    if (fullShelf) {
+      return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix, {
+        status: rightSlot,
+        actions: isHov ? buildSlimHoverSlot() : null,
+      });
+    }
+    const rowH = onShelf ? this.shelfRowHeight(s) : this.rowHeight(s);
+    const multiline = rowH === PROJECT_ROW_H;
     const sub: string[] = [];
-    if (mode === "folder" && s.boringSidebarMultilineRows) {
+    if (multiline) {
       if (item.promotedBranchTitle && item.untitledSubLabel) sub.push(item.untitledSubLabel);
       else if (!item.promotedBranchTitle && item.branch) sub.push(middleTruncate(item.branch, 24));
       const tracked = sortTrackedPrs(item.trackedPrs);
@@ -2034,20 +2191,52 @@ export default class KeepSidebar extends View {
     if ((item.children?.total || 0) > 0) {
       sub.push(t("sidebar.subCount", { n: item.children.total }));
     }
+    if (multiline && !sub.length) sub.push(item.machineLabel || projectLabel);
 
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
-    const dimOpacity = (mode === "settled" || mode === "snoozed") && !isSel && !isHov ? 0.72 : 1;
+    const compact = onShelf || s.uxCompactRows;
+    const hostLine = compact && (onShelf || dormant);
+    const dimOpacity = (compactShelf || dormant) && !isSel && !isHov ? (compact ? 0.9 : 0.72) : 1;
+    const iconOpacity = (compactShelf || mode === "settled") && !isSel && !isHov ? (compact ? 0.8 : 0.55) : 1;
+    const iconSize = compact ? 22 : 16;
+    const leadingIcon =
+      compact || dormant
+        ? renderProjectIcon(projectLabel, {
+            isScratch: item.isScratch,
+            size: iconSize,
+            c,
+            showFavicons: s.showRepoFavicons !== false,
+            opacity: iconOpacity,
+            color: item.projectColor,
+            faviconPath: item.projectFavicon,
+            faviconMachine: item.projectFaviconMachine,
+            icon: item.projectIcon,
+            seed: item.projectSeed || item.projectKey,
+          })
+        : renderAgentIcon(item.agent, 16, { c, opacity: isRecessive ? 0.72 : 1 });
 
+    const title = flexTruncateText(item.title, {
+      size: onShelf ? UI.fsSub : UI.fsControl,
+      weight: compact && isSel ? "semibold" : "medium",
+      color:
+        item.isUntitled && !item.promotedBranchTitle
+          ? c.dim
+          : compactShelf || mode === "settled" || (!compact && isRecessive)
+            ? c.muted
+            : c.fg,
+      fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
+    });
+    const machine = item.machine || t("common.thisComputer");
     return div()
       .opacity(dimOpacity)
       .child(
         zedRailRow(c, {
           id: `${idPrefix}${item.tabId}`,
           railW: 3,
-          h: sub.length > 0 ? 58 : 38,
-          px: mode === "folder" ? 14 : 12,
-          py: sub.length > 0 ? 6 : 0,
-          col: sub.length > 0,
+          h: rowH,
+          px: compact ? 10 : mode === "folder" ? 14 : 12,
+          py: multiline ? 6 : 0,
+          col: multiline,
           gap: 3,
           railColor,
           bg,
@@ -2095,43 +2284,42 @@ export default class KeepSidebar extends View {
                 h_flex()
                   .flex_1()
                   .min_w(0)
-                  .gap(8)
+                  .gap(compact ? 12 : 8)
                   .items_center()
                   .child(
-                    mode === "snoozed" || mode === "settled"
-                      ? renderProjectIcon(projectLabel, {
-                          isScratch: item.isScratch,
-                          size: 16,
-                          c,
-                          showFavicons: s.showRepoFavicons !== false,
-                          opacity: mode === "settled" && !isSel && !isHov ? 0.55 : 1,
-                          color: item.projectColor,
-                          faviconPath: item.projectFavicon,
-                          faviconMachine: item.projectFaviconMachine,
-                          icon: item.projectIcon,
-                          seed: item.projectSeed || item.projectKey,
-                        })
+                    dormant && !compact
+                      ? leadingIcon
                       : div()
-                          .w(16)
-                          .h(16)
+                          .size(iconSize)
                           .flex_none()
                           .relative()
                           .flex()
                           .items_center()
                           .justify_center()
-                          .child(
-                            renderAgentIcon(item.agent, 16, {
-                              c,
-                              colorOverride: mode === "settled" && !item.agent.tile ? c.dim : null,
-                              opacity: mode === "settled" ? 0.55 : isRecessive ? 0.72 : 1,
-                            })
-                          )
-                          .when(item.isWorkingNow, (el) =>
+                          .child(leadingIcon)
+                          .when(compact, (el) =>
                             el.child(
                               div()
                                 .absolute()
-                                .right(-2)
-                                .bottom(-2)
+                                .right(-5)
+                                .bottom(-5)
+                                .size(16)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(isSel ? c.selected : isHov ? c.hover : c.chrome)
+                                .child(
+                                  renderAgentIcon(item.agent, 12, { c, opacity: iconOpacity }).tooltip(item.agent.name)
+                                )
+                            )
+                          )
+                          .when(!compactShelf && item.isWorkingNow, (el) =>
+                            el.child(
+                              div()
+                                .absolute()
+                                .when(compact, (dot) => dot.left(-2).top(-2))
+                                .when(!compact, (dot) => dot.right(-2).bottom(-2))
                                 .w(6)
                                 .h(6)
                                 .rounded_full()
@@ -2140,7 +2328,9 @@ export default class KeepSidebar extends View {
                             )
                           )
                           .when(
-                            !item.isWorkingNow && resolveSessionAttentionTone(item, { includeUnread: false }) != null,
+                            !compactShelf &&
+                              !item.isWorkingNow &&
+                              resolveSessionAttentionTone(item, { includeUnread: false }) != null,
                             (el) => {
                               const tone = resolveSessionAttentionTone(item, { includeUnread: false });
                               const dotColor =
@@ -2154,8 +2344,8 @@ export default class KeepSidebar extends View {
                               return el.child(
                                 div()
                                   .absolute()
-                                  .right(-2)
-                                  .bottom(-2)
+                                  .when(compact, (dot) => dot.left(-2).top(-2))
+                                  .when(!compact, (dot) => dot.right(-2).bottom(-2))
                                   .w(6)
                                   .h(6)
                                   .rounded_full()
@@ -2165,15 +2355,16 @@ export default class KeepSidebar extends View {
                             }
                           )
                           .when(
-                            !item.isWorkingNow &&
+                            !compactShelf &&
+                              !item.isWorkingNow &&
                               resolveSessionAttentionTone(item, { includeUnread: false }) == null &&
                               item.isUnloaded,
                             (el) =>
                               el.child(
                                 div()
                                   .absolute()
-                                  .right(-2)
-                                  .bottom(-2)
+                                  .when(compact, (dot) => dot.left(-2).top(-2))
+                                  .when(!compact, (dot) => dot.right(-2).bottom(-2))
                                   .w(6)
                                   .h(6)
                                   .rounded_full()
@@ -2184,35 +2375,60 @@ export default class KeepSidebar extends View {
                           )
                   )
                   .child(
-                    flexTruncateText(item.title, {
-                      size: UI.fsControl,
-                      color:
-                        item.isUntitled && !item.promotedBranchTitle
-                          ? c.dim
-                          : mode === "settled" || isRecessive
-                            ? c.muted
-                            : c.fg,
-                      fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
-                    })
+                    hostLine
+                      ? v_flex()
+                          .flex_1()
+                          .min_w(0)
+                          .justify_center()
+                          .child(h_flex().h(19).w_full().items_center().child(title))
+                          .child(
+                            h_flex()
+                              .h(15)
+                              .w_full()
+                              .items_center()
+                              .gap(4)
+                              .child(
+                                svg(I(item.machine ? "server" : "monitor"))
+                                  .size(11)
+                                  .flex_none()
+                                  .text_color(c.muted)
+                              )
+                              .child(
+                                flexTruncateText(sub.length ? [machine, ...sub].join(" · ") : machine, {
+                                  size: UI.fsMeta,
+                                  color: c.muted,
+                                }).tooltip(machine)
+                              )
+                          )
+                      : title
                   )
-                  .when(mode === "folder" && showHostInFolder && !item.machine, (el) =>
+                  .when(!hostLine && !isHov && !multiline && sub.length > 0, (el) =>
+                    el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.muted).child(sub.join(" · ")))
+                  )
+                  .when(!isHov && mode === "folder" && showHostInFolder && !item.machine, (el) =>
                     el.child(
                       svg(I("monitor")).w(11).h(11).flex_none().text_color(c.dim).tooltip(t("common.thisComputer"))
                     )
                   )
-                  .when((mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
-                    el.child(zedPill(c, { label: item.machine!, size: "xs" }))
+                  .when(!hostLine && !isHov && (mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
+                    el.child(
+                      compact
+                        ? flexTruncateText(machine, { size: UI.fsMeta, color: c.muted, flex: false, maxW: 60 }).tooltip(
+                            machine
+                          )
+                        : zedPill(c, { label: machine, size: "xs" })
+                    )
                   )
               )
               .child(
                 h_flex()
-                  .min_w(68)
+                  .min_w(compact ? 0 : 68)
                   .flex_none()
                   .justify_end()
                   .items_center()
                   .when(Boolean(rightSlot), (el) => el.child(rightSlot!))
               ),
-            ...(sub.length > 0
+            ...(multiline
               ? [
                   div()
                     .w_full()
@@ -2274,10 +2490,11 @@ export default class KeepSidebar extends View {
       const stateRev = readStateRev();
       const outboxArr = shared("keep.rpcOutbox") as any[] | null;
       const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
+      const settingsOutbox = settingsOutboxSig(outboxArr);
       const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
       const hasFlight = Boolean(flightObj && Object.keys(flightObj).length > 0);
       const useDetailedDomainSig = stateRev <= 0 || outboxLen > 0 || hasFlight;
-      const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
+      const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${daemonPeersSignature(dPeers)}`;
       const machinesSig = [
         allMachines.map((m) => `${m.name || "local"}:${m.layout}`).join("|"),
         useDetailedDomainSig
@@ -2365,11 +2582,18 @@ export default class KeepSidebar extends View {
         machinesSig,
         flatMapSig(shared("keep.machineHomes")),
         flatMapSig(shared("keep.remoteMachineEffective")),
+        flatMapSig(shared("keep.remoteV2Peers")),
+        flatMapSig(shared("keep.fleetSettings")),
+        settingsOutbox,
+        flatMapSig(shared("keep.pendingDeletedTabs")),
+        home(),
         localHostLabel,
         activeLocale,
         q,
         projFilter || "",
-        c.isDark ? 1 : 0,
+        s.worktreeBaseDir || "",
+        s.scratchBaseDir || "",
+        flatMapSig(s.machineSettings),
         s.sidebarWorkingShelfEnabled ? 1 : 0,
         s.uxGroupAttention ? 1 : 0,
         s.sidebarProjectGroupingMode || "",
@@ -2404,10 +2628,26 @@ export default class KeepSidebar extends View {
 
       let model =
         this._modelCache?.sig === cacheSig &&
+        this._modelCache.palette === c &&
         (this._modelCache.nextTimeTransitionAt == null || now < this._modelCache.nextTimeTransitionAt)
           ? this._modelCache
           : null;
       if (!model) {
+        const rowEpoch = [
+          JSON.stringify(s),
+          activeLocale,
+          JSON.stringify(c),
+          localHostLabel,
+          flatMapSig(shared("keep.machineHomes")),
+          flatMapSig(shared("keep.remoteMachineEffective")),
+          flatMapSig(shared("keep.remoteV2Peers")),
+          flatMapSig(shared("keep.fleetSettings")),
+          settingsOutbox,
+          settingsOutbox ? flatMapSig((shared("keep.settings") as KeepSettings | null)?.machineSettings) : "",
+          home(),
+        ].join("\u0001");
+        beginSessionRowPass(this._rowMemo, rowEpoch);
+        const nextSpaceProjects = new Map<string, { key: string; proj: ReturnType<typeof resolveEffectiveProject> }>();
         let nextTimeTransitionAt = Infinity;
         const termMap = new Map(allTerms.map((t) => [t.address, t]));
         const agentMap = new Map(allAgents.map((a) => [a.address, a]));
@@ -2415,7 +2655,20 @@ export default class KeepSidebar extends View {
         const projectsMap = new Map<string, SidebarProjectEntry>();
         const memberToUnified = new Map<string, string>();
         const spaceToUnified = new Map<string, string>();
-        const unifiedList = getUnifiedProjects(st, allSpaces);
+        const unifiedKey = [
+          rowEpoch,
+          daemonSig,
+          machinesSig,
+          JSON.stringify(st.projects),
+          JSON.stringify(st.gitCache),
+          allSpaces
+            .map((sp) => `${sp.id}\u0002${sp.name}\u0002${sp.folder || ""}\u0002${sp.machine || ""}`)
+            .join("\u0003"),
+        ].join("\u0001");
+        if (this._unifiedMemo?.key !== unifiedKey) {
+          this._unifiedMemo = { key: unifiedKey, list: getUnifiedProjects(st, allSpaces) };
+        }
+        const unifiedList = this._unifiedMemo.list;
         for (const up of unifiedList) {
           const primaryB = up.bindings[0] || null;
           for (const mk of up.memberKeys || [up.projectId]) {
@@ -2457,7 +2710,13 @@ export default class KeepSidebar extends View {
         }
         for (const sp of allSpaces) {
           const gi = st.gitCache?.[locKey(sp.machine, sp.folder)] || st.gitCache?.[sp.folder] || null;
-          const proj = resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
+          const projKey = `${rowEpoch}\u0001${JSON.stringify(sp, (k, v) => (k === "tabs" ? undefined : v))}\u0001${JSON.stringify(gi)}`;
+          const projHit = this._spaceProjectMemo.get(sp.id);
+          const proj =
+            projHit && projHit.key === projKey
+              ? projHit.proj
+              : resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
+          nextSpaceProjects.set(sp.id, { key: projKey, proj });
           const mappedKey =
             memberToUnified.get(proj.key) ||
             spaceToUnified.get(sp.id) ||
@@ -2480,7 +2739,8 @@ export default class KeepSidebar extends View {
           for (const tab of sp.tabs || []) {
             if (isTabPendingDeletion(tab.id)) continue;
             const tabPanes = panesByTab.get(tab.id) || [];
-            const item = resolveSessionView(
+            const item = resolveSessionViewMemo(
+              this._rowMemo,
               tab,
               sp,
               lookupSessionView(st.sessions, tab.id),
@@ -2521,6 +2781,9 @@ export default class KeepSidebar extends View {
             }
           }
         }
+
+        endSessionRowPass(this._rowMemo);
+        this._spaceProjectMemo = nextSpaceProjects;
 
         const archivedIds = new Set<string>(
           items.filter((i) => i.archived && !isTabPendingDeletion(i.tabId)).map((i) => i.tabId)
@@ -2629,6 +2892,7 @@ export default class KeepSidebar extends View {
 
         model = {
           sig: cacheSig,
+          palette: c,
           nextTimeTransitionAt: Number.isFinite(nextTimeTransitionAt) ? nextTimeTransitionAt : null,
           projectsMap,
           projectList: Array.from(projectsMap.values()),
@@ -2673,7 +2937,14 @@ export default class KeepSidebar extends View {
         filterName,
         resolvedFilterKey,
       } = model;
-      this._lastSearchFirstMatch = searchMatches[0] || null;
+      const searchIndex = this.searchCursor
+        ? Math.max(
+            0,
+            searchMatches.findIndex((item) => item.tabId === this.searchCursor)
+          )
+        : 0;
+      this.searchTarget = searchMatches[searchIndex]?.tabId ?? null;
+      let searchStart = 0;
       const activeWorkingItems = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows].filter(
         (i) => i.isWorkingNow && i.workingSince
       );
@@ -2706,7 +2977,7 @@ export default class KeepSidebar extends View {
             .hover((sh) => sh.bg(c.hover).opacity(1))
             .child(svg(I(icon)).w(15).h(15).text_color(c.muted))
             .when(countBadge > 0, (el) =>
-              el.child(div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(`${countBadge}`))
+              el.child(div().text_size(UI.fsMeta).font_medium().text_color(c.muted).child(`${countBadge}`))
             )
             .when(notifDot, (el) => el.child(div().absolute().right(3).top(3).w(6).h(6).rounded_full().bg(c.blocked))),
           {
@@ -2723,12 +2994,35 @@ export default class KeepSidebar extends View {
       // Use normal-flow v_flex for Search & By-Project modes (zero position collision),
       // and deterministic .spring("top") canvas only for Inbox mode.
       const useFlowTop = q.length > 0 || Boolean(s.boringSidebarEnabled);
+      const rowH = this.rowHeight(s);
+      const shelfRowH = this.shelfRowHeight(s);
+      // Density changes replace slot geometry, not the order of the threads.
+      if (
+        this.previousTopHeight !== rowH ||
+        this.previousShelfHeight !== shelfRowH ||
+        this.previousCardHeight !== this.cardHeight
+      ) {
+        this.clearFlips();
+        this.previousTopHeight = rowH;
+        this.previousCardHeight = this.cardHeight;
+        if (this.previousShelfHeight !== shelfRowH) {
+          this.previousShelfHeight = shelfRowH;
+          this._shelfBodyH = {};
+          this.cancelClosingShelves();
+          this._prevShelfSnapshots = {};
+        }
+      }
       const topFlowNodes: Element[] = [];
       let topCursorY = 0;
       const topHdrEntries: Array<{ key: string; y: number; h: number; node: Element }> = [];
       const topRowEntries: Array<{ tabId: string; y: number; h: number; item: ResolvedSession; sec: string }> = [];
       const topHiddenRows: Array<{ item: ResolvedSession; y: number; h: number }> = [];
       const seenTopTabs = new Set<string>();
+      const threadOrder = { all: [] as string[], shown: [] as string[] };
+      const listThread = (tabId: string, shown: boolean) => {
+        threadOrder.all.push(tabId);
+        if (shown) threadOrder.shown.push(tabId);
+      };
       const pushTopHdr = (key: string, h: number, node: Element) => {
         topHdrEntries.push({ key, y: topCursorY, h, node });
         topCursorY += h;
@@ -2737,6 +3031,7 @@ export default class KeepSidebar extends View {
         if (seenTopTabs.has(item.tabId)) return;
         seenTopTabs.add(item.tabId);
         topRowEntries.push({ tabId: item.tabId, y: topCursorY, h, item, sec });
+        listThread(item.tabId, true);
         topCursorY += h;
       };
 
@@ -2820,11 +3115,17 @@ export default class KeepSidebar extends View {
             .font_semibold()
             .text_color(c.dim)
             .child(t("sidebar.resultsCount", { n: searchMatches.length }))
+            .when(searchMatches.length > 0, (el) =>
+              el.child(div().flex_1()).child(div().text_color(c.muted).child(t("sidebar.searchNavigate")))
+            )
         );
         topCursorY += 32;
+        searchStart = topFlowNodes.length;
+        const marked = isInputFocused(this.search, cx) ? this.searchTarget : activeTabId;
         for (const item of searchMatches) {
-          topFlowNodes.push(this.cardRow(c, item, s, activeTabId, false, now));
-          topCursorY += this.cardRowHeight(item, s);
+          listThread(item.tabId, true);
+          topFlowNodes.push(this.cardRow(c, item, s, marked, false, now));
+          topCursorY += this.rowHeight(s, item.pinned);
         }
         if (searchMatches.length === 0 && matchingProjs.length === 0) {
           topFlowNodes.push(
@@ -2837,15 +3138,19 @@ export default class KeepSidebar extends View {
           );
           topCursorY += 48;
         }
+        // Direct children let scroll_to_item reveal the active result. Do not let
+        // flexbox squeeze an overflowing result list into the visible viewport.
+        for (const node of topFlowNodes) node.flex_none();
       } else if (s.boringSidebarEnabled) {
         if (s.uxGroupAttention && attnRows.length > 0) {
           const colAttn = secCollapsed("attn");
           topFlowNodes.push(this.attnShelfHeader(c, attnRows.length));
           topCursorY += 32;
+          for (const item of attnRows) listThread(item.tabId, !colAttn);
           if (!colAttn) {
             for (const item of attnRows) {
               topFlowNodes.push(this.cardRow(c, item, s, activeTabId, true, now));
-              topCursorY += this.cardRowHeight(item, s);
+              topCursorY += this.rowHeight(s, item.pinned);
             }
           }
         }
@@ -3041,12 +3346,11 @@ export default class KeepSidebar extends View {
                   }),
             ];
             topCursorY += 36;
+            for (const item of pg.rows) listThread(item.tabId, !col);
             if (!col) {
               for (const item of pg.rows) {
-                groupChildren.push(
-                  this.slimRow(c, item, s, activeTabId, "folder", now, false, Boolean(pg.isMultiHost))
-                );
-                topCursorY += this.slimRowHeight(item, s, "folder");
+                groupChildren.push(this.cardRow(c, item, s, activeTabId, false, now, false, Boolean(pg.isMultiHost)));
+                topCursorY += this.rowHeight(s, item.pinned);
               }
               if (pg.rows.length === 0) {
                 groupChildren.push(
@@ -3074,19 +3378,20 @@ export default class KeepSidebar extends View {
           pushTopHdr("attn", 32, this.attnShelfHeader(c, attnRows.length));
           for (const item of attnRows) {
             if (colAttn) {
-              topHiddenRows.push({ item, y: attnHdrY, h: this.cardRowHeight(item, s) });
+              listThread(item.tabId, false);
+              topHiddenRows.push({ item, y: attnHdrY, h: this.rowHeight(s, item.pinned) });
             } else {
-              pushTopRow(item, this.cardRowHeight(item, s), "attn");
+              pushTopRow(item, this.rowHeight(s, item.pinned), "attn");
             }
           }
         }
 
         // Canonical Inbox: Headerless Pinned -> Headerless Active
         for (const item of pinnedRows) {
-          pushTopRow(item, this.cardRowHeight(item, s), "pinned");
+          pushTopRow(item, this.cardHeight, "pinned");
         }
         for (const item of activeRows) {
-          pushTopRow(item, this.cardRowHeight(item, s), "active");
+          pushTopRow(item, rowH, "active");
         }
         if (resolvedFilterKey && pinnedRows.length === 0 && activeRows.length === 0 && attnRows.length === 0) {
           pushTopHdr(
@@ -3148,11 +3453,14 @@ export default class KeepSidebar extends View {
         rows: ShelfRow[];
         extras: Array<{ key: string; y: number; h: number; node: Element }>;
         contentH: number;
-        weight: number;
         allocH: number;
         needsScroll: boolean;
       }
       const bottomShelves: BottomShelf[] = [];
+      this._shelfHasUnloaded = {
+        snoozed: snoozedRows.some((item) => Boolean(item.isUnloaded)),
+        settled: shownSettled.some((item) => Boolean(item.isUnloaded)),
+      };
       if (q.length === 0) {
         if (!s.boringSidebarEnabled && workingRows.length > 0) {
           const colWork = secCollapsed("working");
@@ -3161,7 +3469,7 @@ export default class KeepSidebar extends View {
           const rows: ShelfRow[] = [];
           let contentH = 0;
           for (const item of workingRows) {
-            const h = this.cardRowHeight(item, s);
+            const h = shelfRowH;
             if (colWork) {
               rows.push({ item, y: 0, h, drawn: false });
               continue;
@@ -3169,7 +3477,6 @@ export default class KeepSidebar extends View {
             rows.push({ item, y: contentH, h, drawn: true });
             contentH += h;
           }
-          const workWeight = workingRows[0] ? this.cardRowHeight(workingRows[0], s) : 84;
           bottomShelves.push({
             key: "working",
             hdrH: 32,
@@ -3185,7 +3492,6 @@ export default class KeepSidebar extends View {
             rows,
             extras: [],
             contentH,
-            weight: workWeight,
             allocH: 0,
             needsScroll: false,
           });
@@ -3197,7 +3503,7 @@ export default class KeepSidebar extends View {
           const rows: ShelfRow[] = [];
           let contentH = 0;
           for (const item of snoozedRows) {
-            const h = this.slimRowHeight(item, s, "snoozed");
+            const h = shelfRowH;
             if (colSnz) {
               rows.push({ item, y: 0, h, drawn: false });
               continue;
@@ -3220,7 +3526,6 @@ export default class KeepSidebar extends View {
             rows,
             extras: [],
             contentH,
-            weight: 38,
             allocH: 0,
             needsScroll: false,
           });
@@ -3233,7 +3538,7 @@ export default class KeepSidebar extends View {
           const extras: BottomShelf["extras"] = [];
           let contentH = 0;
           for (const item of settledRows) {
-            const h = this.slimRowHeight(item, s, "settled");
+            const h = shelfRowH;
             if (!shownIds.has(item.tabId)) {
               rows.push({ item, y: 0, h, drawn: false });
               continue;
@@ -3314,12 +3619,16 @@ export default class KeepSidebar extends View {
             rows,
             extras,
             contentH,
-            weight: 38,
             allocH: 0,
             needsScroll: false,
           });
         }
       }
+
+      for (const sh of bottomShelves) {
+        for (const r of sh.rows) listThread(r.item.tabId, r.drawn);
+      }
+      publishThreadOrder(threadOrder);
 
       topRowEntries.sort((a, b) => a.tabId.localeCompare(b.tabId));
 
@@ -3328,7 +3637,7 @@ export default class KeepSidebar extends View {
       const effViewH = this.viewH > 0 ? this.viewH : 720;
       const viewHChanged = this._prevViewH > 0 && this._prevViewH !== effViewH;
       this._prevViewH = effViewH;
-      const chromeH = 46 + (resultMessage ? 38 : 0) + 38;
+      const chromeH = UI.barH + (resultMessage ? UI.dlgFootH : 0) + UI.statusH;
       const availH = Math.max(0, effViewH - chromeH);
       const botPadTop = bottomShelves.length > 0 ? 2 : 0;
       const headersTotalH = bottomShelves.reduce((acc, sh) => acc + sh.hdrH, 0);
@@ -3351,12 +3660,12 @@ export default class KeepSidebar extends View {
       let pendingShelves = bottomShelves.filter((sh) => !sh.collapsed && sh.contentH > 0);
       let remainingBudget = freeBodyBudget;
       while (pendingShelves.length > 0 && remainingBudget > 0) {
-        const sumW = pendingShelves.reduce((a, sh) => a + sh.weight, 0) || 1;
-        const fitting = pendingShelves.filter((sh) => sh.contentH <= Math.floor((remainingBudget * sh.weight) / sumW));
+        const share = Math.floor(remainingBudget / pendingShelves.length);
+        const fitting = pendingShelves.filter((sh) => sh.contentH <= share);
         if (fitting.length === 0) {
           let used = 0;
           pendingShelves.forEach((sh) => {
-            sh.allocH = Math.floor((remainingBudget * sh.weight) / sumW);
+            sh.allocH = share;
             used += sh.allocH;
           });
           let left = remainingBudget - used;
@@ -3470,7 +3779,9 @@ export default class KeepSidebar extends View {
         projFilter || "",
         s.uxGroupAttention ? 1 : 0,
         s.sidebarWorkingShelfEnabled ? 1 : 0,
-        s.uxCompactRows ? 1 : 0,
+        rowH,
+        shelfRowH,
+        this.cardHeight,
         flatMapSig(st.ui.collapsedSections),
         settledLimit,
         expandedSettled ? 1 : 0,
@@ -3487,7 +3798,7 @@ export default class KeepSidebar extends View {
           const handle = container === "top" ? this.topScroll : this.shelfScrolls[container.slice("shelf:".length)];
           return Number(handle?.offset().y) || 0;
         };
-        const topAreaTop = 46;
+        const topAreaTop = UI.barH;
         const topAreaBottom = topAreaTop + Math.max(0, availH - botBoxH);
         const geom = new Map<string, MotionGeom>();
         const topScrolls = topCursorY > topAreaBottom - topAreaTop;
@@ -3569,6 +3880,17 @@ export default class KeepSidebar extends View {
           this._userMovesSeen.set(tabId, at);
         }
         for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
+          // A thread may be marked seen and switch sections during flight.
+          // Follow the new endpoint without restarting the clock for that same list.
+          const current = this._moves.get(plan.tabId);
+          if (
+            current?.kind === "glide" &&
+            current.step < 3 &&
+            plan.to &&
+            plan.to.container === current.to?.container &&
+            plan.to.hidden === current.to.hidden
+          )
+            continue;
           this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
         }
         for (const [tabId, at] of this._userMovesSeen) {
@@ -3588,6 +3910,7 @@ export default class KeepSidebar extends View {
           } else {
             move.to = latest;
             move.toItem = slotItems.get(tabId) ?? move.toItem;
+            if (move.kind === "glide" && move.step === 1 && move.landAt === null) this.scheduleMove(move, cx);
           }
         }
         if (slots.size > 0) this._motionSeeded = true;
@@ -3685,35 +4008,67 @@ export default class KeepSidebar extends View {
               )
           );
 
-      const topListNode = useFlowTop
-        ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
-        : flowList([
-            ...topHdrEntries.map((hItem) => ({
-              y: hItem.y,
-              node: this.flowSlot(`sb-hdr-${hItem.key}`, `top:hdr:${hItem.key}`, hItem.y, hItem.h, rowView, hItem.node),
-            })),
-            ...topRowEntries.map((r) => ({
-              y: r.y,
-              node: this.motionRowWrap(
-                `sb-pos-${r.tabId}`,
-                `top:${r.tabId}`,
-                r.y,
-                r.h,
-                r.item,
-                r.sec,
-                moveIn(r.tabId, "top"),
-                rowView
-              ),
-            })),
-          ]).overflow_hidden();
+      // Only the scroll viewport clips this list. Its content height already excludes a
+      // departing row while the last follower is still drawn below the new bottom edge.
+      const topListNode = q
+        ? null
+        : !resolvedFilterKey && !projectList.length && !allSpaces.length && !hasBottomShelves && !topContentH
+          ? v_flex()
+              .id("sb-start")
+              .w_full()
+              .p(16)
+              .gap(10)
+              .child(div().text_size(UI.fsBody).font_semibold().text_color(c.fg).child(t("sidebar.getStarted")))
+              .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("sidebar.startHint")))
+              .child(
+                zedBtn(c, {
+                  id: "sb-start-project",
+                  label: t("sidebar.addProject"),
+                  icon: "folder-plus",
+                  variant: "primary",
+                  onClick: () => openNewProjectDialog({}),
+                })
+              )
+              .child(
+                zedBtn(c, {
+                  id: "sb-start-scratch",
+                  label: t("sidebar.startScratch"),
+                  variant: "ghost",
+                  onClick: () => openNewThreadDialog({ isScratch: true }),
+                })
+              )
+          : useFlowTop
+            ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
+            : flowList([
+                ...topHdrEntries.map((hItem) => ({
+                  y: hItem.y,
+                  node: this.flowSlot(
+                    `sb-hdr-${hItem.key}`,
+                    `top:hdr:${hItem.key}`,
+                    hItem.y,
+                    hItem.h,
+                    rowView,
+                    hItem.node
+                  ),
+                })),
+                ...topRowEntries.map((r) => ({
+                  y: r.y,
+                  node: this.motionRowWrap(
+                    `sb-pos-${r.tabId}`,
+                    `top:${r.tabId}`,
+                    r.y,
+                    r.h,
+                    r.item,
+                    r.sec,
+                    moveIn(r.tabId, "top"),
+                    rowView
+                  ),
+                })),
+              ]);
 
       const focusActiveTerminal = () => {
         const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
-        const tp = curTabId
-          ? allPanes.find((p) => p.tab === curTabId && p.terminal)?.pane ||
-            allPanes.find((p) => p.tab === curTabId)?.pane
-          : null;
-        if (tp) run("pane.focus", { pane: tp });
+        if (curTabId) focusThreadContent(curTabId);
       };
 
       const onRootKey = (ev: any, c2: any) => {
@@ -3749,7 +4104,11 @@ export default class KeepSidebar extends View {
             if (nextW > 0 && (prevSideW === 0 || Math.abs(nextW - prevSideW) >= 16)) {
               setShared("keep.sideW", nextW);
             }
-            if (Math.abs(nextH - (this.viewH || 0)) >= 8 || Math.abs(nextW - (this.viewW || 0)) >= 8) {
+            if (
+              Math.abs(nextH - (this.viewH || 0)) >= 8 ||
+              Math.abs(nextW - (this.viewW || 0)) >= 8 ||
+              this.cardTierAt(nextW) !== this._cardTier
+            ) {
               this.viewH = nextH;
               this.viewW = nextW;
               c2?.notify?.();
@@ -3813,7 +4172,7 @@ export default class KeepSidebar extends View {
           .child(
             h_flex()
               .flex_none()
-              .h(46)
+              .h(UI.barH)
               .bg(c.chrome)
               .px(10)
               .gap(4)
@@ -3824,13 +4183,14 @@ export default class KeepSidebar extends View {
                   input: this.search,
                   cx,
                   flex: true,
-                  h: 34,
+                  h: UI.inputH,
                   px: 10,
                   gap: 7,
-                  textSize: UI.fsBody,
+                  textSize: UI.fsControl,
                   quiet: true,
                   hoverBg: c.hover,
-                  leading: svg(I("search")).w(15).h(15).flex_none().text_color(c.muted),
+                  placeholderIcon: "search",
+                  placeholderIconSize: 15,
                   trailing:
                     q.length > 0
                       ? zedInteractive(
@@ -3859,6 +4219,22 @@ export default class KeepSidebar extends View {
                       : null,
                   onKeyDown: (ev, c2) => {
                     const nk = normalizeKey(ev);
+                    if (nk.unmodified && searchMatches.length) {
+                      const direction =
+                        nk.key === "down" || nk.key === "arrowdown"
+                          ? 1
+                          : nk.key === "up" || nk.key === "arrowup"
+                            ? -1
+                            : 0;
+                      if (direction) {
+                        c2.stop_propagation();
+                        const next = (searchIndex + direction + searchMatches.length) % searchMatches.length;
+                        this.searchCursor = this.searchTarget = searchMatches[next].tabId;
+                        this.topScroll?.scroll_to_item?.(searchStart + next);
+                        c2.notify();
+                        return;
+                      }
+                    }
                     if (nk.key === "escape" && nk.unmodified) {
                       c2.stop_propagation();
                       if (closeActivePopup("escape")) {
@@ -3978,7 +4354,13 @@ export default class KeepSidebar extends View {
               .overflow_hidden()
               .child(
                 zedScrollRegion(
-                  v_flex().size_full().overflow_hidden().overflow_y_scrollbar().p(0).gap(0).child(topListNode),
+                  v_flex()
+                    .size_full()
+                    .overflow_hidden()
+                    .overflow_y_scrollbar()
+                    .p(0)
+                    .gap(0)
+                    .children(topListNode ? [topListNode] : topFlowNodes),
                   "sb-top-scroll",
                   this.topScroll,
                   {
@@ -4210,30 +4592,37 @@ export default class KeepSidebar extends View {
               .id("sb-toast-strip")
               .flex_none()
               .w_full()
-              .h(resultMessage ? 38 : 0)
+              .h(resultMessage ? UI.dlgFootH : 0)
               .opacity(resultMessage ? 1 : 0)
               .overflow_hidden()
-              .px(12)
-              .bg(c.selected)
-              .items_center()
+              .pl(10)
+              .bg(c.popover)
+              .when(Boolean(resultMessage), (el) => el.border_t(1).border_color(c.border))
+              .items_stretch()
               .justify_between()
-              .gap(6)
+              .gap(8)
               .transition("height", { duration: 160, easing: "ease-out" })
               .transition("opacity", { duration: 130, easing: "ease-out" })
-              .child(flexTruncateText(resultMessage || "", { size: UI.fsSub, color: c.fg }))
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .items_center()
+                  .child(flexTruncateText(resultMessage || "", { size: UI.fsSub, color: c.fg }))
+              )
               .when(Boolean(toast), (el) =>
                 el.child(
                   h_flex()
                     .flex_none()
-                    .gap(6)
-                    .items_center()
+                    .h_full()
+                    .gap(0)
+                    .items_stretch()
                     .when(Boolean(toast?.undoAction), (e2) =>
                       e2.child(
                         zedBtn(c, {
                           id: "sb-toast-undo",
                           label: t("common.undo"),
-                          size: "xs",
-                          variant: "primary",
+                          flush: true,
                           onClick: () => handleUndoToast(),
                         })
                       )
@@ -4243,8 +4632,9 @@ export default class KeepSidebar extends View {
                         id: "sb-toast-x",
                         icon: "x",
                         tip: t("common.dismiss"),
-                        size: 26,
+                        size: UI.dlgFootH,
                         iconSize: 13,
+                        flush: true,
                         onClick: () => clearToast(),
                       })
                     )
@@ -4258,7 +4648,7 @@ export default class KeepSidebar extends View {
               return h_flex()
                 .flex_none()
                 .w_full()
-                .h(38)
+                .h(UI.statusH)
                 .px(narrowFooter ? 6 : 10)
                 .gap(narrowFooter ? 2 : 4)
                 .bg(c.chrome)
@@ -4354,7 +4744,7 @@ export default class KeepSidebar extends View {
                     .when(archivedCount > 0, (el) =>
                       el.child(
                         footerBadgeBtn("sb-footer-arch", "archive", t("sidebar.archivedThreads"), archivedCount, () =>
-                          openSettingsDialog({ tab: "archived" })
+                          run("mod.open", { name: "keep-archive" })
                         )
                       )
                     )
@@ -4408,11 +4798,11 @@ export default class KeepSidebar extends View {
                 .absolute()
                 .left(0)
                 .right(0)
-                .top(46)
+                .top(UI.barH)
                 .h(availH)
                 .overflow_hidden()
-                .children(zedInertRegion(true, () => this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 })))
-                .children(zedInertRegion(true, () => this.motionFlights(c, s, activeTabId, now, 46)))
+                .children(zedInertRegion(true, () => this.motionGhosts(c, s, activeTabId, now, { layerTop: UI.barH })))
+                .children(zedInertRegion(true, () => this.motionFlights(c, s, activeTabId, now, UI.barH)))
             )
           )
       );

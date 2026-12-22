@@ -892,6 +892,51 @@ fn parse_diff_output(diff_raw: &str) -> (Vec<Value>, bool) {
     (diff_lines, truncated)
 }
 
+// The panel matches status rows (relative to the working directory) to hunks
+// (relative to the repository). Keep both formats independent of user git config.
+const DIFF_LOCATION: &[&str] = &["rev-parse", "--show-toplevel", "--show-prefix"];
+const DIFF_STATUS: &[&str] = &[
+    "-c",
+    "status.relativePaths=true",
+    "status",
+    "--short",
+    "--no-branch",
+];
+// Older Git versions ignore the unknown config key but reject --no-relative.
+const fn diff_args(target: &'static str) -> [&'static str; 7] {
+    [
+        "-c",
+        "diff.relative=false",
+        "diff",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        target,
+    ]
+}
+const DIFF_HEAD: &[&str] = &diff_args("HEAD");
+const DIFF_STAGED: &[&str] = &diff_args("--cached");
+const DIFF_WORKTREE: &[&str] = &diff_args("--");
+
+fn diff_location(
+    res: Result<String, GitError>,
+    error: &mut Option<String>,
+) -> (Option<String>, String) {
+    match res {
+        Ok(value) => {
+            let mut lines = value.lines();
+            let root = lines.next().filter(|s| !s.is_empty()).map(str::to_owned);
+            (root, lines.next().unwrap_or_default().to_owned())
+        }
+        Err(e) => {
+            if e.is_timeout() || matches!(e, GitError::SpawnFailed { .. }) {
+                *error = Some(e.best_message());
+            }
+            (None, String::new())
+        }
+    }
+}
+
 async fn run_git_diff_cmd_async(dir: &Path, args: &[&str]) -> Result<String, GitError> {
     run_git_async(Some(dir), args, Duration::from_secs(5))
         .await
@@ -928,24 +973,13 @@ pub async fn git_diff_for_dir_async(cwd: &str) -> Value {
 
         let permit = diff_semaphore().acquire().await.ok();
         let (rev_res, status_res, diff_head_res) = tokio::join!(
-            run_git_diff_cmd_async(&expanded, &["rev-parse", "--show-toplevel"]),
-            run_git_diff_cmd_async(&expanded, &["status", "--short"]),
-            run_git_diff_cmd_async(&expanded, &["diff", "HEAD", "--no-color"]),
+            run_git_diff_cmd_async(&expanded, DIFF_LOCATION),
+            run_git_diff_cmd_async(&expanded, DIFF_STATUS),
+            run_git_diff_cmd_async(&expanded, DIFF_HEAD),
         );
 
         let mut err_msg: Option<String> = None;
-        let repo_root = match rev_res {
-            Ok(s) => {
-                let t = s.trim().to_string();
-                (!t.is_empty()).then_some(t)
-            }
-            Err(e) => {
-                if e.is_timeout() || matches!(e, GitError::SpawnFailed { .. }) {
-                    err_msg = Some(e.best_message());
-                }
-                None
-            }
-        };
+        let (repo_root, repo_prefix) = diff_location(rev_res, &mut err_msg);
         let mut status_truncated = false;
         let status_lines: Vec<String> = match status_res {
             Ok(s) => {
@@ -971,8 +1005,8 @@ pub async fn git_diff_for_dir_async(cwd: &str) -> Value {
             Ok(s) => s,
             Err(e) if repo_root.is_some() => {
                 let (staged, work) = tokio::join!(
-                    run_git_diff_cmd_async(&expanded, &["diff", "--cached", "--no-color"]),
-                    run_git_diff_cmd_async(&expanded, &["diff", "--no-color"]),
+                    run_git_diff_cmd_async(&expanded, DIFF_STAGED),
+                    run_git_diff_cmd_async(&expanded, DIFF_WORKTREE),
                 );
                 let mut parts = Vec::new();
                 match staged {
@@ -1009,6 +1043,7 @@ pub async fn git_diff_for_dir_async(cwd: &str) -> Value {
         json!({
             "cwd": clean_display_path(&expanded),
             "repoRoot": repo_root,
+            "repoPrefix": repo_prefix,
             "statusLines": status_lines,
             "diffLines": diff_lines,
             "truncated": truncated,
@@ -1053,20 +1088,9 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
     };
 
     let mut err_msg: Option<String> = None;
-    let repo_root = match run_git(&["rev-parse", "--show-toplevel"]) {
-        Ok(s) => {
-            let t = s.trim().to_string();
-            (!t.is_empty()).then_some(t)
-        }
-        Err(e) => {
-            if e.is_timeout() || matches!(e, GitError::SpawnFailed { .. }) {
-                err_msg = Some(e.best_message());
-            }
-            None
-        }
-    };
+    let (repo_root, repo_prefix) = diff_location(run_git(DIFF_LOCATION), &mut err_msg);
     let mut status_truncated = false;
-    let status_lines: Vec<String> = match run_git(&["status", "--short"]) {
+    let status_lines: Vec<String> = match run_git(DIFF_STATUS) {
         Ok(s) => {
             let mut lines = Vec::new();
             for (idx, l) in s.lines().filter(|l| !l.is_empty()).enumerate() {
@@ -1086,16 +1110,16 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
         }
     };
 
-    let diff_raw = match run_git(&["diff", "HEAD", "--no-color"]) {
+    let diff_raw = match run_git(DIFF_HEAD) {
         Ok(s) => s,
         Err(e) if repo_root.is_some() => {
             let mut parts = Vec::new();
-            match run_git(&["diff", "--cached", "--no-color"]) {
+            match run_git(DIFF_STAGED) {
                 Ok(s) if !s.is_empty() => parts.push(s),
                 Err(se) if err_msg.is_none() => err_msg = Some(se.best_message()),
                 _ => {}
             }
-            match run_git(&["diff", "--no-color"]) {
+            match run_git(DIFF_WORKTREE) {
                 Ok(w) if !w.is_empty() => parts.push(w),
                 Err(we) if err_msg.is_none() => err_msg = Some(we.best_message()),
                 _ => {}
@@ -1122,6 +1146,7 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
     json!({
         "cwd": clean_display_path(&expanded),
         "repoRoot": repo_root,
+        "repoPrefix": repo_prefix,
         "statusLines": status_lines,
         "diffLines": diff_lines,
         "truncated": truncated,
@@ -3313,6 +3338,26 @@ mod tests {
         assert!(!a_mod["diffLines"].as_array().unwrap().is_empty());
         assert_eq!(a_mod["truncated"], json!(false));
         assert!(a_mod["error"].is_null());
+
+        fs::create_dir(repo.join("nested")).unwrap();
+        for (key, value) in [
+            ("diff.noprefix", "true"),
+            ("status.relativePaths", "false"),
+            ("diff.relative", "true"),
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(["config", key, value])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let nested = repo.join("nested");
+        let diff = git_diff_for_dir_async(&nested.to_string_lossy()).await;
+        assert_eq!(diff, git_diff_for_dir(&nested.to_string_lossy()));
+        assert_eq!(diff["repoPrefix"], "nested/");
+        assert_eq!(diff["statusLines"][0], " M ../a.txt");
+        assert_eq!(diff["diffLines"][0]["text"], "diff --git a/a.txt b/a.txt");
     }
 
     #[test]

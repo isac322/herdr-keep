@@ -400,6 +400,7 @@ impl WireCodec for V3Codec {
                     &params,
                     &["cross_agent_fallback", "crossAgentFallback"],
                 ),
+                target_agent: opt_str(&params, &["target_agent", "targetAgent"]),
                 include_gitignored: opt_str_vec(
                     &params,
                     &["include_gitignored", "includeGitignored"],
@@ -980,6 +981,7 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
             mode,
             code_scope,
             cross_agent_fallback,
+            target_agent,
             include_gitignored,
             ..
         } => {
@@ -995,6 +997,9 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
             }
             if let Some(v) = cross_agent_fallback {
                 p["cross_agent_fallback"] = json!(v);
+            }
+            if let Some(v) = target_agent {
+                p["target_agent"] = json!(v);
             }
             ("session.handoff.preflight".into(), p)
         }

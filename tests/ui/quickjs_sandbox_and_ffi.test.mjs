@@ -131,19 +131,24 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         clickElement(locBrowserTree, "fb-close");
         npLocalBrowserView.close?.();
 
-        // 2. keep-new-thread compact card (520x412)
+        // 2. Short project lists leave room for the picker, with no jump when the user filters.
         const { view: ntCompactView, cx: ntCompactCx } = mountView("keep-new-thread", {});
         await flushAsync();
         const ntCard = findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card");
         assert.equal(ntCard?.w, 520, "keep-new-thread compact width === 520");
-        assert.equal(ntCard?.h, 412, "keep-new-thread compact height === 412");
+        assert.ok(ntCard.h >= 400 && ntCard.h <= 640, "Launcher opens at least 400px tall, at most 640px");
+        ntCompactView.searchInput.set_value("not-a-project");
+        ntCompactView.searchInput.emit("change", {}, ntCompactCx);
+        assert.equal(findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card").h, ntCard.h);
+        ntCompactView.searchInput.set_value("");
+        ntCompactView.searchInput.emit("change", {}, ntCompactCx);
         assert.equal(ntCard?.rounded, 0, "keep-new-thread card uses square corners (rounded 0)");
         ntCompactView.showAgents = true;
         const ntPopoverCard = findCardProps(ntCompactView.render(ntCompactCx), "nt-agent-popover");
         assert.equal(ntPopoverCard?.rounded, 0, "nt-agent-popover uses square corners (rounded 0)");
         ntCompactView.close?.();
 
-        // 3. keep-confirm compact card (420x184)
+        // 3. keep-confirm compact card: 420 wide, as tall as its content
         const { view: cfCompactView, cx: cfCompactCx } = mountView("keep-confirm", {
           title: "Confirm",
           message: "Proceed?",
@@ -151,7 +156,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         });
         const cfCard = findCardProps(cfCompactView.render(cfCompactCx), "keep-confirm-card");
         assert.equal(cfCard?.w, 420, "keep-confirm compact width === 420");
-        assert.equal(cfCard?.h, 184, "keep-confirm compact height === 184");
+        assert.equal(cfCard?.h ?? null, null, "keep-confirm has no fixed height (body is top-aligned, no filler)");
         assert.equal(cfCard?.rounded, 0, "keep-confirm card uses square corners (rounded 0)");
         cfCompactView.close?.();
 
@@ -540,6 +545,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         assert.ok(ffiCounts.sharedGet < 30, `25: KeepSidebar WARM sharedGet=${ffiCounts.sharedGet} < 30`);
         assert.ok(ffiCounts.window <= 2, `25: KeepSidebar WARM window=${ffiCounts.window} <= 2`);
         assert.ok(ffiCounts.settings <= 2, `25: KeepSidebar WARM settings=${ffiCounts.settings} <= 2`);
+        assert.ok(ffiCounts.home <= 2, `25: KeepSidebar WARM home=${ffiCounts.home} <= 2`);
         assert.equal(ffiCounts.sharedSet, 0, "25: KeepSidebar WARM render emits 0 setShared calls");
 
         resetCounts();

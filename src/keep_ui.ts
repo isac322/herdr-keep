@@ -178,55 +178,19 @@ function spawnQaSlot(slot: QaScopeSlot, fn: (cAsync: Record<string, any>) => Pro
   const taskOpts = qaTaskOptions(slot);
   if (cAny && typeof cAny.spawn === "function") {
     try {
-      return spawnWithQaOwner(
+      let ran = false;
+      const task = spawnWithQaOwner(
         (cb, opts) => cAny.spawn(cb, opts),
         async (cAsync: Record<string, any>) => {
+          ran = true;
           if (slot.closed) return;
           await fn(cAsync);
         },
         taskOpts
       );
+      if (task !== null || ran) return task;
     } catch {
-      if (typeof cAny.timer?.after === "function") {
-        let canceled = false;
-        let innerTask: { cancel?: () => void } | null = null;
-        try {
-          const timerTask = scheduleQaTimerAfter(
-            (ms, cb, opts) => cAny.timer.after(ms, cb, opts),
-            (cTimer: Record<string, any>) => {
-              if (canceled || slot.closed) return;
-              if (typeof cTimer?.spawn === "function") {
-                try {
-                  innerTask = spawnWithQaOwner(
-                    (cb, opts) => cTimer.spawn(cb, opts),
-                    async (cAsync: Record<string, any>) => {
-                      if (canceled || slot.closed) return;
-                      await fn(cAsync);
-                    },
-                    taskOpts
-                  );
-                  return;
-                } catch {}
-              }
-              void Promise.resolve()
-                .then(() => (canceled || slot.closed ? undefined : fn(cTimer || cAny)))
-                .catch(() => {});
-            },
-            taskOpts
-          );
-          return {
-            cancel: () => {
-              canceled = true;
-              try {
-                timerTask?.cancel?.();
-              } catch {}
-              try {
-                innerTask?.cancel?.();
-              } catch {}
-            },
-          };
-        } catch {}
-      }
+      // Fall through to microtask fallback below so manual timer mocks in tests do not deadlock.
     }
   }
   let canceled = false;
@@ -589,38 +553,63 @@ export function hostCodeFont(): { family: string | null; size: number } {
 }
 
 export const UI = {
+  // Role-based productive type ramp anchored to rounded host ui_font_size (default 13px):
+  // Display 17 / Title 15 / Body & Control 13 / Sub 12 / Meta 11 / Micro 10.
+  get fsDisplay() {
+    return Math.round(hostUiFontSize()) + 4;
+  },
   get fsTitle() {
-    return Math.round((hostUiFontSize() + 1.5) * 10) / 10;
+    return Math.round(hostUiFontSize()) + 2;
   },
   get fsBody() {
-    return hostUiFontSize();
+    return Math.round(hostUiFontSize());
   },
   get fsControl() {
-    return Math.round((hostUiFontSize() - 0.2) * 10) / 10;
+    return Math.round(hostUiFontSize());
   },
   get fsSub() {
-    return Math.max(9.5, Math.round((hostUiFontSize() - 1) * 10) / 10);
+    const b = Math.round(hostUiFontSize());
+    return Math.min(b, Math.max(10, b - 1));
   },
   get fsMeta() {
-    return Math.max(9, Math.round((hostUiFontSize() - 2) * 10) / 10);
+    const b = Math.round(hostUiFontSize());
+    return Math.min(b, Math.max(9, b - 2));
   },
+  get fsMicro() {
+    const b = Math.round(hostUiFontSize());
+    return Math.min(b, Math.max(9, b - 3));
+  },
+  // One size ladder for the whole UI, so the window chrome and everything that opens over it scale
+  // together: chrome bars (46) > overlay bars (32) > controls and list rows (28) > small (24).
+  /** Window chrome bars: the header and the sidebar's top and search rows. */
   barH: 46,
+  /** The bottom row: the status bar and the sidebar footer, which share one line. */
+  statusH: 32,
   panelHeadH: 42,
-  dlgHeadH: 36,
-  dlgFootH: 36,
+  /** Overlay bars: dialog head and foot, toast, undo strip, banner, dormant bar. Flush actions fill them. */
+  dlgHeadH: 32,
+  dlgFootH: 32,
   colHeadH: 26,
   rowH: 30,
+  /** Controls inside rows: segments, steppers, inline inputs. */
+  ctlH: 28,
+  /** A standalone input bar (search fields over lists). */
+  inputH: 32,
+  /** Menu items and single-line list rows (archive, PRs, pickers, folders). */
+  listRowH: 28,
   btnH: 28,
   btnSmH: 24,
   iconBtn: 28,
   icon: 14,
   iconSm: 13,
+  switchW: 32,
+  switchH: 18,
   popupPad: 0,
   popupPadTop: 0,
   popupPadBottom: 0,
-  popupMenuW: 244,
-  popupSnoozeW: 264,
-  popupFilterW: 244,
+  popupMenuW: 240,
+  popupSnoozeW: 240,
+  popupFilterW: 240,
 };
 
 export function getHerdrHostLanguage(): Locale | null {
@@ -856,6 +845,19 @@ export function bindModTimerContext(cx: KeepCx | Record<string, any> | null | un
   };
 }
 
+/** Open dialogs and popups by mod name, so thread navigation keys leave the threads behind them alone. */
+export const OPEN_DIALOGS_KEY = "keep.openDialogs";
+
+function trackOpenDialog(scope: ViewScope, modName: string, overlay: string): void {
+  setShared(OPEN_DIALOGS_KEY, { ...(shared(OPEN_DIALOGS_KEY) as Record<string, string> | null), [modName]: overlay });
+  scope.track(() => {
+    const open = { ...(shared(OPEN_DIALOGS_KEY) as Record<string, string> | null) };
+    if (open[modName] !== overlay) return;
+    delete open[modName];
+    setShared(OPEN_DIALOGS_KEY, open);
+  });
+}
+
 /**
  * Manages timer binding, safe async spawn, closure-token delayed callbacks, and teardown for a view.
  */
@@ -1011,6 +1013,9 @@ export function createViewScope(
     ) {
       startQaSessionLoad(qaSlot);
     }
+  }
+  if (opts?.overlay && opts.modName && opts.modName !== "keep-toast" && !checking()) {
+    trackOpenDialog(scope, opts.modName, opts.overlay);
   }
   return scope;
 }
@@ -1208,6 +1213,63 @@ export function normalizeKey(ev: any): NormalizedKey {
 }
 
 const _inputFocusState = new WeakMap<object, boolean>();
+const _inputChangeState = new WeakMap<object, { seq: number; listeners: Array<(ev: any, cx: any) => void> }>();
+
+export function onInputChange<T extends InputState | null | undefined>(
+  input: T,
+  handler: (ev: any, cx: Context) => void
+): boolean {
+  if (!input || typeof input !== "object" || typeof handler !== "function") return false;
+  const inpAny = input as Record<string, any>;
+  if (typeof inpAny.on !== "function") return false;
+  let state = _inputChangeState.get(input);
+  if (!state) {
+    state = { seq: 0, listeners: [] };
+    _inputChangeState.set(input, state);
+  }
+  const st = state;
+  const ok = inpAny.on("change", (ev: any, cx: Context) => {
+    st.seq += 1;
+    handler(ev, cx);
+  });
+  if (ok === false) return false;
+  st.listeners.push(handler);
+  return true;
+}
+
+/** The focused input outside dialogs, by the name its mod gave it. */
+export const FOCUSED_FIELD_KEY = "keep.focusedField";
+
+/** Call when releasing a named input: a released input sends no blur event. */
+export function clearFocusedField(field: string): void {
+  if (shared(FOCUSED_FIELD_KEY) === field) setShared(FOCUSED_FIELD_KEY, null);
+}
+
+/** The host moves focus within a few frames of a press; this waits until it is done. */
+const KEYBOARD_RECLAIM_MS = 120;
+
+/**
+ * For a view that covers the terminal. On a press outside the view the host moves focus toward its
+ * selected pane, and with that pane hidden no key binding runs until something else takes focus.
+ * Takes the keyboard back, unless a dialog, a popup or another input has it by then.
+ */
+export function keepKeyboardAfterPress(
+  scope: ViewScope | null,
+  handle: FocusHandle | null,
+  ev: MouseButtonEvent,
+  coversTerminal: () => boolean
+): void {
+  const at = ev?.local_position;
+  const box = ev?.bounds;
+  // Pressed something drawn over the view, such as the host's command palette.
+  if (at && box && at.x >= 0 && at.x < box.width && at.y >= 0 && at.y < box.height) return;
+  scope?.after(KEYBOARD_RECLAIM_MS, () => {
+    if (!coversTerminal() || shared(FOCUSED_FIELD_KEY)) return;
+    if ((shared("keep.activePopup") as { open?: boolean } | null)?.open) return;
+    if (Object.keys((shared(OPEN_DIALOGS_KEY) as Record<string, string> | null) || {}).length > 0) return;
+    handle?.focus();
+  });
+}
 
 /**
  * Tracks live InputState focus via gpui-base focus/blur events since
@@ -1218,11 +1280,14 @@ export function trackInputFocus<T extends InputState | null | undefined>(
   {
     initialFocused = false,
     notify = true,
+    field = null,
     onFocus = null,
     onBlur = null,
   }: {
     initialFocused?: boolean;
     notify?: boolean;
+    /** Name for an input outside dialogs, so `keepKeyboardAfterPress` in another mod leaves it focused. */
+    field?: string | null;
     onFocus?: ((ev: any, cx: Context) => void) | null;
     onBlur?: ((ev: any, cx: Context) => void) | null;
   } = {}
@@ -1231,10 +1296,12 @@ export function trackInputFocus<T extends InputState | null | undefined>(
   const inpAny = input as Record<string, any>;
   if (!_inputFocusState.has(input)) {
     _inputFocusState.set(input, Boolean(initialFocused));
+    if (initialFocused && field) setShared(FOCUSED_FIELD_KEY, field);
     if (typeof inpAny.on === "function") {
       try {
         inpAny.on("focus", (ev: any, cx: Context) => {
           _inputFocusState.set(input, true);
+          if (field) setShared(FOCUSED_FIELD_KEY, field);
           onFocus?.(ev, cx);
           if (notify) cx?.notify?.();
         });
@@ -1242,6 +1309,7 @@ export function trackInputFocus<T extends InputState | null | undefined>(
       try {
         inpAny.on("blur", (ev: any, cx: Context) => {
           _inputFocusState.set(input, false);
+          if (field) clearFocusedField(field);
           onBlur?.(ev, cx);
           if (notify) cx?.notify?.();
         });
@@ -1640,6 +1708,21 @@ function registerTextFieldPrimitive(
     } catch {}
     focused = opts.focused ?? isInputFocused(input, opts.cx ?? null);
   }
+  const applyTextValue = (next: string, m: UiActionMeta): void => {
+    const cur = typeof input.value === "function" ? String(input.value() ?? "") : "";
+    if (next === cur) return;
+    const st = typeof input === "object" ? _inputChangeState.get(input) : undefined;
+    const beforeSeq = st?.seq ?? 0;
+    input.set_value?.(next);
+    if (st && st.seq === beforeSeq) {
+      const cxArg = (m.cx ?? {}) as Context;
+      for (const listener of [...st.listeners]) {
+        listener({}, cxArg);
+      }
+    }
+    opts.onChange?.(next);
+    m.cx?.notify?.();
+  };
   return mountPrimitive(id, createTextField, {
     label: opts.label ?? null,
     placeholder: opts.placeholder ?? null,
@@ -1651,14 +1734,10 @@ function registerTextFieldPrimitive(
     onSetValue: (text: string, typeOpts: { replace: boolean }, m: UiActionMeta) => {
       const cur = typeof input.value === "function" ? String(input.value() ?? "") : "";
       const next = typeOpts.replace ? text : cur + text;
-      input.set_value?.(next);
-      opts.onChange?.(next);
-      m.cx?.notify?.();
+      applyTextValue(next, m);
     },
     onClear: (m: UiActionMeta) => {
-      input.set_value?.("");
-      opts.onChange?.("");
-      m.cx?.notify?.();
+      applyTextValue("", m);
     },
     onFocus: (m: UiActionMeta) => {
       try {
@@ -2300,7 +2379,7 @@ export function zedBtn(
   }
 ): Element {
   const h = size === "xs" ? UI.btnSmH : UI.btnH;
-  const px = flush ? 12 : size === "xs" ? 9 : 11;
+  const px = flush ? 12 : size === "xs" ? 8 : 10;
   let bg: Color = c.raised;
   let fg: Color = c.fg;
   let hovBg: Color = c.hover;
@@ -2372,8 +2451,8 @@ export function zedBtn(
   if (icon)
     el = el.child(
       svg(I(icon))
-        .w(size === "xs" ? UI.iconSm : 14)
-        .h(size === "xs" ? UI.iconSm : 14)
+        .w(size === "xs" ? UI.iconSm : UI.icon)
+        .h(size === "xs" ? UI.iconSm : UI.icon)
         .text_color(fg)
     );
   if (label != null && label !== "") {
@@ -2533,10 +2612,14 @@ export function zedInputField(
 ): Element {
   const isFocused = focused ?? isInputFocused(input, cx);
   const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
+  // A standing field has a 1px border that takes the focus or error color; a quiet field sits in
+  // its surface and only marks focus with a bottom line.
+  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.border;
   let el = Input.new(input)
     .rounded(0)
     .bg(bg)
-    .when(!noFocusBorder && (invalid || isFocused), (x) =>
+    .when(!noFocusBorder && !quiet, (x) => x.border_1().border_color(edge))
+    .when(!noFocusBorder && quiet && (invalid || isFocused), (x) =>
       x.border_b(2).border_color(invalid ? c.error : c.focusBorder)
     )
     .text_size(textSize)
@@ -2560,7 +2643,7 @@ export function zedInputBar(
     placeholder = null,
     input,
     cx = null,
-    h = 34,
+    h = UI.inputH,
     flush = false,
     px = null,
     gap = null,
@@ -2573,6 +2656,8 @@ export function zedInputBar(
     invalid = false,
     focused = null,
     leading = null,
+    placeholderIcon = null,
+    placeholderIconSize = 13,
     trailing = null,
     inputPadX = null,
     inputPadR = null,
@@ -2596,6 +2681,9 @@ export function zedInputBar(
     invalid?: boolean;
     focused?: boolean | null;
     leading?: Element | null;
+    /** An icon that belongs to the placeholder: it shows while the field is empty. */
+    placeholderIcon?: string | null;
+    placeholderIconSize?: number;
     trailing?: Element | Array<Element | null | undefined | false> | null;
     inputPadX?: number | null;
     inputPadR?: number | null;
@@ -2603,9 +2691,13 @@ export function zedInputBar(
   }
 ): Element {
   const isFocused = focused ?? isInputFocused(input, cx);
-  const padX = px ?? (flush ? 0 : 10);
+  const padX = px ?? (flush ? 0 : 8);
   const itemGap = gap ?? (flush ? 0 : 6);
   const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
+  // A standing bar has a 1px border in the focus or error color; a flush bar (it fills a header)
+  // and a quiet one keep the bottom focus line.
+  const boxed = !flush && !quiet;
+  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.border;
   let wrap = h_flex()
     .when(flex, (x) => x.flex_1().min_w(0))
     .when(!flex, (x) => x.flex_none().w_full())
@@ -2614,7 +2706,8 @@ export function zedInputBar(
     .px(padX)
     .gap(itemGap)
     .bg(bg)
-    .when(invalid || isFocused, (x) => x.border_b(2).border_color(invalid ? c.error : c.focusBorder))
+    .when(boxed, (x) => x.border_1().border_color(edge))
+    .when(!boxed && (invalid || isFocused), (x) => x.border_b(2).border_color(invalid ? c.error : c.focusBorder))
     .when(Boolean(hoverBg && !isFocused && !invalid), (x) => x.hover((sh) => sh.bg(hoverBg!)))
     .items_center();
   if (id) wrap = wrap.id(id);
@@ -2631,13 +2724,27 @@ export function zedInputBar(
         : onKeyDown(ev, c2)
     );
   }
-  if (leading) wrap = wrap.child(leading);
+  const lead =
+    placeholderIcon && !input.value()
+      ? h_flex()
+          .flex_none()
+          .h_full()
+          .items_center()
+          .cursor_text()
+          .when(flush, (x) => x.pl(inputPadX ?? 8).pr(6))
+          .on_mouse_down("left", (_e, c2) => {
+            // A focusable ancestor would take the focus back as the press bubbles.
+            c2.stop_propagation();
+            input.focus();
+          })
+          .child(svg(I(placeholderIcon)).size(placeholderIconSize).flex_none().text_color(c.dim))
+      : leading;
+  if (lead) wrap = wrap.child(lead);
 
   let inpEl = Input.new(input).flex_1().min_w(0).text_size(textSize).text_color(c.fg);
-  if (inputPadX != null) inpEl = inpEl.px(inputPadX);
-  else if (flush && !leading) inpEl = inpEl.px(8);
+  if (flush && lead) inpEl = inpEl.pr(6);
+  else if (inputPadX != null || flush) inpEl = inpEl.px(inputPadX ?? 8);
   if (inputPadR != null) inpEl = inpEl.pr(inputPadR);
-  else if (flush && leading) inpEl = inpEl.pr(6);
   wrap = wrap.child(inpEl);
 
   const trailList = Array.isArray(trailing) ? trailing : trailing ? [trailing] : [];
@@ -2876,6 +2983,7 @@ export function zedDlgHead(
     icon = null,
     iconColor = null,
     title,
+    titleAccessory = null,
     rightEl = null,
     onClose = null,
     closeId = "dlg-close",
@@ -2883,6 +2991,7 @@ export function zedDlgHead(
     icon?: string | null;
     iconColor?: Color | null;
     title: string;
+    titleAccessory?: Element | null;
     rightEl?: Element | null;
     onClose?: ((ev: ClickEvent, cx: Context) => void) | null;
     closeId?: string;
@@ -2895,7 +3004,6 @@ export function zedDlgHead(
     .h(UI.dlgHeadH)
     .pl(12)
     .pr(0)
-    .bg(c.chrome)
     .items_stretch()
     .justify_between()
     .gap(6)
@@ -2915,7 +3023,15 @@ export function zedDlgHead(
               .text_color(iconColor || c.muted)
           )
         )
-        .child(flexTruncateText(title || "", { size: UI.fsTitle, color: c.fg, fontWeight: "semibold" }))
+        .child(
+          flexTruncateText(title || "", {
+            size: UI.fsBody,
+            color: c.fg,
+            fontWeight: "semibold",
+            flex: titleAccessory == null,
+          })
+        )
+        .when(titleAccessory != null, (el) => el.child(titleAccessory!.flex_none()))
     )
     .child(
       h_flex()
@@ -2933,7 +3049,6 @@ export function zedDlgHead(
               size: UI.dlgHeadH,
               iconSize: 14,
               flush: true,
-              bg: c.raised,
               onClick: onClose!,
             })
           )
@@ -2952,7 +3067,8 @@ export function zedDlgFoot(
     .h(UI.dlgFootH)
     .pl(12)
     .pr(0)
-    .bg(c.chrome)
+    .border_t(1)
+    .border_color(c.border)
     .items_stretch()
     .justify_between()
     .gap(8)
@@ -3035,6 +3151,7 @@ export function zedDialogFrame(
     onClose = null,
     focusHandle = null,
     onKeyDown = null,
+    captureEscape = false,
     allow,
     child,
   }: {
@@ -3046,6 +3163,7 @@ export function zedDialogFrame(
     onClose?: ((cx: Context) => void) | null;
     focusHandle?: FocusHandle | null;
     onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+    captureEscape?: boolean;
     allow?: UiAllowFn<any>;
     child: Element;
   }
@@ -3075,37 +3193,46 @@ export function zedDialogFrame(
           })
         )
       : null;
-  return div()
-    .id(`${id}-wrap`)
-    .relative()
-    .size_full()
-    .flex()
-    .items_center()
-    .justify_center()
-    .p(24)
-    .when(Boolean(focusHandle), (el) => el.track_focus(focusHandle!))
-    .when(Boolean(onKeyDown), (el) =>
-      el.on_key_down((ev, cx) =>
-        wrapPrim
-          ? wrapPrim.invoke("key", { key: String((ev as any)?.key ?? ""), raw: true }, { ev, cx, source: "user" })
-          : onKeyDown!(ev, cx)
-      )
-    )
-    .child(
-      div()
-        .id(`${id}-scrim`)
-        .absolute()
-        .inset_0()
-        .bg(c.scrim)
-        .on_mouse_down("left", (ev, cx) => {
+  return (
+    div()
+      .id(`${id}-wrap`)
+      .relative()
+      .size_full()
+      .flex()
+      .items_center()
+      .justify_center()
+      .p(24)
+      .when(Boolean(focusHandle), (el) => el.track_focus(focusHandle!))
+      // Only opt in when the dialog has a local layer to dismiss before the host closes it.
+      .when(captureEscape && Boolean(onKeyDown), (el) =>
+        el.key_context("KeepPopup").on_action("keep_popup_escape", (_ev, cx) => {
           cx.stop_propagation();
-          if (!modal && onClose) {
-            if (scrimPrim) scrimPrim.invoke("click", {}, { ev, cx, source: "user" });
-            else onClose(cx);
-          }
+          onKeyDown!(resolveKeyEvent("escape", { cx, source: "user" }), cx);
         })
-    )
-    .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 0, bg: c.popover, stopProp: true, child }));
+      )
+      .when(Boolean(onKeyDown), (el) =>
+        el.on_key_down((ev, cx) =>
+          wrapPrim
+            ? wrapPrim.invoke("key", { key: String((ev as any)?.key ?? ""), raw: true }, { ev, cx, source: "user" })
+            : onKeyDown!(ev, cx)
+        )
+      )
+      .child(
+        div()
+          .id(`${id}-scrim`)
+          .absolute()
+          .inset_0()
+          .bg(c.scrim)
+          .on_mouse_down("left", (ev, cx) => {
+            cx.stop_propagation();
+            if (!modal && onClose) {
+              if (scrimPrim) scrimPrim.invoke("click", {}, { ev, cx, source: "user" });
+              else onClose(cx);
+            }
+          })
+      )
+      .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 0, bg: c.popover, stopProp: true, child }))
+  );
 }
 
 export function bindPopupEscapeKey(cx: KeepCx | null | undefined): void {
@@ -3190,9 +3317,9 @@ export function zedSwitch(
   let el = h_flex()
     .id(id)
     .flex_none()
-    .w(40)
-    .h(22)
-    .p(3)
+    .w(UI.switchW)
+    .h(UI.switchH)
+    .p(2)
     .rounded_full()
     .role("switch")
     .aria_selected(checked)
@@ -3210,8 +3337,8 @@ export function zedSwitch(
       .id(`${id}-knob`)
       .relative()
       .flex_none()
-      .left(checked ? 18 : 0)
-      .w(16)
+      .left(checked ? UI.switchW - UI.switchH : 0)
+      .w(UI.switchH - 4)
       .h_full()
       .rounded_full()
       .bg(checked ? c.accentFg : c.switchKnobOff)
@@ -3227,7 +3354,7 @@ export function zedSeg<T extends string = string>(
   onSelect: (value: T, cx: Context) => void,
   {
     flush = false,
-    h = 32,
+    h = UI.ctlH,
     enabled = true,
     allow,
   }: { flush?: boolean; h?: number; enabled?: boolean; allow?: UiAllowFn<any> } = {}
@@ -3262,7 +3389,7 @@ export function zedSeg<T extends string = string>(
         let cell = div()
           .id(cellId)
           .h_full()
-          .px(12)
+          .px(8)
           .role("button")
           .aria_selected(on)
           .bg(on ? c.selected : "#00000000")
@@ -3294,7 +3421,7 @@ export function zedStepper(
   label: string,
   onMinus: (ev: ClickEvent, cx: Context) => void,
   onPlus: (ev: ClickEvent, cx: Context) => void,
-  valueW = 84,
+  valueW = 56,
   stepperOpts?: {
     value: number;
     min: number;
@@ -3357,7 +3484,7 @@ export function zedStepper(
   }));
   let minusBtn = div()
     .id(`${idPrefix}-minus`)
-    .w(32)
+    .w(UI.ctlH)
     .h_full()
     .flex()
     .items_center()
@@ -3373,7 +3500,7 @@ export function zedStepper(
 
   let plusBtn = div()
     .id(`${idPrefix}-plus`)
-    .w(32)
+    .w(UI.ctlH)
     .h_full()
     .flex()
     .items_center()
@@ -3389,7 +3516,7 @@ export function zedStepper(
 
   return h_flex()
     .flex_none()
-    .h(32)
+    .h(UI.ctlH)
     .rounded(0)
     .bg(c.raised)
     .overflow_hidden()
@@ -3421,9 +3548,9 @@ export const SIDEBAR_MOTION = {
   armMs: 34,
   springResponse: 220,
   springDamping: 0.92,
-  flightMs: 460,
-  flightResizeMs: 240,
-  flightFadeMs: 140,
+  flightMs: 400,
+  flightFadeMs: 100,
+  flightEasing: "ease-in-out" as const,
   landShiftPx: 10,
   landFadeMs: 240,
   landFadeDelayMs: 120,
@@ -3537,13 +3664,11 @@ export interface SidebarUserMove {
 
 /**
  * Diffs two sidebar layouts into row motions.
- * - Changing container (top list ↔ shelf, shelf ↔ shelf), or becoming shown or hidden inside
- *   one (a collapsed section): `glide` when the user moved the thread within
- *   `userMoveWindowMs` toward one of the sections that action leads to, the thread's live
- *   status did not change across the move (a status change means the agent moved it, even
- *   when it reached the same render as the action), and both ends have measured positions;
- *   otherwise `land`.
- * - Changing section inside one container: `tint` (the existing spring moves the row).
+ * - Measurable moves between containers travel above the list. A collapsed shelf
+ *   uses its header as the endpoint. Offscreen and unmeasured moves land locally.
+ * - Visibility changes within one container only travel for explicit user actions.
+ * - A section change at the same position only tints the row. Neighbors displaced
+ *   by the moving thread keep their list springs.
  * - New and removed rows: `enter` and `exit`.
  * A burst larger than `maxMovesPerFrame` (reconnect, bulk sync) plans nothing.
  */
@@ -3561,22 +3686,24 @@ export function planSidebarMotion(
       if (!to.hidden) plans.push({ tabId, kind: "enter", from: null, to, dir: 1 });
       continue;
     }
-    if (from.container !== to.container || from.hidden !== to.hidden) {
-      if (from.hidden && to.hidden) continue;
-      const mark = userMoves?.[tabId];
-      const byUser =
-        !!mark &&
-        now >= mark.at &&
-        now - mark.at <= SIDEBAR_MOTION.userMoveWindowMs &&
-        mark.secs.includes(to.sec) &&
-        (!mark.from || mark.from.includes(from.sec)) &&
-        from.status === to.status &&
-        !from.unmeasured &&
-        !to.unmeasured;
-      plans.push({ tabId, kind: byUser ? "glide" : "land", from, to, dir: to.absY >= from.absY ? 1 : -1 });
-    } else if (from.sec !== to.sec && !to.hidden && !from.hidden) {
-      plans.push({ tabId, kind: "tint", from, to, dir: to.y >= from.y ? 1 : -1 });
-    }
+    if (from.hidden && to.hidden) continue;
+    const across = from.container !== to.container;
+    const visibility = from.hidden !== to.hidden;
+    if (!across && !visibility && from.sec === to.sec) continue;
+    const visiblePath = !from.unmeasured && !to.unmeasured && !from.offscreen && !to.offscreen;
+    // A collapsed group can change visibility for many stationary rows at once.
+    // Only an explicit move should send one of those rows to the group header.
+    const mark = userMoves?.[tabId];
+    const toHeader =
+      !!mark &&
+      now >= mark.at &&
+      now - mark.at <= SIDEBAR_MOTION.userMoveWindowMs &&
+      mark.secs.includes(to.sec) &&
+      (!mark.from || mark.from.includes(from.sec)) &&
+      from.status === to.status;
+    const travel = visiblePath && (across || (visibility ? toHeader : from.absY !== to.absY));
+    const kind = travel ? "glide" : across || visibility ? "land" : "tint";
+    plans.push({ tabId, kind, from, to, dir: to.absY >= from.absY ? 1 : -1 });
   }
   for (const [tabId, from] of prev) {
     if (!next.has(tabId) && !from.hidden) plans.push({ tabId, kind: "exit", from, to: null, dir: 1 });

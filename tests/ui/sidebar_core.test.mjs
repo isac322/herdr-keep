@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeHandler, nodeProps } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeId, nodeHandler, nodeProps, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -11,6 +11,286 @@ afterEach(() => {
 });
 
 describe("Sidebar core interactions & sort/regression guards", () => {
+  test("Keyboard search keeps the highlighted match visible and submits that thread", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      view.search.focus();
+      view.search.set_value("alpha");
+      view.search.emit("change", {}, cx);
+      const first = view.render(cx);
+      const rows = drv.collectIds(first).filter((id) => id.startsWith("th-item-"));
+      assert.ok(rows.length >= 2);
+      const firstBg = nodeProps(drv.findById(first, rows[0]).node).bg;
+      drv.pressKey(first, "sb-search-wrap", "down");
+      const next = view.render(cx);
+      assert.equal(nodeProps(drv.findById(next, rows[1]).node).bg, firstBg);
+      assert.notEqual(nodeProps(drv.findById(next, rows[0]).node).bg, firstBg);
+      const list = drv.findById(next, "sb-top-scroll").node;
+      const index = view.topScroll.scrollToCalls.at(-1);
+      assert.equal(nodeId(nodeChildren(list)[index]), rows[1]);
+      assert.ok(
+        nodeChildren(list).every((child) => "flex_none" in nodeProps(child)),
+        "Scroll targets keep their row heights"
+      );
+      drv.pressKey(next, "sb-search-wrap", "up");
+      drv.pressKey(view.render(cx), "sb-search-wrap", "up");
+      assert.equal(
+        nodeId(nodeChildren(list)[view.topScroll.scrollToCalls.at(-1)]),
+        rows.at(-1),
+        "Up from the first result reveals the last result"
+      );
+      drv.pressKey(view.render(cx), "sb-search-wrap", "down");
+      drv.pressKey(view.render(cx), "sb-search-wrap", "down");
+      view.search.emit("submit", {}, cx);
+      assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === rows[1].slice("th-item-".length)));
+    } finally {
+      view.close();
+    }
+  });
+
+  test("An empty workspace offers project setup and a scratch thread, not an empty search", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      const tree = view.render(cx);
+      drv.clickElement(tree, "sb-start-project");
+      assert.equal(drv.host.overlays.at(-1).spec.mod, "keep-new-project");
+      drv.clickElement(tree, "sb-start-scratch");
+      assert.equal(drv.host.overlays.at(-1).spec.mod, "keep-new-thread");
+      assert.equal(drv.host.overlays.at(-1).spec.props.isScratch, true);
+      view.search.set_value("absent");
+      view.search.emit("change", {}, cx);
+      assert.ok(!drv.collectIds(view.render(cx)).includes("sb-start"));
+    } finally {
+      view.close();
+    }
+  });
+
+  test("Compact overlays the smaller harness on the project and keeps pins full size", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const settings = drv.mountView("keep-settings");
+    const sidebar = drv.mountView("keep-sidebar");
+    try {
+      drv.clickElement(settings.view.render(settings.cx), "set-preset-sidebar-compact");
+      const tree = sidebar.view.render(sidebar.cx);
+      const row = drv.findById(tree, "th-item-tb1").node;
+      const icons = [];
+      walkTree(row, (node) => {
+        const props = nodeProps(node);
+        if (props?.src) icons.push(props);
+      });
+      assert.ok(icons[0]?.src && !icons[0].src.includes("harness-"), "project glyph leads");
+      assert.match(icons[1].src, /harness-claude\.svg$/);
+      assert.equal(icons[1].w, 12);
+      assert.equal(nodeProps(row).h, 42);
+      const pin = (shelf) =>
+        drv.core.mutateState((d) => {
+          d.sessions.tb1 = drv.patchSessionView(d.sessions.tb1, {
+            shelf,
+            pinnedAt: shelf === "pinned" ? Date.now() : null,
+          });
+        });
+      pin("pinned");
+      const pinned = sidebar.view.render(sidebar.cx);
+      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 96);
+      assert.ok(drv.findById(pinned, "ra-title-tb1").node);
+      pin("active");
+      assert.equal(nodeProps(drv.findById(sidebar.view.render(sidebar.cx), "th-item-tb1").node).h, 42);
+    } finally {
+      settings.view.close();
+      sidebar.view.close();
+    }
+  });
+
+  test("Full cards take fewer lines as the sidebar widens and keep every field", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host } = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      const branch = "feat/usage-chart-timezone-and-export";
+      const base = {
+        tabId: "tx",
+        spaceId: "sp1",
+        space: host.spaces[0],
+        title: "Add a timezone picker and CSV export to the usage chart ".repeat(2),
+        projectName: "dashboard",
+        machine: "gpu-box",
+        machineLabel: "gpu-box",
+        branch,
+        agent: { name: "claude" },
+        badge: { id: "idle" },
+        pinned: true,
+        trackedPrs: [
+          { repo: "github.com/org/repo", branch, number: 906, state: "OPEN", additions: 12, deletions: 3 },
+          { repo: "github.com/org/repo", branch, number: 899, state: "MERGED" },
+        ],
+        children: { total: 4, working: 2 },
+        lastActivityAt: Date.now() - 60_000,
+      };
+      const card = (item, over = {}, sec = "active") =>
+        view.rowNodeFor(core.C(), item, sec, { ...core.getSettings(), ...over }, "tb1", Date.now());
+      const height = (item, over, sec) => nodeProps(drv.findById(card(item, over, sec), "th-item-tx").node).h;
+      const at = (width) => {
+        view.viewW = width;
+        return height(base);
+      };
+
+      // Boundaries hold for 10px past the width a tier was entered at.
+      assert.equal(at(0), 96, "An unmeasured sidebar uses the default layout");
+      assert.deepEqual([312, 300, 299, 305, 309, 310].map(at), [96, 96, 114, 114, 114, 96]);
+      assert.deepEqual([399, 400, 395, 390, 389, 395].map(at), [96, 77, 77, 77, 96, 96]);
+      assert.deepEqual([248, 440, 248].map(at), [114, 77, 114], "A jump skips the layout between");
+
+      // A drag reports every pixel; the switch lands on the boundary, not on the next 8px redraw.
+      const drag = (width) => {
+        const root = drv.findById(view.render(cx), "keep-sidebar-root").node;
+        nodeHandler(root, "size_change")({ width, height: 900 }, cx);
+        return height(base);
+      };
+      const switches = (from, to) => {
+        const step = Math.sign(to - from);
+        const out = [];
+        let prev = drag(from);
+        for (let w = from; w !== to + step; w += step) {
+          const h = drag(w);
+          if (h !== prev) out.push([w, h]);
+          prev = h;
+        }
+        return out;
+      };
+      assert.deepEqual(switches(280, 420), [
+        [310, 96],
+        [400, 77],
+      ]);
+      assert.deepEqual(switches(420, 280), [
+        [389, 96],
+        [299, 114],
+      ]);
+
+      const variants = [
+        base,
+        { ...base, branch: null, machine: null, trackedPrs: [], children: null, title: "x" },
+        { ...base, pinned: false, badge: { id: "pending_approval" }, statusSince: Date.now() - 720_000 },
+        { ...base, promotedBranchTitle: true, untitledSubLabel: "Claude session" },
+        { ...base, branch: null, machine: null, isScratch: true, trackedPrs: null, pr: { number: 7, state: "OPEN" } },
+      ];
+      for (const [width, expected] of [
+        [248, 114],
+        [312, 96],
+        [440, 77],
+      ]) {
+        at(width);
+        for (const item of variants) assert.equal(height(item), expected, `One height for every card at ${width}px`);
+        for (const sec of ["working", "settled", "snoozed"]) {
+          assert.equal(height(base, { uxCompactShelfRows: false }, sec), expected);
+          assert.equal(height(base, {}, sec), 42, "Compact shelves ignore the width");
+        }
+        assert.equal(height({ ...base, pinned: false }, { uxCompactRows: true }), 42, "Compact lists ignore the width");
+        assert.equal(height({ ...base, pinned: false }, { boringSidebarEnabled: true }), 38);
+        assert.equal(height(base, { uxCompactRows: true }), expected, "Pins stay full cards in a compact list");
+        assert.equal(height(base, { boringSidebarEnabled: true }), expected, "Pins stay full cards by project");
+
+        const node = card(base);
+        const text = drv.collectText(node);
+        const title = drv.findById(node, "ra-title-tx");
+        const lines = nodeChildren(title.path.at(-3)).map((line) => drv.collectText(line).join(" "));
+        assert.equal(lines.length, width === 248 ? 4 : 3);
+        assert.ok(lines[0].includes("dashboard") && lines[1] === base.title);
+        assert.equal(lines[0].includes("gpu-box"), width !== 248, "The machine moves to its own line when narrow");
+        assert.ok(lines.at(-1).includes("#906"));
+        if (width === 248) assert.ok(lines[3].includes("gpu-box") && !lines[2].includes("#906"));
+        for (const field of [base.title, "dashboard", "gpu-box", "#906", "+1"]) {
+          assert.ok(text.includes(field), `${field} shows at ${width}px`);
+        }
+        assert.ok(
+          text.some((v) => v.startsWith(core.t("sidebar.subCount", { n: 4 }))),
+          `Sub-threads show at ${width}px`
+        );
+        assert.ok(
+          text.some((v) => v === branch || (/\w…\w/.test(v) && branch.startsWith(v.split("…")[0]))),
+          `The branch shows at ${width}px`
+        );
+        assert.ok([...drv.collectTooltips(card(base)).values()].length > 0);
+        const promoted = drv.collectText(card(variants[3]));
+        assert.ok(promoted.includes("Claude session") && !promoted.some((v) => v.startsWith("feat/")));
+        const scratch = drv.collectText(card(variants[4]));
+        assert.ok(scratch.includes("gpu-box") && scratch.includes("#7"));
+      }
+
+      // Line totals give way to the branch name.
+      const single = { ...base, children: null, trackedPrs: base.trackedPrs.slice(0, 1) };
+      at(440);
+      const roomy = drv.collectText(card({ ...single, branch: "fix/a" }));
+      assert.ok(roomy.includes("+12") && roomy.includes("−3"));
+      at(312);
+      assert.ok(!drv.collectText(card(single)).includes("+12"));
+      for (const width of [248, 312]) {
+        at(width);
+        const pill = drv.findById(card({ ...base, machine: "prod-ml-training-worker-us-west-2" }), "ra-host-tx").node;
+        const cap = Math.max(...nodeChildren(pill).map((n) => nodeProps(n).max_w || 0));
+        assert.ok(cap > 0 && cap < (width - 58) / 2, `A long machine name leaves half the line at ${width}px`);
+      }
+      const branchScratch = drv.collectText(card({ ...single, isScratch: true, branch: "fix/a" }));
+      assert.ok(branchScratch.includes("fix/a") && !branchScratch.includes("gpu-box"));
+
+      // The boundary widths follow the UI font.
+      host.settings = { ...host.settings, ui_font_size: 18 };
+      assert.deepEqual([400, 440, 554, 540, 538].map(at), [154, 128, 101, 101, 128]);
+    } finally {
+      view.close();
+    }
+  });
+
+  test("Compact shelf machine names remain visible on hover, including the local host", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core } = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      view.render(cx);
+      const base = view._motionItems.get("tb1");
+      const settings = core.getSettings();
+      for (const section of ["working", "snoozed", "settled"]) {
+        for (const machine of [null, "build-linux-02"]) {
+          for (const hovered of [null, "tb1"]) {
+            view.hoveredRow = hovered;
+            const item = {
+              ...base,
+              pinned: false,
+              machine,
+              settled: section === "settled",
+              snoozedActive: section === "snoozed",
+              children: null,
+            };
+            const row = view.rowNodeFor(core.C(), item, section, settings, "tb1", Date.now());
+            const harnesses = [];
+            walkTree(row, (node) => {
+              const src = nodeProps(node)?.src;
+              if (src?.includes("harness-")) harnesses.push(src);
+            });
+            assert.equal(harnesses.length, 1, `${section} has one harness badge over the project`);
+            assert.ok(
+              drv.collectText(row).includes(machine || core.t("common.thisComputer")),
+              `${section} shows machine on hover and at rest`
+            );
+            assert.equal(nodeProps(drv.findById(row, "th-item-tb1").node).h, 42);
+          }
+        }
+      }
+    } finally {
+      view.close();
+    }
+  });
+
   test("3-(4): keep-sidebar search, filter popup, hover rail, collapsible shelves & dock layout", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -219,8 +499,134 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       clickElement(getTree(), "sec-hdr-working");
       assert.ok(collectIds(getTree()).includes("th-item-tb2"), "Re-clicking sec-hdr-working expands Working shelf");
 
-      // Automatic 3-line (84px for branch/PR/scratch+machine) vs 2-line (62px for bare non-git row) at 13px UI scale
-      assert.equal(nodeProps(findById(getTree(), "th-item-tb1").node).h, 84, "Git/PR thread uses 84px 3-line card");
+      const firstCard = findById(getTree(), "th-item-tb1").node;
+      const firstText = drv.collectText(firstCard);
+      assert.deepEqual(
+        [firstText.indexOf("alpha"), firstText.findIndex((v) => v.includes("Active"))].map((i) => i >= 0),
+        [true, true]
+      );
+      assert.ok(
+        firstText.indexOf("alpha") < firstText.findIndex((v) => v.includes("Active")),
+        "The project line leads, then the task title"
+      );
+      const activeH = nodeProps(firstCard).h;
+      const title = findById(firstCard, "ra-title-tb1").node;
+      assert.equal(nodeProps(title).text_size, core.UI.fsBody, "Full-card title matches the body role");
+      assert.ok(nodeProps(title).text_size > core.UI.fsMeta, "The session title is larger than the metadata");
+      assert.equal(nodeProps(title).line_height, "19px", "GPUI treats numeric line heights as font multipliers");
+      assert.equal(activeH, 96);
+      assert.ok(Object.hasOwn(nodeProps(title), "font_semibold"), "Selected card title uses semibold weight");
+      // Verify bottom shelf compact row title steps down to fsSub
+      const shelfRow = findById(getTree(), "th-item-tb2").node;
+      const collectTextSizes = (root) => {
+        const out = [];
+        walkTree(root, (n) => {
+          const sz = nodeProps(n)?.text_size;
+          if (typeof sz === "number" && nodeChildren(n).some((c) => typeof c === "string")) {
+            out.push(sz);
+          }
+        });
+        return out;
+      };
+      assert.ok(
+        collectTextSizes(shelfRow).includes(core.UI.fsSub),
+        "Docked shelf compact row title uses fsSub to recede beneath inbox cards"
+      );
+      // Verify unselected, non-attention card title uses medium weight and unified fsMeta row
+      const unselectedItem = {
+        tabId: "tb-unsel",
+        spaceId: "sp1",
+        space: host.spaces[0],
+        title: "Plain task title",
+        projectName: "alpha",
+        branch: "main",
+        agent: { name: "claude" },
+        badge: { id: "idle" },
+        trackedPrs: [],
+        lastActivityAt: Date.now() - 60_000,
+        pinned: false,
+        settled: false,
+      };
+      const unselectedCard = view.rowNodeFor(core.C(), unselectedItem, "active", core.getSettings(), "tb1", Date.now());
+      const unselTitle = findById(unselectedCard, "ra-title-tb-unsel").node;
+      assert.ok(Object.hasOwn(nodeProps(unselTitle), "font_medium"), "Unselected non-attention title uses medium");
+      assert.ok(
+        !Object.hasOwn(nodeProps(unselTitle), "font_semibold"),
+        "Unselected non-attention title avoids semibold"
+      );
+      // Hover actions end the first line, clear of the title. They replace the time and nothing else;
+      // a status that needs an answer stays, to their left.
+      const busyItem = {
+        ...unselectedItem,
+        machine: "gpu-box",
+        pinned: true,
+        trackedPrs: [{ repo: "github.com/org/repo", branch: "main", number: 42, state: "OPEN" }],
+      };
+      const dormantUntil = Date.now() + 3_600_000;
+      const cardCases = [
+        ["active", busyItem, "ra-pin-tb-unsel", {}],
+        ["working", busyItem, "ra-pin-tb-unsel", { uxCompactShelfRows: false }],
+        ["settled", { ...busyItem, settled: true }, "ra-unstl-tb-unsel", { uxCompactShelfRows: false }],
+        ["snoozed", { ...busyItem, snoozedUntil: dormantUntil }, "ra-wake-tb-unsel", { uxCompactShelfRows: false }],
+        ["attn", { ...busyItem, badge: { id: "pending_approval" } }, "ra-pin-tb-unsel", {}, true],
+        ["active", { ...busyItem, children: { total: 2, attention: 1 } }, "ra-pin-tb-unsel", {}, true],
+        ["active", { ...busyItem, children: { total: 2, failed: 1 } }, "ra-pin-tb-unsel", {}, true],
+      ];
+      const prevViewW = view.viewW;
+      const prevHovered = view.hoveredRow;
+      for (const width of [240, 312, 440]) {
+        view.viewW = width;
+        for (const [sec, item, actionId, overrides, needsAnswer] of cardCases) {
+          const settings = { ...core.getSettings(), ...overrides };
+          const now = Date.now();
+          const draw = (hovered) => {
+            view.hoveredRow = hovered;
+            return view.rowNodeFor(core.C(), item, sec, settings, "tb1", now);
+          };
+          const rest = draw(null);
+          const hovered = draw("tb-unsel");
+          const hoveredText = drv.collectText(hovered);
+          const lost = drv.collectText(rest).filter((text) => !hoveredText.includes(text));
+          if (!needsAnswer) {
+            assert.equal(lost.length, 1, `${sec} card at ${width}px loses only its time on hover (lost: ${lost})`);
+          } else if (width === 240) {
+            assert.ok(collectIds(hovered).includes("ra-status-tb-unsel"), `narrow ${sec} card keeps its status icon`);
+          } else {
+            assert.deepEqual(lost, [], `${sec} card at ${width}px keeps its status on hover`);
+          }
+          assert.ok(!collectIds(rest).includes(actionId), `${sec} card shows no actions at rest`);
+          const { path } = findById(hovered, actionId);
+          assert.ok(path.length > 0, `${sec} card shows its own actions`);
+          const firstLine = path.findLast((n) => drv.collectText(n).includes("alpha"));
+          assert.ok(
+            !collectIds(firstLine).includes("ra-title-tb-unsel"),
+            `${sec} card actions share the project line, not the title's`
+          );
+          assert.ok(
+            collectIds(nodeChildren(firstLine).at(-1)).includes(actionId),
+            `${sec} card at ${width}px ends its first line with the actions`
+          );
+        }
+      }
+      view.viewW = prevViewW;
+      view.hoveredRow = prevHovered;
+      const metaSizes = collectTextSizes(unselectedCard).filter((sz) => sz !== core.UI.fsBody);
+      assert.ok(
+        metaSizes.length > 0 && metaSizes.every((sz) => sz === core.UI.fsMeta),
+        "Card metadata row uses fsMeta"
+      );
+      const tab = host.spaces[0].tabs.find((tab) => tab.id === "tb1");
+      const original = tab.name;
+      const slotsBefore = [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]);
+      tab.name = "테스트 제목 ".repeat(12);
+      assert.equal(nodeProps(findById(getTree(), "th-item-tb1").node).h, activeH);
+      assert.deepEqual(
+        [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]),
+        slotsBefore,
+        "Renaming never pushes another row down"
+      );
+      tab.name = original;
+      view.viewW = 312;
       const prevSpaces = [...host.spaces];
       const prevPanes = [...host.panes];
       const prevTerms = [...host.terminals];
@@ -243,8 +649,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       host.terminals.push({ address: "term-2l", status: "idle", turn: 1 });
       assert.equal(
         nodeProps(findById(getTree(), "th-item-tb-2l").node).h,
-        62,
-        "Bare non-git/non-scratch thread auto-switches to 62px 2-line card"
+        activeH,
+        "Bare non-git and metadata-rich threads have the same height"
       );
       host.spaces = prevSpaces;
       host.panes = prevPanes;
@@ -305,6 +711,16 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
       assert.equal(host.overlays.at(-1).spec.modal, undefined, "sb-new-thread opens non-modal dialog");
       core.showToast("Settled toast", { type: "restore_thread_meta", tabId: "tb1", prev: { settled: false } });
+      const stripTree = getTree();
+      assert.equal(
+        nodeProps(findById(stripTree, "sb-toast-strip")?.node)?.h,
+        core.UI.dlgFootH,
+        "undo strip uses the overlay bar height"
+      );
+      assert.ok(
+        "h_full" in (nodeProps(findById(stripTree, "sb-toast-undo")?.node) || {}),
+        "undo button is flush: it fills the strip height"
+      );
       clickElement(getTree(), "sb-toast-undo");
       core.showToast("Simple toast");
       for (const id of [
@@ -336,7 +752,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const defSnzBody = findById(defBotTree, "sb-shelf-body-snoozed").node;
       const defSetBody = findById(defBotTree, "sb-shelf-body-settled").node;
       assert.equal(nodeProps(defBot)?.h, undefined, "sb-bottom-shelves auto-sizes for 1:1 lockstep motion");
-      assert.equal(nodeProps(defWorkBody)?.h, 84, "sb-shelf-body-working hugs exact 84px height");
+      const workingH = nodeProps(findById(defWorkBody, "th-item-tb2").node).h;
+      assert.equal(nodeProps(defWorkBody)?.h, workingH, "Working shelf hugs its only row");
       assert.equal(nodeProps(defSnzBody)?.h, 0, "Collapsed sb-shelf-body-snoozed stays mounted at h=0");
       assert.equal(nodeProps(defSetBody)?.h, 0, "Collapsed sb-shelf-body-settled stays mounted at h=0");
       assert.equal(
@@ -345,19 +762,22 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         "Fitting sb-shelf-body-working omits overflow_y_scrollbar"
       );
       {
-        // At zoom 1.1 the 84px row lays out 92 window px tall, not 92.4: a fitting shelf takes the
-        // measured height so its edge rounds to the row's edge instead of leaving a hairline.
+        // A fitting shelf follows the measured edge rather than leaving a fractional hairline.
+        const physical = Math.round(workingH * 1.1);
         const savedZoom = host.settings.zoom;
         host.settings.zoom = 1.1;
         try {
           const content = findById(defBotTree, "sb-shelf-content-working").node;
-          nodeHandler(content, "size_change")({ width: 230, height: 92 }, cx);
+          nodeHandler(content, "size_change")({ width: 230, height: physical }, cx);
           const measuredBody = findById(getTree(), "sb-shelf-body-working").node;
-          assert.ok(Math.abs(nodeProps(measuredBody)?.h - 92 / 1.1) < 1e-9, "fitting shelf takes its measured height");
+          assert.ok(
+            Math.abs(nodeProps(measuredBody)?.h - physical / 1.1) < 1e-9,
+            "fitting shelf takes its measured height"
+          );
         } finally {
           host.settings.zoom = savedZoom;
           nodeHandler(findById(getTree(), "sb-shelf-content-working").node, "size_change")(
-            { width: 230, height: 84 },
+            { width: 230, height: workingH },
             cx
           );
         }
@@ -373,11 +793,13 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       clickElement(getTree(), "sec-hdr-working");
       assert.equal(
         nodeProps(findById(getTree(), "sb-shelf-body-working").node)?.h,
-        84,
+        workingH,
         "reopened shelf opens to its rows, not the empty height it had while shut"
       );
       clickElement(getTree(), "sec-hdr-working");
 
+      // Large cards make both shelves overflow even on the tall viewport below.
+      core.updateSettings({ uxCompactShelfRows: false });
       // Uncapped (>280px) expansion + water-filling + per-shelf independent scrollbars + top area never shrinks
       const prevSpWork = [...host.spaces[0].tabs];
       const prevPnWork = [...host.panes];
@@ -386,7 +808,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const addedThreadIds = [];
       try {
         const now = Date.now();
-        // Add 5 more Working threads (6 total -> 504px)
+        // Add five more Working threads.
         for (let i = 2; i <= 6; i++) {
           const tid = `tb-work-${i}`;
           const pid = `p-work-${i}`;
@@ -424,7 +846,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
             });
           });
         }
-        // Add 11 more Settled threads (12 total -> 10 shown * 38 + 34 showMore = 414px)
+        // Add eleven more Settled threads to exercise the show-more limit.
         for (let i = 2; i <= 12; i++) {
           const tid = `tb-set-${i}`;
           const pid = `p-set-${i}`;
@@ -471,8 +893,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           (nodeProps(expSetBody)?.h || 0);
         assert.equal(
           expTotalH,
-          732,
-          "Uncapped expanded bottom shelves expand beyond 280px into remaining spare space (732px at 900px viewport)"
+          900 - core.UI.barH - core.UI.statusH - nodeProps(findById(expTree, "th-item-tb1").node).h,
+          "Uncapped expanded bottom shelves take the space left under the head, footer and one card at a 900px viewport"
         );
         assert.equal(
           "overflow_y_scrollbar" in (nodeProps(expBot) || {}),
@@ -481,20 +903,22 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         );
         assert.equal(
           nodeProps(expSnzBody)?.h,
-          38,
-          "Water-filling gives fitting Snoozed shelf exact 38px without scrollbar"
+          nodeProps(findById(expTree, "th-item-tb1").node).h,
+          "One snoozed row occupies the same space as a visible active row"
         );
         assert.equal(
           "overflow_y_scrollbar" in (nodeProps(expSnzBody) || {}),
           false,
           "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar"
         );
-        assert.equal(nodeProps(expWorkBody)?.h, 411, "Weighted water-filling gives 84px Working shelf 411px");
+        assert.ok(
+          Math.abs(nodeProps(expWorkBody).h - nodeProps(expSetBody).h) <= 1,
+          "Expanded shelves split the remaining space evenly"
+        );
         assert.ok(
           "overflow_y_scrollbar" in (nodeProps(expWorkBody) || {}),
           "sb-shelf-body-working enables independent vertical scrollbar"
         );
-        assert.equal(nodeProps(expSetBody)?.h, 185, "Weighted water-filling gives 38px Settled shelf 185px");
         assert.ok(
           "overflow_y_scrollbar" in (nodeProps(expSetBody) || {}),
           "sb-shelf-body-settled enables independent vertical scrollbar"
@@ -547,7 +971,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           (nodeProps(fullWorkBody)?.h || 0) +
           (nodeProps(fullSnzBody)?.h || 0) +
           (nodeProps(fullSetBody)?.h || 0);
-        const availAt600 = 600 - (46 + 38);
+        const availAt600 = 600 - (core.UI.barH + core.UI.statusH);
         assert.ok(nodeProps(fullWorkBody)?.h > 0, "Expanded Working stays visible instead of 0px when top overflows");
         assert.ok(nodeProps(fullSnzBody)?.h > 0, "Expanded Snoozed stays visible when top overflows");
         assert.ok(nodeProps(fullSetBody)?.h > 0, "Expanded Settled stays visible when top overflows");
@@ -577,7 +1001,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         view.cancelClosingShelves();
       }
 
-      // Live 1s working timer: schedules tick ONLY when working threads exist & sidebar visible; cancels when hidden
+      // Live working timer: one tick at the next whole minute, ONLY when working threads exist & sidebar visible;
+      // cancels when hidden
       let workNotifyCount = 0;
       const origCxNotify = cx.notify;
       cx.notify = () => {
@@ -602,11 +1027,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         view._cancelWorkTick = null;
         view.workTickScheduled = false;
         view.render(timerCx);
-        assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
+        assert.equal(view.workTickScheduled, true, "keep-sidebar arms a tick when a working thread exists");
         assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
         assert.ok(
-          scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050,
-          `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`
+          scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 60_025,
+          `Expected a working delay up to the next whole minute, got ${scheduledWorkTimers[0].ms}`
         );
         const cleanupsBeforeTick = view._scope?.cleanupCount;
         scheduledWorkTimers[0].fn(timerCx);
@@ -1037,7 +1462,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       scopeTimers.pop().fn();
       assert.equal(firedClosed, false, "Pending scope timer must never fire after view.close()");
 
-      // 3) keep-sidebar narrow width hides sb-footer-keys, wide shows it, By-Project honors projectFilter & uxGroupAttention, 3L 84px scratch preserved
+      // Narrow footer, project filter, attention grouping and scratch machine context.
       seedWorkspace();
       const { view: sbNarrowView, cx: sbNarrowCx } = mountView("keep-sidebar");
       sbNarrowView.viewW = 252;
@@ -1049,14 +1474,6 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(
         collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"),
         "Wide 320px sidebar renders sb-footer-keys"
-      );
-      assert.equal(
-        sbNarrowView.cardRowHeight(
-          { branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] },
-          core.getSettings()
-        ),
-        84,
-        "Local scratch card keeps 3-line 84px height"
       );
 
       core.updateSettings({ boringSidebarEnabled: true, uxGroupAttention: true });
@@ -1483,7 +1900,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         };
 
         const tree = render();
-        assert.ok(collectText(tree).some((s) => s.includes(core.t("settings.pcFetchInherit"))));
+        const ruleText = collectText(findById(tree, "pc-proj-0").node);
+        for (const key of ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"]) {
+          assert.ok(ruleText.includes(core.t(key)), "Each exception identifies the setting it overrides");
+        }
         assert.ok(collectText(tree).includes("old-repo"), "Orphan auto-fetch overrides remain editable");
         selected(tree, "git-auto-fetch-7");
         const alphaRow = collectIds(tree).find((id) => {
@@ -1532,6 +1952,645 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       } finally {
         view.close?.();
       }
+    }
+  });
+
+  test("Slice A regressions: memo keys (remote effective/v2/fleet/settings outbox/theme/deleted), peer sig, frameHome & safeCloseOverlay", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, uiMod, collectIds, findById, nodeProps: _np, mkSessionView } = drv;
+    drv.seedWorkspace();
+
+    // 1) KeepSidebar 3-tier memo & cacheSig invalidation for remoteMachineEffective, remoteV2Peers, fleetSettings, settings.* outbox vs session.* outbox
+    {
+      const savedSpaces = [...host.spaces];
+      const savedPanes = [...host.panes];
+      const savedTerms = [...host.terminals];
+      const savedAgents = [...host.agents];
+      const savedMachines = [...host.machines];
+      const savedFocused = { ...host.focused };
+      const savedSettings = { ...core.getSettings() };
+      const savedState = core.getState();
+      const { view, cx } = mountView("keep-sidebar");
+      try {
+        host.machines = [
+          { name: null, status: "connected" },
+          { name: "gpu-box", status: "connected", layout: "ready" },
+        ];
+        host.spaces = [
+          {
+            id: "sp-loc",
+            name: "alpha",
+            folder: "/tmp/alpha",
+            machine: null,
+            active: true,
+            tabs: [{ id: "tb-loc", index: 1, name: "Local Thread", named: true, active: true, settled: false }],
+          },
+          {
+            id: "sp-rem",
+            name: "rem-work",
+            folder: "/remote/scratch/task-1",
+            machine: "gpu-box",
+            active: false,
+            tabs: [{ id: "tb-rem", index: 2, name: "Remote Thread", named: true, active: false, settled: false }],
+          },
+        ];
+        host.panes = [
+          { pane: "p-loc", tab: "tb-loc", terminal: "t-loc", cwd: "/tmp/alpha", program: "claude" },
+          { pane: "p-rem", tab: "tb-rem", terminal: "t-rem", cwd: "/remote/scratch/task-1", program: "claude" },
+        ];
+        host.terminals = [
+          { address: "t-loc", status: "idle", state: "running", turn: 1 },
+          { address: "t-rem", status: "idle", state: "running", turn: 1 },
+        ];
+        host.agents = [];
+        host.focused = { space: "sp-loc", tab: "tb-loc", pane: "p-loc" };
+        core.mutateState((d) => {
+          d.sessions = {
+            "tb-loc": mkSessionView({ id: "tb-loc", spaceId: "sp-loc", title: "Local Thread" }),
+            "tb-rem": mkSessionView({ id: "tb-rem", spaceId: "sp-rem", title: "Remote Thread" }),
+          };
+          d.gitCache = {};
+        });
+        host.shared.set("keep.remoteMachineEffective", { "gpu-box": { scratchBaseDir: "/remote/scratch" } });
+        host.shared.delete("keep.remoteV2Peers");
+        host.shared.delete("keep.fleetSettings");
+        host.shared.delete("keep.rpcOutbox");
+        host.shared.delete("keep.pendingDeletedTabs");
+        host.shared.delete("keep.localSettingsOverrides");
+        core.updateSettings({ scratchBaseDir: "/local/scratch", worktreeBaseDir: "" });
+
+        view.render(cx);
+        const remRow0 = view._modelCache.activeRows.find((r) => r.tabId === "tb-rem");
+        assert.equal(
+          remRow0.isScratch,
+          true,
+          "remote effective scratchBaseDir marks tb-rem as scratch before remoteV2Peers"
+        );
+
+        // 1a) keep.remoteV2Peers flip with no fleet value resets v2 peer to isolated defaults -> rowEpoch must rebuild isScratch=false
+        const epochBeforeV2 = view._rowMemo.epoch;
+        host.shared.set("keep.remoteV2Peers", { "gpu-box": true });
+        view.render(cx);
+        assert.notEqual(view._rowMemo.epoch, epochBeforeV2, "keep.remoteV2Peers invalidates rowEpoch");
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          false,
+          "v2 remote peer without fleet value drops effective scratchBaseDir and updates isScratch"
+        );
+
+        // 1b) keep.remoteMachineEffective change while remoteV2Peers is cleared -> cacheSig + rowEpoch rebuild isScratch=true
+        host.shared.delete("keep.remoteV2Peers");
+        host.shared.set("keep.remoteMachineEffective", { "gpu-box": { scratchBaseDir: "/other/scratch" } });
+        view.render(cx);
+        assert.equal(view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch, false);
+        const epochBeforeEff = view._rowMemo.epoch;
+        host.shared.set("keep.remoteMachineEffective", { "gpu-box": { scratchBaseDir: "/remote/scratch" } });
+        view.render(cx);
+        assert.notEqual(view._rowMemo.epoch, epochBeforeEff, "keep.remoteMachineEffective invalidates rowEpoch");
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          true,
+          "keep.remoteMachineEffective scratchBaseDir updates remote row isScratch"
+        );
+
+        // 1c) keep.fleetSettings change while local has override -> remote still inherits Fleet -> cacheSig + rowEpoch rebuild
+        host.shared.set("keep.remoteV2Peers", { "gpu-box": true });
+        host.shared.set("keep.remoteMachineEffective", {});
+        host.shared.set("keep.localSettingsOverrides", { scratchBaseDir: "/local/only" });
+        core.updateSettings({ scratchBaseDir: "/local/only" });
+        view.render(cx);
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          false,
+          "v2 remote without fleet scratchBaseDir is not scratch"
+        );
+        const epochBeforeFleet = view._rowMemo.epoch;
+        host.shared.set("keep.fleetSettings", { scratchBaseDir: "/remote/scratch" });
+        view.render(cx);
+        assert.notEqual(
+          view._rowMemo.epoch,
+          epochBeforeFleet,
+          "keep.fleetSettings invalidates rowEpoch even with local override"
+        );
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          true,
+          "keep.fleetSettings scratchBaseDir updates remote row isScratch"
+        );
+
+        // 1d) settings.* outbox updates rowEpoch while session.*/project.* outbox preserves rowEpoch & _rowMemo
+        host.shared.set("keep.fleetSettings", {});
+        host.shared.delete("keep.rpcOutbox");
+        view.render(cx);
+        assert.equal(view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch, false);
+
+        const epochBeforeSessionOutbox = view._rowMemo.epoch;
+        const cachedLocEntryBefore = view._rowMemo.rows.get("tb-loc");
+        assert.ok(cachedLocEntryBefore, "_rowMemo populated for tb-loc");
+        host.shared.set("keep.rpcOutbox", [
+          {
+            id: "out-sess-1",
+            method: "session.pin",
+            params: { tab_id: "tb-rem" },
+            phase: "queued",
+            createdAt: Date.now(),
+          },
+        ]);
+        // Force cacheSig miss via unrelated query toggle so rowEpoch is actually evaluated
+        core.setUi({ projectFilter: null });
+        view.searchQuery = "thread";
+        view.render(cx);
+        assert.equal(
+          view._rowMemo.epoch,
+          epochBeforeSessionOutbox,
+          "session.* outbox entry must NOT invalidate rowEpoch"
+        );
+        assert.equal(
+          view._rowMemo.rows.get("tb-loc"),
+          cachedLocEntryBefore,
+          "session.* outbox preserves _rowMemo entries for unaffected tabs"
+        );
+        view.searchQuery = "";
+        view.render(cx);
+
+        const epochBeforeSettingsOutbox = view._rowMemo.epoch;
+        host.shared.set("keep.rpcOutbox", [
+          {
+            id: "out-set-1",
+            method: "settings.update",
+            params: { machine: "gpu-box", patch: { scratchBaseDir: "/remote/scratch" } },
+            phase: "queued",
+            createdAt: Date.now(),
+          },
+        ]);
+        view.render(cx);
+        assert.notEqual(view._rowMemo.epoch, epochBeforeSettingsOutbox, "settings.* outbox invalidates rowEpoch");
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          true,
+          "optimistic settings.update outbox for remote machine updates remote row isScratch"
+        );
+        host.shared.delete("keep.rpcOutbox");
+        view.render(cx);
+
+        // 1e) worktreeBaseDir / scratchBaseDir / machineSettings in s invalidate cacheSig (even with empty outbox)
+        const baseSettings = { ...core.getSettings() };
+        host.shared.set("keep.settings", { ...baseSettings, worktreeBaseDir: "/tmp/wt-a" });
+        view.render(cx);
+        const cacheBeforeWorktreeBase = view._modelCache;
+        host.shared.set("keep.settings", { ...baseSettings, worktreeBaseDir: "/tmp/wt-custom" });
+        view.render(cx);
+        assert.notEqual(view._modelCache, cacheBeforeWorktreeBase, "s.worktreeBaseDir invalidates _modelCache");
+
+        const cacheBeforeScratchBase = view._modelCache;
+        host.shared.set("keep.settings", {
+          ...baseSettings,
+          worktreeBaseDir: "/tmp/wt-custom",
+          scratchBaseDir: "/tmp/scratch-custom",
+        });
+        view.render(cx);
+        assert.notEqual(view._modelCache, cacheBeforeScratchBase, "s.scratchBaseDir invalidates _modelCache");
+
+        const cacheBeforeMachineSet = view._modelCache;
+        host.shared.set("keep.settings", {
+          ...baseSettings,
+          worktreeBaseDir: "/tmp/wt-custom",
+          scratchBaseDir: "/tmp/scratch-custom",
+          machineSettings: { "gpu-box": { scratchBaseDir: "/remote/other" } },
+        });
+        view.render(cx);
+        assert.notEqual(view._modelCache, cacheBeforeMachineSet, "s.machineSettings invalidates _modelCache");
+
+        // 1f) Same-polarity theme switch (isDark stays true, palette reference changes) invalidates _modelCache & rowEpoch
+        const themeObj = uiMod.frameTheme();
+        const prevAccent = Object.hasOwn(themeObj, "accent") ? themeObj.accent : undefined;
+        try {
+          themeObj.accent = "#3b82f6";
+          view.render(cx);
+          const modelThemeA = view._modelCache;
+          const epochThemeA = view._rowMemo.epoch;
+          assert.ok(modelThemeA.palette, "SidebarModelCache stores palette reference");
+
+          themeObj.accent = "#ef4444";
+          view.render(cx);
+          assert.notEqual(view._modelCache, modelThemeA, "Same-polarity theme switch invalidates _modelCache");
+          assert.notEqual(view._modelCache.palette, modelThemeA.palette, "Palette reference updates on theme switch");
+          assert.notEqual(view._rowMemo.epoch, epochThemeA, "Same-polarity theme switch invalidates rowEpoch");
+        } finally {
+          if (prevAccent === undefined) delete themeObj.accent;
+          else themeObj.accent = prevAccent;
+        }
+
+        // 1g) keep.pendingDeletedTabs shared change invalidates _modelCache and hides deleted tab
+        const treeBeforeDel = view.render(cx);
+        assert.ok(collectIds(treeBeforeDel).includes("th-item-tb-rem"), "Remote tab visible before pending deletion");
+        const cacheBeforeDel = view._modelCache;
+        host.shared.set("keep.pendingDeletedTabs", { "tb-rem": true });
+        const treeAfterDel = view.render(cx);
+        assert.notEqual(view._modelCache, cacheBeforeDel, "keep.pendingDeletedTabs invalidates _modelCache");
+        assert.ok(!collectIds(treeAfterDel).includes("th-item-tb-rem"), "Pending deleted tab disappears immediately");
+        host.shared.delete("keep.pendingDeletedTabs");
+      } finally {
+        view.close?.();
+        host.shared.delete("keep.remoteMachineEffective");
+        host.shared.delete("keep.remoteV2Peers");
+        host.shared.delete("keep.fleetSettings");
+        host.shared.delete("keep.rpcOutbox");
+        host.shared.delete("keep.pendingDeletedTabs");
+        host.shared.delete("keep.localSettingsOverrides");
+        host.spaces = savedSpaces;
+        host.panes = savedPanes;
+        host.terminals = savedTerms;
+        host.agents = savedAgents;
+        host.machines = savedMachines;
+        host.focused = savedFocused;
+        core.updateSettings(savedSettings);
+        core.mutateState((d) => Object.assign(d, savedState));
+      }
+    }
+
+    // 2) daemonPeersSignature in KeepSidebar and KeepHeader (name & error_code transitions)
+    {
+      assert.equal(typeof core.daemonPeersSignature, "function", "core exports daemonPeersSignature");
+      const sig1 = core.daemonPeersSignature([
+        { core_id: "c1", name: "box-a", state: "offline", error_code: "", protocol_mismatch: false },
+      ]);
+      const sig2 = core.daemonPeersSignature([
+        { core_id: "c1", name: "box-b", state: "offline", error_code: "", protocol_mismatch: false },
+      ]);
+      const sig3 = core.daemonPeersSignature([
+        { core_id: "c1", name: "box-a", state: "offline", error_code: "not_installed", protocol_mismatch: false },
+      ]);
+      assert.notEqual(sig1, sig2, "daemonPeersSignature includes peer.name");
+      assert.notEqual(sig1, sig3, "daemonPeersSignature includes peer.error_code");
+
+      const prevPeers = host.shared.get("keep.daemonPeers");
+      const prevBannerId = globalThis.__keepBannerOverlayId;
+      const prevBannerSig = globalThis.__keepLastBannerOverlaySig;
+      const { view: sbView, cx: sbCx } = mountView("keep-sidebar");
+      const { view: hdView, cx: hdCx } = mountView("keep-header");
+      try {
+        host.shared.set("keep.daemonPeers", [
+          { core_id: "c1", name: "box-a", state: "connected", error_code: "", protocol_mismatch: false },
+        ]);
+        sbView.render(sbCx);
+        hdView.render(hdCx);
+        const sbCache0 = sbView._modelCache;
+        const hdSyncSig0 = hdView._lastSyncSig;
+        const ovCount0 = host.overlays.length;
+
+        // Change error_code only (same core_id/state/protocol_mismatch)
+        host.shared.set("keep.daemonPeers", [
+          { core_id: "c1", name: "box-a", state: "connected", error_code: "not_installed", protocol_mismatch: false },
+        ]);
+        sbView.render(sbCx);
+        hdView.render(hdCx);
+        assert.notEqual(
+          sbView._modelCache,
+          sbCache0,
+          "KeepSidebar invalidates _modelCache when peer.error_code changes"
+        );
+        assert.notEqual(
+          hdView._lastSyncSig,
+          hdSyncSig0,
+          "KeepHeader invalidates _lastSyncSig when peer.error_code changes"
+        );
+        assert.equal(
+          host.overlays.length,
+          ovCount0 + 1,
+          "KeepHeader opens keep-banner when peer.error_code becomes not_installed"
+        );
+        assert.equal(host.overlays.at(-1).spec.mod, "keep-banner");
+
+        // Change name only (same core_id/state/error_code/protocol_mismatch)
+        const sbCache1 = sbView._modelCache;
+        const hdSyncSig1 = hdView._lastSyncSig;
+        host.shared.set("keep.daemonPeers", [
+          { core_id: "c1", name: "box-b", state: "connected", error_code: "not_installed", protocol_mismatch: false },
+        ]);
+        sbView.render(sbCx);
+        hdView.render(hdCx);
+        assert.notEqual(sbView._modelCache, sbCache1, "KeepSidebar invalidates _modelCache when peer.name changes");
+        assert.notEqual(hdView._lastSyncSig, hdSyncSig1, "KeepHeader invalidates _lastSyncSig when peer.name changes");
+        assert.equal(host.overlays.length, ovCount0 + 2, "KeepHeader updates keep-banner when peer.name changes");
+      } finally {
+        sbView.close?.();
+        hdView.close?.();
+        if (prevPeers === undefined) host.shared.delete("keep.daemonPeers");
+        else host.shared.set("keep.daemonPeers", prevPeers);
+        globalThis.__keepBannerOverlayId = prevBannerId;
+        globalThis.__keepLastBannerOverlaySig = prevBannerSig;
+      }
+    }
+
+    // 3) safeCloseOverlay & frameHome contracts
+    {
+      assert.equal(typeof core.safeCloseOverlay, "function", "core exports safeCloseOverlay");
+      const closedBefore = host.closedOverlays.length;
+      assert.equal(core.safeCloseOverlay(null), false, "safeCloseOverlay(null) returns false");
+      assert.equal(core.safeCloseOverlay(undefined), false, "safeCloseOverlay(undefined) returns false");
+      assert.equal(core.safeCloseOverlay(""), false, "safeCloseOverlay('') returns false");
+      assert.equal(core.safeCloseOverlay({ id: "x" }), false, "safeCloseOverlay(object) returns false");
+      assert.equal(host.closedOverlays.length, closedBefore, "safeCloseOverlay skips closeOverlay for invalid IDs");
+
+      core.closePopupAction({ overlay: "" }, "action");
+      core.closePopupAction({ overlay: null }, "action");
+      assert.equal(host.closedOverlays.length, closedBefore, "closePopupAction ignores empty/null overlay IDs");
+
+      assert.equal(core.safeCloseOverlay("ov-safe-1"), true, "safeCloseOverlay(valid) returns true");
+      assert.equal(host.closedOverlays.at(-1), "ov-safe-1", "safeCloseOverlay calls closeOverlay with valid ID");
+
+      assert.equal(typeof core.frameHome, "function", "core exports frameHome");
+      let homeCalls = 0;
+      const origHomeDesc = Object.getOwnPropertyDescriptor(host, "home");
+      const origHomeVal = host.home;
+      Object.defineProperty(host, "home", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          homeCalls++;
+          return origHomeVal;
+        },
+      });
+      try {
+        core.withFrameSnapshot(() => {
+          assert.equal(core.frameHome(), origHomeVal);
+          assert.equal(core.frameHome(), origHomeVal);
+          assert.equal(core.frameHome(), origHomeVal);
+        });
+        assert.equal(homeCalls, 1, "frameHome pins host.home to <= 1 FFI read per frame");
+      } finally {
+        if (origHomeDesc) Object.defineProperty(host, "home", origHomeDesc);
+      }
+    }
+  });
+
+  test("Compact bottom shelves use grey tones, time-before-icon order, animated moon slots, and no duplicate left dots", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host, findById, patchSessionView } = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    const c = core.C();
+    try {
+      core.updateSettings({
+        uxCompactRows: true,
+        uxCompactShelfRows: true,
+        boringSidebarEnabled: false,
+        uxGroupAttention: false,
+      });
+      const now = Date.now();
+      host.spaces[0].tabs.push({
+        id: "tb5",
+        name: "Snoozed Two",
+        status: "idle",
+        active: false,
+      });
+      host.panes.push({ pane: "pn5", tab: "tb5", terminal: "term5", active: false });
+      host.terminals.push({ address: "term5", status: "idle", title: "Snoozed Two" });
+      core.mutateState((d) => {
+        d.ui.collapsedSections = { working: false, snoozed: false, settled: false };
+        d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+          shelf: "active",
+          ownActivity: "pending_approval",
+          effectiveActivity: "pending_approval",
+          isOwnBlocked: true,
+        });
+        d.sessions.tb2 = patchSessionView(d.sessions.tb2, {
+          shelf: "working",
+          ownActivity: "working",
+          effectiveActivity: "working",
+          isWorkingEffective: true,
+          workingSince: now - 600_000,
+        });
+        d.sessions.tb3 = patchSessionView(d.sessions.tb3, {
+          shelf: "settled",
+          settledAt: now - 180_000,
+          residency: "live",
+          unloadedAt: null,
+        });
+        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
+          shelf: "snoozed",
+          snoozedUntil: now + 3_600_000,
+          residency: "live",
+          unloadedAt: null,
+        });
+        d.sessions.tb5 = patchSessionView(d.sessions.tb5, {
+          shelf: "snoozed",
+          snoozedUntil: now + 7_200_000,
+          residency: "live",
+          unloadedAt: null,
+        });
+      });
+
+      const hasDot6 = (root) => {
+        let found = false;
+        walkTree(root, (n) => {
+          const p = nodeProps(n);
+          if (p?.w === 6 && p?.h === 6 && "rounded_full" in p) found = true;
+        });
+        return found;
+      };
+      const collectRightOrder = (rowNode) => {
+        const rightItems = [];
+        let seenSpinner = false;
+        walkTree(rowNode, (n) => {
+          const p = nodeProps(n);
+          const id = nodeId(n);
+          if (p?.src?.endsWith("spinner.svg")) {
+            rightItems.push({ kind: "spinner", color: p.text_color });
+            seenSpinner = true;
+          } else if (typeof id === "string" && id.startsWith("ra-moon-slot-")) {
+            rightItems.push({ kind: "moon-slot", id, w: p.w, opacity: p.opacity, transitions: p.transitions });
+          } else if (
+            typeof p?.text_size === "number" &&
+            p.text_size === core.UI.fsMeta &&
+            nodeChildren(n).some((ch) => typeof ch === "string" && /\d/.test(ch))
+          ) {
+            rightItems.push({ kind: "time", color: p.text_color, text: nodeChildren(n).join("") });
+          }
+        });
+        return { rightItems, seenSpinner };
+      };
+
+      // Case 1: All snoozed/settled rows resident -> moon slots collapse to w: 0
+      const treeResident = view.render(cx);
+      const upperRow = findById(treeResident, "th-item-tb1").node;
+      assert.ok(hasDot6(upperRow), "Upper compact list keeps its attention status dot on the project icon");
+
+      const workRow = findById(treeResident, "th-item-tb2").node;
+      assert.ok(!hasDot6(workRow), "Bottom compact working row removes duplicate left status dot");
+      const workMeta = collectRightOrder(workRow);
+      assert.ok(workMeta.seenSpinner, "Working row shows trailing spinner");
+      const timeIdx = workMeta.rightItems.findIndex((x) => x.kind === "time");
+      const spinIdx = workMeta.rightItems.findIndex((x) => x.kind === "spinner");
+      assert.ok(timeIdx >= 0 && spinIdx > timeIdx, "Working compact shelf renders time before spinner icon");
+      assert.equal(workMeta.rightItems[timeIdx].color, c.dim, "Working shelf time is grey (c.dim)");
+      assert.equal(workMeta.rightItems[spinIdx].color, c.dim, "Working shelf spinner is grey (c.dim)");
+
+      // Verify project title on working shelf uses c.muted and harness badge remains
+      let workHasHarness = false;
+      let workTitleColor = null;
+      walkTree(workRow, (n) => {
+        const p = nodeProps(n);
+        if (p?.w === 12 && p?.h === 12 && typeof p?.src === "string" && !p.src.endsWith("spinner.svg")) {
+          workHasHarness = true;
+        }
+        if (p?.text_size === core.UI.fsSub && nodeChildren(n).some((ch) => typeof ch === "string")) {
+          workTitleColor = p.text_color;
+        }
+      });
+      assert.ok(workHasHarness, "Bottom compact shelf preserves harness badge on project icon");
+      assert.equal(workTitleColor, c.muted, "Bottom compact working shelf title uses c.muted");
+
+      const snz4Res = findById(treeResident, "th-item-tb4").node;
+      const snz5Res = findById(treeResident, "th-item-tb5").node;
+      assert.ok(!hasDot6(snz4Res), "Snoozed compact row removes duplicate left status dot");
+      const slot4Res = findById(snz4Res, "ra-moon-slot-tb4").node;
+      const slot5Res = findById(snz5Res, "ra-moon-slot-tb5").node;
+      assert.equal(nodeProps(slot4Res).w, 0, "Resident snoozed shelf collapses moon slot to w: 0");
+      assert.equal(nodeProps(slot5Res).w, 0, "Resident snoozed shelf collapses moon slot to w: 0");
+      assert.ok(
+        nodeProps(slot4Res).transitions.some(([k]) => k === "width"),
+        "Moon slot animates width"
+      );
+      assert.ok(
+        nodeProps(slot4Res).transitions.some(([k]) => k === "opacity"),
+        "Moon slot animates opacity"
+      );
+      const snzMeta = collectRightOrder(snz4Res);
+      const snzTimeIdx = snzMeta.rightItems.findIndex((x) => x.kind === "time");
+      const snzSlotIdx = snzMeta.rightItems.findIndex((x) => x.kind === "moon-slot");
+      assert.ok(snzTimeIdx >= 0 && snzSlotIdx > snzTimeIdx, "Snoozed compact shelf renders time before moon slot");
+      assert.equal(snzMeta.rightItems[snzTimeIdx].color, c.dim, "Snoozed compact shelf countdown is grey (c.dim)");
+
+      // Case 2: One snoozed row unloaded -> ALL snoozed rows reserve w: 15 moon slot
+      core.mutateState((d) => {
+        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
+          residency: "unloaded",
+          unloadedAt: now - 30_000,
+        });
+      });
+      const treeMixed = view.render(cx);
+      const slot4Unl = findById(treeMixed, "ra-moon-slot-tb4").node;
+      const slot5Keep = findById(treeMixed, "ra-moon-slot-tb5").node;
+      assert.equal(nodeProps(slot4Unl).w, 15, "Unloaded snoozed row reserves moon slot width");
+      assert.equal(nodeProps(slot4Unl).opacity, 1, "Unloaded snoozed row shows moon icon");
+      assert.equal(nodeProps(slot5Keep).w, 15, "Resident sibling shifts left by reserving moon slot width");
+      assert.equal(nodeProps(slot5Keep).opacity, 0, "Resident sibling keeps moon slot invisible");
+      assert.equal(nodeProps(findById(treeMixed, "ra-moon-slot-tb3").node).w, 0, "Settled shelf unaffected");
+      assert.ok(!hasDot6(findById(treeMixed, "th-item-tb4").node), "Unloaded snoozed row has no duplicate left dot");
+
+      // Case 3: Unloaded -> resident keeps moon SVG mounted so opacity fade-out actually plays
+      core.mutateState((d) => {
+        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
+          residency: "live",
+          unloadedAt: null,
+        });
+      });
+      const treeRecovered = view.render(cx);
+      const slot4Rec = findById(treeRecovered, "ra-moon-slot-tb4").node;
+      assert.equal(nodeProps(slot4Rec).w, 0, "Recovered snoozed shelf collapses moon slot back to w: 0");
+      assert.equal(nodeProps(slot4Rec).opacity, 0, "Recovered snoozed row fades moon slot to opacity: 0");
+      let hasMoonSvgRec = false;
+      walkTree(slot4Rec, (n) => {
+        if (nodeProps(n)?.src?.endsWith("moon.svg")) hasMoonSvgRec = true;
+      });
+      assert.ok(hasMoonSvgRec, "Moon SVG stays mounted on unloaded -> resident for opacity fade-out");
+
+      // Case 4: Settled shelf mixed unloaded stays independent of snoozed shelf
+      host.spaces[0].tabs.push({ id: "tb6", name: "Settled Two", status: "idle", active: false });
+      host.panes.push({ pane: "pn6", tab: "tb6", terminal: "term6", active: false });
+      host.terminals.push({ address: "term6", status: "idle", title: "Settled Two" });
+      core.mutateState((d) => {
+        d.sessions.tb3 = patchSessionView(d.sessions.tb3, {
+          shelf: "settled",
+          settledAt: now - 180_000,
+          residency: "unloaded",
+          unloadedAt: now - 60_000,
+        });
+        d.sessions.tb6 = patchSessionView(d.sessions.tb6, {
+          shelf: "settled",
+          settledAt: now - 240_000,
+          residency: "live",
+          unloadedAt: null,
+        });
+      });
+      const treeSettledMixed = view.render(cx);
+      assert.equal(
+        nodeProps(findById(treeSettledMixed, "ra-moon-slot-tb3").node).w,
+        15,
+        "Unloaded settled row reserves 15px"
+      );
+      assert.equal(
+        nodeProps(findById(treeSettledMixed, "ra-moon-slot-tb6").node).w,
+        15,
+        "Resident settled sibling reserves 15px"
+      );
+      assert.equal(
+        nodeProps(findById(treeSettledMixed, "ra-moon-slot-tb6").node).opacity,
+        0,
+        "Resident settled sibling hides moon"
+      );
+      assert.equal(
+        nodeProps(findById(treeSettledMixed, "ra-moon-slot-tb4").node).w,
+        0,
+        "Snoozed shelf unaffected by settled shelf"
+      );
+      assert.ok(
+        !hasDot6(findById(treeSettledMixed, "th-item-tb3").node),
+        "Unloaded settled row has no duplicate left dot"
+      );
+
+      // Case 5: Working child-working badge stays trailing icon and grey (c.dim)
+      core.mutateState((d) => {
+        d.sessions.tb2 = patchSessionView(d.sessions.tb2, {
+          ownActivity: "idle",
+          effectiveActivity: "working",
+          isWorkingEffective: true,
+          workingSince: null,
+          children: { total: 1, working: 1, attention: 0, failed: 0, unread: 0 },
+        });
+      });
+      const treeChildWork = view.render(cx);
+      const cwMeta = collectRightOrder(findById(treeChildWork, "th-item-tb2").node);
+      const cwTimeIdx = cwMeta.rightItems.findIndex((x) => x.kind === "time");
+      const cwSpinIdx = cwMeta.rightItems.findIndex((x) => x.kind === "spinner");
+      assert.ok(cwTimeIdx >= 0 && cwSpinIdx > cwTimeIdx, "Working child badge renders label before spinner");
+      assert.equal(cwMeta.rightItems[cwSpinIdx].color, c.dim, "Working child spinner is grey (c.dim)");
+
+      // Case 6: Non-compact shelf rows keep amber countdown and moon-before-time order
+      core.updateSettings({ uxCompactShelfRows: false });
+      core.mutateState((d) => {
+        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
+          residency: "unloaded",
+          unloadedAt: now - 30_000,
+        });
+      });
+      const treeFullShelf = view.render(cx);
+      const fullSnz = findById(treeFullShelf, "th-item-tb4").node;
+      let fullMoonIdx = -1;
+      let fullTimeIdx = -1;
+      let fullTimeColor = null;
+      let seen = 0;
+      walkTree(fullSnz, (n) => {
+        const p = nodeProps(n);
+        if (p?.src?.endsWith("moon.svg") && fullMoonIdx < 0) fullMoonIdx = seen++;
+        else if (
+          typeof p?.text_size === "number" &&
+          p.text_size === core.UI.fsMeta &&
+          nodeChildren(n).some((ch) => typeof ch === "string" && /\d/.test(ch)) &&
+          fullTimeIdx < 0
+        ) {
+          fullTimeIdx = seen++;
+          fullTimeColor = p.text_color;
+        }
+      });
+      assert.ok(fullMoonIdx >= 0 && fullTimeIdx > fullMoonIdx, "Non-compact shelf keeps moon before countdown");
+      assert.equal(fullTimeColor, c.blocked, "Non-compact shelf keeps c.blocked countdown color");
+    } finally {
+      view.close();
     }
   });
 });

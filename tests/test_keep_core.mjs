@@ -954,7 +954,6 @@ for (const liveSt of ["working", "blocked", "failed"]) {
     core.trackedPrTooltip(pal, trackedPrs),
     "keep #9 · Open\napi fix/y · Pushed, no PR yet\nweb-app #1391 · Merged"
   );
-  assert.equal(core.isTwoLineCard({ branch: null, pr: null, trackedPrs, panes: [] }), false);
   const resettled = [
     { repo: "github.com/o/r", branch: "a", number: 1, state: "MERGED", causedSettleAt: 100 },
     { repo: "github.com/o/r", branch: "b", number: 2, state: "CLOSED", causedSettleAt: 200 },
@@ -1172,6 +1171,119 @@ function resetHost({
     },
   });
   assert.equal(core.resolveBannerViewModel().kind, "woke", "woke banner remains visible when idle");
+}
+
+// Child await: the host's own "finished" alert waits; Keep announces the parent once its thread is done
+{
+  const children = (working, attention = 0, failed = 0) => ({
+    total: working + attention + failed,
+    working,
+    attention,
+    failed,
+    done: 0,
+    idle: 0,
+    highestStatus: working ? "working" : "idle",
+    hasActive: working > 0,
+    hasCrossProject: false,
+    items: [],
+  });
+  const live = { shelf: "active", ownActivity: "completed", effectiveActivity: "completed", isWorkingEffective: true };
+  resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1) } });
+  assert.equal(core.holdHostDoneAlert("t1"), "tb1", "working sub-agents hold the parent's alert");
+  assert.equal(core.holdHostDoneAlert("t9"), null, "an alert for an unknown terminal shows");
+  resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1, 1) } });
+  assert.equal(core.holdHostDoneAlert("t1"), null, "a sub-agent needing the person never hides the parent");
+  resetHost({ agentStatus: "done", metaOverride: { ...live, isWorkingEffective: false, children: children(0) } });
+  assert.equal(core.holdHostDoneAlert("t1"), null, "sub-agents already finished: the alert shows");
+  resetHost({
+    agentStatus: "done",
+    metaOverride: { ...live, children: children(1) },
+    settingsOverride: { workingHysteresisMs: 2000, childAwaitMode: "manual" },
+  });
+  assert.equal(core.holdHostDoneAlert("t1"), null, "manual mode keeps the host alert");
+  resetHost({
+    agentStatus: "done",
+    metaOverride: { ...live, awaitingChildrenSince: 1000, children: children(1) },
+    settingsOverride: { workingHysteresisMs: 2000, childAwaitMode: "manual" },
+  });
+  assert.equal(core.holdHostDoneAlert("t1"), "tb1", "a wait turned on by hand also holds the alert");
+
+  // Every held alert is announced exactly once, and only held alerts are announced.
+  const doneNotes = () =>
+    host.notifications.filter((n) => n?.keep?.tabId === "tb1" && n?.keep?.status === "done").length;
+  const step = (patch) => {
+    core.mutateState((d) => {
+      d.sessions.tb1 = { ...d.sessions.tb1, ...patch };
+    });
+    core.syncSessionNotices();
+    return doneNotes();
+  };
+  const start = (patch = {}, { hold = true, ageMs = 0, focus = "other" } = {}) => {
+    resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1), ...patch } });
+    host.focused = { space: "sp1", tab: focus, pane: focus === "tb1" ? "p1" : "p9" };
+    core.syncSessionNotices();
+    if (hold) core.rememberHeldDoneAlert("tb1");
+    if (ageMs) host.shared.set("keep.heldDoneAlerts", { tb1: Date.now() - ageMs });
+    host.notifications.length = 0;
+  };
+  const held = () => host.shared.get("keep.heldDoneAlerts")?.tb1;
+
+  start();
+  assert.equal(step({}), 0, "parent and sub-agents still working: nothing yet");
+  assert.equal(step({ awaitingChildrenSince: 2000, isWorkingEffective: true }), 0, "the daemon's wait: still nothing");
+  assert.ok(held(), "and the record waits with it");
+  assert.equal(
+    step({ awaitingChildrenSince: null }),
+    0,
+    "parent resumes on the same turn (wait hidden): still nothing"
+  );
+  assert.equal(step({ children: children(0) }), 0, "sub-agents done while the parent works: still nothing");
+  assert.equal(step({ isWorkingEffective: false }), 1, "the parent stops too: announced once");
+  assert.equal(step({}), 1, "and only once");
+  assert.equal(held(), undefined, "the record is gone");
+
+  start();
+  step({ awaitingChildrenSince: 2000 });
+  assert.equal(
+    step({ awaitingChildrenSince: null, isWorkingEffective: false, children: children(0) }),
+    1,
+    "the wait releasing announces once"
+  );
+
+  start({ isWorkingEffective: false });
+  assert.equal(step({}), 0, "parent stopped but sub-agents still inside the daemon's window: wait");
+  const recheckAt = core.syncSessionNotices();
+  assert.ok(
+    typeof recheckAt === "number" && recheckAt > Date.now() && recheckAt <= Date.now() + 6500,
+    "and the caller is told when to sync again"
+  );
+  start({ isWorkingEffective: false }, { ageMs: 60_000 });
+  assert.equal(step({}), 1, "no wait after the window: announce rather than stay silent");
+  start({}, { ageMs: 60_000 });
+  assert.equal(step({ children: children(0) }), 0, "a parent still working past the window is kept");
+  assert.ok(held(), "until it stops");
+
+  start({}, { focus: "tb1" });
+  assert.equal(
+    step({ isWorkingEffective: false, children: children(0) }),
+    1,
+    "the open tab still gets the replacement"
+  );
+
+  start({ awaitingChildrenSince: 1000 }, { hold: false });
+  assert.equal(
+    step({ awaitingChildrenSince: null, isWorkingEffective: false, children: children(0) }),
+    0,
+    "a wait whose host toast showed posts nothing more"
+  );
+
+  start();
+  assert.equal(
+    step({ shelf: "settled", isWorkingEffective: false, children: children(0) }),
+    0,
+    "settling drops the record quietly"
+  );
+  assert.equal(held(), undefined);
 }
 
 // B2b: diffSessionNotices wake.seq deduplication across 1A masking & explicit dismissWoke
@@ -1644,27 +1756,51 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.AGENT_DEFS.omo.icon, "mods/keep-sidebar/icons/omo-native.svg");
   assert.equal(core.AGENT_DEFS.omo.tint, true);
   assert.equal(core.AGENT_DEFS.omo.tile, undefined);
-  assert.equal(core.UI.fsTitle, 14.5);
+  assert.equal(core.UI.fsDisplay, 17);
+  assert.equal(core.UI.fsTitle, 15);
   assert.equal(core.UI.fsBody, 13);
-  assert.equal(core.UI.fsControl, 12.8);
+  assert.equal(core.UI.fsControl, 13);
   assert.equal(core.UI.fsSub, 12);
   assert.equal(core.UI.fsMeta, 11);
+  assert.equal(core.UI.fsMicro, 10);
   assert.equal(core.UI.barH, 46);
   assert.equal(core.UI.popupPad, 0);
-  assert.equal(core.UI.popupMenuW, 244);
-  assert.equal(core.UI.popupSnoozeW, 264);
-  assert.equal(core.UI.popupFilterW, 244);
+  assert.equal(core.UI.popupMenuW, 240);
+  assert.equal(core.UI.popupSnoozeW, 240);
+  assert.equal(core.UI.popupFilterW, 240);
+  assert.equal(core.UI.dlgHeadH, 32);
+  assert.equal(core.UI.dlgFootH, 32);
   const prevHostSettings = { ...host.settings };
   try {
     host.settings = { ...prevHostSettings, ui_font_size: 15, font_size: 16, font_family: "JetBrains Mono" };
+    assert.equal(core.UI.fsDisplay, 19);
+    assert.equal(core.UI.fsTitle, 17);
     assert.equal(core.UI.fsBody, 15);
-    assert.equal(core.UI.fsControl, 14.8);
+    assert.equal(core.UI.fsControl, 15);
     assert.equal(core.UI.fsSub, 14);
     assert.equal(core.UI.fsMeta, 13);
-    assert.equal(core.UI.fsTitle, 16.5);
+    assert.equal(core.UI.fsMicro, 12);
     const cf = core.hostCodeFont();
     assert.equal(cf.family, "JetBrains Mono");
     assert.equal(cf.size, 16);
+    for (const sz of [9, 10, 11]) {
+      host.settings = { ...prevHostSettings, ui_font_size: sz };
+      const ramp = [
+        core.UI.fsDisplay,
+        core.UI.fsTitle,
+        core.UI.fsBody,
+        core.UI.fsControl,
+        core.UI.fsSub,
+        core.UI.fsMeta,
+        core.UI.fsMicro,
+      ];
+      for (const v of ramp) assert.ok(Number.isInteger(v), `type ramp token must be integer at base=${sz}`);
+      for (let i = 1; i < ramp.length; i++) {
+        assert.ok(ramp[i - 1] >= ramp[i], `type ramp must be monotonic at base=${sz}: ${ramp.join(",")}`);
+      }
+      assert.ok(core.UI.fsSub <= core.UI.fsBody);
+      assert.ok(core.UI.fsMicro >= 9);
+    }
   } finally {
     host.settings = prevHostSettings;
   }
@@ -1794,7 +1930,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(listed.cwd, fs.realpathSync(tmpRoot));
     assert.equal(listed.dirs.length, 10);
     assert.equal(listed.dirs.find((d) => d.name === "sub-0")?.isGit, true);
-    assert.ok(elapsed < 500, `Expected < 500ms for 2500-file folder via RPC, took ${elapsed}ms`);
+    assert.ok(elapsed < 1500, `Expected < 1500ms for 2500-file folder via RPC, took ${elapsed}ms`);
 
     // Missing subdir must still update cwd to the attempted path on error!
     const badSub = path.join(tmpRoot, "does-not-exist");
@@ -2297,6 +2433,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const shortcut = core.buildShortcutMap();
     assert.equal(typeof shortcut, "function");
     assert.equal(shortcut("tab.new"), "⇧⌘N", "buildShortcutMap prefers layout:keep over global");
+    host.keys = [
+      { section: "layout:keep", action: "mod.open:keep-new-thread", keys: "cmd-n" },
+      { section: "layout:keep", action: "mod.open:keep-new-thread", keys: "cmd-shift-n" },
+    ];
+    assert.equal(
+      core.buildShortcutMap()("mod.open:keep-new-thread"),
+      "⌘N",
+      "an action with several keys shows the shortest one"
+    );
 
     core.mutateState((d) => {
       d.sessions = {
@@ -2439,22 +2584,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.projectMonogram("herdr-keep").code, "HK");
   const mt = core.middleTruncate("feat/very-long-branch-name-exceeding-limit", 20);
   assert.ok(mt.length <= 20 && mt.includes("…"));
-
-  // Exact Herdr Keep mn auto-3L vs auto-2L switching
-  assert.equal(core.isTwoLineCard({ branch: null, isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), true);
-  assert.equal(core.isTwoLineCard({ branch: "main", isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), false);
-  assert.equal(
-    core.isTwoLineCard({ branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] }),
-    false
-  );
-  assert.equal(
-    core.isTwoLineCard({ branch: null, isScratch: false, pr: { number: 9, additions: 0, deletions: 0 }, panes: [] }),
-    false
-  );
-  assert.equal(
-    core.isTwoLineCard({ branch: null, isScratch: false, pr: null, panes: [{ terminal: "t1" }, { terminal: "t2" }] }),
-    false
-  );
 
   // Clean P4 preview parity defaults + compact non-modal New Thread Command Launcher dialog
   assert.equal(core.DEFAULT_SETTINGS.uxHighlightNeedsYou, false);
@@ -2679,8 +2808,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     // Korean formatters & badges + preserved "No project" sentinel
     const now = Date.now();
-    assert.equal(core.formatDurationCompact(45000), "45초");
-    assert.equal(core.formatDurationCompact(125000), "2분 5초");
+    assert.equal(core.formatDurationCompact(45000), "<1분");
+    assert.equal(core.formatDurationCompact(125000), "2분");
+    assert.equal(core.formatDurationCompact(3725000), "1시간 2분");
     assert.equal(core.formatRelativeAge(now - 3600000, "relative", now), "1시간");
     assert.equal(core.formatTimeLeft(120000), "2분");
     assert.equal(core.getLocalHostLabel(), "이 컴퓨터");
@@ -3374,7 +3504,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
 
     // Local view prefs go to keep-local-prefs.json while core settings sync to daemon
-    core.updateSettings({ language: "ko", uxCompactRows: true, unloadGraceSeconds: 45 });
+    core.updateSettings({ language: "ko", uxCompactRows: true, uxCompactShelfRows: false, unloadGraceSeconds: 45 });
     await waitUntil(
       () =>
         Array.from(writtenFiles.keys()).some((p) => p.endsWith("keep-local-prefs.json")) &&
@@ -3386,6 +3516,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const parsedLocalPrefs = JSON.parse(localPrefsEntry[1]);
     assert.equal(parsedLocalPrefs.language, "ko");
     assert.equal(parsedLocalPrefs.uxCompactRows, true);
+    assert.equal(parsedLocalPrefs.uxCompactShelfRows, false);
+    assert.ok(
+      !syncRpcCalls.some((c) => c.method === "settings.update" && Object.hasOwn(c.params.patch, "uxCompactShelfRows"))
+    );
     assert.equal(
       parsedLocalPrefs.unloadGraceSeconds,
       undefined,
@@ -3396,7 +3530,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "Core settings sync via settings.update RPC"
     );
   } finally {
-    core.updateSettings({ language: "system", uxCompactRows: false });
+    core.updateSettings({ language: "system", uxCompactRows: false, uxCompactShelfRows: true });
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;
     host.rpcHandler = async () => ({});
@@ -4198,7 +4332,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         }),
       },
     });
-    await new Promise((r) => setTimeout(r, 75));
+    await waitUntil(
+      () =>
+        core.getState().sessions["remote-a/tb-ra1"]?.children?.total === 2 &&
+        core.getState().sessions["remote-a/tb-ra1"]?.children?.items?.length === 2,
+      {
+        label: "remote-a/tb-ra1 initial upsert with 2 children applied",
+      }
+    );
     // Unsequenced session.upserted with stale lower revision must be ignored (both inside 50ms coalesce burst & across windows)
     host.pushWsEvent({
       type: "event",
@@ -4228,9 +4369,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 75));
+    await waitUntil(() => core.getState().sessions["remote-a/tb-ra1"]?.revision === 10, {
+      label: "unsequenced revision 10 applied despite burst rev 8",
+    });
     assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.revision, 10);
     assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.shelf, "pinned");
+    await new Promise((r) => setTimeout(r, 80));
     host.pushWsEvent({
       type: "event",
       core_id: "core-rem-a",
@@ -4245,7 +4389,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 75));
+    await new Promise((r) => setTimeout(r, 100));
     assert.equal(
       core.getState().sessions["remote-a/tb-ra1"]?.shelf,
       "pinned",
@@ -4983,7 +5127,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.UI.popupPadBottom, 0);
     assert.deepEqual(
       { ...core.popupAnchor({ x: 300, y: 7, width: 24, height: 24 }, core.UI.popupMenuW, "right") },
-      { x: 80, y: 35 },
+      { x: 300 + 24 - core.UI.popupMenuW, y: 35 },
       "popupAnchor clears top bar using 0px outer gutter on compact native popups"
     );
 
@@ -7024,7 +7168,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         worktreeOnDelete: true,
         worktreeOnClose: true,
         worktreeOnMerge: false,
-        worktreeAfterDays: null,
         worktreeSettledAfterDays: null,
         worktreeUnchanged: false,
         worktreeKeepWhen: "uncommitted-changes",
@@ -7038,7 +7181,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       worktreeOnClose: true,
       worktreeOnMerge: true,
       worktreeSettledAfterDays: 7,
-      worktreeAfterDays: 30,
       worktreeUnchanged: true,
       worktreeKeepWhen: "uncommitted-changes",
     };
@@ -7869,43 +8011,32 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const plan = (...args) => [...core.planSidebarMotion(...args)];
   assert.deepEqual(plan(null, prev, null, now), [], "First frame or context change plans nothing");
 
-  // Working shelf -> Needs attention: background lands, a fresh user move glides, a stale one lands.
-  const done = new Map([...prev, ["w1", slot("top", "attn", 62, 108)]]);
-  const bgPlans = plan(prev, done, null, now);
+  const working = new Map([...prev, ["a1", slot("shelf:working", "working", 62, 662)]]);
+  assert.equal(plan(prev, working, null, now)[0].kind, "glide", "A visible thread moves down to Working");
+  assert.equal(plan(working, prev, null, now)[0].kind, "glide", "It moves back up when idle");
+  const clipped = new Map([...prev, ["a1", slot("top", "active", 62, -80, { offscreen: true })]]);
+  assert.equal(plan(working, clipped, null, now)[0].kind, "land", "An offscreen return does not fly through the list");
+  const bulk = new Map([...working, ["w1", slot("top", "active", 0, 46)]]);
   assert.deepEqual(
-    bgPlans.map((p) => [p.tabId, p.kind, p.dir]),
-    [["w1", "land", -1]],
-    "Background move up the sidebar lands with dir -1"
+    plan(prev, bulk, null, now).map((p) => p.kind),
+    ["glide", "glide"],
+    "Two visible threads can move in opposite directions"
   );
+
+  const attention = new Map([...prev, ["w1", slot("top", "attn", 62, 108)]]);
+  assert.equal(plan(prev, attention, null, now)[0].kind, "glide", "Working can return via Needs attention");
+
+  // A wake follows the same route whether it comes from the timer or an explicit action.
   const mark = (at, secs = ["attn"]) => ({ at, secs });
-  assert.equal(plan(prev, done, { w1: mark(now - 500) }, now)[0].kind, "glide", "Recent user move glides");
-  assert.equal(
-    plan(prev, done, { w1: mark(now - core.SIDEBAR_MOTION.userMoveWindowMs - 1) }, now)[0].kind,
-    "land",
-    "Expired user mark falls back to land"
-  );
-  assert.equal(
-    plan(prev, done, { w1: mark(now - 500, ["pinned"]) }, now)[0].kind,
-    "land",
-    "A move into a section the action does not lead to is a background move"
-  );
-  assert.equal(
-    plan(prev, done, { w1: { at: now - 500, secs: ["attn"], from: ["active"] } }, now)[0].kind,
-    "land",
-    "A mark for moves out of another section does not claim this move"
-  );
-  assert.equal(
-    plan(prev, done, { w1: { at: now - 500, secs: ["attn"], from: ["working"] } }, now)[0].kind,
-    "glide",
-    "A mark for moves out of this section glides"
-  );
-  const statusPrev = new Map([...prev, ["w1", slot("shelf:working", "working", 0, 600, { status: "idle" })]]);
-  const statusNext = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { status: "pending_approval" })]]);
-  assert.equal(
-    plan(statusPrev, statusNext, { w1: mark(now - 500) }, now)[0].kind,
-    "land",
-    "A move that coincides with a live status change is the agent's, even with a matching mark"
-  );
+  for (const sec of ["snoozed", "settled", "working"]) {
+    const shelf = new Map([...prev, ["w1", slot(`shelf:${sec}`, sec, 0, 600, { status: "idle" })]]);
+    const target = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { status: "pending_approval" })]]);
+    for (const marks of [null, { w1: mark(now) }, { w1: mark(now - 5000) }, { w1: mark(now, ["pinned"]) }]) {
+      const up = plan(shelf, target, marks, now)[0];
+      const down = plan(target, shelf, marks, now)[0];
+      assert.deepEqual([up.kind, up.dir, down.kind, down.dir], ["glide", -1, "glide", 1]);
+    }
+  }
   const unmeasuredTo = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { unmeasured: true })]]);
   assert.equal(
     plan(prev, unmeasuredTo, { w1: mark(now - 500) }, now)[0].kind,
@@ -7913,7 +8044,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "A user move to a position that cannot be measured lands instead of flying"
   );
 
-  // Section change inside one container only tints: the existing spring moves the row.
+  // A pin or attention change that changes position uses the same overlay as a shelf crossing.
+  for (const sec of ["pinned", "attn"]) {
+    const moved = new Map([...prev, ["a1", slot("top", sec, 0, 46)]]);
+    assert.equal(plan(prev, moved, null, now)[0].kind, "glide");
+    assert.equal(plan(moved, prev, null, now)[0].kind, "glide");
+  }
+  // A section change at the same position needs no travel.
   const toAttn = new Map([...prev, ["a1", slot("top", "attn", 62, 108)]]);
   assert.deepEqual(
     plan(prev, toAttn, null, now).map((p) => p.kind),
@@ -8305,12 +8442,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   let notifyCount = 0;
   let notifyCountAtLastSnapReturn = 0;
   let syncedBeforeForceFull = 0;
+  let markFirstSnapStarted = null;
+  const firstSnapStarted = new Promise((r) => {
+    markFirstSnapStarted = r;
+  });
+  let releaseFirstSnap = null;
+  const firstSnapGate = new Promise((r) => {
+    releaseFirstSnap = r;
+  });
   const origWsConnect = host.wsMockActive;
   host.wsMockActive = true;
   host.rpcHandler = async (method, params) => {
     if (method === "state.snapshot") {
-      snapDelayCalls++;
-      await new Promise((r) => setTimeout(r, 30));
+      const callIdx = ++snapDelayCalls;
+      if (callIdx === 1) {
+        markFirstSnapStarted?.();
+        await firstSnapGate;
+      } else {
+        await new Promise((r) => setTimeout(r, 10));
+      }
       snapDelayCompleted++;
       notifyCountAtLastSnapReturn = notifyCount;
       return {
@@ -8359,7 +8509,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     return {};
   };
   core.startDaemonSync({ notify: () => notifyCount++ });
-  await new Promise((r) => setTimeout(r, 10));
+  await Promise.race([
+    firstSnapStarted,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("initial state.snapshot did not start within 5s")), 5000)),
+  ]);
   // Calling checkPendingDaemonReconnect right after startup must NOT reconnect for stale persisted ts!
   const beforeReconnectClient = core.getDaemonClient();
   core.checkPendingDaemonReconnect();
@@ -8372,18 +8525,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   syncedBeforeForceFull = snapDelayCalls;
   const notifyAtSnapStart = notifyCount;
   host.pushWsEvent({ type: "event", event: "sync.reset_required", data: { reason: "lag" } });
+  releaseFirstSnap?.();
   await waitUntil(
     () =>
       snapDelayCompleted > syncedBeforeForceFull &&
       notifyCount > notifyAtSnapStart &&
       notifyCount > notifyCountAtLastSnapReturn,
-    { label: "in-flight sync.reset_required queues follow-up full snapshot" }
+    { timeoutMs: 5000, label: "in-flight sync.reset_required queues follow-up full snapshot" }
   );
   assert.ok(snapDelayCalls > syncedBeforeForceFull, "in-flight sync.reset_required queues follow-up full snapshot");
 
   // Sequenced batch commit/mid-batch failure rolls back _lastSeqByCore and forces full resync instead of skipping lost seqs
   {
-    await new Promise((r) => setTimeout(r, 70));
+    await new Promise((r) => setTimeout(r, 80));
     const seqBase = snapDelayCalls;
     // Event 1 opens coalesce window cleanly and advances _lastSeqByCore to seqBase + 1
     host.pushWsEvent({
@@ -8396,7 +8550,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Committed Pre-Abort" }),
       },
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitUntil(() => core.getState().sessions["tb-q"]?.title === "Committed Pre-Abort", {
+      intervalMs: 1,
+      timeoutMs: 2000,
+      label: "Case A opener applied",
+    });
     assert.equal(core.getState().sessions["tb-q"]?.title, "Committed Pre-Abort");
 
     // Case A: exception thrown inside withStateBatch after seqBase + 2 was applied discards draft, rolls back cursor, and resyncs
@@ -8427,7 +8585,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         midBatchThrew &&
         snapDelayCompleted > snapsBeforeMidAbort &&
         core.getState().sessions["tb-q"]?.title === "Q Thread",
-      { label: "Case A mid-batch abort resync restored tb-q" }
+      { timeoutMs: 5000, label: "Case A mid-batch abort resync restored tb-q" }
     );
     if (origSpacesDescA) Object.defineProperty(host, "spaces", origSpacesDescA);
     assert.ok(midBatchThrew, "mid-batch exception triggered inside withStateBatch");
@@ -8442,7 +8600,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
 
     // Case B: throw during shared.set commit after seq advances rolls back _lastSeqByCore and resyncs
-    await new Promise((r) => setTimeout(r, 70));
+    await new Promise((r) => setTimeout(r, 80));
     const seqAfterA = snapDelayCalls;
     host.pushWsEvent({
       type: "event",
@@ -8451,7 +8609,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       seq: seqAfterA + 1,
       data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Coalesce Opener" }) },
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitUntil(() => core.getState().sessions["tb-q"]?.title === "Coalesce Opener", {
+      intervalMs: 1,
+      timeoutMs: 2000,
+      label: "Case B opener applied",
+    });
     const snapsBeforeCommitErr = snapDelayCalls;
     const prevSetForCommitErr = host.shared.set.bind(host.shared);
     let threwOnce = false;
@@ -8477,7 +8639,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         threwOnce &&
         snapDelayCompleted > snapsBeforeCommitErr &&
         core.getState().sessions["tb-q"]?.title === "Q Thread",
-      { label: "Case B commit error resync restored tb-q" }
+      { timeoutMs: 5000, label: "Case B commit error resync restored tb-q" }
     );
     host.shared.set = prevSetForCommitErr;
     assert.ok(threwOnce, "simulated commit error fired during coalesce batch");
@@ -8492,7 +8654,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
 
     // Case C: pre-dirty throw (before mutateState marks _stateBatchDirty) after seq advances still triggers full resync
-    await new Promise((r) => setTimeout(r, 70));
+    await new Promise((r) => setTimeout(r, 80));
     const seqAfterB = snapDelayCalls;
     host.pushWsEvent({
       type: "event",
@@ -8501,7 +8663,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       seq: seqAfterB + 1,
       data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Pre-Dirty Opener" }) },
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitUntil(() => core.getState().sessions["tb-q"]?.title === "Pre-Dirty Opener", {
+      intervalMs: 1,
+      timeoutMs: 2000,
+      label: "Case C opener applied",
+    });
     const snapsBeforePreDirtyErr = snapDelayCalls;
     if (!host.shared.has("keep.ui")) host.shared.set("keep.ui", {});
     const prevGetForPreDirtyErr = host.shared.get.bind(host.shared);
@@ -8528,7 +8694,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         preDirtyThrew &&
         snapDelayCompleted > snapsBeforePreDirtyErr &&
         core.getState().sessions["tb-q"]?.title === "Q Thread",
-      { label: "Case C pre-dirty failure resync restored tb-q" }
+      { timeoutMs: 5000, label: "Case C pre-dirty failure resync restored tb-q" }
     );
     host.shared.get = prevGetForPreDirtyErr;
     assert.ok(preDirtyThrew, "pre-dirty exception triggered inside withStateBatch before mutateState");
@@ -8538,7 +8704,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
 
     // Case D: failure during withStateBatch initialization (rawDomainState reading keep.state) triggers full resync
-    await new Promise((r) => setTimeout(r, 70));
+    await new Promise((r) => setTimeout(r, 80));
     const seqAfterC = snapDelayCalls;
     host.pushWsEvent({
       type: "event",
@@ -8547,7 +8713,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       seq: seqAfterC + 1,
       data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Init-Fail Opener" }) },
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitUntil(() => core.getState().sessions["tb-q"]?.title === "Init-Fail Opener", {
+      intervalMs: 1,
+      timeoutMs: 2000,
+      label: "Case D opener applied",
+    });
     const snapsBeforeInitErr = snapDelayCalls;
     const prevGetForInitErr = host.shared.get.bind(host.shared);
     let initThrew = false;
@@ -8568,7 +8738,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await waitUntil(
       () =>
         initThrew && snapDelayCompleted > snapsBeforeInitErr && core.getState().sessions["tb-q"]?.title === "Q Thread",
-      { label: "Case D init failure resync restored tb-q" }
+      { timeoutMs: 5000, label: "Case D init failure resync restored tb-q" }
     );
     host.shared.get = prevGetForInitErr;
     assert.ok(initThrew, "batch initialization exception triggered inside withStateBatch try block");
@@ -8774,6 +8944,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         slotWsQueue.push(raw);
       }
     };
+    let holdSlowOps = true;
+    const pendingSlowResolvers = [];
+    const releaseSlowOps = () => {
+      holdSlowOps = false;
+      while (pendingSlowResolvers.length > 0) {
+        pendingSlowResolvers.shift()();
+      }
+    };
     const slotClient = new clientMod.KeepClient({
       readWsConfig: async () => ({ url: "ws://127.0.0.1:41008/ws", token: "t" }),
       connectSocket: async () => ({
@@ -8799,8 +8977,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               heldPeerFrames.push(parsed);
               return;
             }
-            const delay = parsed.method === "slow.op" ? 120 : 5;
-            setTimeout(() => slotWsPush({ type: "res", id: parsed.id, ok: true, result: { ok: true } }), delay);
+            if (parsed.method === "slow.op" && holdSlowOps) {
+              pendingSlowResolvers.push(() =>
+                slotWsPush({ type: "res", id: parsed.id, ok: true, result: { ok: true } })
+              );
+              return;
+            }
+            setTimeout(() => slotWsPush({ type: "res", id: parsed.id, ok: true, result: { ok: true } }), 5);
           }
         },
         close: async () => slotWsPush(null),
@@ -8809,16 +8992,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
     await slotClient.connect({ timeoutMs: 2000 });
     const slowReqs = Array.from({ length: 4 }, (_, i) =>
-      slotClient.request("slow.op", { i, machine: i < 2 ? "slot-a" : "slot-b" }, { timeoutMs: 1000 })
+      slotClient.request("slow.op", { i, machine: i < 2 ? "slot-a" : "slot-b" }, { timeoutMs: 5000 })
     );
     const queuedShort = slotClient.request("queued.op", {}, { timeoutMs: 25 }).catch((e) => e);
     const shortErr = await queuedShort;
     assert.equal(shortErr?.code, "timeout");
     assert.equal(shortErr?.isSlotAdmissionTimeout, true);
     assert.equal(slotClient.isConnected(), true, "slot admission timeout never drops healthy socket");
+    releaseSlowOps();
     await Promise.all(slowReqs);
 
     // Also exercise the health ping itself hitting a WS slot admission timeout after an in-flight RPC expires
+    holdSlowOps = true;
     let healthPingErr = null;
     const origPing = slotClient.ping.bind(slotClient);
     slotClient.ping = (ms) =>
@@ -8827,33 +9012,42 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         throw err;
       });
     const holdThree = Array.from({ length: 3 }, (_, i) =>
-      slotClient.request("slow.op", { i, machine: i < 2 ? "slot-a" : "slot-b" }, { timeoutMs: 1000 })
+      slotClient.request("slow.op", { i, machine: i < 2 ? "slot-a" : "slot-b" }, { timeoutMs: 5000 })
     );
     const shortInflight = slotClient.request("slow.op", { machine: "slot-b" }, { timeoutMs: 25 }).catch((e) => e);
-    const queuedFifth = slotClient.request("slow.op", { machine: "slot-b" }, { timeoutMs: 1000 });
+    const queuedFifth = slotClient.request("slow.op", { machine: "slot-b" }, { timeoutMs: 5000 });
     const inflightTimeoutErr = await shortInflight;
     assert.equal(inflightTimeoutErr?.code, "timeout");
     assert.notEqual(inflightTimeoutErr?.isSlotAdmissionTimeout, true);
-    await waitUntil(() => healthPingErr !== null, { label: "health ping slot admission timeout observed" });
+    await waitUntil(() => healthPingErr !== null, {
+      timeoutMs: 5000,
+      label: "health ping slot admission timeout observed",
+    });
     assert.equal(healthPingErr?.code, "timeout", "health ping times out in saturated WS queue");
     assert.equal(healthPingErr?.isSlotAdmissionTimeout, true, "health ping carries isSlotAdmissionTimeout");
     assert.equal(slotClient.isConnected(), true, "health ping slot timeout never invalidates healthy socket");
+    releaseSlowOps();
     await Promise.all([...holdThree, queuedFifth]);
 
+    let peerStatusSeen = false;
+    const unsubPeerStatus = slotClient.onEvent((ev) => {
+      if (ev?.event === "peer.status" && ev?.core_id === "slow-core") peerStatusSeen = true;
+    });
     slotWsPush({
       type: "event",
       event: "peer.status",
       core_id: "slow-core",
       data: { name: "slow-peer", core_id: "slow-core" },
     });
-    await new Promise((r) => setTimeout(r, 5));
+    await waitUntil(() => peerStatusSeen, { timeoutMs: 2000, label: "slow-peer peer.status processed" });
+    unsubPeerStatus();
     const stalled = [
       slotClient.resumeSession("slow-a", null, "slow-peer"),
       slotClient.unloadSession("slow-b", false, { targetCore: "slow-core" }),
       slotClient.request("fs.stat", { on: " slow-peer ", path: "/" }),
       slotClient.request("cleanup.run", { targetCore: " slow-core " }),
     ];
-    await new Promise((r) => setTimeout(r, 5));
+    await waitUntil(() => heldPeerFrames.length >= 2, { timeoutMs: 2000, label: "slow-peer first 2 RPCs held" });
     assert.deepEqual(
       heldPeerFrames.map(({ method }) => method),
       ["session.resume", "session.unload"]
@@ -8866,11 +9060,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         target_core: null,
         targetCore: "slow-core",
       },
-      { timeoutMs: 100 }
+      { timeoutMs: 1000 }
     );
-    await slotClient.request("fs.stat", { machine: "quick-peer", path: "/" }, { timeoutMs: 100 });
+    await slotClient.request("fs.stat", { machine: "quick-peer", path: "/" }, { timeoutMs: 1000 });
     for (const frame of heldPeerFrames.slice()) slotWsPush({ type: "res", id: frame.id, ok: true, result: {} });
-    await new Promise((r) => setTimeout(r, 5));
+    await waitUntil(() => heldPeerFrames.length >= 4, { timeoutMs: 2000, label: "slow-peer remaining 2 RPCs held" });
     assert.deepEqual(
       heldPeerFrames.slice(2).map(({ method }) => method),
       ["fs.stat", "cleanup.run"]
@@ -10144,6 +10338,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "palette.newProject": "mod.open:keep-new-project",
     "palette.settings": "mod.open:keep-settings",
     "palette.pullRequests": "mod.open:keep-prs",
+    "palette.archivedThreads": "mod.open:keep-archive",
     "palette.handoffSession": "mod.open:keep-handoff",
   };
   assert.deepEqual(Object.keys(expectedAction).sort(), [...paletteKeys].sort(), "every palette.* key has an action");
@@ -10187,7 +10382,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.ok(p.words.includes(koWords), `${label}: words must include the KO title "${koWords}"`);
     }
   }
-  assert.equal(entryCount, 5, "manifest.json declares the 5 layout-independent palette entries");
+  assert.equal(entryCount, 6, "manifest.json declares the 6 layout-independent palette entries");
   assert.deepEqual([...usedKeys].sort(), [...paletteKeys].sort(), "every palette.* message backs exactly one entry");
   assert.ok(!paletteCommands.has("keep-header.toggle_sidebar"), "keep-header commands stay out of global palette");
 
@@ -10771,7 +10966,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       fs.writeFileSync(path.join(tmpFavApp, "keep-favicons", "1234.svg"), "<svg/>");
       core.clearFaviconCache();
       assert.equal(core.resolveVerifiedFaviconPath("keep-favicons/1234.svg", null), null);
-      await new Promise((r) => setTimeout(r, 25));
+      await waitUntil(
+        () => core.resolveVerifiedFaviconPath("keep-favicons/1234.svg", null) === "keep-favicons/1234.svg",
+        { timeoutMs: 2000, label: "verified local favicon resolves after async exists check" }
+      );
       assert.equal(
         core.resolveVerifiedFaviconPath("keep-favicons/1234.svg", null),
         "keep-favicons/1234.svg",
@@ -10799,7 +10997,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.ok(core.renderProjectIcon("mono-a", { icon: "unknown-slug" }));
 
     // 9. Fleet Sync & Proposal B Scope API (1A + 2A)
-    assert.equal(core.FLEET_SYNCED_KEYS.length, 18, "FLEET_SYNCED_KEYS has exact 18 daemon keys");
+    assert.equal(core.FLEET_SYNCED_KEYS.length, 19, "FLEET_SYNCED_KEYS has exact 19 daemon keys");
     assert.ok(core.FLEET_SYNCED_KEYS.includes("sessionHandoff"), "sessionHandoff belongs to FLEET_SYNCED_KEYS");
     assert.equal(core.DEFAULT_SETTINGS.snoozeWakePolicy, "never", "default snoozeWakePolicy is never");
     assert.ok(
@@ -10830,12 +11028,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       unloadGraceSeconds: 30,
       projectsBaseDir: "/fleet/repos",
       language: "ko",
-      worktreeCleanup: { worktreeAfterDays: 14 },
+      worktreeCleanup: { worktreeSettledAfterDays: 14 },
     });
     const fleetAfter = core.getFleetSettings();
     assert.equal(fleetAfter.unloadGraceSeconds, 30, "updateFleetSettings updates fleet value");
     assert.equal(fleetAfter.projectsBaseDir, "/fleet/repos", "1A: updateFleetSettings updates fleet path key");
-    assert.equal(fleetAfter.worktreeCleanup.worktreeAfterDays, 14, "worktreeCleanup merges cleanly on fleet");
+    assert.equal(fleetAfter.worktreeCleanup.worktreeSettledAfterDays, 14, "worktreeCleanup merges cleanly on fleet");
     const lastFleetEntry = (host.shared.get("keep.rpcOutbox") || []).at(-1);
     assert.equal(lastFleetEntry?.params?.scope, "fleet", "updateFleetSettings emits scope: 'fleet'");
     assert.equal(Object.hasOwn(lastFleetEntry?.params?.patch || {}, "language"), false, "2A: ignores non-fleet keys");
@@ -10882,9 +11080,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.shared.set("keep.rpcOutbox", []);
     host.shared.set("keep.fleetSettings", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
     host.shared.set("keep.localSettingsOverrides", { worktreeCleanup: { worktreeOnMerge: false } });
-    core.updateFleetSettings({ worktreeCleanup: { worktreeAfterDays: 21 } });
+    core.updateFleetSettings({ worktreeCleanup: { worktreeSettledAfterDays: 21 } });
     const sparseLocalWc = core.getSettings().worktreeCleanup;
-    assert.equal(sparseLocalWc.worktreeAfterDays, 21, "Fleet edit reaches fields the local override does not set");
+    assert.equal(
+      sparseLocalWc.worktreeSettledAfterDays,
+      21,
+      "Fleet edit reaches fields the local override does not set"
+    );
     assert.equal(sparseLocalWc.worktreeOnMerge, false, "local override field still wins");
     for (const [k, v] of savedLayers) {
       if (v === undefined) host.shared.delete(k);

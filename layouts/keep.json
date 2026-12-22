@@ -399,7 +399,7 @@
           "id": "statusbar",
           "type": "block",
           "size": {
-            "px": 26
+            "px": 32
           },
           "content": {
             "mod": "keep-statusbar"

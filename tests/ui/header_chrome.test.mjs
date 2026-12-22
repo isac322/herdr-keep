@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeHandler, nodeProps } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -9,6 +9,36 @@ afterEach(() => {
 });
 
 describe("Header, side/panel head, subtabs & cascade settle", () => {
+  test("Review jumps to a waiting thread and excludes read-only completions and archives", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { view, cx } = drv.mountView("keep-side-head");
+    try {
+      drv.core.mutateState((d) => {
+        for (const [id, shelf, kind] of [
+          ["tb2", "active", "completed"],
+          ["tb3", "archived", "failed"],
+          ["tb4", "active", "awaiting_input"],
+        ]) {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+            shelf,
+            snoozedUntil: null,
+            primaryAttention: { kind, source: "self", urgencyRank: 1, elevatesInActive: kind !== "completed" },
+          });
+        }
+      });
+      drv.clickElement(view.render(cx), "side-next-waiting");
+      assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === "tb4"));
+      drv.core.mutateState((d) => {
+        d.sessions.tb4 = drv.patchSessionView(d.sessions.tb4, { primaryAttention: null });
+      });
+      assert.ok(!drv.collectIds(view.render(cx)).includes("side-next-waiting"));
+    } finally {
+      view.close();
+    }
+  });
+
   test("3-(1): keep-panel-head active bar suppression, tab switching & hidden fast path", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -59,16 +89,168 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         !collectIds(animNode).includes("side-toggle-btn"),
         "side-toggle-btn stays outside side-head-anim slide container"
       );
-      clickElement(tree, "side-nav-back");
-      clickElement(tree, "side-nav-fwd");
       clickElement(tree, "side-toggle-btn");
-      assert.ok(host.runs.some((r) => r.cmd === "tab.prev"));
-      assert.ok(host.runs.some((r) => r.cmd === "tab.next"));
 
       resetLayout({ sideHidden: true });
       assert.deepEqual(collectIds(view.render(cx)), [], "keep-side-head hidden fast-path returns empty div");
       resetLayout({ sideHidden: false });
     }
+  });
+  test("thread keys and arrows follow the sidebar order across projects", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, resetLayout, mountView, collectIds, clickElement, flushAsync } = drv;
+    drv.seedWorkspace();
+    resetLayout();
+    const spaceOf = (id) => host.spaces.find((sp) => sp.tabs.some((tab) => tab.id === id)).id;
+    const draw = () => {
+      const { view, cx } = mountView("keep-sidebar");
+      const ids = collectIds(view.render(cx));
+      view.close?.();
+      return ids;
+    };
+    draw();
+    const order = core.navigableThreadIds();
+    assert.ok(order.length >= 2, "the seeded sidebar draws several threads");
+
+    const selected = () => host.runs.filter((r) => r.cmd === "tab.select").at(-1)?.args?.id;
+    const press = async (cmd) => {
+      const { view } = mountView("keep-header");
+      host.runs.length = 0;
+      host.commandQueue.push(cmd);
+      await flushAsync();
+      view.close?.();
+      return selected();
+    };
+    const focus = (id) => {
+      host.focused = { space: spaceOf(id), tab: id };
+    };
+
+    focus(order[0]);
+    assert.equal(await press("next_thread"), order[1]);
+    assert.equal(await press("prev_thread"), order.at(-1), "wraps from the first thread to the last");
+    assert.equal(await press("select_thread_2"), order[1]);
+    assert.equal(await press("select_thread_9"), order[8], "a number past the end selects nothing");
+
+    const { view: head, cx: headCx } = mountView("keep-side-head");
+    host.runs.length = 0;
+    clickElement(head.render(headCx), "side-nav-fwd");
+    assert.equal(selected(), order[1], "the arrow button follows the same order");
+    head.close?.();
+
+    // With the sidebar hidden the last order holds, minus closed threads.
+    resetLayout({ sideHidden: true });
+    draw();
+    assert.equal(core.navigableThreadIds().slice(0, order.length).join(), order.join());
+    assert.equal(await press("search_threads"), undefined);
+    assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sidebar"));
+    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"));
+    resetLayout();
+
+    // An open dialog keeps the threads behind it; number keys pick its agent instead.
+    const { view: header } = mountView("keep-header");
+    const { view: dialog } = mountView("keep-new-thread", { folder: "/tmp/alpha", overlay: "ov-nt" });
+    const pressBehind = async (cmd) => {
+      host.runs.length = 0;
+      core.runNavigationCommand(cmd);
+      return host.runs.map((r) => r.cmd);
+    };
+    assert.deepEqual(await pressBehind("next_thread"), []);
+    assert.deepEqual(await pressBehind("select_thread_2"), ["keep-new-thread.quick_agent_2"]);
+    const { view: stacked } = mountView("keep-new-project", { overlay: "ov-np" });
+    assert.deepEqual(await pressBehind("select_thread_2"), [], "a dialog on top keeps the one below it");
+    stacked.close?.();
+    dialog.close?.();
+    assert.deepEqual(await pressBehind("select_thread_2"), ["tab.select"], "keys work again once it closes");
+    header.close?.();
+  });
+  test("thread keys reach threads inside collapsed groups and shelves", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, resetLayout, mountView } = drv;
+    drv.seedWorkspace();
+    resetLayout();
+    const draw = () => {
+      const { view, cx } = mountView("keep-sidebar");
+      view.render(cx);
+      view.close?.();
+    };
+    const focus = (id) => {
+      host.focused = { space: host.spaces.find((sp) => sp.tabs.some((tab) => tab.id === id)).id, tab: id };
+    };
+    const press = (cmd) => {
+      host.runs.length = 0;
+      core.runNavigationCommand(cmd);
+      return host.runs.filter((r) => r.cmd === "tab.select").at(-1)?.args?.id;
+    };
+    const collapse = (value) =>
+      core.mutateState((d) => {
+        const keys = [
+          "attn",
+          "working",
+          "snoozed",
+          "settled",
+          ...Object.values(d.projects).map((p) => `proj:${p.key}`),
+        ];
+        d.ui.collapsedSections = Object.fromEntries(keys.map((key) => [key, value]));
+      });
+    core.mutateState((d) => {
+      d.sessions.tb2 = drv.patchSessionView(d.sessions.tb2, { shelf: "snoozed", snoozedUntil: Date.now() + 3600000 });
+    });
+    for (const boringSidebarEnabled of [false, true]) {
+      core.updateSettings({ boringSidebarEnabled });
+      collapse(false);
+      draw();
+      const open = core.navigableThreadIds();
+      assert.ok(open.length >= 3 && open.includes("tb2"));
+      assert.deepEqual(core.navigableThreadIds("shown"), open);
+      collapse(true);
+      draw();
+      assert.deepEqual(core.navigableThreadIds(), open, "collapsing keeps every thread and its place");
+      const shown = core.navigableThreadIds("shown");
+      assert.ok(!shown.includes("tb2"));
+      const at = open.indexOf("tb2");
+      focus("tb2");
+      assert.equal(press("next_thread"), open[(at + 1) % open.length], "steps to the neighbor of a collapsed thread");
+      assert.equal(press("prev_thread"), open.at(at - 1));
+      focus(open.at(at - 1));
+      assert.equal(press("next_thread"), "tb2", "steps into a collapsed shelf");
+      assert.equal(press(`select_thread_${shown.length + 1}`), undefined, "number keys count the rows on screen");
+    }
+  });
+
+  test("top tab keys step through the main terminal and open files", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, resetLayout, mountView, flushAsync } = drv;
+    drv.seedWorkspace();
+    resetLayout();
+    host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+    for (const name of ["a.ts", "b.ts"]) {
+      core.openFileInStage("tb1", { path: `/tmp/alpha/${name}`, name, machine: null, preview: false });
+    }
+    core.setFileStageMode("tb1", "terminal_full");
+    const files = core.getThreadFileStage("tb1").files.map((file) => file.path);
+    const press = async (cmd) => {
+      const { view } = mountView("keep-header");
+      host.commandQueue.push(cmd);
+      await flushAsync();
+      view.close?.();
+      const stage = core.getThreadFileStage("tb1");
+      return stage.mode === "terminal_full" ? "terminal" : stage.activePath;
+    };
+    const children = core.resolveSubtabChildren("tb1").length;
+    assert.equal(await press(`select_tab_${children + 2}`), files[0]);
+    assert.equal(await press("next_tab"), files[1]);
+    assert.equal(await press("next_tab"), "terminal", "wraps back to the main terminal");
+    assert.equal(await press("prev_tab"), files.at(-1));
+    assert.equal(await press("select_tab_1"), "terminal");
+
+    // Leaving split view keeps the split list, but the header draws files in plain order again.
+    core.splitFileTab("tb1", files[0], null, "row");
+    core.setFileStageMode("tb1", "terminal_full");
+    core.activateFileTab("tb1", files[1], null);
+    assert.equal(await press("next_tab"), "terminal", "the last file in the header wraps to the terminal");
   });
   test("3-(3): keep-header tooltips, breadcrumb, popup toggle both orders & inline rename", async () => {
     const drv = createUiDriver();
@@ -129,6 +311,37 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
       assert.equal(host.overlays.length, preClick + 1);
       assert.equal(typeof host.overlays.at(-1).spec.at?.x, "number", "a clicked trigger still anchors to its bounds");
       core.closeActivePopup("action");
+      // The machine switcher sits at the window's bottom edge: its popup ends 4px above the button,
+      // starts at the button's left edge, and grows upward at any zoom.
+      const savedZoom = host.settings.zoom;
+      try {
+        for (const zoom of [1, 1.25]) {
+          host.settings.zoom = zoom;
+          const button = { x: 320, y: 840, width: 140, height: 20 };
+          core.openHandoffPopup({ bounds: button }, { tabId: "tb1" });
+          const { spec } = host.overlays.at(-1);
+          assert.equal(spec.mod, "keep-handoff");
+          assert.equal(spec.at.x, button.x, "the popup starts at the button's left edge");
+          const bottom = spec.at.y + spec.height * zoom;
+          const gap = button.y - bottom;
+          assert.ok(gap >= 4 * zoom && gap < 6 * zoom, `the popup ends just above the button (gap ${gap} at ${zoom})`);
+          const { view: hoView, cx: hoCx } = mountView("keep-handoff", { ...spec.props, overlay: "ov-ho-above" });
+          const column = hoView.render(hoCx);
+          assert.equal(nodeProps(column).h, spec.height, "the column takes the popup's full height");
+          assert.deepEqual(
+            nodeChildren(column).map((n) => nodeId(n)),
+            ["ho-outside", "keep-handoff-popup"],
+            "the card sits at the bottom of the column"
+          );
+          const closed = host.closedOverlays.length;
+          clickElement(column, "ho-outside");
+          assert.equal(host.closedOverlays.length, closed + 1, "a press above the card closes the popup");
+          hoView.close?.();
+          core.closeActivePopup("action");
+        }
+      } finally {
+        host.settings.zoom = savedZoom;
+      }
       // A click with no trigger bounds (a menu item opening a popup) still opens at the pointer.
       core.toggleAnchoredPopup({ triggerId: "cm-snooze", mod: "keep-snooze", width: core.UI.popupSnoozeW });
       assert.equal(host.overlays.at(-1).spec.at, undefined, "a clicked menu item keeps the host pointer placement");
@@ -280,6 +493,11 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         true,
         "hdr-thread-agent stays visible across widths"
       );
+      nodeHandler(hdrRootNode, "size_change")({ width: 328, height: 46 }, hdrWCx);
+      const narrow = drv.collectIds(hdrWView.render(hdrWCx));
+      for (const id of ["hdr-thread-title-btn", "hdr-settle", "hdr-panel-toggle", "hdr-more"])
+        assert.ok(narrow.includes(id));
+      assert.ok(!narrow.includes("hdr-pin"), "Pin remains in More when action space is scarce");
       nodeHandler(hdrRootNode, "size_change")({ width: 800, height: 42 }, hdrWCx);
       hdrWView.startRename?.(host.focused?.tabId, hdrWCx);
       const hdrRenameTree = hdrWView.render(hdrWCx);
@@ -545,17 +763,98 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           new Map((host.agents || []).map((a) => [a.address, a]))
         );
         assert.equal(compactWithChild.isWorkingNow, true);
-        assert.equal(
-          sbView.cardRowHeight(compactWithChild, { ...core.getSettings(), uxCompactRows: true }),
-          58,
-          "cardRowHeight matches slimRow 58px height when uxCompactRows is true and children exist"
-        );
-        const compactWithoutChild = { ...compactWithChild, children: null };
-        assert.equal(
-          sbView.cardRowHeight(compactWithoutChild, { ...core.getSettings(), uxCompactRows: true }),
-          38,
-          "cardRowHeight returns 38px when uxCompactRows is true and no children exist"
-        );
+        for (const [compact, grouped, multiline, height, shelfCompact] of [
+          [false, false, false, 96, true],
+          [false, false, false, 96, false],
+          [true, false, false, 42, true],
+          [true, false, false, 42, false],
+          [false, true, true, 58, true],
+          [true, true, true, 42, false],
+          [false, true, false, 38, false],
+        ]) {
+          const settings = {
+            ...core.getSettings(),
+            uxCompactRows: compact,
+            uxCompactShelfRows: shelfCompact,
+            boringSidebarEnabled: grouped,
+            boringSidebarMultilineRows: multiline,
+          };
+          const waitRow = sbView.rowNodeFor(
+            core.C(),
+            { ...compactWithChild, badge: { id: "pending_approval" } },
+            "attn",
+            settings,
+            "tb1",
+            Date.now()
+          );
+          assert.ok(
+            drv.collectText(waitRow).includes(core.t("badge.shortApprove")),
+            "Approval remains visible in every layout"
+          );
+          sbView.hoveredRow = "tb1";
+          const savedW = sbView.viewW;
+          sbView.viewW = 312;
+          const hovering = sbView.rowNodeFor(
+            core.C(),
+            { ...compactWithChild, canAwaitChildren: true, badge: { id: "pending_approval" } },
+            "attn",
+            settings,
+            "tb1",
+            Date.now()
+          );
+          assert.ok(drv.collectText(hovering).includes(core.t("badge.shortApprove")));
+          for (const action of ["pin", "snz", "await", "stl"]) assert.ok(findById(hovering, `ra-${action}-tb1`).node);
+          if (compact || grouped) {
+            sbView.viewW = 220;
+            const narrow = sbView.rowNodeFor(
+              core.C(),
+              {
+                ...compactWithChild,
+                machine: "long-host-name",
+                canAwaitChildren: true,
+                badge: { id: "pending_approval" },
+              },
+              "attn",
+              settings,
+              "tb1",
+              Date.now()
+            );
+            assert.equal(drv.collectTooltips(narrow).get("ra-status-tb1"), core.t("badge.shortApprove"));
+            assert.ok(findById(narrow, "ra-stl-tb1").node);
+            assert.ok(!drv.collectText(narrow).includes("long-host-name"));
+          }
+          sbView.viewW = savedW;
+          sbView.hoveredRow = null;
+          for (const section of ["active", "pinned", "attn", "working", "settled", "snoozed"]) {
+            for (const item of [
+              compactWithChild,
+              { ...compactWithChild, children: null, title: "A" },
+              {
+                ...compactWithChild,
+                branch: "feature/" + "long".repeat(20),
+                title: "긴 이름 ".repeat(30),
+                machine: "peer",
+                pr: { number: 7 },
+                children: { total: 3, working: 1 },
+              },
+            ]) {
+              const pinned = section === "pinned";
+              const row = sbView.rowNodeFor(
+                core.C(),
+                { ...item, pinned, sidebarShelf: section },
+                section,
+                settings,
+                "tb1",
+                Date.now()
+              );
+              assert.equal(
+                nodeProps(findById(row, "th-item-tb1").node).h,
+                pinned ? 96 : ["working", "snoozed", "settled"].includes(section) ? (shelfCompact ? 42 : 96) : height,
+                `${section} respects independent list and shelf densities`
+              );
+            }
+          }
+        }
 
         // hdr-reattach shows when detachedFromTab is present
         const { view: hdrView, cx: hdrCx } = mountView("keep-header");
@@ -1314,6 +1613,60 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     }
   });
 
+  test("the main tab keeps its place and width while the other header tabs scroll", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { seedWorkspace, mountView, core, findById, clickElement, stats } = drv;
+    seedWorkspace();
+    core.updateSettings({ ...core.DEFAULT_SETTINGS, subtabsPlacement: "auto" });
+    const { view, cx } = mountView("keep-header");
+    const names = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts", "h.ts"];
+    for (const name of names) core.openFileInStage("tb1", { path: `/tmp/alpha/${name}`, name, preview: false });
+    const resize = (width) => {
+      view.render(cx);
+      nodeHandler(findById(view.render(cx), "keep-header-root").node, "size_change")({ width, height: 46 }, cx);
+      view.render(cx);
+    };
+    resize(960);
+    assert.equal(core.getHeaderSubtabsMode(), "header", "many tabs scroll in the header instead of moving below it");
+    const main = findById(view.render(cx), "hdr-thread-title-btn").node;
+    assert.ok("flex_none" in nodeProps(main) && !("flex_initial" in nodeProps(main)), "other tabs cannot squeeze it");
+    const strip = () => findById(view.render(cx), "hdr-tabs-scroll").node;
+    assert.equal(findById(strip(), "hdr-thread-title-btn").node, null, "it is outside the scrolling part");
+    assert.ok(findById(strip(), "hdr-filetab-7").node);
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 7, "the opened file is brought into view");
+
+    // Eight 100px tabs, 256px visible between the arrows, scrolled to 250px: tabs 2 and 5 are cut off.
+    for (const slot of nodeChildren(strip())) nodeHandler(slot, "size_change")({ width: 100, height: 46 }, cx);
+    nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 300, height: 46 }, cx);
+    view._tabScroll._mockOffset = { x: 250, y: 0 };
+    clickElement(view.render(cx), "hdr-tabs-left");
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 2);
+    clickElement(view.render(cx), "hdr-tabs-right");
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 5);
+    // A tab wider than the visible part must not trap the right arrow.
+    nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 120, height: 46 }, cx);
+    view._tabScroll._mockOffset = { x: 0, y: 0 };
+    clickElement(view.render(cx), "hdr-tabs-right");
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 1);
+    nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 820, height: 46 }, cx);
+    assert.equal(findById(view.render(cx), "hdr-tabs-left").node, null, "no arrows when every tab fits");
+
+    resize(1200);
+    for (const name of ["a.ts", "b.ts", "c.ts"]) core.splitFileTab("tb1", `/tmp/alpha/${name}`, null, "row");
+    view.render(cx);
+    assert.equal(view._splitScroll.scrollToCalls.at(-1), 2, "the split file just opened is brought into view");
+    for (const name of ["a.ts", "b.ts", "c.ts"]) core.unsplitFileTab("tb1", `/tmp/alpha/${name}`, null);
+    core.activateFileTab("tb1", "/tmp/alpha/h.ts", null);
+
+    resize(700);
+    assert.equal(core.getHeaderSubtabsMode(), "overlay", "a narrow header still moves the tabs below it");
+    resize(960);
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 7, "back in the header, the active tab is in view again");
+    view.close();
+    assert.equal(stats.scrollReleased, stats.scrollCreated);
+  });
+
   test("21: unified 46px header tabs, right-stacked split rail, 3-way subtabsPlacement & keep-statusbar", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -1344,6 +1697,21 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     assert.ok(findById(wideTree, "hdr-thread-agent")?.node, "main tab keeps agent icon");
     assert.ok(findById(wideTree, "hdr-subtab-0")?.node, "sub-agent tab renders in header left rail");
     assert.ok(findById(wideTree, "hdr-filetab-0")?.node, "unsplit file tab renders in header left rail");
+    const tabTextSizes = (id) => {
+      const out = [];
+      walkTree(findById(wideTree, id).node, (n) => {
+        const sz = nodeProps(n)?.text_size;
+        if (typeof sz === "number" && nodeChildren(n).some((c) => typeof c === "string")) out.push(sz);
+      });
+      return out;
+    };
+    assert.deepEqual(tabTextSizes("hdr-thread-title-btn"), [core.UI.fsSub], "main session tab uses fsSub");
+    assert.deepEqual(tabTextSizes("hdr-subtab-0"), [core.UI.fsSub], "sub-agent tab uses fsSub");
+    assert.deepEqual(
+      tabTextSizes("hdr-filetab-0"),
+      [core.UI.fsMicro, core.UI.fsSub],
+      "file tab uses fsMicro ext badge and fsSub label"
+    );
     assert.equal(core.getHeaderSubtabsMode(), "header");
 
     // Split file tab -> moves to right-stacked header split rail, unsplit returns to left rail

@@ -105,14 +105,23 @@ pub fn evaluate_preflight(
         .and_then(|p| p.installed_agents.clone())
         .unwrap_or_default();
 
-    let requested = requested_target_agent
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(agent);
+    let explicit_target = requested_target_agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested = explicit_target.unwrap_or(agent);
     let mut target_agent = requested.to_string();
+    let explicit_cross_harness = explicit_target.is_some_and(|t| t != agent);
+    let cross_harness = !agent.is_empty() && target_agent != agent;
     let non_native =
         !agent.is_empty() && agent != "shell" && !crate::domain::agents::is_handoff_native(agent);
-    let mut will_fallback = mode == "handoff_only" || mode == "offline_summary" || non_native;
-    let mut fallback_reason: Option<String> = if agent == "agy" {
+    let mut will_fallback =
+        mode == "handoff_only" || mode == "offline_summary" || non_native || cross_harness;
+    let mut fallback_reason: Option<String> = if cross_harness {
+        Some(format!(
+            "Cross-harness handoff ({} → {}) via HANDOFF.md",
+            agent, target_agent
+        ))
+    } else if agent == "agy" {
         Some("Antigravity continues cleanly via HANDOFF.md".into())
     } else if non_native {
         Some(format!("{} continues cleanly via HANDOFF.md", agent))
@@ -124,12 +133,12 @@ pub fn evaluate_preflight(
         None
     };
 
-    if agent != "shell" && !target_agents.is_empty() {
+    if target_agent != "shell" && !target_agents.is_empty() {
         let same_installed = target_agents
             .iter()
             .any(|a| a.agent == target_agent && a.installed);
         if !same_installed {
-            if cross_agent_fallback {
+            if !explicit_cross_harness && cross_agent_fallback {
                 if let Some(alt) = crate::workers::handoff::agents::pick_handoff_fallback_agent(
                     &target_agents,
                     &target_agent,
@@ -158,20 +167,25 @@ pub fn evaluate_preflight(
                     );
                 }
             } else {
+                let missing_name = target_agent.clone();
                 issues.push(HandoffIssue {
                     severity: "block".into(),
                     code: "target_agent_missing".into(),
-                    title: format!("{} is not installed on target", agent),
-                    detail:
+                    title: format!("{} is not installed on target", missing_name),
+                    detail: if explicit_cross_harness {
+                        "Choose an installed target harness or switch back to the source harness."
+                            .into()
+                    } else {
                         "Enable cross-agent fallback in Settings or install the CLI on the target."
-                            .into(),
+                            .into()
+                    },
                 });
             }
         }
     }
 
     if target_agent != "shell" && !crate::domain::agents::supports_handoff_prompt(&target_agent) {
-        if cross_agent_fallback {
+        if !explicit_cross_harness && cross_agent_fallback {
             if let Some(alt) = crate::workers::handoff::agents::pick_handoff_fallback_agent(
                 &target_agents,
                 &target_agent,
@@ -209,9 +223,13 @@ pub fn evaluate_preflight(
                     "{} cannot receive a startup HANDOFF.md prompt automatically",
                     target_agent
                 ),
-                detail:
+                detail: if explicit_cross_harness {
+                    "Choose a target harness that supports startup handoff prompts or switch back to the source harness."
+                        .into()
+                } else {
                     "Choose a target agent that supports initial handoff prompts or enable cross-agent fallback."
-                        .into(),
+                        .into()
+                },
             });
         }
     }
@@ -348,6 +366,7 @@ pub fn evaluate_preflight(
         reuse_worktree,
         issues,
         gitignored_candidates,
+        target_installed_agents: target_agents,
     }
 }
 
@@ -380,48 +399,122 @@ mod tests {
     fn preflight_handles_promptless_target_agent_by_fallback_setting() {
         let tmp = tempfile::TempDir::new().unwrap();
         let peer = mk_peer(&[("kimi", true), ("claude", true)]);
+        let evaluate = |cross_agent_fallback, requested_target_agent| {
+            evaluate_preflight(
+                "tab_1",
+                "local",
+                "peer-b",
+                Some(&peer),
+                "linux",
+                tmp.path(),
+                "kimi",
+                "full_context",
+                "keep",
+                "working_tree",
+                cross_agent_fallback,
+                requested_target_agent,
+                false,
+                0,
+                &[],
+                tmp.path().to_string_lossy().into_owned(),
+                false,
+                None,
+                &[],
+                &[],
+            )
+        };
 
-        let blocked = evaluate_preflight(
+        for requested_target_agent in [None, Some("kimi")] {
+            let blocked = evaluate(false, requested_target_agent);
+            assert!(!blocked.can_move);
+            assert_eq!(blocked.target_agent, "kimi");
+            let issue = blocked
+                .issues
+                .iter()
+                .find(|i| i.code == "target_agent_no_handoff_prompt")
+                .unwrap();
+            assert_eq!(
+                issue.detail,
+                "Choose a target agent that supports initial handoff prompts or enable cross-agent fallback."
+            );
+
+            let fallback = evaluate(true, requested_target_agent);
+            assert!(fallback.can_move);
+            assert_eq!(fallback.target_agent, "claude");
+            assert!(fallback.will_fallback);
+            assert!(fallback
+                .issues
+                .iter()
+                .any(|i| i.code == "cross_agent_fallback"));
+        }
+    }
+
+    #[test]
+    fn preflight_blocks_explicit_promptless_target_without_offering_fallback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let peer = mk_peer(&[("amp", true), ("claude", true)]);
+
+        for cross_agent_fallback in [false, true] {
+            let blocked = evaluate_preflight(
+                "tab_1",
+                "local",
+                "peer-b",
+                Some(&peer),
+                "linux",
+                tmp.path(),
+                "claude",
+                "auto",
+                "keep",
+                "working_tree",
+                cross_agent_fallback,
+                Some("amp"),
+                false,
+                0,
+                &[],
+                tmp.path().to_string_lossy().into_owned(),
+                false,
+                None,
+                &[],
+                &[],
+            );
+            assert!(!blocked.can_move);
+            assert_eq!(blocked.target_agent, "amp");
+            assert!(!blocked.issues.iter().any(|i| matches!(
+                i.code.as_str(),
+                "cross_agent_fallback" | "target_agent_missing"
+            )));
+            let issue = blocked
+                .issues
+                .iter()
+                .find(|i| i.code == "target_agent_no_handoff_prompt")
+                .unwrap();
+            assert_eq!(issue.severity, "block");
+            assert_eq!(
+                issue.detail,
+                "Choose a target harness that supports startup handoff prompts or switch back to the source harness.",
+                "cross-agent fallback setting: {cross_agent_fallback}"
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_keeps_source_harness_by_default_and_honors_explicit_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let peer = mk_peer(&[("omp", true), ("claude", true), ("codex", false)]);
+
+        let default_rep = evaluate_preflight(
             "tab_1",
             "local",
             "peer-b",
             Some(&peer),
             "linux",
             tmp.path(),
-            "kimi",
-            "full_context",
-            "keep",
-            "working_tree",
-            false,
-            Some("kimi"),
-            false,
-            0,
-            &[],
-            tmp.path().to_string_lossy().into_owned(),
-            false,
-            None,
-            &[],
-            &[],
-        );
-        assert!(!blocked.can_move);
-        assert!(blocked
-            .issues
-            .iter()
-            .any(|i| i.code == "target_agent_no_handoff_prompt"));
-
-        let fallback = evaluate_preflight(
-            "tab_1",
-            "local",
-            "peer-b",
-            Some(&peer),
-            "linux",
-            tmp.path(),
-            "kimi",
-            "full_context",
+            "omp",
+            "auto",
             "keep",
             "working_tree",
             true,
-            Some("kimi"),
+            None,
             false,
             0,
             &[],
@@ -431,12 +524,72 @@ mod tests {
             &[],
             &[],
         );
-        assert!(fallback.can_move);
-        assert_eq!(fallback.target_agent, "claude");
-        assert!(fallback.will_fallback);
-        assert!(fallback
+        assert!(default_rep.can_move);
+        assert_eq!(default_rep.target_agent, "omp");
+        assert!(!default_rep.will_fallback);
+        assert_eq!(default_rep.target_installed_agents.len(), 3);
+
+        let explicit_ok = evaluate_preflight(
+            "tab_1",
+            "local",
+            "peer-b",
+            Some(&peer),
+            "linux",
+            tmp.path(),
+            "omp",
+            "auto",
+            "keep",
+            "working_tree",
+            true,
+            Some("claude"),
+            false,
+            0,
+            &[],
+            tmp.path().to_string_lossy().into_owned(),
+            false,
+            None,
+            &[],
+            &[],
+        );
+        assert!(explicit_ok.can_move);
+        assert_eq!(explicit_ok.target_agent, "claude");
+        assert!(explicit_ok.will_fallback);
+        assert!(explicit_ok
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("omp → claude")));
+
+        let explicit_missing = evaluate_preflight(
+            "tab_1",
+            "local",
+            "peer-b",
+            Some(&peer),
+            "linux",
+            tmp.path(),
+            "omp",
+            "auto",
+            "keep",
+            "working_tree",
+            true,
+            Some("codex"),
+            false,
+            0,
+            &[],
+            tmp.path().to_string_lossy().into_owned(),
+            false,
+            None,
+            &[],
+            &[],
+        );
+        assert!(!explicit_missing.can_move);
+        let issue = explicit_missing
             .issues
             .iter()
-            .any(|i| i.code == "cross_agent_fallback"));
+            .find(|i| i.code == "target_agent_missing" && i.title.contains("codex"))
+            .unwrap();
+        assert_eq!(
+            issue.detail,
+            "Choose an installed target harness or switch back to the source harness."
+        );
     }
 }

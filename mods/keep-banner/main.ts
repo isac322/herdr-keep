@@ -1,6 +1,6 @@
 import { View, div, svg, type AsyncContext, type Color, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, spaces, panes, layout } from "herdr";
+import { focused, spaces, panes } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -81,7 +81,7 @@ export default class KeepBanner extends View {
           id: "banner-daemon-reconnect",
           label: t("daemon.reconnect"),
           variant: "warn",
-          size: "sm",
+          flush: true,
           minW: 84,
           onClick: () => reconnectDaemon(),
         });
@@ -103,7 +103,7 @@ export default class KeepBanner extends View {
           id: "banner-daemon-reconnect",
           label: t("daemon.reconnect"),
           variant: "default",
-          size: "sm",
+          flush: true,
           minW: 84,
           onClick: () => reconnectDaemon(),
         });
@@ -117,7 +117,7 @@ export default class KeepBanner extends View {
           id: "banner-daemon-reconnect",
           label: t("daemon.reconnect"),
           variant: "warn",
-          size: "sm",
+          flush: true,
           minW: 84,
           onClick: () => reconnectDaemon(),
         });
@@ -147,14 +147,13 @@ export default class KeepBanner extends View {
         }
         secondaryBtn = h_flex()
           .flex_none()
-          .gap(6)
-          .items_center()
+          .h_full()
           .child(
             zedBtn(c, {
               id: "banner-refresh-peers",
               label: t("common.refresh"),
               variant: "default",
-              size: "sm",
+              flush: true,
               minW: 72,
               onClick: (_e, cx) => {
                 refreshDaemonPeers()
@@ -169,7 +168,7 @@ export default class KeepBanner extends View {
                 id: "banner-dismiss-peer",
                 label: t("common.dismiss"),
                 variant: "default",
-                size: "sm",
+                flush: true,
                 minW: 68,
                 onClick: () => {
                   mutateUi((u) => {
@@ -186,7 +185,7 @@ export default class KeepBanner extends View {
           id: "banner-open-machines",
           label: t("daemon.openMachines"),
           variant: "warn",
-          size: "sm",
+          flush: true,
           minW: 84,
           onClick: () => openSettingsDialog({ tab: "machines" }),
         });
@@ -208,7 +207,7 @@ export default class KeepBanner extends View {
             id: "banner-primary-act",
             label: t("common.wakeNow"),
             variant: "warn",
-            size: "sm",
+            flush: true,
             minW: 78,
             onClick: () => wakeThread(tabId),
           });
@@ -231,7 +230,7 @@ export default class KeepBanner extends View {
             id: "banner-primary-act",
             label: t("common.unsettle"),
             variant: "primary",
-            size: "sm",
+            flush: true,
             minW: 78,
             onClick: () => unsettleThread(tabId),
           });
@@ -240,7 +239,7 @@ export default class KeepBanner extends View {
               id: "banner-resume-keep",
               label: t("common.resume"),
               variant: "default",
-              size: "sm",
+              flush: true,
               minW: 72,
               onClick: () => resumeThread(tabId),
             });
@@ -255,7 +254,7 @@ export default class KeepBanner extends View {
             id: "banner-primary-act",
             label: t("common.dismiss"),
             variant: "default",
-            size: "sm",
+            flush: true,
             minW: 72,
             onClick: () => dismissWoke(tabId),
           });
@@ -285,7 +284,7 @@ export default class KeepBanner extends View {
             id: "banner-primary-act",
             label: t("common.dismiss"),
             variant: "default",
-            size: "sm",
+            flush: true,
             minW: 72,
             onClick: () => {
               void handoffDismissBanner(tabId);
@@ -296,11 +295,11 @@ export default class KeepBanner extends View {
 
       return h_flex()
         .id("banner-anim")
-        .size_full()
-        .px(14)
+        .w_full()
+        .h(UI.dlgFootH)
+        .pl(8)
         .items_center()
-        .justify_between()
-        .gap(10)
+        .gap(8)
         .bg(bg)
         .transition("opacity", { duration: 150, easing: "ease-out" })
         .child(
@@ -309,15 +308,14 @@ export default class KeepBanner extends View {
             .gap(8)
             .items_center()
             .min_w(0)
-            .child(svg(I(iconName)).w(16).h(16).flex_none().text_color(iconColor))
-            .child(flexTruncateText(msg, { size: UI.fsControl, weight: "medium", color: textColor, flex: false }))
+            .child(svg(I(iconName)).size(13).flex_none().text_color(iconColor))
+            .child(flexTruncateText(msg, { size: UI.fsSub, weight: "medium", color: textColor, flex: false }))
             .when(Boolean(inlinePill), (el) => el.child(inlinePill!))
         )
         .child(
           h_flex()
             .flex_none()
-            .gap(6)
-            .items_center()
+            .h_full()
             .when(Boolean(secondaryBtn), (el) => el.child(secondaryBtn!))
             .when(Boolean(primaryBtn), (el) => el.child(primaryBtn!))
         );

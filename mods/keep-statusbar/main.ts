@@ -24,6 +24,7 @@ import {
   getLocalHostLabel,
   getActiveHandoffForTab,
   capturePopupTriggerPress,
+  HANDOFF_TRIGGER_ID,
   openHandoffPopup,
   openExternalUrl,
   sortTrackedPrs,
@@ -318,7 +319,7 @@ export default class KeepStatusbar extends View {
                   role: "button",
                   label: hostName,
                   onMouseDownLeft: (ev) => {
-                    this._handoffPress = capturePopupTriggerPress("sb-machine-btn", ev);
+                    this._handoffPress = capturePopupTriggerPress(HANDOFF_TRIGGER_ID, ev);
                   },
                   onClick: () => {
                     const press = this._handoffPress || { bounds: null, suppressOpen: false };

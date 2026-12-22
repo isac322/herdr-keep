@@ -15,7 +15,20 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
   test("3-(7): keep-diff & #24 QA-01..QA-08 async state/race invariants", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
-    const { stats, host, resetLayout, mountView, core, collectIds, collectText, clickElement, flushAsync } = drv;
+    const {
+      stats,
+      host,
+      resetLayout,
+      mountView,
+      core,
+      collectIds,
+      collectText,
+      collectTooltips,
+      clickElement,
+      flushAsync,
+    } = drv;
+    // The Changes header shows the folder name; its full path is the location tooltip.
+    const withLoc = (tree) => [...collectText(tree), collectTooltips(tree).get("diff-loc") ?? ""].join("\n");
     drv.seedWorkspace();
     // --- (7) keep-diff: async daemon RPC refresh, section toggle, virtual list, stopWatch on hidden ---
     {
@@ -159,7 +172,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
               truncated: true,
             });
             await flushAsync();
-            const loadedATxt = collectText(v24.render(cx24)).join("\n");
+            const loadedATxt = withLoc(v24.render(cx24));
             assert.ok(
               loadedATxt.includes("/tmp/alpha") &&
                 loadedATxt.includes("alpha-only.txt") &&
@@ -197,7 +210,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
 
             const resolveWt = setDeferred("local::/tmp/alpha-wt");
             const bFrame0Tree = v24.render(cx24);
-            const bFrame0Txt = collectText(bFrame0Tree).join("\n");
+            const bFrame0Txt = withLoc(bFrame0Tree);
             assert.ok(bFrame0Txt.includes("/tmp/alpha-wt"), "QA-01: Frame 0 header switches to Path B");
             assert.ok(bFrame0Txt.includes(core.t("diff.loading")), "QA-01: Frame 0 shows diff.loading on path switch");
             assert.ok(
@@ -210,7 +223,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
             );
             await flushAsync();
             const bInFlightTree = v24.render(cx24);
-            const bInFlightTxt = collectText(bInFlightTree).join("\n");
+            const bInFlightTxt = withLoc(bInFlightTree);
             assert.ok(
               bInFlightTxt.includes("/tmp/alpha-wt") &&
                 bInFlightTxt.includes(core.t("diff.loading")) &&
@@ -368,7 +381,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
             // Switch from errored A -> pending B clears error immediately
             host.focused = { space: "sp-ok", tab: "tb-ok", pane: "p-ok" };
             const resolveOkB = setDeferred("local::/tmp/ok-repo");
-            const okFrame0Txt = collectText(v24.render(cx24)).join("\n");
+            const okFrame0Txt = withLoc(v24.render(cx24));
             assert.ok(
               okFrame0Txt.includes("/tmp/ok-repo") &&
                 okFrame0Txt.includes(core.t("diff.loading")) &&
@@ -485,7 +498,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
               truncated: false,
             });
             await flushAsync();
-            const afterStaleBTxt = collectText(v24.render(cx24)).join("\n");
+            const afterStaleBTxt = withLoc(v24.render(cx24));
             assert.ok(
               afterStaleBTxt.includes("/tmp/gamma") &&
                 afterStaleBTxt.includes("gamma.ts") &&
@@ -506,7 +519,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
             await flushAsync();
             host.focused = { space: "sp-c", tab: "tb-c", pane: "p-c" };
             const resolveBackC = setDeferred("local::/tmp/gamma");
-            const backCFrame0 = collectText(v24.render(cx24)).join("\n");
+            const backCFrame0 = withLoc(v24.render(cx24));
             assert.ok(backCFrame0.includes("/tmp/gamma") && backCFrame0.includes(core.t("diff.loading")));
             await flushAsync();
             resolveBackC({
@@ -545,7 +558,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
               truncated: false,
             });
             await flushAsync();
-            const midBFrame0 = collectText(v24.render(cx24)).join("\n");
+            const midBFrame0 = withLoc(v24.render(cx24));
             assert.ok(
               midBFrame0.includes("/tmp/beta") &&
                 midBFrame0.includes(core.t("diff.loading")) &&
@@ -609,7 +622,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
             const preRemoteSwitchCancel = stats.watchCanceled;
             host.focused = { space: "sp-rem", tab: "tb-rem", pane: "p-rem" };
             const resolveRemApp = setDeferred("gpu-box::/srv/app");
-            const remFrame0Txt = collectText(v24.render(cx24)).join("\n");
+            const remFrame0Txt = withLoc(v24.render(cx24));
             assert.ok(
               remFrame0Txt.includes("@gpu-box") &&
                 remFrame0Txt.includes("/srv/app") &&
@@ -635,7 +648,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
             host.focused = { space: "sp-loc", tab: "tb-loc", pane: "p-loc" };
             const resolveReopen = setDeferred("local::/srv/app");
             resetLayout({ panelHidden: false });
-            const reopenFrame0Txt = collectText(v24.render(cx24)).join("\n");
+            const reopenFrame0Txt = withLoc(v24.render(cx24));
             assert.ok(
               reopenFrame0Txt.includes("/srv/app") &&
                 reopenFrame0Txt.includes(core.t("diff.loading")) &&
@@ -745,6 +758,13 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         assert.equal(nodeProps(findById(tree, "keep-files-list").node).count, 1, "filter narrows virtual list");
         clickElement(tree, "files-filter-clear");
         assert.equal(view.filterQuery, "", "clear resets file filter");
+        view.filterInput.set_value("zzznomatch");
+        view.filterInput.emit("change", {}, cx);
+        tree = view.render(cx);
+        assert.ok(collectText(tree).includes(core.t("files.noMatches")));
+        assert.ok(!collectText(tree).includes(core.t("files.emptyFolder")));
+        assert.ok(drv.pressKey(tree, "files-filter-bar", "escape")._stopped);
+        assert.equal(nodeProps(findById(view.render(cx), "keep-files-list").node).count, 131);
 
         // Clicking a file opens it in main file stage as a full-screen preview tab by default (fileOpenMode="full", 0 SIGWINCH)
         const listNode = findById(view.render(cx), "keep-files-list").node;
@@ -773,6 +793,18 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         assert.ok(fv.editorState, "keep-file-viewer creates EditorState for opened file");
         const fvTexts = collectText(fv.render(fvCx));
         assert.ok(fvTexts.includes("file-000.js"), "keep-file-viewer renders exact filename case");
+        const second = `${tmpFilesDir}/file-001.js`;
+        core.openFileInStage("tb1", { path: second, name: "file-001.js", machine: null, preview: false });
+        const switching = fv.render(fvCx);
+        assert.ok(collectText(switching).includes("file-001.js"));
+        assert.ok(
+          collectText(switching).includes(core.t("files.loadingFile")),
+          "The previous file is hidden in the very first frame"
+        );
+        await flushAsync();
+        assert.equal(fv.primaryDoc.path, second);
+        assert.ok(!collectText(fv.render(fvCx)).includes(core.t("files.loadingFile")));
+        core.closeFileTab("tb1", second, null);
 
         core.closeFileTab("tb1", stageAfterOpen.files[0].path, null);
         assert.equal(core.getThreadFileStage("tb1").files.length, 0);
@@ -866,6 +898,106 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       }
     }
   });
+  test("#153: a view covering the terminal keeps the keyboard after a press elsewhere", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, core, findById, flushAsync } = drv;
+    drv.seedWorkspace();
+    const repo = "/srv/repo";
+    host.spaces[0].folder = repo;
+    host.panes[0].cwd = repo;
+    host.readTextFileImpl = async () => "text\n";
+    host.shared.delete("keep.fileStage");
+    resetLayout({ panelTab: "files" });
+    const { view: fv, cx: fvCx } = mountView("keep-file-viewer", { slot: "right" });
+    core.openFileInStage("tb1", { path: `${repo}/a.txt`, name: "a.txt", machine: null, switchMode: "file_full" });
+    fv.render(fvCx);
+    await flushAsync();
+
+    const outside = {
+      button: "left",
+      click_count: 1,
+      local_position: { x: 900, y: 10 },
+      bounds: { width: 500, height: 600 },
+    };
+    const pressOutside = async (ev = outside) => {
+      const before = fv.focusHandle.focusCalls;
+      nodeHandler(findById(fv.render(fvCx), "keep-file-viewer-right").node, "mousedown_out")(ev, fvCx);
+      await flushAsync();
+      return fv.focusHandle.focusCalls - before;
+    };
+    assert.equal(await pressOutside(), 1, "full-screen viewer takes the keyboard back");
+    assert.equal(core.getThreadFileStage("tb1").focus, "files", "the open file stays the current top tab");
+    assert.equal(
+      await pressOutside({ ...outside, local_position: { x: 20, y: 20 } }),
+      0,
+      "a press on something drawn over the viewer is left alone"
+    );
+
+    // Real inputs in other mods keep the cursor.
+    const { view: files } = mountView("keep-files");
+    files.filterInput.focus();
+    assert.equal(await pressOutside(), 0, "the Files filter keeps the cursor");
+    files.filterInput.blur();
+    assert.equal(await pressOutside(), 1);
+    files.filterInput.focus();
+    files.close();
+    assert.equal(await pressOutside(), 1, "an input closed while focused does not block the viewer");
+
+    host.shared.set("keep.openDialogs", { "keep-settings": "o1" });
+    assert.equal(await pressOutside(), 0, "an open dialog keeps the keyboard");
+    host.shared.set("keep.openDialogs", {});
+
+    // Renaming returns the keyboard to the viewer, not to the hidden terminal.
+    const { view: hdr, cx: hdrCx } = mountView("keep-header", {});
+    for (const finish of ["commitRename", "cancelRename"]) {
+      hdr.startRename("tb1", hdrCx);
+      assert.equal(await pressOutside(), 0, "the rename field keeps the cursor");
+      const runsAt = host.runs.length;
+      hdr[finish](hdrCx);
+      const cmds = host.runs.slice(runsAt).map((r) => r.cmd);
+      assert.ok(cmds.includes("keep-file-viewer.focus") && !cmds.includes("pane.focus"), `${finish}: ${cmds}`);
+      assert.equal(await pressOutside(), 1);
+    }
+    hdr.close();
+
+    // Beside a visible terminal the press hands the keyboard over as before.
+    core.setFileStageMode("tb1", "split");
+    assert.equal(await pressOutside(), 0);
+    assert.equal(core.getThreadFileStage("tb1").focus, "terminal");
+    fv.close();
+  });
+
+  test("#153: double-clicking a file pins it instead of opening the row that moves under the pointer", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, core, findById, flushAsync } = drv;
+    drv.seedWorkspace();
+    const repo = "/srv/repo";
+    host.spaces[0].folder = repo;
+    host.panes[0].cwd = repo;
+    host.shared.delete("keep.fileStage");
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    host.wsMockActive = true;
+    host.rpcHandler = async (method) =>
+      method === "fs.files"
+        ? { cwd: repo, entries: ["src/", "a.txt"], total: 2, hasMore: false, partial: false, error: null }
+        : {};
+    resetLayout({ panelTab: "files" });
+    const { view, cx } = mountView("keep-files");
+    view.render(cx);
+    await flushAsync();
+    const click = () => nodeHandler(findById(view.render(cx), "keep-files-list").node, "item_click")("a.txt", cx);
+    click();
+    assert.equal(findById(view.render(cx), "files-active").node, null, "the list does not move between the clicks");
+    click();
+    assert.equal(core.getThreadFileStage("tb1").files[0].preview, false, "the second click pins the file");
+    await flushAsync();
+    assert.ok(findById(view.render(cx), "files-active").node, "the open-file row follows");
+    view.close();
+  });
+
   test("3-(8b): keep-files drag_paths & keep-file-viewer Find/Escape/legacy EditorState", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -1248,14 +1380,40 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         assert.equal(linkStage.activePath, "/w/src/a.ts");
         assert.equal(linkStage.files[0].line, 3);
         assert.equal(linkStage.files[0].column, 2);
-        assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "file-stage"));
+        const stageChanges = () =>
+          host.runs
+            .filter((r) => ["terminal-col", "file-stage", "file-stage-bottom"].includes(r.args?.id))
+            .map((r) => [r.cmd, r.args.id]);
+        assert.deepEqual(stageChanges(), [], "the link must not split the terminal before the header renders");
+        core.syncHostChrome();
+        assert.deepEqual(stageChanges(), [
+          ["layout.hide", "terminal-col"],
+          ["layout.show", "file-stage"],
+        ]);
         // Setting fileOpenMode='split' opens terminal links in split mode
-        host.shared.delete("keep.fileStage");
         host.shared.set("keep.settings", { fileOpenMode: "split" });
-        assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled", "fileOpenMode='split' handles link");
-        assert.equal(core.getThreadFileStage("tb1").mode, "split");
-        assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 1);
+        for (const [axis, slot] of [
+          ["row", "file-stage"],
+          ["col", "file-stage-bottom"],
+        ]) {
+          host.runs.length = 0;
+          host.shared.delete("keep.fileStage");
+          core.setFileSplitAxis("tb1", axis);
+          assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled");
+          assert.equal(core.getThreadFileStage("tb1").mode, "split");
+          assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 1);
+          core.syncHostChrome();
+          assert.deepEqual(stageChanges(), [["layout.show", slot]]);
+        }
         host.shared.delete("keep.settings");
+
+        // A standalone viewer has no header to reconcile its visibility.
+        host.layout = { id: "root", children: [{ id: "file-stage", hidden: true }] };
+        host.shared.delete("keep.fileStage");
+        host.runs.length = 0;
+        assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled");
+        assert.deepEqual(stageChanges(), [["layout.show", "file-stage"]]);
+        host.layout = JSON.parse(JSON.stringify(layoutJson));
         // Setting off disables link handling even on file-stage layout
         host.shared.set("keep.settings", { openFileLinksInPanel: false });
         assert.equal(await linkJs.handleLink(withPath("/w/src/b.ts")), "pass", "openFileLinksInPanel=false passes");
@@ -2009,5 +2167,391 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         resetLayout();
       }
     }
+  });
+
+  test("right panel: file diff focus, Show in Files, active-file routes, loading feedback & narrow head", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, core, findById, collectIds, collectText, clickElement, flushAsync } = drv;
+    drv.seedWorkspace();
+    core.stopDaemonSync({ disconnect: true });
+    core.clearToast();
+    await flushAsync();
+    const listings = {
+      "/tmp/alpha": ["notes/", "src/", "README.md"],
+      "/tmp/alpha/src": ["lib/", "app.js", "my file.ts"],
+    };
+    let holdFiles = null;
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.diff") {
+        return {
+          cwd: params.cwd,
+          repoRoot: "/tmp/alpha",
+          repoPrefix: "",
+          statusLines: [" M src/app.js", "R  old.ts -> src/my file.ts", " D gone.ts", "?? todo.md", "?? notes/"],
+          diffLines: [
+            { kind: "d", text: "diff --git a/src/app.js b/src/app.js" },
+            { kind: "@", text: "@@ -1 +1 @@" },
+            { kind: "-", text: "-APP_OLD" },
+            { kind: "+", text: "+APP_NEW" },
+            { kind: "d", text: "diff --git a/old.ts b/src/my file.ts" },
+            { kind: "+", text: "+RENAMED_LINE" },
+            { kind: "d", text: "diff --git a/gone.ts b/gone.ts" },
+            { kind: "-", text: "-GONE_LINE" },
+          ],
+          truncated: false,
+        };
+      }
+      if (method === "fs.files") {
+        if (holdFiles) await holdFiles.promise;
+        const entries = listings[params.path];
+        return entries
+          ? { cwd: params.path, entries, total: entries.length, hasMore: false, partial: false, error: null }
+          : { cwd: params.path, entries: [], total: 0, hasMore: false, partial: false, error: "Not found" };
+      }
+      return {};
+    };
+    const lastSelect = () => host.runs.filter((r) => r.cmd === "layout.select").at(-1)?.args?.child;
+
+    // --- Changes: rows resolve git status paths; a row narrows the diff to that file ---
+    resetLayout({ panelTab: "diff" });
+    const dm = mountView("keep-diff");
+    dm.view.render(dm.cx);
+    await flushAsync();
+    let dTree = dm.view.render(dm.cx);
+    const dIds = collectIds(dTree);
+    for (const p of ["/tmp/alpha/src/app.js", "/tmp/alpha/src/my file.ts", "/tmp/alpha/gone.ts", "/tmp/alpha/notes"]) {
+      assert.ok(dIds.includes(`diff-file-${p}`), `Changes lists ${p} (renames resolve to the new path)`);
+    }
+    assert.ok(dIds.includes("diff-file-/tmp/alpha/src/app.js-open"), "a modified file can open in the main view");
+    assert.ok(!dIds.includes("diff-file-/tmp/alpha/gone.ts-open"), "a deleted file offers no Open");
+    assert.ok(!dIds.includes("diff-file-/tmp/alpha/notes-open"), "an untracked folder offers no Open");
+    assert.equal(nodeProps(findById(dTree, "keep-diff-patch").node).count, 8, "All changes shows every diff line");
+
+    clickElement(dTree, "diff-file-/tmp/alpha/src/app.js");
+    dTree = dm.view.render(dm.cx);
+    let dTxt = collectText(dTree).join("\n");
+    assert.ok(dTxt.includes("+APP_NEW") && !dTxt.includes("+RENAMED_LINE"), "focus shows only that file's diff");
+    const originalRoot = dm.view.repoRoot;
+    const originalCwd = dm.view.cwd;
+    try {
+      dm.view.repoRoot = "/private/tmp/alpha";
+      dm.view.cwd = "/tmp/alias/src";
+      dm.view.repoPrefix = "src/";
+      dm.view._fileLines = null;
+      assert.ok(
+        dm.view.fileLines("/tmp/alias/src/app.js").some((line) => line.text === "+APP_NEW"),
+        "Symlinked working folder resolves hunks"
+      );
+      assert.ok(
+        dm.view.fileLines("/tmp/alias/gone.ts").some((line) => line.text === "-GONE_LINE"),
+        "A sibling above the working folder resolves too"
+      );
+    } finally {
+      dm.view.repoRoot = originalRoot;
+      dm.view.cwd = originalCwd;
+      dm.view.repoPrefix = "";
+      dm.view._fileLines = null;
+    }
+    assert.equal(nodeProps(findById(dTree, "keep-diff-patch:/tmp/alpha/src/app.js").node).count, 4);
+    assert.ok(collectIds(dTree).includes("diff-all-changes"), "focus offers a way back to all changes");
+    assert.equal(
+      nodeProps(findById(dTree, "diff-file-/tmp/alpha/src/app.js-rail").node).opacity,
+      1,
+      "the focused row's rail is on"
+    );
+    assert.ok(
+      nodeProps(findById(dTree, "diff-file-/tmp/alpha/src/app.js-rail").node).transitions?.some(
+        (t) => t[0] === "opacity"
+      ),
+      "the selection rail fades instead of popping"
+    );
+
+    clickElement(dTree, "diff-file-/tmp/alpha/src/my file.ts");
+    dTxt = collectText(dm.view.render(dm.cx)).join("\n");
+    assert.ok(dTxt.includes("+RENAMED_LINE") && !dTxt.includes("+APP_NEW"), "a renamed file maps to its b/ path");
+
+    clickElement(dm.view.render(dm.cx), "diff-file-/tmp/alpha/todo.md");
+    dTree = dm.view.render(dm.cx);
+    assert.ok(collectIds(dTree).includes("diff-focus-empty"), "a file with no diff says so");
+    assert.ok(collectText(dTree).includes(core.t("diff.noFileDiff")));
+
+    clickElement(dTree, "diff-all-changes");
+    dTree = dm.view.render(dm.cx);
+    assert.equal(dm.view.focusPath, null, "All changes clears the focus");
+    assert.equal(nodeProps(findById(dTree, "keep-diff-patch").node).count, 8);
+
+    // Clicking the focused row again also returns to all changes.
+    clickElement(dTree, "diff-file-/tmp/alpha/src/app.js");
+    clickElement(dm.view.render(dm.cx), "diff-file-/tmp/alpha/src/app.js");
+    assert.equal(dm.view.focusPath, null, "the focused row toggles back to all changes");
+
+    // --- Changes -> Files: Show in Files lands on the row without opening it ---
+    host.shared.delete("keep.fileStage");
+    clickElement(dm.view.render(dm.cx), "diff-file-/tmp/alpha/src/app.js-reveal");
+    const revealReq = host.shared.get("keep.fileLinkRequest");
+    assert.equal(revealReq?.reveal, true);
+    assert.equal(revealReq?.path, "/tmp/alpha/src/app.js");
+    assert.equal(lastSelect(), "files", "Show in Files switches to the Files tab");
+    const fm = mountView("keep-files");
+    fm.view.render(fm.cx);
+    await flushAsync();
+    let fTree = fm.view.render(fm.cx);
+    assert.equal(fm.view.cwd, "/tmp/alpha/src", "Files opens the folder holding the file");
+    assert.equal(fm.view.revealName, "app.js", "Files highlights the revealed entry");
+    assert.equal(core.getThreadFileStage("tb1").files.length, 0, "Show in Files does not open the file");
+    assert.equal(nodeProps(findById(fTree, "files-row-:/tmp/alpha/src/app.js-rail").node).opacity, 1);
+    let fTxt = collectText(fTree).join("\n");
+    assert.ok(fTxt.includes("alpha/") && fTxt.includes("src"), "crumb shows the path from the workspace root");
+    assert.ok(collectIds(fTree).includes("files-root"), "below the root, Files offers a way back to it");
+
+    // Clicking another row drops the reveal highlight.
+    nodeHandler(findById(fTree, "keep-files-list").node, "item_click")("my file.ts", fm.cx);
+    assert.equal(fm.view.revealName, null, "a row click replaces the reveal highlight");
+
+    // --- Loading feedback: old rows stay, dimmed only after a delay (no flicker on fast loads) ---
+    let release;
+    holdFiles = { promise: new Promise((r) => (release = r)) };
+    clickElement(fm.view.render(fm.cx), "files-root");
+    await flushAsync();
+    fTree = fm.view.render(fm.cx);
+    const wrap = nodeProps(findById(fTree, "files-list-wrap").node);
+    assert.equal(wrap.opacity, 0.55, "rows dim while a folder switch is in flight");
+    assert.ok(wrap.transition?.[1]?.delay > 0, "the dim waits, so quick loads never flash");
+    assert.equal(nodeProps(findById(fTree, "files-busy").node).opacity, 1, "header busy bar shows during the load");
+    assert.equal(
+      nodeProps(findById(fTree, "keep-files-list").node).count,
+      3,
+      "the previous folder's rows stay on screen while loading"
+    );
+    holdFiles = null;
+    release();
+    await flushAsync();
+    fTree = fm.view.render(fm.cx);
+    assert.equal(fm.view.cwd, "/tmp/alpha");
+    assert.equal(nodeProps(findById(fTree, "files-list-wrap").node).opacity, 1);
+    assert.equal(nodeProps(findById(fTree, "files-busy").node).opacity, 0);
+    assert.ok(!collectIds(fTree).includes("files-root"), "at the root there is no Back to root");
+
+    // --- Files active-file strip: locate in tree and jump to its diff ---
+    core.openFileInStage("tb1", { path: "/tmp/alpha/src/app.js", machine: null, preview: true, switchMode: "keep" });
+    fTree = fm.view.render(fm.cx);
+    assert.ok(collectIds(fTree).includes("files-active"), "Files shows the file open in the main view");
+    clickElement(fTree, "files-reveal-active");
+    await flushAsync();
+    assert.equal(fm.view.cwd, "/tmp/alpha/src", "Show current file walks the tree to it");
+    assert.equal(fm.view.revealName, "app.js");
+
+    host.runs.length = 0;
+    clickElement(fm.view.render(fm.cx), "files-view-diff");
+    assert.equal(host.shared.get("keep.diffFocusRequest")?.path, "/tmp/alpha/src/app.js");
+    assert.equal(lastSelect(), "diff", "View this file's changes switches to Changes");
+    dTxt = collectText(dm.view.render(dm.cx)).join("\n");
+    assert.equal(dm.view.focusPath, "/tmp/alpha/src/app.js", "Changes opens narrowed to the file");
+    assert.ok(dTxt.includes("+APP_NEW") && !dTxt.includes("+GONE_LINE"));
+    await flushAsync();
+    assert.equal(host.shared.get("keep.diffFocusRequest") ?? null, null, "the focus request is consumed once");
+
+    // A request for another machine is ignored; moving to another workspace drops the focus.
+    dm.view.setFocus(null, dm.cx);
+    host.shared.set("keep.diffFocusRequest", {
+      id: "other-machine",
+      tabId: "tb1",
+      at: Date.now(),
+      path: "/tmp/alpha/src/app.js",
+      machine: "gpu-box",
+      line: null,
+      column: null,
+      dir: false,
+      openedPanel: false,
+    });
+    dm.view.render(dm.cx);
+    assert.equal(dm.view.focusPath, null, "a focus request from another machine never applies here");
+    host.shared.set("keep.diffFocusRequest", {
+      id: "other-thread",
+      tabId: "tb2",
+      at: Date.now(),
+      machine: null,
+      path: "/tmp/alpha/src/app.js",
+    });
+    dm.view.render(dm.cx);
+    assert.equal(dm.view.focusPath, null, "a stale cross-panel request from a prior thread is ignored");
+    dm.view.setFocus("/tmp/alpha/src/app.js", dm.cx);
+    const savedPanes = host.panes;
+    host.panes = host.panes.map((p) => (p.pane === "p1" ? { ...p, cwd: "/tmp/beta" } : p));
+    try {
+      dm.view.render(dm.cx);
+      assert.equal(dm.view.focusPath, null, "a new workspace never keeps another project's focused file");
+      await flushAsync();
+    } finally {
+      host.panes = savedPanes;
+    }
+
+    // Revealing a file that is no longer listed lands on its folder and says so.
+    resetLayout({ panelTab: "diff" });
+    dm.view.render(dm.cx);
+    await flushAsync();
+    clickElement(dm.view.render(dm.cx), "diff-file-/tmp/alpha/gone.ts-reveal");
+    fm.view.render(fm.cx);
+    await flushAsync();
+    assert.equal(fm.view.cwd, "/tmp/alpha");
+    assert.equal(fm.view.revealName, null, "a missing entry is not highlighted");
+    assert.equal(core.getUi().toast?.message, core.t("files.revealMissing", { name: "gone.ts" }));
+    core.clearToast();
+
+    // --- Narrow panel: headers keep their actions; the tab bar goes icon-only and its bar still slides ---
+    const ph = mountView("keep-panel-head");
+    let phTree = ph.view.render(ph.cx);
+    nodeHandler(phTree, "size_change")({ width: 220, height: 42 }, ph.cx);
+    nodeHandler(findById(phTree, "ph-tabs").node, "size_change")({ width: 180, height: 42 }, ph.cx);
+    phTree = ph.view.render(ph.cx);
+    assert.equal(ph.view.compact, true);
+    const ind = nodeProps(findById(phTree, "ph-indicator").node);
+    assert.equal(ind.w, 60, "the indicator spans one tab");
+    // Show in Files left the Files tab (index 1) selected.
+    assert.equal(ind.left, 60, "the indicator sits under the selected tab");
+    assert.ok(
+      ind.transitions?.some((t) => t[0] === "left"),
+      "the indicator slides between tabs"
+    );
+    assert.equal(nodeProps(findById(phTree, "ph-tab-files").node).border_b, 0, "no second underline once it slides");
+    clickElement(phTree, "ph-tab-diff");
+    assert.equal(nodeProps(findById(ph.view.render(ph.cx), "ph-indicator").node).left, 0);
+    resetLayout({ panelTab: "files" });
+    fTree = fm.view.render(fm.cx);
+    for (const id of ["files-refresh", "files-up"]) {
+      assert.ok(collectIds(fTree).includes(id), `Files header keeps ${id} beside a long crumb`);
+    }
+
+    ph.view.close();
+    fm.view.close();
+    dm.view.close();
+  });
+
+  test("#128: opening a file link full screen focuses the viewer for immediate Ctrl+F", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const {
+      host,
+      core,
+      mountView,
+      loadModuleFile,
+      JS_ROOT,
+      layoutJson,
+      linksMod,
+      fileStageMod,
+      findById,
+      flushAsync,
+      makeCx,
+    } = drv;
+    drv.seedWorkspace();
+
+    const files = {
+      "/w/src/a.ts": "export const alpha = 1;\nexport const beta = 2;\n",
+      "/w/src/b.ts": "export const gamma = 3;\n",
+    };
+    host.readTextFileImpl = async (p) => files[p] ?? null;
+    host.layout = JSON.parse(JSON.stringify(layoutJson));
+    host.shared.delete("keep.fileStage");
+    host.shared.delete("keep.activePopup");
+    host.wsMockActive = true;
+    host.rpcHandler = async () => ({ error: "daemon read unavailable" });
+
+    const linkJs = loadModuleFile(path.join(JS_ROOT, "mods", "keep-files", "link.js"), {
+      "./keep_links.js": linksMod,
+      "./keep_file_stage.js": fileStageMod,
+    });
+    const applyLayoutRuns = () => {
+      for (const r of host.runs) {
+        if (r.cmd !== "layout.show" && r.cmd !== "layout.hide") continue;
+        const node = core.findLayoutNode(host.layout, r.args?.id);
+        if (node) node.hidden = r.cmd === "layout.hide";
+      }
+      host.runs.length = 0;
+    };
+
+    const { view: fv, cx: fvCx } = mountView("keep-file-viewer", { slot: "right" });
+    fv.render(fvCx);
+    await flushAsync();
+    assert.equal(fv.focusHandle.focusCalls, 0, "hidden viewer does not claim focus on mount");
+
+    // 1. Ctrl-clicking a terminal file link opens full screen and focuses viewer without an extra click.
+    assert.equal(
+      await linkJs.handleLink({
+        link: { kind: "file", raw: "src/a.ts", path: "/w/src/a.ts", line: null, column: null },
+        source: { terminal: "t1", machine: null, cwd: "/w", pane: "p1", tab: "tb1", space: "sp1" },
+      }),
+      "handled"
+    );
+    core.syncHostChrome();
+    applyLayoutRuns();
+    let tree = fv.render(fvCx);
+    await flushAsync();
+    assert.ok(fv.focusHandle.focusCalls >= 1, "viewer focuses its focusHandle when opened from a link");
+
+    // Pressing Ctrl+F right away opens the find bar with no click on the document.
+    tree = fv.render(fvCx);
+    const root = findById(tree, "keep-file-viewer-right").node;
+    nodeHandler(root, "keydown")({ key: "f", keystroke: "ctrl-f", modifiers: { control: true } }, makeCx());
+    assert.equal(fv.findOpen, true, "Ctrl+F opens find bar immediately after link open");
+    const callsWhileFindOpen = fv.focusHandle.focusCalls;
+    drv.clock.advance(50);
+    await flushAsync();
+    assert.equal(fv.focusHandle.focusCalls, callsWhileFindOpen, "delayed focus never steals focus from open find bar");
+    fv.closeFind(fvCx);
+
+    // 2. Opening a second link while already visible re-focuses via focusNonce.
+    const callsBeforeSecond = fv.focusHandle.focusCalls;
+    assert.equal(
+      await linkJs.handleLink({
+        link: { kind: "file", raw: "src/b.ts", path: "/w/src/b.ts", line: null, column: null },
+        source: { terminal: "t1", machine: null, cwd: "/w", pane: "p1", tab: "tb1", space: "sp1" },
+      }),
+      "handled"
+    );
+    core.syncHostChrome();
+    applyLayoutRuns();
+    fv.render(fvCx);
+    await flushAsync();
+    assert.ok(fv.focusHandle.focusCalls > callsBeforeSecond, "focusNonce re-focuses an already visible viewer");
+    drv.clock.advance(50);
+    await flushAsync();
+
+    // 3. focusFiles: false keeps focus out of the viewer.
+    const callsBeforeNoFocus = fv.focusHandle.focusCalls;
+    core.openFileInStage("tb1", {
+      path: "/w/src/a.ts",
+      name: "a.ts",
+      machine: null,
+      preview: false,
+      switchMode: "file_full",
+      focusFiles: false,
+    });
+    fv.render(fvCx);
+    await flushAsync();
+    drv.clock.advance(50);
+    await flushAsync();
+    assert.equal(fv.focusHandle.focusCalls, callsBeforeNoFocus, "focusFiles: false does not steal focus");
+
+    // 4. Active popup guard prevents delayed focus from stealing keyboard input.
+    const callsBeforePopup = fv.focusHandle.focusCalls;
+    host.shared.set("keep.activePopup", { open: true });
+    core.openFileInStage("tb1", {
+      path: "/w/src/b.ts",
+      name: "b.ts",
+      machine: null,
+      preview: false,
+      switchMode: "file_full",
+      focusFiles: true,
+    });
+    fv.render(fvCx);
+    await flushAsync();
+    drv.clock.advance(50);
+    await flushAsync();
+    assert.equal(fv.focusHandle.focusCalls, callsBeforePopup, "active popup blocks viewer auto-focus");
+    host.shared.delete("keep.activePopup");
+
+    fv.close();
   });
 });

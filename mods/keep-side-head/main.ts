@@ -1,13 +1,15 @@
 import { View, div, type AsyncContext, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { run } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   t,
   getSettings,
+  nextWaitingThread,
+  selectThread,
+  stepThread,
+  zedBtn,
   toggleLeftSidebar,
-  closeProjectHome,
   getSideAnim,
   isSidebarHidden,
   titlebarLeftPadding,
@@ -42,13 +44,15 @@ export default class KeepSideHead extends View {
       const quiet = Boolean(getSettings().uxQuietChrome);
       const sideOut = getSideAnim() !== "open";
       const padL = titlebarLeftPadding();
+      const { waiting, target } = nextWaitingThread();
       const shortcut = buildShortcutMap();
       const toggleKey = shortcut("keep-header.toggle_sidebar");
-      const prevKey = shortcut("tab.prev");
-      const nextKey = shortcut("tab.next");
+      const prevKey = shortcut("keep-header.prev_thread");
+      const nextKey = shortcut("keep-header.next_thread");
       const toggleTip = toggleKey ? `${t("sideHead.toggleSidebar")} (${toggleKey})` : t("sideHead.toggleSidebar");
       const prevTip = prevKey ? `${t("sideHead.prevThread")} (${prevKey})` : t("sideHead.prevThread");
       const nextTip = nextKey ? `${t("sideHead.nextThread")} (${nextKey})` : t("sideHead.nextThread");
+      const waitingKey = shortcut("keep-header.next_waiting");
 
       return h_flex()
         .size_full()
@@ -84,10 +88,7 @@ export default class KeepSideHead extends View {
                 icon: "chevron-left",
                 tip: prevTip,
                 quiet,
-                onClick: () => {
-                  closeProjectHome({ restorePrev: false });
-                  run("tab.prev");
-                },
+                onClick: () => stepThread(-1),
               })
             )
             .child(
@@ -96,12 +97,22 @@ export default class KeepSideHead extends View {
                 icon: "chevron-right",
                 tip: nextTip,
                 quiet,
-                onClick: () => {
-                  closeProjectHome({ restorePrev: false });
-                  run("tab.next");
-                },
+                onClick: () => stepThread(1),
               })
             )
+        )
+        .when(Boolean(target) && !sideOut, (el) =>
+          el.child(div().flex_1()).child(
+            zedBtn(c, {
+              id: "side-next-waiting",
+              icon: "arrow-down",
+              label: t("sideHead.nextWaiting", { n: waiting }),
+              tooltip: waitingKey ? `${t("sideHead.nextWaitingTip")} (${waitingKey})` : t("sideHead.nextWaitingTip"),
+              size: "xs",
+              variant: "ghost",
+              onClick: () => selectThread(target!),
+            })
+          )
         );
     }, this._scope);
   }

@@ -29,6 +29,7 @@ import {
   createViewScope,
   normalizeKey,
   trackInputFocus,
+  onInputChange,
   flexTruncateText,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -36,15 +37,33 @@ import {
 export default class KeepSnooze extends View {
   _scope!: ViewScope | null;
   _closed!: boolean;
+  _props!: Record<string, any>;
   customText!: string;
   invalid!: boolean;
   input!: InputState;
   handle!: FocusHandle;
 
+  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-snooze",
-      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      overlay: p.overlay as string | undefined,
       autoReconnect: false,
     });
     bindPopupEscapeKey(cx);
@@ -53,7 +72,7 @@ export default class KeepSnooze extends View {
     this.input = trackInputFocus(InputState.new({ placeholder: t("snooze.placeholder"), value: this.customText }), {
       initialFocused: true,
     });
-    this.input.on("change", (_e, c2) => {
+    onInputChange(this.input, (_e, c2) => {
       this.customText = this.input.value();
       this.invalid = false;
       c2.notify();
@@ -61,21 +80,20 @@ export default class KeepSnooze extends View {
     this.input.on("submit", (_e, c2) => this.applyCustom(c2));
     this.handle = cx.focus_handle();
     this.input.focus();
-    const p = props();
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
   }
 
   close(): void {
     this._scope?.close();
     this._scope = null;
-    const p = props();
+    const p = this.liveProps();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.input?.release();
     this.handle?.release();
   }
 
   tabId(): string | null {
-    return props()?.tabId || focused()?.tab || null;
+    return this.liveProps().tabId || focused()?.tab || null;
   }
 
   parseCustomMs(raw: string): number | null {
@@ -111,7 +129,7 @@ export default class KeepSnooze extends View {
     if (id && until) {
       setRememberedCustomSnooze(this.customText);
       snoozeThread(id, until);
-      closePopupAction(props());
+      closePopupAction(this.liveProps());
     } else if (cx) {
       this.invalid = true;
       cx.notify();
@@ -120,6 +138,7 @@ export default class KeepSnooze extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      this.liveProps();
       const c = C();
       const s = getSettings();
       const st = getState();
@@ -133,49 +152,58 @@ export default class KeepSnooze extends View {
         id: "keep-snooze-popup",
         width: UI.popupSnoozeW,
         focusHandle: this.handle,
-        onEscape: () => closePopupAction(props(), "escape"),
+        onEscape: () => closePopupAction(this.liveProps(), "escape"),
         onKeyDown: (ev) => {
           const nk = normalizeKey(ev);
-          if (nk.key === "escape" && nk.unmodified) closePopupAction(props(), "escape");
+          if (nk.key === "escape" && nk.unmodified) closePopupAction(this.liveProps(), "escape");
         },
         child: v_flex()
           .w_full()
           .bg(c.popover)
-          // Flush Picker Input Bar at top
           .child(
-            zedInputBar(c, {
-              id: "snz-custom-bar",
-              input: this.input,
-              cx,
-              h: 34,
-              flush: true,
-              invalid: this.invalid,
-              leading: h_flex()
-                .flex_none()
-                .w(30)
-                .h_full()
-                .items_center()
-                .justify_center()
-                .child(
-                  svg(I("alarm-clock"))
-                    .w(14)
-                    .h(14)
-                    .text_color(this.invalid ? c.error : c.dim)
-                ),
-              trailing: zedBtn(c, {
-                id: "snz-custom-go",
-                label: t("snooze.set"),
-                variant: "primary",
-                flush: true,
-                minW: 46,
-                onClick: (_e, c2) => this.applyCustom(c2),
-              }),
-            })
+            h_flex()
+              .w_full()
+              .h(UI.dlgHeadH)
+              .flex_none()
+              .items_stretch()
+              .child(
+                zedInputBar(c, {
+                  id: "snz-custom-bar",
+                  input: this.input,
+                  cx,
+                  flex: true,
+                  h: UI.dlgHeadH,
+                  flush: true,
+                  invalid: this.invalid,
+                  leading: h_flex()
+                    .flex_none()
+                    .w(UI.dlgHeadH)
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                      svg(I("alarm-clock"))
+                        .w(14)
+                        .h(14)
+                        .text_color(this.invalid ? c.error : c.dim)
+                    ),
+                })
+              )
+              .child(
+                zedBtn(c, {
+                  id: "snz-custom-go",
+                  label: t("snooze.set"),
+                  variant: "primary",
+                  flush: true,
+                  minW: 46,
+                  onClick: (_e, c2) => this.applyCustom(c2),
+                })
+              )
           )
           .when(this.invalid, (el) =>
             el.child(
               div()
-                .px(9)
+                .px(8)
                 .py(5)
                 .bg(c.errorSurface)
                 .text_size(UI.fsMeta)
@@ -183,94 +211,88 @@ export default class KeepSnooze extends View {
                 .child(t("snooze.invalidHint"))
             )
           )
-          // Borderless preset rows
-          .child(
-            v_flex()
-              .py(3)
-              .gap(0)
-              .when(isSnoozed, (el) =>
-                el.child(
-                  zedRailRow(c, {
-                    id: "snz-wake-now",
-                    h: 30,
-                    px: 9,
-                    railColor: c.blocked,
-                    bg: c.blockedSurface,
-                    hoverBg: c.blockedSurface,
-                    onClick: () => {
-                      if (id) wakeThread(id);
-                      closePopupAction(props());
-                    },
-                    child: h_flex()
-                      .w_full()
+          .when(isSnoozed, (el) =>
+            el.child(
+              zedRailRow(c, {
+                id: "snz-wake-now",
+                h: UI.listRowH,
+                px: 8,
+                hoverBg: c.hover,
+                onClick: () => {
+                  if (id) wakeThread(id);
+                  closePopupAction(this.liveProps());
+                },
+                child: h_flex()
+                  .w_full()
+                  .items_center()
+                  .justify_between()
+                  .gap(8)
+                  .child(
+                    h_flex()
+                      .gap(8)
                       .items_center()
-                      .justify_between()
-                      .child(
-                        h_flex()
-                          .gap(7)
-                          .items_center()
-                          .child(svg(I("bell")).w(14).h(14).text_color(c.blocked))
-                          .child(
-                            div().text_size(UI.fsControl).font_medium().text_color(c.blocked).child(t("common.wakeNow"))
-                          )
-                      )
-                      .child(
-                        div()
-                          .text_size(UI.fsMeta)
-                          .text_color(c.blocked)
-                          .child(t("time.left", { time: formatTimeLeft((snoozedUntil ?? 0) - Date.now()) }))
-                      ),
-                  })
-                )
-              )
-              .children(
-                options.map((opt, idx) =>
-                  zedRailRow(c, {
-                    id: `snz-opt-${idx}`,
-                    h: 28,
-                    px: 9,
-                    bg: idx % 2 === 1 ? c.rowAlt : "#00000000",
-                    hoverBg: c.hover,
-                    onClick: () => {
-                      if (id) snoozeThread(id, opt.until);
-                      closePopupAction(props());
-                    },
-                    child: h_flex()
-                      .w_full()
-                      .items_center()
-                      .justify_between()
-                      .gap(6)
-                      .child(
-                        h_flex()
-                          .gap(7)
-                          .items_center()
-                          .flex_1()
-                          .min_w(0)
-                          .child(svg(I("clock")).w(13).h(13).flex_none().text_color(c.muted))
-                          .child(flexTruncateText(opt.label, { size: UI.fsControl, color: c.fg }))
-                      )
-                      .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(opt.sub)),
-                  })
-                )
-              )
+                      .flex_1()
+                      .min_w(0)
+                      .child(svg(I("bell")).w(14).h(14).flex_none().text_color(c.blocked))
+                      .child(flexTruncateText(t("common.wakeNow"), { size: UI.fsControl, color: c.blocked }))
+                  )
+                  .child(
+                    div()
+                      .flex_none()
+                      .text_size(UI.fsMeta)
+                      .text_color(c.dim)
+                      .child(t("time.left", { time: formatTimeLeft((snoozedUntil ?? 0) - Date.now()) }))
+                  ),
+              })
+            )
           )
-          // Stepped footer row
+          .children(
+            options.map((opt, idx) =>
+              zedRailRow(c, {
+                id: `snz-opt-${idx}`,
+                h: UI.listRowH,
+                px: 8,
+                hoverBg: c.hover,
+                onClick: () => {
+                  if (id) snoozeThread(id, opt.until);
+                  closePopupAction(this.liveProps());
+                },
+                child: h_flex()
+                  .w_full()
+                  .items_center()
+                  .justify_between()
+                  .gap(8)
+                  .child(
+                    h_flex()
+                      .gap(8)
+                      .items_center()
+                      .flex_1()
+                      .min_w(0)
+                      .child(svg(I("clock")).w(14).h(14).flex_none().text_color(c.muted))
+                      .child(flexTruncateText(opt.label, { size: UI.fsControl, color: c.fg }))
+                  )
+                  .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(opt.sub)),
+              })
+            )
+          )
+          .when(isSnoozed || options.length > 0, (el) =>
+            el.child(div().w_full().flex_none().my(2).border_t(1).border_color(c.border))
+          )
           .child(
             zedRailRow(c, {
               id: "snz-edit-options",
-              h: 28,
-              px: 9,
-              bg: c.chrome,
+              h: UI.listRowH,
+              px: 8,
               hoverBg: c.hover,
               onClick: () => {
-                closePopupAction(props());
+                closePopupAction(this.liveProps());
                 openSettingsDialog({ tab: "threads" });
               },
               child: h_flex()
-                .gap(7)
+                .gap(8)
                 .items_center()
-                .child(svg(I("sliders")).w(14).h(14).text_color(c.muted))
-                .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("snooze.editOptions"))),
+                .child(svg(I("sliders")).w(14).h(14).flex_none().text_color(c.muted))
+                .child(flexTruncateText(t("snooze.editOptions"), { size: UI.fsControl, color: c.muted })),
             })
           ),
       });

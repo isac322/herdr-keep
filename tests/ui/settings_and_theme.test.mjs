@@ -172,7 +172,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         "keep-context-menu renders Korean"
       );
       assert.ok(textStr(cfM).includes("취소"), "keep-confirm renders Korean");
-      assert.ok(textStr(prM).includes("Pull Request") && textStr(prM).includes("닫기"), "keep-prs renders Korean");
+      assert.ok(
+        textStr(prM).includes("Pull Request") && textStr(prM).includes("열림"),
+        "keep-prs renders Korean filters even while loading"
+      );
       host.props = prM.props;
       assert.equal(
         collectTooltips(prM.view.render(prM.cx)).get("prs-close"),
@@ -313,8 +316,15 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           stAView.lcDetailScroll,
           "Tall window: only the lifecycle edge pane scrolls"
         );
-        stAView._lcH = { ...stAView._lcH, top: 470, dlg: 605 };
-        const thShort = stAView.render(stACx);
+        // The dialog is 92% of the window (at most 1000px): a 700px window leaves the pane under 260px.
+        stAView._lcH = { ...stAView._lcH, top: 470 };
+        drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 700 }) };
+        let thShort;
+        try {
+          thShort = stAView.render(stACx);
+        } finally {
+          drv.host.gpuiWindow = undefined;
+        }
         assert.equal(findById(thShort, "set-lc-detail-scroll").node ?? null, null);
         assert.equal(
           nodeProps(findById(thShort, "set-body-scroll-automation").node)?.track_scroll,
@@ -468,6 +478,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         // 1. 1-host hides scope bar/dropdown & renders Display 1-click presets
         const { view: b1View, cx: b1Cx } = mountView("keep-settings", { tab: "display" });
         await flushAsync();
+        core.updateSettings({ uxCompactShelfRows: false });
         clickElement(b1View.render(b1Cx), "set-preset-sidebar-projects");
         assert.equal(core.getSettings().boringSidebarEnabled, true, "24: sidebar preset 'projects' enables grouping");
         assert.equal(
@@ -477,6 +488,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         );
         clickElement(b1View.render(b1Cx), "set-preset-sidebar-compact");
         assert.equal(core.getSettings().uxCompactRows, true, "24: sidebar preset 'compact' enables compact rows");
+        assert.equal(core.getSettings().uxCompactShelfRows, true);
+        clickElement(b1View.render(b1Cx), "set-preset-sidebar-inbox");
+        assert.equal(core.getSettings().uxCompactRows, false);
+        assert.equal(core.getSettings().uxCompactShelfRows, true);
 
         clickElement(b1View.render(b1Cx), "set-nav-automation");
         const auto1HostIds = collectIds(b1View.render(b1Cx));
@@ -810,13 +825,11 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "function",
           "24 (E1): active project custom rule enables All-scope Run cleanup"
         );
-        // B2: pc-inact-0 (worktreeAfterDays) & pc-close-0 (worktreeOnClose) in Custom project override + lifecycle set-wc-close
+        // B2: pc-close-0 (worktreeOnClose) in Custom project override + lifecycle set-wc-close; the retired
+        // inactive rule (worktreeAfterDays) is gone from project overrides too
         const afterCustomTree = perfView.render(perfCx);
         const afterCustomIds = collectIds(afterCustomTree);
-        assert.ok(
-          afterCustomIds.includes("pc-inact-0-row") && afterCustomIds.includes("pc-inact-0-plus"),
-          "24 (B2): Custom project override includes worktreeAfterDays"
-        );
+        assert.ok(!afterCustomIds.includes("pc-inact-0-row"), "24 (B2): project override has no inactive-days rule");
         assert.ok(
           afterCustomIds.includes("pc-close-0"),
           "Custom project override includes worktreeOnClose switch (pc-close-0)"
@@ -858,31 +871,17 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, true);
         perfView._tab = "storage";
 
-        // E3: Fleet Common worktreeKeepWhen="never" warning restores fleet scope from both All scope & inheriting machine scope
-        host.shared.set("keep.rpcOutbox", []);
+        // A worktreeKeepWhen="never" choice is made (and confirmed) in the worktree pane, so the
+        // storage tab shows no separate warning banner for it, in the All scope or a machine scope.
+        const fleetBeforeNever = host.shared.get("keep.fleetSettings");
         host.shared.set("keep.fleetSettings", {
           worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeKeepWhen: "never" },
         });
-        const neverTree = perfView.render(perfCx);
-        assert.ok(collectIds(neverTree).includes("set-ext-never-restore-0"));
-        clickElement(neverTree, "set-ext-never-restore-0");
-        const lastFleetRestore = host.shared.get("keep.rpcOutbox").at(-1);
-        assert.equal(lastFleetRestore?.params?.scope, "fleet", "24 (E3): Fleet never restore targets fleet scope");
-
-        host.shared.set("keep.rpcOutbox", []);
-        host.shared.set("keep.fleetSettings", {
-          worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeKeepWhen: "never" },
-        });
+        assert.ok(!collectIds(perfView.render(perfCx)).some((id) => id.startsWith("set-ext-never")));
         perfView.selectTargetScope("gpu-box", perfCx);
-        const machineNeverTree = perfView.render(perfCx);
-        assert.ok(collectIds(machineNeverTree).includes("set-ext-never-restore-0"));
-        clickElement(machineNeverTree, "set-ext-never-restore-0");
-        assert.equal(
-          host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope,
-          "fleet",
-          "24 (E3-inherited): Machine scope inheriting Fleet never restores fleet scope"
-        );
+        assert.ok(!collectIds(perfView.render(perfCx)).some((id) => id.startsWith("set-ext-never")));
         perfView.selectTargetScope(null, perfCx);
+        host.shared.set("keep.fleetSettings", fleetBeforeNever);
 
         // E1-agg: All scope aggregates remote cleanupByMachine running & lastRun when local cleanup is idle
         core.mutateState((d) => {
@@ -1272,7 +1271,8 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         setV.browser.filterInput.emit("change", {}, setCx);
         assert.equal(setV.browser.dirs.length, 1, "26: local instant filter narrows dirs synchronously");
         assert.equal(setV.browser.dirs[0]?.name, "rust");
-        setV.browser.clearFilter(setCx);
+        nodeHandler(setV.render(setCx), "action_keep_popup_escape")({}, setCx);
+        assert.ok(setV.browsingLoc, "Clearing the current filter keeps the folder browser open");
         assert.equal(setV.browser.dirs.length, 2, "26: local clearFilter restores dirs synchronously");
         await flushAsync();
         assert.equal(dirCalls.length, callsBeforeFilter, "26: complete-dir filter & clear issue 0 remote RPCs");
@@ -1325,6 +1325,139 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         else host.shared.set("keep.headerOwnerAlive", savedHeaderOwner26);
         core.updateSettings(savedSettings26);
       }
+    }
+  });
+
+  test("27: settings search across tabs (EN/KO), result navigation, folds, keyboard & 640px", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, clickElement, pressKey, flushAsync } = drv;
+    drv.seedWorkspace();
+    core.updateSettings({ ...core.DEFAULT_SETTINGS });
+    const { view, cx } = mountView("keep-settings", { tab: "display" });
+    const overlayId = host.props.overlay;
+    const render = () => view.render(cx);
+    const search = (q) => {
+      view.searchInput.set_value(q);
+      return render();
+    };
+    const text = (tree) => collectText(tree).join("\n");
+    try {
+      await flushAsync();
+
+      // The field is in the dialog head on every tab.
+      for (const tab of ["display", "automation", "storage", "system"]) {
+        clickElement(render(), `set-nav-${tab}`);
+        assert.ok(collectIds(render()).includes("set-search"), `27: ${tab} tab shows the search field`);
+      }
+      clickElement(render(), "set-nav-display");
+
+      // Advanced cards fold to a summary while every value is default; the fold is reversible.
+      let tree = render();
+      assert.equal(nodeProps(findById(tree, "set-card-visual-density-body").node)?.h, 0, "27: density folded");
+      assert.equal(nodeProps(findById(tree, "set-card-terminal-safety-body").node)?.h, 0, "27: safety folded");
+      assert.ok(text(tree).includes(core.t("settings.sumAllDefault")), "27: folded card summarises its values");
+      assert.ok(collectIds(tree).includes("set-boring"), "27: common sidebar rows stay open");
+      clickElement(tree, "set-card-visual-density-toggle");
+      assert.notEqual(nodeProps(findById(render(), "set-card-visual-density-body").node)?.h, 0, "27: fold opens");
+      const density = () => [core.getSettings().uxCompactRows, core.getSettings().uxCompactShelfRows];
+      assert.deepEqual(density(), [false, true]);
+      clickElement(render(), "set-ux-cmp-shelf");
+      assert.deepEqual(density(), [false, false]);
+      clickElement(render(), "set-ux-cmp");
+      assert.deepEqual(density(), [true, false]);
+      clickElement(render(), "set-ux-cmp-shelf-reset");
+      assert.deepEqual(density(), [true, true]);
+      clickElement(render(), "set-ux-cmp-reset");
+      assert.deepEqual(density(), [false, true]);
+      clickElement(render(), "set-card-visual-density-toggle");
+      assert.equal(nodeProps(findById(render(), "set-card-visual-density-body").node)?.h, 0, "27: fold closes again");
+
+      // English alias, and a Korean word whatever the UI locale is.
+      const matches = text(search("compact"));
+      assert.ok(matches.includes(core.t("settings.cmpTitle")));
+      assert.ok(matches.includes(core.t("settings.cmpShelfTitle")));
+      tree = search("dark");
+      assert.ok(collectIds(tree).includes("set-search-result-0"), "27: alias ‘dark’ finds a setting");
+      assert.ok(text(tree).includes(core.t("settings.appearanceTitle")), "27: ‘dark’ lists the color theme");
+      assert.equal(collectIds(tree).includes("set-body-scroll-display"), false, "27: results replace the tab body");
+
+      tree = search("메모리");
+      assert.ok(text(tree).includes(core.t("settings.lcSleepTitle")), "27: Korean query finds a lifecycle setting");
+      clickElement(tree, "set-search-result-0");
+      assert.equal(view.searchInput.value(), "", "27: opening a result clears the query");
+      assert.equal(view.tab, "automation", "27: result opens its tab");
+      assert.equal(view._lcSel, "sleep", "27: result selects the lifecycle edge that holds it");
+      assert.equal(view._flash, "set-mem-unload", "27: the opened row is marked");
+      tree = render();
+      assert.ok(collectIds(tree).includes("set-mem-unload-row"), "27: the setting row is on screen");
+      // The lifecycle tab edits the Fleet Common scope here (no machine picked), as in test 24.
+      const unloadBefore = Boolean(core.getFleetSettings().unloadSettledWhenIdle);
+      clickElement(tree, "set-mem-unload");
+      assert.equal(Boolean(core.getFleetSettings().unloadSettledWhenIdle), !unloadBefore, "27: the real control works");
+
+      // A setting inside a folded card: Enter opens it, unfolds the card and scrolls it in.
+      tree = search("before deleting");
+      pressKey(tree, "set-search", "enter");
+      assert.equal(view.tab, "display", "27: Enter opens the first result");
+      assert.equal(view._flash, "set-cdel", "27: Enter lands on ‘Before deleting’");
+      tree = render();
+      assert.notEqual(nodeProps(findById(tree, "set-card-terminal-safety-body").node)?.h, 0, "27: its card unfolds");
+      assert.ok(view.tabScrolls.display.scrollToCalls.includes(4), "27: the card is scrolled into view");
+      const delBefore = core.getSettings().confirmThreadDelete !== false;
+      clickElement(tree, "set-cdel");
+      assert.equal(core.getSettings().confirmThreadDelete !== false, !delBefore, "27: the unfolded control works");
+
+      // Inner fold on the system tab.
+      tree = search("gitignored");
+      clickElement(tree, "set-search-result-0");
+      assert.equal(view.tab, "system", "27: handoff result opens the system tab");
+      assert.equal(view._open["set-ho-adv"], true, "27: the advanced handoff options unfold");
+      assert.ok(collectIds(render()).includes("set-ho-gitignored-row"), "27: the gitignored row renders");
+
+      // Keyboard: arrows move and wrap, Esc clears before it closes.
+      tree = search("sidebar");
+      assert.ok(collectIds(tree).includes("set-search-result-1"), "27: broad query lists several results");
+      pressKey(tree, "set-search", "down");
+      assert.equal(view._searchSel, 1, "27: ↓ moves down");
+      pressKey(render(), "set-search", "up");
+      pressKey(render(), "set-search", "up");
+      assert.ok(view._searchSel > 1, "27: ↑ from the first result wraps to the last");
+      assert.equal(view.searchScroll.scrollToCalls.at(-1), view._searchSel, "27: the selection scrolls into view");
+      assert.ok(text(render()).includes(core.t("settings.searchKeys")), "27: wide dialog shows the key hint");
+      pressKey(render(), "set-search", "escape");
+      assert.equal(view.searchInput.value(), "", "27: Esc in the field clears the query");
+      search("sidebar");
+      pressKey(render(), "keep-settings-card-wrap", "escape");
+      assert.equal(view.searchInput.value(), "", "27: dialog Esc clears a query first");
+      assert.equal(host.closedOverlays.includes(overlayId), false, "27: …and keeps the dialog open");
+
+      // Empty state.
+      tree = search("zzqx");
+      assert.ok(collectIds(tree).includes("set-search-empty"), "27: no match shows the empty state");
+      assert.ok(text(tree).includes(core.t("settings.searchEmpty", { q: "zzqx" })), "27: empty state names the query");
+
+      // Picking a tab while searching shows that tab.
+      tree = search("sidebar");
+      clickElement(tree, "set-nav-storage");
+      assert.equal(view.searchInput.value(), "", "27: tab click clears the query");
+      assert.ok(collectIds(render()).includes("set-body-scroll-storage"), "27: storage tab is back");
+
+      // 640px window: the field stays, the key hint goes.
+      host.gpuiWindow = { viewport_size: () => ({ width: 640, height: 700 }) };
+      try {
+        tree = search("sidebar");
+        assert.ok(collectIds(tree).includes("set-search"), "27: 640px keeps the search field");
+        assert.ok(collectIds(tree).includes("set-search-result-0"), "27: 640px lists results");
+        assert.equal(text(tree).includes(core.t("settings.searchKeys")), false, "27: 640px drops the key hint");
+      } finally {
+        host.gpuiWindow = undefined;
+      }
+      view.searchInput.set_value("");
+      console.log("PASS (27): settings search, folds, keyboard & narrow layout");
+    } finally {
+      view.close?.();
+      core.updateSettings({ ...core.DEFAULT_SETTINGS });
     }
   });
 });

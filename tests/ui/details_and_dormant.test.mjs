@@ -176,12 +176,50 @@ describe("Banner, details & AgentInfo.since timing", () => {
       for (const id of ["dt-hdr-state", "dt-hdr-workspace", "dt-mem", "dt-copy-ws"]) {
         clickElement(getTree(), id);
       }
+
+      // Shared location bar: the thread this panel describes, above the sections.
+      const headTree = getTree();
+      assert.ok(collectIds(headTree).includes("dt-head"), "Details renders the shared 40px location bar");
+      assert.ok(collectText(headTree).includes("Active Thread"), "Details location bar names the focused thread");
+
+      // Missing thread: an explicit empty state instead of blank sections.
+      const savedSpaces = host.spaces;
+      host.spaces = [];
+      try {
+        const emptyTree = getTree();
+        assert.ok(collectIds(emptyTree).includes("dt-empty"), "Details shows its empty state without a thread");
+        assert.ok(collectText(emptyTree).includes(core.t("details.empty")));
+        assert.ok(!collectIds(emptyTree).includes("dt-hdr-state"), "empty state renders no section headers");
+      } finally {
+        host.spaces = savedSpaces;
+      }
+
+      // Routes: the branch row opens Changes; the workspace row opens Files at the workspace folder.
+      host.runs.length = 0;
+      clickElement(getTree(), "dt-view-changes");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "layout.select" && r.args?.child === "diff"),
+        "Branch row View changes selects the Changes tab"
+      );
+      resetLayout({ panelTab: "details" });
+      host.runs.length = 0;
+      clickElement(getTree(), "dt-browse-files");
+      const browseReq = host.shared.get("keep.fileLinkRequest");
+      assert.equal(browseReq?.path, "/tmp/alpha", "Browse in Files targets the workspace folder");
+      assert.equal(browseReq?.dir, true, "Browse in Files asks for a folder, never opens a file");
+      assert.equal(browseReq?.machine, null, "Browse in Files keeps the workspace machine");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "layout.select" && r.args?.child === "files"),
+        "Browse in Files selects the Files tab"
+      );
+      host.shared.delete("keep.fileLinkRequest");
+
       resetLayout({ panelTab: "diff", panelHidden: true });
       assert.deepEqual(collectIds(view.render(cx)), [], "keep-details hidden fast-path");
       resetLayout({ panelHidden: false });
     }
   });
-  test("3-(6b): AgentInfo.since minute/1s ticks & legacy fallback", async () => {
+  test("3-(6b): AgentInfo.since minute ticks & legacy fallback", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
     const { host, clock, resetLayout, patchSessionView, mountView, core, findById, collectTooltips, collectText } = drv;
@@ -236,10 +274,15 @@ describe("Banner, details & AgentInfo.since timing", () => {
         assert.ok(rowText.includes("5m"), `blocked row shows how long it has waited: ${rowText}`);
         assert.equal(sb.view.workTickScheduled, true, "a dated needs-you badge keeps the row timer running");
         assert.ok(sb.view._workTickAt - Date.now() > 30_000, "a wait age alone ticks at the minute, not every second");
-        // A row that starts working must not wait behind that minute tick.
+        // A row that starts working must not wait behind a later tick: the next one lands by its next whole minute.
         block(blockedSince);
         sb.view.render(sb.cx);
-        assert.ok(sb.view._workTickAt - Date.now() <= 1_100, "a working row re-arms the tick for its seconds");
+        const workingSince = core.getState().sessions.tb2.workingSince;
+        const nextMinute = (since) => since + (Math.floor((Date.now() - since) / 60_000) + 1) * 60_000 + 25;
+        assert.ok(
+          sb.view._workTickAt <= Math.min(nextMinute(workingSince), nextMinute(blockedSince)) + 50,
+          "a working row ticks by its next whole minute"
+        );
 
         assert.ok(collectText(dt.view.render(dt.cx)).includes(sinceRow), "details shows when the state began");
         assert.notEqual(dt.view._cancelSinceTick, null, "a visible Since row ticks its age");

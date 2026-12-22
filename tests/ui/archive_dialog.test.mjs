@@ -1,0 +1,350 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, test } from "bun:test";
+import { assertTreeBridgeParity, createUiDriver } from "./driver.mjs";
+
+let activeDrv = null;
+afterEach(() => {
+  activeDrv?.dispose({ checkLeaks: true });
+  activeDrv = null;
+});
+
+const DAY = 86400000;
+const archiveRows = (frame) => frame.ids().filter((id) => id.startsWith("archive-row-"));
+
+async function mountArchive({ empty = false, withPendingDelete = false, configure } = {}) {
+  const drv = createUiDriver({ qaBridge: true, virtualClock: true });
+  activeDrv = drv;
+  drv.seedWorkspace();
+  drv.core.updateSettings({ autoResumeOnUnsettle: false, confirmThreadDelete: true, confirmThreadArchive: true });
+  const { host, core } = drv;
+  const now = drv.now();
+  if (withPendingDelete) host.shared.set("keep.pendingDeletedTabs", { "arch-hidden": true });
+  core.mutateState((d) => {
+    if (empty) return;
+    const fixtures = [
+      { id: "arch-log", title: "Review log", project: "beta", days: 2 },
+      { id: "arch-api", title: "API notes", project: "alpha", days: 5 },
+      { id: "arch-plan", title: "Release plan", project: "beta", days: 8 },
+    ];
+    if (withPendingDelete) fixtures.push({ id: "arch-hidden", title: "Deleting thread", project: "alpha", days: 1 });
+    for (const { id, title, project, days } of fixtures) {
+      d.sessions[id] = drv.mkSessionView({
+        id,
+        title,
+        spaceId: `gone-${project}`,
+        archivedAt: now - days * DAY,
+        snapshot: { agent: "shell", cwd: `/tmp/${project}`, title },
+      });
+    }
+  });
+  configure?.(drv);
+  const m = await drv.mountReady("keep-archive");
+  assertTreeBridgeParity(m.render(), await m.snapshot());
+  return { drv, m };
+}
+
+async function click(m, id, options) {
+  const result = await m.act({ id, action: "click", ...options });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+}
+
+describe("Archived threads", () => {
+  test("lists archived threads newest first and opens from the sidebar and palette", async () => {
+    const { drv, m } = await mountArchive({ withPendingDelete: true });
+    await drv.flushAsync();
+    const frame = m.render();
+    assert.deepEqual(archiveRows(frame), ["archive-row-arch-log", "archive-row-arch-api", "archive-row-arch-plan"]);
+    assert.match(frame.text(), /Archived threads 3/);
+    assert.match(frame.text(), /API notes alpha · Archived 5d ago/);
+    assert.doesNotMatch(frame.text(), /Active Thread|Deleting thread|Worktree removed|Worktree still exists/);
+
+    const sidebar = await drv.mountReady("keep-sidebar");
+    sidebar.render().click("sb-footer-arch");
+    const command = drv.host.runs.at(-1);
+    assert.equal(command?.cmd, "mod.open");
+    assert.equal(command?.args.name, "keep-archive");
+    const palette = drv.manifest.mods.find(({ name }) => name === "keep-header").manifest.palette;
+    const item = palette.find(({ title }) => title === "Keep: Archived threads");
+    assert.equal(item?.command, "mod.open");
+    assert.equal(item?.group, "Keep");
+    assert.equal(item?.args.name, "keep-archive");
+  });
+
+  test("labels a remote thread's host and shows its offline status", async () => {
+    const { drv, m } = await mountArchive({
+      configure(d) {
+        d.host.shared.set("keep.daemonPeers", [{ name: "gpu-box", core_id: "core-gpu", state: "needs_login" }]);
+        d.core.mutateState((state) => {
+          state.sessions["gpu-box/arch-remote"] = d.mkSessionView({
+            id: "gpu-box/arch-remote",
+            spaceId: "gpu-box/sp-archive",
+            title: "Remote log",
+            machine: "gpu-box",
+            archivedAt: d.now() - DAY,
+            snapshot: { agent: "shell", cwd: "/srv/archive", title: "Remote log", machine: "gpu-box" },
+          });
+        });
+      },
+    });
+    const frame = m.render();
+    const remote = drv.collectText(frame.find("archive-row-gpu-box/arch-remote")).join(" ");
+    assert.match(remote, / · @gpu-box · Archived 1d ago/);
+    assert.match(remote, /\boffline\b/);
+    const local = drv.collectText(frame.find("archive-row-arch-api")).join(" ");
+    assert.doesNotMatch(local, /@gpu-box|\boffline\b/);
+
+    drv.host.shared.set("keep.daemonPeers", [{ name: "gpu-box", core_id: "core-gpu", state: "connected" }]);
+    const connected = drv.collectText(m.render().find("archive-row-gpu-box/arch-remote")).join(" ");
+    assert.match(connected, /@gpu-box/);
+    assert.doesNotMatch(connected, /\boffline\b/);
+  });
+
+  test("only shows worktree status when the worktree path and its existence are known", async () => {
+    const { drv, m } = await mountArchive({
+      configure({ host, core }) {
+        core.mutateState((d) => {
+          d.gitCache["local::/tmp/beta"] = { cwd: "/tmp/beta", root: "/tmp/beta", isGit: true, isWorktree: true };
+        });
+        host.wsMockActive = true;
+        host.rpcHandler = async (method, { path }) =>
+          method === "fs.stat" ? { expanded: path, home: "/home/tester", exists: path === "/tmp/alpha" } : {};
+      },
+    });
+    await drv.flushAsync();
+    const frame = m.render();
+    const apiText = drv.collectText(frame.find("archive-row-arch-api")).join(" ");
+    const planText = drv.collectText(frame.find("archive-row-arch-plan")).join(" ");
+    assert.match(apiText, /Worktree still exists/);
+    assert.match(planText, /Worktree removed/);
+  });
+
+  test("searches titles and projects, and sorts into project sections", async () => {
+    const { m } = await mountArchive();
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: "  API " })).ok, true);
+    assert.deepEqual(archiveRows(m.render()), ["archive-row-arch-api"]);
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: "BETA", replace: true })).ok, true);
+    assert.deepEqual(archiveRows(m.render()), ["archive-row-arch-log", "archive-row-arch-plan"]);
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: "missing", replace: true })).ok, true);
+    assert.match(m.render().text(), /No threads match “missing”/);
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: " ", replace: true })).ok, true);
+    m.render();
+    await click(m, "archive-sort-project");
+    const grouped = m.render();
+    assert.deepEqual(archiveRows(grouped), ["archive-row-arch-api", "archive-row-arch-log", "archive-row-arch-plan"]);
+    assert.match(grouped.text(), /alpha API notes.* beta Review log.*Release plan/);
+    assertTreeBridgeParity(grouped, await m.snapshot());
+  });
+
+  test("clearing search with Escape or the inline button keeps existing picks", async () => {
+    const { drv, m } = await mountArchive();
+    await click(m, "archive-select-all");
+    for (const method of ["escape", "button"]) {
+      assert.ok((await m.act({ id: "archive-search", action: "type", text: "missing" })).ok);
+      const filtered = m.render();
+      assert.deepEqual(archiveRows(filtered), []);
+      if (method === "escape") assert.ok(drv.pressKey(filtered, null, "escape")._stopped);
+      else await click(m, "archive-search-clear");
+      assert.match(m.render().text(), /3 selected/);
+      assert.equal(archiveRows(m.render()).length, 3);
+      assert.equal(drv.host.closedOverlays.length, 0);
+    }
+  });
+
+  test("restores one thread and undo re-archives it without asking for confirmation", async () => {
+    const { drv, m } = await mountArchive();
+    await click(m, "archive-restore-arch-api");
+    await drv.flushAsync();
+    const restored = m.render();
+    assert.equal(drv.core.getState().sessions["arch-api"].shelf, "active");
+    assert.equal(restored.has("archive-row-arch-api"), false);
+    assert.match(restored.text(), /Restored “API notes” to the sidebar/);
+    assertTreeBridgeParity(restored, await m.snapshot());
+    await click(m, "archive-undo");
+    const undone = m.render();
+    assert.equal(drv.core.getState().sessions["arch-api"].shelf, "archived");
+    assert.equal(undone.has("archive-row-arch-api"), true);
+    assert.equal(undone.has("archive-toast"), false);
+    assert.equal(drv.host.overlays.length, 0);
+  });
+
+  test("clears selections, restores the bulk selection, and expires undo after seven seconds", async () => {
+    const { drv, m } = await mountArchive();
+    await click(m, "archive-select-arch-api");
+    assert.match(m.render().text(), /1 selected/);
+    await click(m, "archive-deselect-all");
+    assert.equal(m.render().has("archive-bulk-restore"), false);
+
+    await click(m, "archive-select-arch-api");
+    m.render();
+    await click(m, "archive-select-arch-plan");
+    const picked = m.render();
+    assert.match(picked.text(), /2 selected.*Restore 2.*Delete 2/);
+    const snap = await m.snapshot();
+    assertTreeBridgeParity(picked, snap);
+    const checkbox = snap.nodes.find(({ id }) => id === "archive-select-arch-plan");
+    assert.equal(checkbox?.checked, true);
+    assert.equal(checkbox?.parentId, "archive-row-arch-plan");
+    await click(m, "archive-bulk-restore");
+    await drv.flushAsync();
+    const restored = m.render();
+    assert.match(restored.text(), /Restored 2 threads to the sidebar/);
+    assert.deepEqual(archiveRows(restored), ["archive-row-arch-log"]);
+    assert.equal(restored.has("archive-bulk-restore"), false);
+    await drv.clock.advance(6999);
+    assert.equal(m.render().has("archive-undo"), true);
+    await drv.clock.advance(1);
+    assert.equal(m.render().has("archive-undo"), false);
+  });
+
+  test("select all picks the rows the search shows, deselect all drops every pick", async () => {
+    const { m } = await mountArchive();
+    const enabled = async (id) => (await m.snapshot()).nodes.find((n) => n.id === id)?.enabled;
+    m.render();
+    assert.equal(await enabled("archive-deselect-all"), false, "nothing to deselect yet");
+    await click(m, "archive-select-all");
+    assert.match(m.render().text(), /3 selected.*Restore 3.*Delete 3/);
+    assert.equal(await enabled("archive-select-all"), false, "everything shown is already picked");
+
+    await click(m, "archive-deselect-all");
+    assert.equal(m.render().has("archive-bulk-restore"), false);
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: "beta" })).ok, true);
+    m.render();
+    await click(m, "archive-select-all");
+    assert.match(m.render().text(), /2 selected/, "only the rows the search shows");
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: " ", replace: true })).ok, true);
+    m.render();
+    assert.equal(await enabled("archive-select-all"), true, "the hidden row can still be added");
+    await click(m, "archive-deselect-all");
+    assert.equal(m.render().has("archive-bulk-restore"), false, "clearing drops picks the search hid");
+  });
+
+  test("requires a second action before single or bulk deletion, and cancel does not delete", async () => {
+    const deleted = [];
+    const { drv, m } = await mountArchive({
+      configure({ host }) {
+        host.wsMockActive = true;
+        host.rpcHandler = async (method, params) => {
+          if (method === "session.delete") {
+            deleted.push(params.tab_id);
+            return { deleted: true };
+          }
+          return {};
+        };
+      },
+    });
+    const confirmDelete = async () => {
+      // With no header to drain delegated actions in this fixture, use the direct SDK path.
+      const owner = drv.host.shared.get("keep.headerOwnerAlive");
+      drv.host.shared.delete("keep.headerOwnerAlive");
+      try {
+        await click(m, "archive-confirm-delete", { allowConfirm: true });
+        await drv.flushAsync();
+      } finally {
+        drv.host.shared.set("keep.headerOwnerAlive", owner);
+      }
+    };
+    await click(m, "archive-delete-arch-api");
+    assert.match(m.render().text(), /“API notes” and its terminal session will be permanently deleted/);
+    assert.equal(drv.core.getState().sessions["arch-api"].shelf, "archived");
+    assert.deepEqual(deleted, []);
+    await click(m, "archive-cancel-delete");
+    assert.equal(m.render().has("archive-row-arch-api"), true);
+    assert.deepEqual(deleted, []);
+
+    await click(m, "archive-delete-arch-api");
+    m.render();
+    const blocked = await m.act({ id: "archive-confirm-delete", action: "click" });
+    assert.equal(blocked.error?.code, "CONFIRM_REQUIRED");
+    await confirmDelete();
+    assert.deepEqual(deleted, ["arch-api"]);
+    assert.equal(m.render().has("archive-row-arch-api"), false);
+
+    await click(m, "archive-select-arch-log");
+    m.render();
+    await click(m, "archive-select-arch-plan");
+    m.render();
+    await click(m, "archive-bulk-delete");
+    const confirm = m.render();
+    assert.match(confirm.text(), /Delete 2 threads\?/);
+    assertTreeBridgeParity(confirm, await m.snapshot());
+    assert.deepEqual(deleted, ["arch-api"]);
+    await confirmDelete();
+    assert.match(m.render().text(), /No archived threads/);
+    assert.deepEqual(deleted, ["arch-api", "arch-log", "arch-plan"]);
+  });
+
+  test("shows the empty archive and releases the live undo timer on close", async () => {
+    const { drv, m } = await mountArchive({ empty: true });
+    const empty = m.render();
+    assert.match(empty.text(), /No archived threads/);
+    assert.equal(empty.has("archive-bulk-restore"), false);
+    drv.core.mutateState((d) => {
+      d.sessions.tb1 = drv.mkSessionView({ id: "tb1", title: "New archive", archivedAt: drv.now() });
+    });
+    m.render();
+    await click(m, "archive-restore-tb1");
+    await drv.flushAsync();
+    assert.equal(m.render().has("archive-undo"), true);
+    m.close();
+  });
+});
+
+describe("held parent alert", () => {
+  test("keep-header re-syncs at a held alert's deadline when nothing else changes", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { host, core } = drv;
+    const kids = {
+      total: 1,
+      working: 1,
+      attention: 0,
+      failed: 0,
+      done: 0,
+      idle: 0,
+      highestStatus: "working",
+      hasActive: true,
+      hasCrossProject: false,
+      items: [],
+    };
+    core.mutateState((d) => {
+      d.sessions.tb1 = drv.patchSessionView(d.sessions.tb1, {
+        shelf: "active",
+        isWorkingEffective: false,
+        children: kids,
+      });
+    });
+    host.focused = { space: "sp1", tab: "tb2", pane: "p9" };
+    const cx = drv.makeCx();
+    let asked = 0;
+    const baseNotify = cx.notify;
+    cx.notify = (...args) => {
+      asked++;
+      return baseNotify?.apply(cx, args);
+    };
+    const hdr = drv.mountView("keep-header", {}, cx);
+    // Render only when the header asks (a state change or its own timer), like the host does.
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) {
+        await drv.flushAsync();
+        if (!asked) return;
+        asked = 0;
+        hdr.view.render(cx);
+      }
+    };
+    hdr.view.render(cx);
+    await settle();
+    core.rememberHeldDoneAlert("tb1");
+    hdr.view.render(cx); // setShared re-renders every mod
+    await settle();
+    const done = () => host.notifications.filter((n) => n?.keep?.tabId === "tb1" && n?.keep?.status === "done").length;
+    assert.equal(done(), 0, "inside the daemon's window nothing is posted yet");
+    const waitMs = (core.getSettings().workingHysteresisMs || 0) + 4000;
+    await drv.clock.advance(waitMs + 100);
+    await settle();
+    assert.equal(done(), 1, "the deadline posts the parent once with no other change");
+    await drv.clock.advance(waitMs);
+    await settle();
+    assert.equal(done(), 1, "and only once");
+  });
+});

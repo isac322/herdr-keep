@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps } from "./driver.mjs";
+import { createUiDriver, invokeHandler, nodeChildren, nodeHandler, nodeId, nodeProps } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -167,10 +167,28 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         });
         assert.equal(nodeProps(barUnfocused).rounded, 0, "zedInputBar uses 0px square corners");
         assert.equal(nodeProps(barUnfocused).bg, c.inputBg, "unfocused zedInputBar uses tonal c.inputBg");
-        assert.equal("border_1" in nodeProps(barUnfocused), false, "unfocused zedInputBar omits 1px box border");
+        assert.ok("border_1" in nodeProps(barUnfocused), "standing zedInputBar draws a 1px border");
+        assert.equal(nodeProps(barUnfocused).border_color, c.border, "unfocused zedInputBar border uses c.border");
         assert.equal("border_b" in nodeProps(barUnfocused), false, "unfocused zedInputBar omits bottom focus border");
         assert.ok(findById(barUnfocused, "optb-lead"), "zedInputBar renders leading slot");
         assert.ok(findById(barUnfocused, "optb-trail"), "zedInputBar renders truthy trailing items");
+
+        // A search icon belongs to the placeholder: in the box while it is empty, gone with text.
+        const searchBar = () =>
+          core.zedInputBar(c, { id: "optb-search", input: barInput, cx: barCx, placeholderIcon: "search" });
+        const [emptyIcon, ...emptyRest] = nodeChildren(searchBar());
+        assert.equal(emptyRest.length, 1, "an empty search bar holds the icon and the input");
+        let focusCalls = 0;
+        let stopped = 0;
+        const realFocus = barInput.focus;
+        barInput.focus = () => focusCalls++;
+        invokeHandler(emptyIcon, "mousedown_left", {}, { ...barCx, stop_propagation: () => stopped++ });
+        barInput.focus = realFocus;
+        assert.equal(focusCalls, 1, "pressing the search icon focuses the input");
+        assert.equal(stopped, 1, "the press does not reach an ancestor that would take the focus");
+        barInput.set_value("x");
+        assert.equal(nodeChildren(searchBar()).length, 1, "a search bar with text holds only the input");
+        barInput.set_value("");
 
         let notifyCount = 0;
         const focusCx = { ...makeCx(), notify: () => notifyCount++ };
@@ -183,7 +201,11 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           cx: focusCx,
           focused: core.isInputFocused(barInput),
         });
-        assert.equal(nodeProps(barFocused).border_b, 2, "focused zedInputBar draws 2px bottom ring border");
+        assert.equal(
+          nodeProps(barFocused).border_color,
+          c.focusBorder,
+          "focused zedInputBar border takes c.focusBorder"
+        );
         barInput.emit("blur", {}, focusCx);
         assert.equal(core.isInputFocused(barInput), false, "trackInputFocus flips focused false on blur");
         assert.equal(notifyCount, 2, "trackInputFocus notifies by default on blur");
@@ -193,7 +215,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           cx: barCx,
           invalid: true,
         });
-        assert.equal(nodeProps(barInvalid).border_b, 2, "invalid zedInputBar draws 2px bottom border");
+        assert.ok("border_1" in nodeProps(barInvalid), "invalid zedInputBar keeps its 1px border");
         assert.equal(nodeProps(barInvalid).bg, c.errorSurface, "invalid zedInputBar uses errorSurface bg");
         assert.equal(nodeProps(barInvalid).border_color, c.error, "invalid zedInputBar sets error border_color");
         barInput.release();
@@ -208,7 +230,36 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         });
         assert.equal(nodeProps(fieldDefault).rounded, 0, "zedInputField uses rounded(0)");
         assert.equal(nodeProps(fieldDefault).bg, c.inputBg, "zedInputField uses tonal c.inputBg");
-        assert.equal(nodeProps(fieldDefault).border_b, 2, "focused zedInputField draws 2px bottom focus border");
+        assert.ok("border_1" in nodeProps(fieldDefault), "standing zedInputField draws a 1px border");
+        assert.equal(
+          nodeProps(fieldDefault).border_color,
+          c.focusBorder,
+          "focused standing zedInputField takes the focus border color"
+        );
+        const fieldIdle = core.zedInputField(c, silentInput, silentCx, { focused: false });
+        assert.equal(nodeProps(fieldIdle).border_color, c.border, "unfocused standing zedInputField uses c.border");
+        const fieldQuietFocused = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: true });
+        assert.equal(nodeProps(fieldQuietFocused).border_b, 2, "focused quiet zedInputField keeps the 2px bottom line");
+        // Z: dialog bars sit on the overlay rung of the size ladder with no fill; the foot is separated
+        // by a 1px top border and its actions are flush (full bar height, touching the right edge).
+        const head = core.zedDlgHead(c, { title: "Z", onClose: () => {} });
+        assert.equal(nodeProps(head).h, core.UI.dlgHeadH, "zedDlgHead uses the overlay bar height");
+        assert.equal("bg" in nodeProps(head), false, "zedDlgHead has no fill");
+        const footBtn = core.zedBtn(c, { id: "z-foot-ok", label: "OK", flush: true });
+        const foot = core.zedDlgFoot(c, { rightEl: footBtn });
+        assert.equal(nodeProps(foot).h, core.UI.dlgFootH, "zedDlgFoot uses the overlay bar height");
+        assert.equal("bg" in nodeProps(foot), false, "zedDlgFoot has no fill");
+        assert.equal(nodeProps(foot).border_t, 1, "zedDlgFoot draws a 1px top border");
+        assert.ok("h_full" in nodeProps(footBtn), "flush foot button fills the bar height");
+        assert.equal(
+          nodeProps(core.zedBtn(c, { id: "z-xs", label: "x", size: "xs" })).h,
+          core.UI.btnSmH,
+          "xs button uses the small rung"
+        );
+        const zSwitch = core.zedSwitch(c, "z-switch", true, () => {}, { label: "Z" });
+        assert.equal(nodeProps(zSwitch).w, core.UI.switchW, "switch track width comes from the ladder");
+        assert.equal(nodeProps(zSwitch).h, core.UI.switchH, "switch track height comes from the ladder");
+        assert.ok(core.UI.dlgHeadH > core.UI.ctlH, "overlay bars stay taller than the controls inside them");
         const fieldQuiet = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: false });
         assert.equal(nodeProps(fieldQuiet).bg, "#00000000", "quiet unfocused zedInputField uses transparent bg");
         assert.equal("border_b" in nodeProps(fieldQuiet), false, "quiet unfocused zedInputField omits border_b");
@@ -271,23 +322,23 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         hdrOptBView.startRename(savedFocused.tab || "tb1", hdrOptBCx);
         const hdrRenameWrap = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
         assert.equal(
-          nodeProps(hdrRenameWrap)?.border_b,
-          2,
-          "Option B: hdr-rename-wrap draws 2px bottom focus ring via trackInputFocus"
+          nodeProps(hdrRenameWrap)?.border_color,
+          c.focusBorder,
+          "Option B: hdr-rename-wrap takes the focus border color via trackInputFocus"
         );
         hdrOptBView._renameInput.emit("blur", {}, hdrOptBCx);
         const hdrRenameBlurred = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
         assert.equal(
-          "border_b" in (nodeProps(hdrRenameBlurred) || {}),
-          false,
-          "Option B: blurring hdr-rename-wrap removes bottom focus ring via trackInputFocus"
+          nodeProps(hdrRenameBlurred)?.border_color,
+          c.border,
+          "Option B: blurring hdr-rename-wrap returns its border to c.border via trackInputFocus"
         );
         hdrOptBView._renameInput.emit("focus", {}, hdrOptBCx);
         const hdrRenameRefocused = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
         assert.equal(
-          nodeProps(hdrRenameRefocused)?.border_b,
-          2,
-          "Option B: refocusing hdr-rename-wrap restores bottom focus ring via trackInputFocus"
+          nodeProps(hdrRenameRefocused)?.border_color,
+          c.focusBorder,
+          "Option B: refocusing hdr-rename-wrap restores the focus border color via trackInputFocus"
         );
         hdrOptBView.close?.();
         host.window = savedWin;

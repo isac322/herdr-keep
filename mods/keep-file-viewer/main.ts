@@ -29,6 +29,7 @@ import {
   zedIconBtn,
   zedInputBar,
   normalizeKey,
+  onInputChange,
   trackInputFocus,
   isInputFocused,
   getState,
@@ -40,6 +41,7 @@ import {
   closeRightPanel,
   findLayoutNode,
   focusActiveTerminalPane,
+  keepKeyboardAfterPress,
   resolveFocusedTab,
   resolveSubtabChildren,
   readMachineFile,
@@ -292,6 +294,9 @@ export default class KeepFileViewer extends View {
   _secTriggerPress!: { bounds: any; suppressOpen: boolean } | null;
   _ovPickerPress!: { bounds: any; suppressOpen: boolean } | null;
   _lastActiveTabKey!: string;
+  _lastFocusNonce!: number;
+  _cancelFocusTimer!: (() => void) | null;
+  _focusPendingOnLoad!: boolean;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
@@ -308,7 +313,7 @@ export default class KeepFileViewer extends View {
     this.scroll = ScrollHandle.new();
     this.focusHandle = cx.focus_handle();
     this.findInput = trackInputFocus(InputState.new({ placeholder: t("files.findPlaceholder") }));
-    this.findInput.on("change", (_e, c2) => {
+    onInputChange(this.findInput, (_e, c2) => {
       const nextQ = this.findInput?.value() || "";
       if (nextQ !== this.findQuery) {
         this.findQuery = nextQ;
@@ -360,13 +365,19 @@ export default class KeepFileViewer extends View {
     this._secTriggerPress = null;
     this._ovPickerPress = null;
     this._lastActiveTabKey = "";
+    this._lastFocusNonce = 0;
+    this._cancelFocusTimer = null;
+    this._focusPendingOnLoad = false;
 
     if (!checking()) {
       this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
         while (!isClosed()) {
           const cmd = await nextCommand().catch(() => null);
           if (!cmd || isClosed()) break;
-          if (cmd === "focus") {
+          // Every copy gets the command; the undrawn slot must not take the keyboard.
+          if (cmd === "focus" && this.wasVisible) {
+            this._focusPendingOnLoad = false;
+            this.cancelViewerFocusTimer();
             const tabId = this.activeTabId();
             if (tabId) setFileStageFocus(tabId, "files");
             this.focusHandle?.focus();
@@ -377,8 +388,42 @@ export default class KeepFileViewer extends View {
     }
   }
 
+  cancelViewerFocusTimer(): void {
+    this._cancelFocusTimer?.();
+    this._cancelFocusTimer = null;
+  }
+
+  tryFocusViewer(tabId: string): boolean {
+    if (this._closed || !this.wasVisible || this.findOpen) return false;
+    if (this.activeTabId() !== tabId) return false;
+    if (getThreadFileStage(tabId).focus !== "files") return false;
+    if ((shared("keep.activePopup") as Record<string, any> | null)?.open) return false;
+    if (isInputFocused(this.findInput)) return false;
+    this.focusHandle?.focus();
+    return true;
+  }
+
+  scheduleViewerFocus(tabId: string): void {
+    this.cancelViewerFocusTimer();
+    this._focusPendingOnLoad = true;
+    this._scope?.spawn(async (_c2, isClosed) => {
+      await Promise.resolve();
+      if (isClosed()) return;
+      this.tryFocusViewer(tabId);
+    });
+    if (!checking()) {
+      this._cancelFocusTimer =
+        this._scope?.after(40, () => {
+          this._cancelFocusTimer = null;
+          this.tryFocusViewer(tabId);
+        }) ?? null;
+    }
+  }
+
   close(): void {
     this._closed = true;
+    this._focusPendingOnLoad = false;
+    this.cancelViewerFocusTimer();
     this._cancelWheelRefresh?.();
     this._cancelWheelRefresh = null;
     this._computeOverflowMetrics = null;
@@ -709,6 +754,11 @@ export default class KeepFileViewer extends View {
       } else if (this.findOpen && this.findQuery.trim()) {
         this.revealCurrentFindMatch();
       }
+      if (this._focusPendingOnLoad) {
+        this._focusPendingOnLoad = false;
+        const curTabId = this.activeTabId();
+        if (curTabId) this.tryFocusViewer(curTabId);
+      }
     } else {
       this.secondaryDoc = readyDoc;
       this.secondaryEditorState = es;
@@ -740,6 +790,8 @@ export default class KeepFileViewer extends View {
   }
 
   openFind(c2?: Context): void {
+    this._focusPendingOnLoad = false;
+    this.cancelViewerFocusTimer();
     this.findOpen = true;
     const q = this.findInput?.value() || "";
     if (q) this.findInput?.set_selected_range?.({ start: 0, end: q.length });
@@ -756,6 +808,8 @@ export default class KeepFileViewer extends View {
   }
 
   returnTerminalFocus(tabId: string | null, opts: { backToTerminal?: boolean } = {}): void {
+    this._focusPendingOnLoad = false;
+    this.cancelViewerFocusTimer();
     this.editorState?.blur?.();
     this.secondaryEditorState?.blur?.();
     this.findInput?.blur?.();
@@ -810,6 +864,9 @@ export default class KeepFileViewer extends View {
           this._cancelWheelRefresh
         ) {
           this.wasVisible = false;
+          this._focusPendingOnLoad = false;
+          this._lastFocusNonce = 0;
+          this.cancelViewerFocusTimer();
           this._lastActiveTabKey = "";
           this._cancelWheelRefresh?.();
           this._cancelWheelRefresh = null;
@@ -839,7 +896,14 @@ export default class KeepFileViewer extends View {
         slot: mySlot,
         busy: Boolean(this.primaryDoc.loading || this.secondaryDoc.loading),
       });
+      const wasVisibleBefore = this.wasVisible;
       this.wasVisible = true;
+      const wantViewerFocus =
+        fileStage.focus === "files" && (!wasVisibleBefore || fileStage.focusNonce !== this._lastFocusNonce);
+      this._lastFocusNonce = fileStage.focusNonce;
+      if (wantViewerFocus) {
+        this.scheduleViewerFocus(tabId);
+      }
       const files = fileStage.files;
       const activeTab =
         files.find(
@@ -865,6 +929,8 @@ export default class KeepFileViewer extends View {
 
       // Trigger async load or re-reveal if active file changed (defer release/creation past render())
       if (this.primaryDoc.key !== activeKey) {
+        // Reject the previous read now, before the deferred load can start.
+        this._primaryGen++;
         this.primaryDoc = {
           ...emptyDoc(),
           key: activeKey,
@@ -901,6 +967,7 @@ export default class KeepFileViewer extends View {
       if (fileStage.splitCompare && secTab) {
         const secKey = fileTabKey(secTab.path, secTab.machine);
         if (this.secondaryDoc.key !== secKey) {
+          this._secondaryGen++;
           this.secondaryDoc = {
             ...emptyDoc(),
             key: secKey,
@@ -1230,13 +1297,7 @@ export default class KeepFileViewer extends View {
                             this._tabWidths[k] = wLog;
                           }
                         })
-                        .child(
-                          div()
-                            .text_size(Math.max(8.5, UI.fsMeta - 1))
-                            .font_semibold()
-                            .text_color(ec)
-                            .child(ext)
-                        )
+                        .child(div().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
                         .child(
                           flexTruncateText(ft.name, {
                             size: UI.fsMeta,
@@ -1599,7 +1660,8 @@ export default class KeepFileViewer extends View {
               )
             )
             .when(
-              Boolean(this.editorState) && !(this.primaryDoc.previewMarkdown && this.primaryDoc.markdownRendered),
+              Boolean(this.primaryDoc.spec && this.editorState) &&
+                !(this.primaryDoc.previewMarkdown && this.primaryDoc.markdownRendered),
               (el) =>
                 el.child(
                   zedIconBtn(c, {
@@ -1668,7 +1730,8 @@ export default class KeepFileViewer extends View {
                 flex: true,
                 textSize: UI.fsMeta,
                 focused: isInputFocused(this.findInput!, cx),
-                leading: svg(I("search")).w(12).h(12).flex_none().text_color(c.dim),
+                placeholderIcon: "search",
+                placeholderIconSize: 12,
                 onKeyDown: (ev, c2) => {
                   const nk = normalizeKey(ev);
                   if (nk.key === "escape" && nk.unmodified) {
@@ -1748,7 +1811,8 @@ export default class KeepFileViewer extends View {
               })
             );
         }
-        if (es) {
+        // Editor release is deferred past render. Its content still belongs to the old tab.
+        if (doc.spec && es) {
           return zedCodeEditor({
             id: paneId,
             editorState: es,
@@ -1898,6 +1962,8 @@ export default class KeepFileViewer extends View {
           focusHandle: this.focusHandle,
           cursorPointer: false,
           onClick: (_ev, c2) => {
+            this._focusPendingOnLoad = false;
+            this.cancelViewerFocusTimer();
             if (fileStage.focus !== "files") setFileStageFocus(tabId, "files");
             this.focusHandle?.focus();
             c2?.notify?.();
@@ -1907,6 +1973,8 @@ export default class KeepFileViewer extends View {
             this.focusHandle?.focus();
           },
           onBlur: (c2) => {
+            this._focusPendingOnLoad = false;
+            this.cancelViewerFocusTimer();
             if (fileStage.focus === "files") {
               this.editorState?.blur?.();
               this.secondaryEditorState?.blur?.();
@@ -1920,9 +1988,28 @@ export default class KeepFileViewer extends View {
               setFileStageFocus(tabId, "files");
             }
           },
-          onMouseDownOut: (_ev, c2) => {
+          onMouseDownOut: (ev, c2) => {
+            if (fileStage.mode === "file_full") {
+              // A focus still queued for the opening file would ignore what was pressed.
+              this._focusPendingOnLoad = false;
+              this.cancelViewerFocusTimer();
+              keepKeyboardAfterPress(
+                this._scope,
+                this.focusHandle,
+                ev,
+                () =>
+                  this.wasVisible &&
+                  !isInputFocused(this.findInput) &&
+                  !isProjectHomeOpen(getState()) &&
+                  this.activeTabId() === tabId &&
+                  getThreadFileStage(tabId).mode === "file_full"
+              );
+              return;
+            }
             const popupOpen = Boolean((shared("keep.activePopup") as Record<string, any> | null)?.open);
             if (popupOpen) return;
+            this._focusPendingOnLoad = false;
+            this.cancelViewerFocusTimer();
             if (fileStage.focus === "files") {
               this.editorState?.blur?.();
               this.secondaryEditorState?.blur?.();

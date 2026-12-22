@@ -37,7 +37,7 @@ function assertZeroPaneRadius(node, loc = "layouts/keep.json") {
 
 describe("UI structural contracts & SDK architectural lint", () => {
   test("manifest, layout topology, theme & harness icon assets invariants", () => {
-    assert.equal(manifest.mods.length, 25, "Expected exactly 25 mods");
+    assert.equal(manifest.mods.length, 26, "Expected exactly 26 mods");
     assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
     assert.ok(
       manifest.mods.some((m) => m.name === "keep-subtabs"),
@@ -69,7 +69,11 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.equal(lNodes["banner"], undefined, "banner moved to frameless window overlay (0 SIGWINCH)");
     assert.equal(lNodes.statusbar?.content?.mod, "keep-statusbar", "statusbar block mounts keep-statusbar");
     assert.equal(Boolean(lNodes.statusbar?.hidden), false, "statusbar stays permanently visible (0 SIGWINCH)");
-    assert.equal(Number(lNodes.statusbar?.size?.px), 26, "statusbar has fixed 26px height");
+    assert.equal(
+      Number(lNodes.statusbar?.size?.px),
+      32,
+      "statusbar has a fixed 32px height, level with the sidebar footer"
+    );
     assert.equal(lNodes["work-content"]?.type, "stack", "work-content wraps work-stage and project-home");
     assert.equal(lNodes["work-content"]?.active, "work-stage", "work-content defaults to work-stage");
     assert.equal(lNodes["work-stage"]?.type, "column", "work-stage wraps work-stage-row and file-stage-bottom");
@@ -104,13 +108,14 @@ describe("UI structural contracts & SDK architectural lint", () => {
       ["keep-new-project", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-settings", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-prs", { kind: "dialog", frame: "none", width: 1, height: 1 }],
+      ["keep-archive", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-confirm", { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }],
-      ["keep-snooze", { kind: "popup", frame: "none", width: 264 }],
-      ["keep-handoff", { kind: "popup", frame: "none", width: 288 }],
-      ["keep-project-filter", { kind: "popup", frame: "none", width: 244 }],
-      ["keep-context-menu", { kind: "popup", frame: "none", width: 244 }],
+      ["keep-snooze", { kind: "popup", frame: "none", width: 240 }],
+      ["keep-handoff", { kind: "popup", frame: "none", width: 268 }],
+      ["keep-project-filter", { kind: "popup", frame: "none", width: 240 }],
+      ["keep-context-menu", { kind: "popup", frame: "none", width: 240 }],
       ["keep-subtabs", { kind: "popup", frame: "none", width: 1, height: 36 }],
-      ["keep-banner", { kind: "popup", frame: "none", width: 1, height: 36 }],
+      ["keep-banner", { kind: "popup", frame: "none", width: 1, height: 32 }],
     ]) {
       assert.deepEqual(
         manifest.mods.find((m) => m.name === modName)?.manifest?.overlay,
@@ -167,17 +172,17 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
   });
 
-  test("27a: strict UI SDK architectural lint across all 24 mods + FolderBrowserController", () => {
+  test("27a: strict UI SDK architectural lint across all 26 mods + FolderBrowserController", () => {
     const modDirs = fs
       .readdirSync(path.join(REPO_ROOT, "mods"), { withFileTypes: true })
       .filter((d) => d.isDirectory() && d.name.startsWith("keep-"))
       .map((d) => d.name)
       .sort();
-    assert.equal(modDirs.length, 25, `27a: expected 25 keep-* mod dirs, got ${modDirs.length}`);
+    assert.equal(modDirs.length, 26, `27a: expected 26 keep-* mod dirs, got ${modDirs.length}`);
     assert.deepEqual(
       manifest.mods.map((m) => m.name).sort(),
       modDirs,
-      "27a: manifest.json matches all 24 keep-* mod dirs"
+      "27a: manifest.json matches all 26 keep-* mod dirs"
     );
 
     const FORBIDDEN_LEGACY =
@@ -271,7 +276,7 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.equal(FORBIDDEN_RAW_HANDLER.test(fbSrc), false, "27a (keep_folder_browser): no raw .on_* handlers");
   });
 
-  test("UI interactive controls across all 24 mods provide semantic labels", () => {
+  test("UI interactive controls across all 26 mods provide semantic labels", () => {
     const findCallEnd = (s, openIdx) => {
       let depth = 0;
       let inStr = null;

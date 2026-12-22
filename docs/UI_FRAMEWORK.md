@@ -1,6 +1,6 @@
 # herdr-keep UI SDK, Testing & Live Bridge Guide
 
-All 24 `keep-*` mods share one 3-layer UI architecture: headless behavior/gating primitives in `src/keep_ui_sdk.ts`, Option B GPUI adapters in `src/keep_ui.ts`, and views under `mods/keep-*` importing them via `src/keep_core.ts`.
+All 26 `keep-*` mods share one 3-layer UI architecture: headless behavior/gating primitives in `src/keep_ui_sdk.ts`, Option B GPUI adapters in `src/keep_ui.ts`, and views under `mods/keep-*` importing them via `src/keep_core.ts`.
 
 ## 1. 3-Layer UI SDK (`keep_ui_sdk.ts` -> `keep_ui.ts` -> `mods/*`)
 

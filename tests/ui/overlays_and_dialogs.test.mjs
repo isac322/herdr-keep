@@ -181,8 +181,14 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "overflow_y_scrollbar" in pfBigProps,
         "Large project filter list (>340px) enables overflow_y_scrollbar"
       );
+      const initial = core.getState().ui.projectFilter;
       pressKey(pfTree, null, "down");
-      pressKey(pfTree, null, "up");
+      const moved = pfView.render(pfCx);
+      const selectedBg = nodeProps(findById(pfTree, "pf-all").node).bg;
+      assert.notEqual(nodeProps(findById(moved, "pf-all").node).bg, selectedBg);
+      assert.equal(core.getState().ui.projectFilter, initial, "Arrow keys only move the cursor");
+      pressKey(moved, null, "up");
+      assert.equal(nodeProps(findById(pfView.render(pfCx), "pf-all").node).bg, selectedBg);
       clickElement(pfTree, "pf-all");
       const pfAlphaKey = core.getAllProjects().find((p) => p.name === "alpha")?.key || "local::/tmp/alpha";
       clickElement(pfTree, `pf-${pfAlphaKey}`);
@@ -241,6 +247,25 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           !collectIds(ntTree).includes("nt-ag-omo"),
           "Agent strip starts collapsed until nt-agent-toggle clicked"
         );
+
+        const targetBefore = ntView.selectedProjKey;
+        const originalAgent = ntView.agent;
+        const closedBefore = host.closedOverlays.length;
+        clickElement(ntTree, "nt-agent-toggle");
+        pressKey(ntView.render(ntCx), null, "home");
+        pressKey(ntView.render(ntCx), null, "down");
+        assert.equal(ntView.selectedProjKey, targetBefore, "The project behind the menu stays put");
+        assert.equal(ntView.agent, originalAgent);
+        assert.equal(pressKey(ntView.render(ntCx), null, "enter")._stopped, true);
+        await flushAsync();
+        assert.equal(ntView.agent, "codex");
+        assert.equal(ntView.showAgents, false);
+        assert.equal(host.closedOverlays.length, closedBefore, "Enter picks a harness without launching");
+        clickElement(ntView.render(ntCx), "nt-agent-toggle");
+        pressKey(ntView.render(ntCx), null, "end");
+        pressKey(ntView.render(ntCx), null, "escape");
+        assert.equal(ntView.agent, "codex", "Escape cancels the uncommitted choice");
+        ntTree = ntView.render(ntCx);
 
         // Toggle floating agent selector menu & pick OmO (zero layout shift on parent bands)
         clickElement(ntTree, "nt-agent-toggle");
@@ -346,9 +371,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Zero-Shift: mode buttons remain mounted in Scratch mode"
         );
         assert.equal(
-          nodeProps(findById(ntTree, "nt-mode-slot")?.node)?.opacity,
-          0.35,
-          "Scratch mode dims Worktree slot in place"
+          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.opacity,
+          0.45,
+          "Scratch mode dims the disabled Worktree segment in place"
         );
         assert.equal(
           nodeHandler(findById(ntTree, "nt-mode-worktree")?.node, "click"),
@@ -375,9 +400,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Zero-Shift: empty search keeps mode controls mounted"
         );
         assert.equal(
-          nodeProps(findById(ntTree, "nt-mode-slot")?.node)?.opacity,
-          0.35,
-          "Empty search dims mode slot in place"
+          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.opacity,
+          0.45,
+          "Empty search dims the disabled Worktree segment in place"
         );
         assert.equal(
           nodeHandler(findById(ntTree, "nt-mode-worktree")?.node, "click"),
@@ -561,6 +586,11 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         pressKey(npBrowseView.render(npBrowseCx), "fb-filter-wrap", "escape");
         await flushAsync();
         assert.equal(npBrowseView.browser.filterQuery, "", "Escape inside filter clears filter before closing browser");
+        npBrowseView.browser.filterInput.set_value("dir-02");
+        npBrowseView.browser.filterInput.emit("change", {}, npBrowseCx);
+        nodeHandler(npBrowseView.render(npBrowseCx), "action_keep_popup_escape")({}, npBrowseCx);
+        assert.equal(npBrowseView.browser.filterQuery, "");
+        assert.equal(npBrowseView.browsing, true, "A native escape action clears the inner filter first");
         clickElement(npBrowseView.render(npBrowseCx), "fb-up");
         await flushAsync();
         clickElement(npBrowseView.render(npBrowseCx), "fb-home");
@@ -582,6 +612,13 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const { view: npView, cx: npCx, props: npProps } = mountView("keep-new-project", {});
         await flushAsync();
         npView.cloneBase = "/Users/tester/workspace";
+        npView.discoveredRepos = [];
+        assert.ok(collectText(npView.render(npCx)).includes(core.t("newProject.noRepos")));
+        npView.queryInput.set_value("zzznomatch");
+        npView.queryInput.emit("change", {}, npCx);
+        assert.ok(collectText(npView.render(npCx)).includes(core.t("newProject.noMatches")));
+        pressKey(npView.render(npCx), null, "escape");
+        assert.equal(npView.queryInput.value(), "");
         npView.discoveredRepos = [
           {
             name: "fresh-alpha",
@@ -891,20 +928,23 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "Close",
         "zedDlgHead uses localized t('common.close') tooltip"
       );
-      for (const id of [
-        "prs-flt-OPEN",
-        "prs-flt-MERGED",
-        "prs-flt-CLOSED",
-        "prs-flt-ALL",
-        "pr-open-7",
-        "prs-done",
-        "prs-close",
-      ]) {
+      for (const id of ["prs-flt-OPEN", "prs-flt-MERGED", "prs-flt-CLOSED", "prs-flt-ALL", "pr-open-7", "prs-close"]) {
         clickElement(prTree, id);
       }
 
       clickElement(prTree, "prs-refresh");
       await flushAsync();
+      prView.prErrors = [{ machine: null, message: "No such file or directory" }];
+      const partial = prView.render(prCx);
+      assert.ok(collectIds(partial).includes("pr-open-7"));
+      assert.ok(collectText(partial).includes(core.t("prs.partial")));
+      prView.prs = [];
+      const failed = prView.render(prCx);
+      assert.ok(collectText(failed).includes(core.t("prs.failed")));
+      assert.ok(!collectText(failed).includes(core.t("prs.totalCount", { n: 0 })));
+      clickElement(failed, "prs-retry");
+      await flushAsync();
+      assert.ok(collectIds(prView.render(prCx)).includes("pr-open-7"));
 
       let resolvePrRpc;
       host.rpcHandler = (method, _params) =>
@@ -1594,6 +1634,353 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       }
     }
   });
+  test("3-(10b): keep-new-thread one-click agents, searchable base picker & Enter safety", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, clickElement, pressKey, flushAsync } = drv;
+    drv.seedWorkspace();
+    const prevGitCache = { ...(core.getState().gitCache || {}) };
+    core.mutateState((d) => {
+      d.gitCache = {
+        ...(d.gitCache || {}),
+        [core.locKey(null, "/tmp/alpha")]: {
+          checkedAt: Date.now(),
+          isGit: true,
+          commonDir: "/tmp/alpha/.git",
+          branch: "main",
+          root: "/tmp/alpha",
+        },
+      };
+    });
+    try {
+      const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/alpha" });
+      await flushAsync();
+      const launched = () => host.closedOverlays.length;
+      const before = launched();
+
+      // Claude and Codex are one click away without opening any picker; overflow stays behind "All agents".
+      let ids = collectIds(view.render(cx));
+      assert.ok(ids.includes("nt-qk-claude") && ids.includes("nt-qk-codex"), "Footer shows Claude and Codex chips");
+      assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "All agents stays collapsed");
+      clickElement(view.render(cx), "nt-qk-codex");
+      assert.equal(view.agent, "codex", "Chip click selects the agent");
+      assert.equal(view.showAgents, false, "Chip click does not open the picker");
+      assert.equal(launched(), before, "Chip click never launches");
+
+      // ⌘1 picks the first chip; the shortcut is not a launch either.
+      pressKey(view.render(cx), null, "1", { cmd: true });
+      const firstChip = view.getQuickAgents()[0].id;
+      assert.equal(view.agent, firstChip, "⌘1 selects the first quick agent");
+      assert.equal(launched(), before, "⌘1 never launches");
+
+      // Ctrl+2 works on macOS too; other Ctrl/⌘ chords (IME, editing, ⌘⌃1, ⌘4) fall through untouched.
+      const secondChip = view.getQuickAgents()[1].id;
+      assert.ok(pressKey(view.render(cx), null, "2", { ctrl: true })._stopped, "Ctrl+2 is consumed");
+      assert.equal(view.agent, secondChip, "Ctrl+2 selects the second quick agent");
+      for (const [key, mods] of [
+        ["a", { ctrl: true }],
+        ["space", { ctrl: true }],
+        ["1", { ctrl: true, cmd: true }],
+        ["1", { ctrl: true, shift: true }],
+        ["4", { cmd: true }],
+      ]) {
+        const kcx = pressKey(view.render(cx), null, key, mods);
+        assert.ok(!kcx._stopped, `${JSON.stringify(mods)}+${key} is not swallowed by the launcher`);
+        assert.equal(view.agent, secondChip, `${JSON.stringify(mods)}+${key} leaves the agent alone`);
+      }
+
+      // A non-chip agent shows in the always-visible overflow toggle; every chip stays mounted.
+      clickElement(view.render(cx), "nt-agent-toggle");
+      pressKey(view.render(cx), null, "end");
+      pressKey(view.render(cx), null, "enter");
+      assert.equal(view.agent, "shell", "End + Enter in All agents picks Shell");
+      const ovTree = view.render(cx);
+      ids = collectIds(ovTree);
+      for (const a of view.getQuickAgents()) assert.ok(ids.includes(`nt-qk-${a.id}`), `Chip ${a.id} stays mounted`);
+      assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "Overflow toggle stays mounted");
+      assert.ok(
+        collectText(findById(ovTree, "nt-agent-toggle").node).join(" ").includes("Shell"),
+        "Overflow toggle names the non-chip selection"
+      );
+      assert.equal(launched(), before);
+
+      // A chip click while All agents is open applies the choice and closes the picker.
+      clickElement(view.render(cx), "nt-agent-toggle");
+      assert.equal(view.showAgents, true);
+      clickElement(view.render(cx), "nt-qk-claude");
+      assert.equal(view.agent, "claude");
+      assert.equal(view.showAgents, false, "Chip click closes the All agents picker");
+
+      // Worktree mode lives in the context band; base picker filters, navigates and picks without launching.
+      view.isGit = true;
+      clickElement(view.render(cx), "nt-mode-worktree");
+      view.defaultBranch = "main";
+      view.branches = [
+        { name: "main", kind: "remote", ref: "refs/remotes/main" },
+        { name: "feat/alpha", kind: "local", ref: "refs/heads/feat/alpha" },
+        { name: "feat/beta", kind: "local", ref: "refs/heads/feat/beta" },
+        { name: "fix/gamma", kind: "local", ref: "refs/heads/fix/gamma" },
+      ];
+      let tree = view.render(cx);
+      assert.ok(collectIds(tree).includes("nt-base-toggle"), "Base toggle renders in worktree mode");
+      clickElement(tree, "nt-base-toggle");
+      tree = view.render(cx);
+      assert.equal(view.showBasePicker, true);
+      assert.ok(collectIds(tree).includes("nt-base-filter"), "Base picker opens with a filter field");
+      assert.ok(collectIds(tree).includes("nt-br-main"), "Default branch is listed first");
+
+      view.baseInput.set_value("feat");
+      view.baseInput.emit("change", {}, cx);
+      tree = view.render(cx);
+      assert.ok(collectIds(tree).includes("nt-br-feat/alpha") && collectIds(tree).includes("nt-br-feat/beta"));
+      assert.ok(!collectIds(tree).includes("nt-br-fix/gamma"), "Filter hides non-matching branches");
+      assert.ok(!collectIds(tree).includes("nt-br-HEAD"), "Filter hides HEAD when it does not match");
+
+      pressKey(tree, null, "down");
+      pressKey(view.render(cx), null, "enter");
+      assert.equal(view.baseRef, "refs/heads/feat/beta", "↓ then Enter picks the highlighted base");
+      assert.equal(view.showBasePicker, false, "Picking closes the base picker");
+      assert.equal(launched(), before, "Enter inside the base picker never launches");
+
+      // No matches: Enter keeps the picker open and launches nothing.
+      clickElement(view.render(cx), "nt-base-toggle");
+      view.baseInput.set_value("zzz-none");
+      view.baseInput.emit("change", {}, cx);
+      tree = view.render(cx);
+      assert.ok(collectIds(tree).includes("nt-base-popover"));
+      pressKey(tree, null, "enter");
+      assert.equal(view.showBasePicker, true, "Enter with no matching base keeps the picker open");
+      assert.equal(view.baseRef, "refs/heads/feat/beta", "Enter with no match keeps the previous base");
+      assert.equal(launched(), before);
+
+      // Escape closes only the picker; the dialog stays open.
+      pressKey(view.render(cx), null, "escape");
+      assert.equal(view.showBasePicker, false, "Escape closes the base picker");
+      assert.equal(launched(), before, "Escape in the base picker does not close the dialog");
+      assert.ok(findById(view.render(cx), "keep-new-thread-card").node, "Launcher card still mounted");
+
+      // Orphaned picker: an async non-git result drops worktree while the picker is open.
+      // Arrows must go back to the project list instead of an invisible picker.
+      clickElement(view.render(cx), "nt-base-toggle");
+      assert.equal(view.showBasePicker, true);
+      view.isGit = false;
+      const projBefore = view.selectedProjKey;
+      pressKey(view.render(cx), null, "down");
+      assert.equal(view.showBasePicker, false, "Orphaned base picker is dismissed");
+      assert.notEqual(view.selectedProjKey, projBefore, "↓ moves the project selection again");
+      assert.ok(!collectIds(view.render(cx)).includes("nt-base-popover"));
+      clickElement(view.render(cx), "nt-pr-" + projBefore);
+      view.isGit = true;
+
+      // Back to local hides base controls; the mode control never unmounts.
+      clickElement(view.render(cx), "nt-mode-local");
+      ids = collectIds(view.render(cx));
+      assert.ok(!ids.includes("nt-base-toggle") && ids.includes("nt-mode-worktree"));
+      view.close();
+    } finally {
+      core.mutateState((d) => {
+        d.gitCache = prevGitCache;
+      });
+    }
+  });
+  test("3-(10c): keep-new-thread target viewport height, 55-host picker, plain branch field & Enter safety", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, findById, clickElement, pressKey, flushAsync } = drv;
+    drv.seedWorkspace();
+    const prevWindow = host.gpuiWindow;
+    const prevMachines = host.machines;
+    const prevGitCache = { ...(core.getState().gitCache || {}) };
+    let viewportH = 680;
+    host.gpuiWindow = { viewport_size: () => ({ width: 640, height: viewportH }) };
+    const cardH = (view, cx) => nodeProps(findById(view.render(cx), "keep-new-thread-card").node).h;
+    try {
+      for (let i = 1; i <= 14; i++) {
+        const n = String(i).padStart(2, "0");
+        core.registerProject({ name: `proj-${n}`, folder: `/tmp/proj-${n}`, machine: null });
+      }
+      core.mutateState((d) => {
+        d.gitCache = {
+          ...(d.gitCache || {}),
+          [core.locKey(null, "/tmp/proj-01")]: {
+            checkedAt: Date.now(),
+            isGit: true,
+            commonDir: "/tmp/proj-01/.git",
+            branch: "main",
+            root: "/tmp/proj-01",
+          },
+        };
+      });
+      const launched = () => host.closedOverlays.length;
+
+      // Target viewport: 14+ projects get a tall card, capped to the 640x680 window, stable while filtering.
+      {
+        const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/proj-01" });
+        await flushAsync();
+        const h0 = cardH(view, cx);
+        assert.ok(h0 >= 400, `Many projects open at least 400px tall (got ${h0})`);
+        assert.ok(h0 <= 680 * 0.75 && h0 <= 680 - 48, `Card fits the 680px window (got ${h0})`);
+        view.searchInput.set_value("proj-1");
+        view.searchInput.emit("change", {}, cx);
+        assert.equal(cardH(view, cx), h0, "Filtering keeps the card height");
+        view.searchInput.set_value("");
+        view.searchInput.emit("change", {}, cx);
+        viewportH = 300;
+        assert.ok(cardH(view, cx) <= 300 - 48, "Resizing the window with the launcher open refits the card");
+        viewportH = 680;
+        assert.equal(cardH(view, cx), h0, "Growing the window back restores the frozen content height");
+        view.close();
+      }
+
+      // 55 scratch hosts: every host reachable by scrolling and keyboard, filter narrows, Enter picks.
+      host.machines = Array.from({ length: 55 }, (_, i) => ({ name: `dev-${i + 1}`, layout: "ready" }));
+      {
+        const { view, cx } = mountView("keep-new-thread", { isScratch: true });
+        await flushAsync();
+        const before = launched();
+        let ids = collectIds(view.render(cx));
+        assert.ok(ids.includes("nt-machine-toggle"), "Scratch with many hosts shows the host picker toggle");
+        assert.ok(!ids.some((id) => id.startsWith("nt-m-")), "Host rows stay hidden until the picker opens");
+        clickElement(view.render(cx), "nt-machine-toggle");
+        ids = collectIds(view.render(cx));
+        assert.ok(ids.includes("nt-machine-popover") && ids.includes("nt-machine-filter"));
+        assert.ok(ids.includes("nt-machine-pop-scroll"), "Long host list scrolls");
+        for (let i = 1; i <= 55; i++) assert.ok(ids.includes(`nt-m-dev-${i}`), `Host dev-${i} is listed`);
+        const lastHost = view.getHostOptions().at(-1);
+        pressKey(view.render(cx), null, "end");
+        pressKey(view.render(cx), null, "enter");
+        assert.equal(`nt-m-${view.machine || "local"}`, lastHost.id, "End + Enter picks the last host, no filtering");
+        assert.equal(view.showMachines, false);
+        assert.equal(launched(), before, "Picking a host never launches");
+
+        clickElement(view.render(cx), "nt-machine-toggle");
+        view.hostInput.set_value("dev-12");
+        view.hostInput.emit("change", {}, cx);
+        ids = collectIds(view.render(cx));
+        assert.deepEqual(
+          ids.filter((id) => id.startsWith("nt-m-")),
+          ["nt-m-dev-12"],
+          "Filter narrows to dev-12"
+        );
+        pressKey(view.render(cx), null, "enter");
+        assert.equal(view.machine, "dev-12", "Enter picks the filtered host");
+        assert.equal(launched(), before);
+
+        clickElement(view.render(cx), "nt-machine-toggle");
+        pressKey(view.render(cx), null, "down");
+        pressKey(view.render(cx), null, "escape");
+        assert.equal(view.showMachines, false, "Escape closes only the host picker");
+        assert.equal(view.machine, "dev-12", "Escape keeps the current host");
+        assert.equal(launched(), before, "Escape in the host picker keeps the launcher open");
+        view.machine = null;
+        let starts = 0;
+        view.submit = async () => {
+          starts++;
+        };
+        clickElement(view.render(cx), "nt-machine-toggle");
+        clickElement(view.render(cx), "nt-start");
+        await flushAsync();
+        assert.equal(starts, 1, "Explicit Start uses the selected machine even when the menu is open");
+        view.close();
+      }
+      host.machines = prevMachines;
+
+      // Branch name is plain text: nothing predicts, completes or fills it from local/remote refs.
+      {
+        const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/proj-01" });
+        await flushAsync();
+        view.isGit = true;
+        clickElement(view.render(cx), "nt-mode-worktree");
+        view.branches = [
+          { name: "main", kind: "local" },
+          { name: "feat/auth", kind: "local" },
+          { name: "upstream/feature", kind: "remote", remote: "upstream" },
+        ];
+        let starts = 0;
+        view.submit = async () => {
+          starts++;
+        };
+        const noBranchPopup = (ids) => !ids.some((id) => id.startsWith("nt-branch-") && id !== "nt-branch-input");
+        view.branchInput.focus();
+        view.branchInput.set_value("feat");
+        view.branchInput.emit("change", {}, cx);
+        let ids = collectIds(view.render(cx));
+        assert.ok(ids.includes("nt-branch-input"), "Branch name field stays editable");
+        assert.ok(noBranchPopup(ids), "Typing a branch name opens no suggestion list");
+        const projBefore = view.selectedProjKey;
+        pressKey(view.render(cx), null, "down");
+        assert.ok(noBranchPopup(collectIds(view.render(cx))), "Down in the branch field opens nothing");
+        assert.equal(view.selectedProjKey, projBefore, "Down in the branch field never switches project");
+        assert.equal(view.branchInput.value(), "feat", "The typed name is never completed or replaced");
+
+        // An exact existing name is still accepted as typed; Enter in the field submits it.
+        view.branchInput.set_value("upstream/feature");
+        view.branchInput.emit("change", {}, cx);
+        view.branchInput.emit("submit", {}, cx);
+        await flushAsync();
+        assert.equal(starts, 1, "Enter in the branch field starts the thread");
+        assert.equal(view.branchInput.value(), "upstream/feature");
+
+        // The searchable base picker is unchanged and leaves the branch name alone.
+        view.branches = Array.from({ length: 500 }, (_, i) => ({ name: `topic/${i}`, kind: "local" }));
+        clickElement(view.render(cx), "nt-base-toggle");
+        view.baseInput.set_value("topic/498");
+        view.baseInput.emit("change", {}, cx);
+        pressKey(view.render(cx), null, "enter");
+        assert.equal(view.baseRef, "topic/498", "Base filter + Enter picks a base");
+        assert.equal(starts, 1, "Picking a base never starts");
+        assert.equal(view.branchInput.value(), "upstream/feature", "Picking a base never touches the branch name");
+        view.close();
+      }
+
+      // Local mode uses the existing checkout: a name left in the hidden branch field is never sent.
+      {
+        const prepCalls = [];
+        const prevHandler = host.rpcHandler;
+        const prevWs = host.wsMockActive;
+        host.wsMockActive = true;
+        host.rpcHandler = async (method, params) => {
+          if (method === "fs.stat")
+            return { path: params.path, expanded: params.path, canonical: params.path, exists: true, isDir: true };
+          if (method === "git.refresh")
+            return { git: [{ cwd: "/tmp/proj-02", isGit: true, branch: "main", root: "/tmp/proj-02" }] };
+          if (method === "fs.branches")
+            return { ok: true, isGit: true, current: "main", defaultBranch: "main", branches: [{ name: "main" }] };
+          if (method === "workspace.prepare_thread") {
+            prepCalls.push(params);
+            return { ok: true, cwd: "/tmp/proj-02", argv: ["claude"] };
+          }
+          return { ok: true };
+        };
+        try {
+          const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/proj-02" });
+          view.isScratch = false;
+          view.folder = "/tmp/proj-02";
+          view.isGit = true;
+          await flushAsync();
+          clickElement(view.render(cx), "nt-mode-worktree");
+          view.branchInput.set_value("leftover/name");
+          view.branchInput.emit("change", {}, cx);
+          clickElement(view.render(cx), "nt-mode-local");
+          assert.ok(!collectIds(view.render(cx)).includes("nt-branch-input"), "Local hides the branch field");
+          await view.submit(cx);
+          await flushAsync();
+          assert.ok(prepCalls.length > 0, "Local start reaches workspace.prepare_thread");
+          assert.ok(!prepCalls.at(-1).branch_name, "Local start never sends the hidden branch name");
+          view.close();
+        } finally {
+          host.rpcHandler = prevHandler;
+          host.wsMockActive = prevWs;
+        }
+      }
+    } finally {
+      host.machines = prevMachines;
+      host.gpuiWindow = prevWindow;
+      core.mutateState((d) => {
+        d.gitCache = prevGitCache;
+      });
+    }
+  });
   test("22a: keep-project-home multi-machine pickers, branch-before-machine & baseRef", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -1738,6 +2125,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         core.openProjectHome(acmeProj.projectId, { bindingKey: "gpu-box::/srv/acme" });
         const { view: phView, cx: phCx } = mountView("keep-project-home", {});
         let phTree = phView.render(phCx);
+        // #153: Home covers the terminal, so it takes the keyboard back after a press elsewhere
+        const phFocusBefore = phView.handle.focusCalls;
+        nodeHandler(findById(phTree, "keep-project-home-root").node, "mousedown_out")({}, phCx);
+        await drv.flushAsync();
+        assert.equal(phView.handle.focusCalls, phFocusBefore + 1, "#153: Project Home keeps the keyboard");
+        phTree = phView.render(phCx);
         assert.ok(
           collectIds(phTree).includes("ph-offline-switch"),
           "(22): offline binding renders ph-offline-switch without shifting controls"
@@ -1751,6 +2144,13 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
         await flushAsync();
         phTree = phView.render(phCx);
+        phView._viewW = 328;
+        const slimHome = phView.render(phCx);
+        const launchTarget = drv.findById(slimHome, "ph-launch-target").node;
+        assert.ok(collectIds(launchTarget).includes("ph-cta-start"));
+        assert.ok(!collectIds(launchTarget).includes("ph-trigger-agent"));
+        assert.ok("w_full" in nodeProps(launchTarget), "Start and branch share a dedicated full-width row");
+        phView._viewW = 820;
         clickElement(phTree, "ph-mode-worktree");
         assert.equal(
           core.getRememberedWorktreeMode(null, "/Users/tester/acme"),
@@ -2564,7 +2964,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         phView.close?.();
         core.closeProjectHome();
 
-        // 2. keep-settings: scope offline notice + local-prefs reset button + archived @host pill
+        // 2. keep-settings: scope offline notice + local-prefs reset button
         const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "general", overlay: "ov-set-23" });
         clickElement(setView.render(setCx), "set-reset-remembered-btn");
         setView.tab = "storage";
@@ -2573,12 +2973,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.ok(
           collectIds(storageTree).includes("set-scope-offline-notice"),
           "Settings shows offline scope notice for known offline machine"
-        );
-        setView.tab = "archived";
-        const archTxt = collectText(setView.render(setCx)).join("\n");
-        assert.ok(
-          archTxt.includes("@gpu-box") && archTxt.includes(core.t("projectHome.offline")),
-          "Archived list labels remote host and offline pill"
         );
         setView.close?.();
 
@@ -3221,8 +3615,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             "Unverified favicon falls back to Bauhaus instead of blank image box"
           );
           await flushAsync();
-          for (let i = 0; i < 10; i++) {
-            await new Promise((r) => setTimeout(r, 10));
+          for (let i = 0; i < 100; i++) {
+            await new Promise((r) => setTimeout(r, 15));
             await flushAsync();
             if (
               JSON.stringify(
@@ -3264,6 +3658,141 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           Object.assign(d, savedState);
         });
       }
+    }
+  });
+
+  test("24: overlay live-first props fallback under null props() during ui act, non-stale reuse & non-firing inputs", async () => {
+    const drv = createUiDriver({
+      qaBridge: true,
+      enableUiBridge: true,
+      nullPropsDuringAct: true,
+      nonFiringInputs: true,
+    });
+    activeDrv = drv;
+    drv.seedWorkspace();
+
+    // 1. keep-settings: set-close-btn closes overlay when props() returns null during ui act
+    {
+      const m = await drv.mountReady("keep-settings", { overlay: "ov-set-null", tab: "display" });
+      m.render();
+      const closeRes = await m.act({ id: "set-close-btn", action: "click" });
+      assert.equal(closeRes.ok, true);
+      assert.ok(
+        drv.host.closedOverlays.includes("ov-set-null"),
+        "keep-settings closes cached overlay when props() === null"
+      );
+    }
+
+    // 2. keep-confirm: confirm-ok executes action and closes overlay, and overlay reuse updates cached props
+    {
+      const m = await drv.mountReady("keep-confirm", {
+        overlay: "ov-confirm-1",
+        destructive: false,
+        title: "Confirm 1",
+        action: { type: "archive", tabId: "tb1" },
+      });
+      m.render();
+      // Simulate overlay reuse with updated props before act (with props() === null during act)
+      drv.setProps({
+        overlay: "ov-confirm-2",
+        destructive: false,
+        title: "Confirm 2",
+        action: { type: "archive", tabId: "tb2" },
+      });
+      m.render();
+      const okRes = await m.act({ id: "confirm-ok", action: "click" });
+      assert.equal(okRes.ok, true);
+      await drv.flushAsync();
+      assert.equal(drv.host.closedOverlays.includes("ov-confirm-1"), false, "stale overlay id not closed after reuse");
+      assert.ok(drv.host.closedOverlays.includes("ov-confirm-2"), "keep-confirm uses refreshed live props after reuse");
+    }
+
+    // 3. keep-context-menu: cm-rename-* works when props() === null during ui act and commits rename
+    {
+      const m = await drv.mountReady("keep-context-menu", {
+        overlay: "ov-cm-null",
+        tabId: "tb1",
+        spaceId: "sp1",
+        triggerId: "hdr-more",
+      });
+      m.render();
+      const snap = await m.snapshot();
+      const renameNode = snap.nodes.find((n) => n.id.startsWith("cm-rename-"));
+      assert.ok(renameNode, "keep-context-menu snapshot includes cm-rename-* node");
+      const renameClick = await m.act({ id: renameNode.id, action: "click" });
+      assert.equal(renameClick.ok, true);
+      assert.equal(m.view._threadRenameActive, true, "cm-rename-* activates thread rename even when props() === null");
+      m.render();
+      const renameSnap = await m.snapshot();
+      assert.ok(
+        renameSnap.nodes.some((n) => n.id === "cm-thread-rename-bar"),
+        "cm-thread-rename-bar mounted"
+      );
+      assert.equal(
+        (await m.act({ id: "cm-thread-rename-bar", action: "type", text: "Renamed Thread", replace: true })).ok,
+        true
+      );
+      assert.equal((await m.act({ id: "cm-thread-rename-ok", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-cm-null"), "commitThreadRename closes cached overlay");
+    }
+
+    // 4. Non-firing MockInputState: np-query-bar, snz-custom-bar, nt-search-bar update via onInputChange
+    {
+      const np = await drv.mountReady("keep-new-project", { overlay: "ov-np-nf" });
+      np.render();
+      assert.equal((await np.act({ id: "np-query-bar", action: "type", text: "alpha" })).ok, true);
+      assert.equal(np.view.query, "alpha", "np-query-bar updates query once under non-firing MockInputState");
+      assert.equal((await np.act({ id: "np-query-bar", action: "type", text: "alpha", replace: true })).ok, true);
+      assert.equal(np.view.query, "alpha");
+      assert.equal((await np.act({ id: "np-query-bar", action: "clear" })).ok, true);
+      assert.equal(np.view.query, "");
+      assert.equal((await np.act({ id: "np-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-np-nf"));
+
+      const snz = await drv.mountReady("keep-snooze", { overlay: "ov-snz-nf", tabId: "tb1", triggerId: "hdr-snooze" });
+      snz.render();
+      assert.equal((await snz.act({ id: "snz-custom-bar", action: "type", text: "25m", replace: true })).ok, true);
+      assert.equal(snz.view.customText, "25m", "snz-custom-bar updates customText under non-firing MockInputState");
+      assert.equal((await snz.act({ id: "snz-custom-bar", action: "clear" })).ok, true);
+      assert.equal(snz.view.customText, "");
+
+      const nt = await drv.mountReady("keep-new-thread", { overlay: "ov-nt-nf" });
+      nt.render();
+      assert.equal((await nt.act({ id: "nt-search-bar", action: "type", text: "alpha" })).ok, true);
+      assert.equal(nt.view.query, "alpha", "nt-search-bar updates query under non-firing MockInputState");
+      assert.equal((await nt.act({ id: "nt-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-nt-nf"));
+    }
+
+    // 5. Remaining overlay mods close cleanly under null props() during ui act
+    {
+      const prs = await drv.mountReady("keep-prs", { overlay: "ov-prs-null" });
+      prs.render();
+      assert.equal((await prs.act({ id: "prs-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-prs-null"));
+
+      const ho = await drv.mountReady("keep-handoff", { overlay: "ov-ho-null", tabId: "tb1" });
+      ho.render();
+      assert.equal((await ho.act({ id: "ho-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-ho-null"));
+
+      const pf = await drv.mountReady("keep-project-filter", { overlay: "ov-pf-null" });
+      pf.render();
+      assert.equal((await pf.act({ id: "pf-all", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-pf-null"));
+
+      drv.core.openFileInStage("tb1", { path: "/tmp/alpha/a.ts", name: "a.ts", machine: null });
+      const fp = await drv.mountReady("keep-file-picker", { overlay: "ov-fp-null", tabId: "tb1", mode: "stage" });
+      fp.render();
+      assert.equal((await fp.act({ id: "fp-close-0", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-fp-null"));
+
+      const arch = await drv.mountReady("keep-archive", { overlay: "ov-arch-1" });
+      arch.render();
+      drv.setProps({ overlay: "ov-arch-2" });
+      arch.render();
+      assert.equal((await arch.act({ id: "archive-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-arch-2"), "keep-archive refreshes overlay on reuse");
     }
   });
 });

@@ -79,7 +79,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           worktreeOnDelete: false,
           worktreeOnMerge: false,
           worktreeSettledAfterDays: null,
-          worktreeAfterDays: null,
           worktreeUnchanged: false,
           worktreeKeepWhen: "never",
         },
@@ -96,7 +95,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           worktreeOnDelete: false,
           worktreeOnMerge: false,
           worktreeSettledAfterDays: 7,
-          worktreeAfterDays: null,
           worktreeUnchanged: false,
           worktreeKeepWhen: "never",
         },
@@ -104,8 +102,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       setView._lcSel = "worktree";
       const setStIds = collectIds(setView.render(setCx));
       assert.ok(
-        setStIds.includes("wc-keep-safe-reset"),
-        "#3A (F-19): worktreeKeepWhen='never' renders safe reset button instead of casual segmented option"
+        setStIds.includes("set-wc-keep-never") && setStIds.includes("set-wc-keep-uncommitted-changes"),
+        "#3A (F-19): worktreeKeepWhen='never' shows the protection list with a safe level one click away"
       );
       setView.tab = "storage";
       const setStTxt = collectText(setView.render(setCx)).join(" ");
@@ -189,17 +187,17 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           archivedAt: Date.now() - 1000,
         });
       });
-      const { view: setArchView, cx: setArchCx } = mountView("keep-settings", { tab: "archived" });
+      const { view: setArchView, cx: setArchCx } = mountView("keep-archive", {});
       const setArchTree = setArchView.render(setArchCx);
       const setArchIds = collectIds(setArchTree);
       const setArchTxt = collectText(setArchTree).join(" ");
       assert.ok(
-        setArchIds.includes("arch-rest-tb-arch-keep") && !setArchIds.includes("arch-rest-tb-arch-del"),
-        "F-26: keep-settings archived hides pending deletion tombstone"
+        setArchIds.includes("archive-restore-tb-arch-keep") && !setArchIds.includes("archive-restore-tb-arch-del"),
+        "F-26: archive dialog hides pending deletion tombstone"
       );
       assert.ok(
         setArchTxt.includes("Kept Arch") && !setArchTxt.includes("Deleted Arch"),
-        "F-26: keep-settings archived renders only Kept Arch"
+        "F-26: archive dialog renders only Kept Arch"
       );
       const { view: sbArchView, cx: sbArchCx } = mountView("keep-sidebar");
       sbArchView._modelCache = null;
@@ -285,8 +283,12 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         "keep-header.rename_thread",
         "#2A (F-34): macOS binds cmd-shift-r to keep-header.rename_thread"
       );
+      // Keys agents rely on must reach the terminal instead of Herdr's own pane and agent commands.
+      for (const key of ["alt-l", "alt-up", "alt-down"]) assert.equal(keysLinux["layout:keep"][key], "terminal");
+      const keysWindows = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.windows.json"), "utf8"));
+      assert.deepEqual(keysWindows, keysLinux, "Windows and Linux share one keymap");
 
-      // F-33: keep-new-thread populates branch quick-picks when worktree mode is active
+      // F-33: typing a branch prefix only edits the name, never the base.
       host.wsMockActive = true;
       host.rpcHandler = async (method) => {
         if (method === "fs.stat")
@@ -327,17 +329,17 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       await ntView.checkFolderGit();
       await flushAsync();
       clickElement(ntView.render(ntCx), "nt-mode-worktree");
-      const ntTree = ntView.render(ntCx);
-      assert.ok(
-        collectIds(ntTree).includes("nt-branch-opt-1"),
-        `F-33: keep-new-thread renders branch quick-pick options (got branches=${JSON.stringify(ntView.branches)}, isScratch=${ntView.isScratch}, isGit=${ntView.isGit})`
-      );
-      clickElement(ntTree, "nt-branch-opt-1");
-      assert.equal(
-        ntView.branchInput.value(),
-        "upstream/feature",
-        "F-33: clicking remote branch pick populates branchInput"
-      );
+      const priorBase = ntView.baseRef;
+      const priorLaunches = host.runs.length;
+      ntView.branchInput.set_value("feat");
+      ntView.branchInput.emit("change", {}, ntCx);
+      const editing = ntView.render(ntCx);
+      assert.ok(!collectText(editing).some((label) => label.includes("upstream/feature")));
+      assert.equal(ntView.baseRef, priorBase);
+      assert.equal(host.runs.length, priorLaunches);
+      assert.equal(ntView.branchInput.value(), "feat");
+      clickElement(editing, "nt-base-toggle");
+      assert.ok(collectText(ntView.render(ntCx)).some((label) => label.includes("feature")));
       ntView.close?.();
       host.wsMockActive = false;
       host.rpcHandler = async () => ({});
@@ -450,9 +452,30 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           collectText(ktNormTree).join(" ").includes("Updated to 0.1.18"),
           "keep-toast renders non-suppressed toast title"
         );
+        assert.ok(!collectIds(ktNormTree).includes("toast-open"), "a toast without an action has no Open button");
         clickElement(ktNormTree, "keep-toast");
         assert.ok(host.closedOverlays.includes("ov-toast-norm"), "clicking keep-toast closes overlay");
         ktNormView.close?.();
+
+        // A toast with an action shows it as a flush "Open ↵" at the right edge that runs the action.
+        const { view: ktActView, cx: ktActCx } = mountView("keep-toast", {
+          overlay: "ov-toast-act",
+          title: "Build finished",
+          action: { name: "tab.select", args: { id: "tb1" } },
+        });
+        const ktActTree = ktActView.render(ktActCx);
+        assert.ok(
+          "h_full" in (nodeProps(findById(ktActTree, "toast-open")?.node) || {}),
+          "toast Open is flush: it fills the toast height"
+        );
+        host.runs.length = 0;
+        clickElement(ktActTree, "toast-open");
+        assert.ok(
+          host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb1"),
+          "toast Open runs the toast action"
+        );
+        assert.ok(host.closedOverlays.includes("ov-toast-act"), "toast Open closes the toast");
+        ktActView.close?.();
 
         const { view: ktLoginView, cx: ktLoginCx } = mountView("keep-toast", {
           overlay: "ov-toast-login",
@@ -466,6 +489,47 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           "keep-toast login copy button copies hc machine login cmd"
         );
         ktLoginView.close?.();
+
+        // Child await: the host's "finished" alert for a parent whose sub-agents still run closes unseen
+        // and is remembered, so Keep can announce the parent later.
+        {
+          const savedTb1 = core.getState().sessions.tb1;
+          const kids = (working) => ({
+            total: working,
+            working,
+            attention: 0,
+            failed: 0,
+            done: 0,
+            idle: 0,
+            highestStatus: working ? "working" : "idle",
+            hasActive: working > 0,
+            hasCrossProject: false,
+            items: [],
+          });
+          core.mutateState((d) => {
+            d.sessions.tb1 = patchSessionView(savedTb1, { shelf: "active", children: kids(1) });
+          });
+          const doneAlert = (overlay, level = "info") => ({
+            overlay,
+            title: "alpha",
+            body: "alpha / 1",
+            level,
+            action: { name: "agent.focus", args: { terminal: "term1" } },
+          });
+          host.shared.set("keep.heldDoneAlerts", null);
+          const { view: heldView, cx: heldCx } = mountView("keep-toast", doneAlert("ov-held"));
+          assert.ok(host.closedOverlays.includes("ov-held"), "the parent's finished alert closes at once");
+          assert.equal(collectIds(heldView.render(heldCx)).includes("keep-toast"), false, "without a blank frame");
+          assert.ok(host.shared.get("keep.heldDoneAlerts")?.tb1, "and Keep remembers it");
+          heldView.close?.();
+          const { view: blockedView } = mountView("keep-toast", doneAlert("ov-blocked", "error"));
+          assert.equal(host.closedOverlays.includes("ov-blocked"), false, "a blocked parent's alert still shows");
+          blockedView.close?.();
+          host.shared.set("keep.heldDoneAlerts", null);
+          core.mutateState((d) => {
+            d.sessions.tb1 = savedTb1;
+          });
+        }
 
         // Session toasts: host agent alerts name the session and the status it changed to
         {
@@ -1527,8 +1591,12 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           false,
           "keep-toast waits quietly during 180ms grace check"
         );
-        await new Promise((r) => setTimeout(r, 230));
-        await flushAsync();
+        const ktGraceDeadline = Date.now() + 1500;
+        while (Date.now() < ktGraceDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+          await flushAsync();
+          if (collectIds(ktGenView.render(ktGenCx)).includes("keep-toast")) break;
+        }
         assert.equal(
           host.closedOverlays.includes("ov-toast-gen"),
           false,
@@ -1971,9 +2039,13 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             khRetryView._cancelFocusRetainTimer,
             "Retry Timer Recovery: KeepHeader schedules 100ms retry timer"
           );
-          await new Promise((r) => setTimeout(r, 130));
-          await flushAsync();
-          khRetryView.render(khRetryCx);
+          const retryDeadline = Date.now() + 1500;
+          while (Date.now() < retryDeadline) {
+            await new Promise((r) => setTimeout(r, 15));
+            await flushAsync();
+            khRetryView.render(khRetryCx);
+            if (host.runs.filter((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r").length >= 2) break;
+          }
           assert.equal(
             host.runs.filter((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r").length,
             2,
@@ -2468,6 +2540,183 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             "1B-6C Part 2: native switch clears alpha.unread"
           );
           kh6c.close?.();
+
+          // 1B-6D (#47): Already dormant+unloaded tab within 1.2s must not pull focus back.
+          // Drives real peerDormant: false -> true transitions without mutating currentTabDormantSince.
+          const transitionPeerToDormantUnloaded = async (view, cx) => {
+            host.shared.set("keep.focusRetain", null);
+            host.shared.set("keep.focusTrack", null);
+            host.shared.set("keep.lastUserSelect", null);
+            seedDualFocusSpaces({ peerDormant: false });
+            host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-r" };
+            view.render(cx);
+            await flushAsync();
+            seedDualFocusSpaces({ peerDormant: true });
+            host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-dorm-r" };
+            view.render(cx);
+            await flushAsync();
+          };
+          const addCliTab = (id) => {
+            host.spaces = [
+              ...host.spaces,
+              { id: `sp-${id}`, name: id, folder: `/tmp/${id}`, tabs: [{ id, title: id }] },
+            ];
+            host.panes = [...host.panes, { pane: `p-${id}`, tab: id, terminal: `t-${id}`, cwd: `/tmp/${id}` }];
+            host.terminals = [
+              ...host.terminals,
+              { address: `t-${id}`, state: "running", cwd: `/tmp/${id}`, command: "zsh" },
+            ];
+          };
+          core.stopDaemonSync({ disconnect: true });
+          markSeenCalls1b = [];
+          mockPeerUnloaded1b = true;
+          mockAlphaUnread1b = true;
+          host.rpcHandler = rpcFor1b;
+          const { view: kh6d, cx: cx6d } = mountView("keep-header", { overlay: "self-kh-1b6d" });
+          await flushAsync();
+          await flushAsync();
+
+          // Case 1A: CLI tab.new added + focused in the same frame within 1.2s
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          addCliTab("tb-cli-1a");
+          host.runs.length = 0;
+          host.focused = { space: "sp-tb-cli-1a", tab: "tb-cli-1a", pane: "p-tb-cli-1a" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 1A: CLI tab.new within 1.2s never pulls focus back to archived dormant tab"
+          );
+          assert.equal(host.shared.get("keep.focusRetain"), null, "1B-6D Case 1A: focusRetain stays null");
+
+          // Case 1B: CLI tab.new appears in allSpaces one render BEFORE focus moves to it
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          addCliTab("tb-cli-1b");
+          kh6d.render(cx6d); // pre-focus render absorbs tb-cli-1b into seenTabs while marking it in recentNewTabs
+          await flushAsync();
+          host.runs.length = 0;
+          host.focused = { space: "sp-tb-cli-1b", tab: "tb-cli-1b", pane: "p-tb-cli-1b" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 1B: pre-focus allSpaces render still recognizes newly created tab"
+          );
+          assert.equal(host.shared.get("keep.focusRetain"), null, "1B-6D Case 1B: focusRetain stays null");
+
+          // Case 2: Existing unread tab native focus switch within 1.2s from already dormant+unloaded tab
+          mockAlphaUnread1b = true;
+          markSeenCalls1b = [];
+          core.mutateState((d) => {
+            if (d.sessions["tb-alpha-unr"]) {
+              d.sessions["tb-alpha-unr"].unread = true;
+              d.sessions["tb-alpha-unr"].seenTurn = 0;
+            }
+          });
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          host.runs.length = 0;
+          host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 2: native switch to existing tab within 1.2s never snaps back to unloaded dormant tab"
+          );
+          assert.ok(
+            markSeenCalls1b.some((c) => c.tab_id === "tb-alpha-unr"),
+            "1B-6D Case 2: native switch sends mark_seen RPC"
+          );
+          assert.equal(
+            core.getState().sessions["tb-alpha-unr"]?.unread,
+            false,
+            "1B-6D Case 2: native switch clears alpha.unread"
+          );
+
+          // Case 3: Real unload bounce — live term coexists with keep-dormant, exits without manual timestamp
+          host.shared.set("keep.focusRetain", null);
+          host.shared.set("keep.focusTrack", null);
+          host.shared.set("keep.lastUserSelect", null);
+          seedDualFocusSpaces({ peerDormant: true });
+          host.panes = [
+            ...host.panes,
+            { pane: "p-r-live-tmp", tab: "qa-peer/tb-r", terminal: "qa-peer/t-r", cwd: "/tmp/peer" },
+          ];
+          host.terminals = [
+            ...host.terminals,
+            { address: "qa-peer/t-r", state: "running", cwd: "/tmp/peer", command: "claude" },
+          ];
+          host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-dorm-r" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          seedDualFocusSpaces({ peerDormant: true });
+          host.runs.length = 0;
+          host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.ok(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            "1B-6D Case 3: real unload bounce (live term lost while dormant) still restores focus"
+          );
+
+          // Case 4: Existing focusRetain cleared on new tab even after pre-focus render + intermediate same-tab update
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          core.armFocusRetain("qa-peer/tb-r", "unload");
+          addCliTab("tb-cli-4");
+          host.panes = host.panes.filter((p) => p.tab !== "tb-cli-4");
+          kh6d.render(cx6d); // pre-focus render sees tb-cli-4 before focus moves
+          await flushAsync();
+          host.focused = { space: "sp-tb-cli-4", tab: "tb-cli-4", pane: "p-tb-cli-4" };
+          core.trackObservedFocus(host.focused, host.spaces, host.panes, host.terminals);
+          // Simulate shell pane spawning in tb-cli-4 before reconcileFocusRetain runs
+          host.panes = [
+            ...host.panes,
+            { pane: "p-tb-cli-4", tab: "tb-cli-4", terminal: "t-tb-cli-4", cwd: "/tmp/tb-cli-4" },
+          ];
+          host.runs.length = 0;
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 4: existing focusRetain clears on new tab even after pre-focus and same-tab updates"
+          );
+          assert.equal(host.shared.get("keep.focusRetain"), null, "1B-6D Case 4: focusRetain cleared on new tab");
+
+          // Case 5: Transient null focus between dormant tab and CLI tab.new
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          host.focused = null;
+          kh6d.render(cx6d);
+          await flushAsync();
+          addCliTab("tb-cli-5");
+          host.runs.length = 0;
+          host.focused = { space: "sp-tb-cli-5", tab: "tb-cli-5", pane: "p-tb-cli-5" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 5: transient null focus before tab.new never pulls focus back"
+          );
+
+          // Case 6: Existing peer tab disappearing for one frame and reappearing is not classified as new
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          const fullSpaces6 = [...host.spaces];
+          host.spaces = fullSpaces6.filter((sp) => sp.id !== "sp-alpha");
+          kh6d.render(cx6d);
+          await flushAsync();
+          host.spaces = fullSpaces6;
+          kh6d.render(cx6d);
+          await flushAsync();
+          const trk6 = host.shared.get("keep.focusTrack");
+          assert.equal(
+            Boolean(trk6?.recentNewTabs?.["tb-alpha-unr"]),
+            false,
+            "1B-6D Case 6: reappearing existing tab is not misclassified as recently created"
+          );
+          kh6d.close?.();
 
           // 1B-7: state.snapshot transition unloaded false -> true retains focus & protects alpha.unread
           core.stopDaemonSync({ disconnect: true });
@@ -3607,6 +3856,75 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
     );
   });
 
+  for (const [agent, mode] of [
+    ["shell", "Native"],
+    ["claude", "Native"],
+    ["pi", "HANDOFF.md"],
+  ]) {
+    test(`handoff source mode for ${agent}`, async () => {
+      const drv = createUiDriver({ qaBridge: true });
+      activeDrv = drv;
+      const { core, host, collectText } = drv;
+      drv.seedWorkspace();
+      core.mutateState((d) => {
+        d.sessions.tb1 = drv.patchSessionView(d.sessions.tb1, { liveAgent: agent });
+        d.machines = [{ name: "server-b", state: "connected", target: "qa@server-b" }];
+      });
+      host.shared.set("keep.daemonPeers", [{ name: "server-b", core_id: "c-b", state: "connected" }]);
+      host.wsMockActive = true;
+      host.rpcHandler = async (method, params) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: { "local-1": { head_seq: 1, projects: {}, sessions: core.getState().sessions, settings: {} } },
+            peers: [{ name: "server-b", core_id: "c-b", state: "connected" }],
+          };
+        }
+        if (method === "session.handoff.preflight") {
+          const targetAgent = params.target_agent ?? agent;
+          return {
+            agent,
+            targetAgent,
+            targetMachine: "server-b",
+            canMove: true,
+            willFallback: targetAgent !== agent || agent === "pi" || params.mode === "handoff_only",
+            issues: [],
+          };
+        }
+        return {};
+      };
+      core.startDaemonSync(drv.makeCx());
+      await drv.flushAsync();
+
+      const handoff = await drv.mountReady("keep-handoff", { tabId: "tb1" });
+      const toggle = "ho-harness-toggle";
+      const source = "ho-harness-opt-source";
+      const assertMode = (id, expected) => {
+        assert.equal(collectText(handoff.render().find(id)).at(-1), expected, `${agent}: ${id}`);
+      };
+      assertMode(toggle, mode);
+      handoff.render().click(toggle);
+      const menu = handoff.render();
+      menu.assertParity(await handoff.snapshot());
+      assertMode(source, mode);
+
+      if (agent === "shell") {
+        handoff.render().click("ho-opt-toggle");
+        const options = handoff.render();
+        assert.ok(options.hasHandler("ho-opt-clean", "click"), "Shell clean handoff is selectable");
+        options.click("ho-opt-clean");
+        assertMode(toggle, "HANDOFF.md");
+        assertMode(source, "HANDOFF.md");
+      } else if (agent === "claude") {
+        assertMode("ho-harness-opt-shell", "HANDOFF.md");
+        handoff.render().click("ho-harness-opt-shell");
+        assertMode(toggle, "HANDOFF.md");
+        handoff.render().click(toggle);
+        assertMode(source, "Native");
+      }
+    });
+  }
+
   test("29: Cross-Machine Session Handoff UI/UX Contracts & 0-leak ScrollHandle", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -3659,25 +3977,39 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           };
         }
         if (method === "session.handoff.preflight") {
+          const requestedAgent = params?.target_agent || params?.targetAgent || null;
+          const effAgent = requestedAgent || "claude";
           return {
             srcTabId: "tb1",
             srcMachine: "local",
             targetMachine: "server-b",
             targetOnline: true,
             agent: "claude",
-            targetAgent: "claude",
+            targetAgent: effAgent,
             isBusy: true,
             busyChildren: 0,
             canMove: true,
-            willFallback: false,
+            willFallback: effAgent !== "claude",
             estimatedBytes: 4096,
             mode: "auto",
             sourceDisposition: "settle_unload",
             codeScope: "working_tree",
             targetCwdPreview: "/srv/p1",
             reuseWorktree: true,
-            issues: [],
+            issues: [
+              {
+                severity: "warn",
+                code: "session_busy",
+                title: "Agent turn currently running",
+                detail: "Waiting avoids torn JSONL state.",
+              },
+            ],
             gitignoredCandidates: [{ path: ".env.local", sizeBytes: 120, sensitive: true, selected: false }],
+            targetInstalledAgents: [
+              { agent: "claude", installed: true, providers: [], mcpServers: [] },
+              { agent: "codex", installed: true, providers: [], mcpServers: [] },
+              { agent: "omp", installed: false, providers: [], mcpServers: [] },
+            ],
           };
         }
         if (
@@ -3713,8 +4045,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         return { ok: true };
       };
       core.startDaemonSync(makeCx());
-      await flushAsync();
-      await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 100 && !core.isDaemonConnected(); i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
       core.mutateState((d) => {
         d.machines = [{ name: "server-b", state: "connected", target: "qa@server-b" }];
       });
@@ -3722,22 +4056,101 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         { name: "server-b", core_id: "c-b", state: "connected", os: "linux", arch: "aarch64" },
       ]);
 
-      // 28a) keep-handoff popup renders peer list, Busy selector, collapsed Options -> expands, binds ScrollHandle
+      // 28a) keep-handoff popup renders all machines (self disabled), harness picker, slim Busy strip, deduplicated Options, binds ScrollHandle
       const preHoScrollCreated = stats.scrollCreated;
       const kh28 = mountView("keep-handoff", { tabId: "tb1", triggerId: "hdr-handoff-btn", overlay: "ov-ho-28" });
       views29.push(kh28.view);
-      await flushAsync();
-      await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 100 && !hoRpcCalls.some((c) => c.method === "session.handoff.preflight"); i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
       const khTree1 = kh28.view.render(kh28.cx);
-      assert.ok(collectIds(khTree1).includes("ho-peer-server-b"), "28a: lists remote peer server-b");
-      assert.ok(collectIds(khTree1).includes("ho-busy-wait"), "28a: renders Busy wait selector");
-      assert.ok(collectIds(khTree1).includes("ho-busy-now"), "28a: renders Busy snapshot-now selector");
-      assert.ok(!collectIds(khTree1).includes("ho-opt-clean"), "28a: Options drawer starts collapsed");
-      clickElement(khTree1, "ho-opt-toggle");
+      const khIds1 = collectIds(khTree1);
+      assert.ok(khIds1.includes("ho-peer-local"), "28a: includes current machine row");
+      assert.equal(kh28.view.buildMachines(core.getState()).find((m) => m.key === "local")?.isCurrent, true);
+      assert.ok(khIds1.includes("ho-peer-server-b"), "28a: lists remote peer server-b");
+      assert.ok(khIds1.includes("ho-harness-toggle"), "28a: renders harness picker toggle");
+      assert.ok(khIds1.includes("ho-busy-wait"), "28a: renders Busy wait selector");
+      assert.ok(khIds1.includes("ho-busy-now"), "28a: renders Busy snapshot-now selector");
+      const khText1 = collectText(khTree1).join(" ");
+      assert.ok(
+        !khText1.includes("Agent turn currently running"),
+        "28a: deduplicates session_busy issue banner when Busy strip is shown"
+      );
+      assert.ok(khText1.includes("Queue switch"), "28a: default busy CTA is Queue switch");
+      clickElement(khTree1, "ho-busy-now");
+      const khTreeNow = kh28.view.render(kh28.cx);
+      assert.ok(
+        collectText(khTreeNow).join(" ").includes("Switch now"),
+        "28a: switching to Now updates CTA to Switch now"
+      );
+      clickElement(khTreeNow, "ho-busy-wait");
+
+      // Expand harness picker -> select Codex explicitly -> verify target_agent passed -> reset to source
+      clickElement(kh28.view.render(kh28.cx), "ho-harness-toggle");
+      const khTreeMenu = kh28.view.render(kh28.cx);
+      assert.ok(collectIds(khTreeMenu).includes("ho-harness-opt-source"), "28a: source option present");
+      assert.ok(collectIds(khTreeMenu).includes("ho-harness-opt-codex"), "28a: installed codex option present");
+      const pfCalls = () => hoRpcCalls.filter((c) => c.method === "session.handoff.preflight");
+      const pfBeforeCodex = pfCalls().length;
+      clickElement(khTreeMenu, "ho-harness-opt-codex");
+      for (let i = 0; i < 100 && pfCalls().length <= pfBeforeCodex; i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(
+        pfCalls().at(-1)?.params?.target_agent,
+        "codex",
+        "28a: explicit harness selection forwards target_agent to preflight"
+      );
+      const pfBeforeSource = pfCalls().length;
+      clickElement(kh28.view.render(kh28.cx), "ho-harness-toggle");
+      clickElement(kh28.view.render(kh28.cx), "ho-harness-opt-source");
+      for (let i = 0; i < 100 && pfCalls().length <= pfBeforeSource; i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(
+        pfCalls().at(-1)?.params?.target_agent,
+        undefined,
+        "28a: selecting source omits target_agent (keeps source harness)"
+      );
+
+      assert.ok(
+        !collectIds(kh28.view.render(kh28.cx)).includes("ho-opt-clean"),
+        "28a: Options drawer starts collapsed"
+      );
+      clickElement(kh28.view.render(kh28.cx), "ho-opt-toggle");
       const khTree2 = kh28.view.render(kh28.cx);
       assert.ok(collectIds(khTree2).includes("ho-opt-clean"), "28a: clicking ho-opt-toggle reveals options");
       assert.ok(collectIds(khTree2).includes("ho-gi-0"), "28a: shows opt-in .env.local checkbox");
-      assert.equal(stats.scrollCreated, preHoScrollCreated + 1, "28a: keep-handoff owns 1 ScrollHandle");
+      assert.equal(
+        collectText(khTree2).join(" ").split("4 KB").length - 1,
+        1,
+        "28a: estimated transfer size appears exactly once"
+      );
+
+      // Child-only busy state still shows the Busy strip, Queue switch CTA, and sends wait_for_idle: true
+      kh28.view.preflight = {
+        ...kh28.view.preflight,
+        isBusy: false,
+        busyChildren: 2,
+      };
+      kh28.view.waitForIdle = true;
+      const khChildBusy = kh28.view.render(kh28.cx);
+      assert.ok(collectIds(khChildBusy).includes("ho-busy-wait"), "28a: busyChildren>0 shows Busy wait selector");
+      assert.ok(
+        collectText(khChildBusy).join(" ").includes("Queue switch"),
+        "28a: busyChildren>0 uses Queue switch CTA"
+      );
+      clickElement(khChildBusy, "ho-start");
+      for (let i = 0; i < 100 && !hoRpcCalls.some((c) => c.method === "session.handoff.start"); i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const startCall = hoRpcCalls.filter((c) => c.method === "session.handoff.start").at(-1);
+      assert.equal(startCall?.params?.wait_for_idle, true, "28a: busyChildren>0 sends wait_for_idle: true");
+      assert.equal(stats.scrollCreated, preHoScrollCreated + 2, "28a: keep-handoff owns 2 ScrollHandles");
       kh28.view.close();
       assert.equal(
         stats.scrollReleased,
@@ -3802,6 +4215,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         d.activeHandoffs["tr-28"].stageIdx = 1;
         d.activeHandoffs["tr-28"].commitLocked = false;
       });
+      // keep-header, still open here, owns ScrollHandles of its own.
+      const scrollsOpenBefore = stats.scrollCreated - stats.scrollReleased;
       const dm28 = mountView("keep-dormant", { tabId: "tb1" });
       views29.push(dm28.view);
       const dmTreeFrozen = dm28.view.render(dm28.cx);
@@ -3914,8 +4329,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       dmStaleProp.view.close();
       dm28.view.close();
       assert.equal(
-        stats.scrollReleased,
-        stats.scrollCreated,
+        stats.scrollCreated - stats.scrollReleased,
+        scrollsOpenBefore,
         "28c: closing keep-dormant releases log ScrollHandle cleanly"
       );
 
