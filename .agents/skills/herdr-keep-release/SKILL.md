@@ -12,8 +12,8 @@ description: >-
 2. `protocol/schema_version.json` -> `client.release_version` & `server.release_version`
 3. `server/Cargo.toml` -> `[package].version = "X.Y.Z"`
 4. `server/Cargo.lock` -> update via `cargo check --manifest-path server/Cargo.toml`
-5. `src/keep_schema_version.ts` (and rebuilt `dist/`) -> `CLIENT_RELEASE_VERSION = "X.Y.Z"`
-6. `scripts/install.py` -> fallback default version strings (`rel_v`, `ledger["version"]`, `server_rel`)
+5. `src/keep_schema_version.ts` -> `CLIENT_RELEASE_VERSION = "X.Y.Z"` (written by `bun run build` from step 2)
+6. `scripts/install.py` -> fallback default version strings (`ledger["version"]`, `server_rel`)
 
 Run `bun run build && python3 scripts/check_parity.py` to verify version, schema, mod count (**26**), and settings key parity.
 

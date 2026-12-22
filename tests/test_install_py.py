@@ -778,6 +778,26 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(ok_un.returncode, 0, ok_un.stderr)
         self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
 
+    def test_bundles_built_for_another_client_version_are_rejected(self):
+        staged_repo = self.root / "staged-stale"
+        shutil.copytree(
+            REPO_ROOT,
+            staged_repo,
+            ignore=shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        schema_path = staged_repo / "protocol" / "schema_version.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        schema["client"]["schema_version"] += 1
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+        proc = run_script(
+            staged_repo / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("bun run build", proc.stderr)
+        self.assertFalse(self.app_home.exists(), "A rejected install must not touch the app folder")
+
     def test_interrupted_upgrade_retried_without_preview_restores_pending_backup(self):
         import base64
         import shutil as _shutil

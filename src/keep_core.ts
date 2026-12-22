@@ -5550,9 +5550,12 @@ export async function releaseTransientRpcClient(): Promise<void> {
 registerTimerDisposeHook(() => {
   const client = _daemonClient;
   if (_daemonSyncOwner || !client || hasActiveModTimerEntries()) return;
-  return releaseTransientRpcClient()
-    .then(() => client.whenReadLoopEnds())
-    .catch(() => {});
+  return (
+    releaseTransientRpcClient()
+      // The release keeps the client when another owner took it over; its read loop then outlives this view.
+      .then(() => (client._closed ? client.whenReadLoopEnds() : undefined))
+      .catch(() => {})
+  );
 });
 
 function recheckTransientResults(): void {

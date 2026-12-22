@@ -298,9 +298,25 @@ function syncAgentArtifacts(): void {
   writeIfChanged(path.join(REPO_ROOT, "config", "programs.keep.json"), programsJson);
 }
 
+function syncClientSchemaVersion(): void {
+  const { client } = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "protocol", "schema_version.json"), "utf8")) as {
+    client: { schema_version: number; release_version: string };
+  };
+  const content = [
+    "// Auto-synced from protocol/schema_version.json by scripts/build.ts.",
+    "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.",
+    "",
+    `export const CLIENT_SCHEMA_VERSION = ${client.schema_version};`,
+    `export const CLIENT_RELEASE_VERSION = "${client.release_version}";`,
+    "",
+  ].join("\n");
+  writeIfChanged(path.join(REPO_ROOT, "src", "keep_schema_version.ts"), content);
+}
+
 async function main(): Promise<void> {
   const t0 = performance.now();
   syncAgentArtifacts();
+  syncClientSchemaVersion();
   const manifestPath = path.join(REPO_ROOT, "manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
     mods?: Array<{ name: string }>;

@@ -1285,6 +1285,19 @@ def resolve_bundle_root(root: Path, qa_bridge: bool) -> Path:
     return root / "mods"
 
 
+def bundles_match_schema(root: Path) -> bool:
+    """Bundles bake in the client version, so a checkout must be rebuilt after protocol/schema_version.json changes."""
+    built = root / "dist" / "src" / "keep_schema_version.js"
+    if not (root / "src" / "keep_core.ts").is_file() or not built.is_file():
+        return True
+    client = load_json(root / "protocol" / "schema_version.json", {}).get("client") or {}
+    code = built.read_text(encoding="utf-8")
+    return (
+        f"CLIENT_SCHEMA_VERSION = {client.get('schema_version')};" in code
+        and f'CLIENT_RELEASE_VERSION = "{client.get("release_version")}";' in code
+    )
+
+
 def preflight_install(
     root: Path,
     app_home: Path,
@@ -1304,6 +1317,8 @@ def preflight_install(
             errors.append("manifest.json missing non-empty 'mods' list")
         elif not bundle_root.is_dir():
             errors.append(f"built JS modules not found in {bundle_root}; run 'bun run build' in a source checkout first")
+        elif not bundles_match_schema(root):
+            errors.append("built JS modules are older than protocol/schema_version.json; run 'bun run build' first")
         else:
             if not (root / "src" / "icons").is_dir():
                 errors.append(f"missing icons directory: {root / 'src' / 'icons'}")
@@ -1650,21 +1665,6 @@ def merge_programs(
     write_json(prog_path, current)
 
 
-def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
-    client_cfg = schema_cfg.get("client") or {}
-    schema_v = int(client_cfg.get("schema_version", 1))
-    rel_v = str(client_cfg.get("release_version") or "0.19.0")
-    content = (
-        "// Auto-synced from protocol/schema_version.json by scripts/install.py.\n"
-        "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.\n\n"
-        f"export const CLIENT_SCHEMA_VERSION = {schema_v};\n"
-        f'export const CLIENT_RELEASE_VERSION = "{rel_v}";\n'
-    )
-    target = root / "src" / "keep_schema_version.ts"
-    if target.is_file() and os.access(target.parent, os.W_OK) and target.read_text(encoding="utf-8") != content:
-        write_text_atomic(target, content)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Install herdr-keep skin and mods into Herdr.")
     parser.add_argument("--app-home", type=Path, default=None, help="Target Herdr config folder (default: $HERDR_APP_HOME or ~/.config/herdr-app)")
@@ -1741,9 +1741,6 @@ def main() -> int:
     elif isinstance(manifest, dict) and manifest.get("clientSchemaVersion") is not None:
         expected_client_schema = int(manifest["clientSchemaVersion"])
     verify_schema = not args.skip_daemon_schema_check
-
-    if isinstance(schema_cfg, dict) and schema_cfg:
-        sync_client_schema_version(root, schema_cfg)
 
     ledger_path = app_home / LEDGER_NAME
     prev_ledger = load_json(ledger_path, {})

@@ -63,7 +63,7 @@ def check_versions_and_mods() -> None:
     m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
     assert m and m.group(1) == rel, "server/Cargo.toml version mismatch"
     assert v3_schema.get("$schema"), "protocol/v3.schema.json missing $schema"
-    assert install_py.count(f'"{rel}"') >= 3, "scripts/install.py fallback version mismatch"
+    assert install_py.count(f'"{rel}"') >= 2, "scripts/install.py fallback version mismatch"
 
     to_check = [("src/keep_schema_version.ts", ts_ver)]
     js_ver_path = ROOT / "dist/src/keep_schema_version.js"
