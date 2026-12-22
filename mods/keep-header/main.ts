@@ -341,10 +341,17 @@ export default class KeepHeader extends View {
     clearFocusedField("header-rename");
   }
 
-  /** Scrolling settles after the next layout; the arrows then need their new state. */
+  /** The arrows read the scroll offset, which changes after the next layout; the second pass covers a slow frame. */
   refreshTabStrip(): void {
     this._cancelTabRefresh?.();
-    this._cancelTabRefresh = this._scope?.after(60, () => this._scope?.notify()) ?? null;
+    const refresh = (delays: number[]): void => {
+      this._cancelTabRefresh =
+        this._scope?.after(delays[0], () => {
+          this._scope?.notify();
+          if (delays.length > 1) refresh(delays.slice(1));
+        }) ?? null;
+    };
+    refresh([60, 250]);
   }
 
   commitRename(cx: KeepCx | null = null) {
