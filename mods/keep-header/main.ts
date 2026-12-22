@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
-import { h_flex, InputState } from "gpui-base";
+import { h_flex, InputState, ScrollHandle } from "gpui-base";
 import { run, nextCommand, window as hostWindow, checking, setShared, openOverlay, closeOverlay } from "herdr";
 import {
   C,
@@ -40,6 +40,7 @@ import {
   HEADER_BOUNDS_KEY,
   zedTab,
   zedReorderStrip,
+  zedScrollRegion,
   type OpenFileTab,
   toggleLeftSidebar,
   toggleRightPanel,
@@ -120,6 +121,10 @@ import {
 } from "../../src/keep_core.ts";
 import type { ActivePopupState, KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
+/** Header room that keeps the tabs in the header: the main tab and about two more, the rest scroll. */
+const MIN_TABS_W = 440;
+const TAB_ARROW_W = 22;
+
 export default class KeepHeader extends View {
   _closed!: boolean;
   _focusHoldActive!: boolean;
@@ -138,6 +143,14 @@ export default class KeepHeader extends View {
   _hdrW!: number;
   _lastSubtabsOverlaySig!: string;
   _subtabsOverlayId!: string | null;
+  _tabScroll!: ScrollHandle | null;
+  _splitScroll!: ScrollHandle | null;
+  _tabWidths!: Record<string, number>;
+  _tabSlotW!: number;
+  _lastTabRevealSig!: string;
+  _stripTabId!: string;
+  _lastSplitRevealSig!: string;
+  _cancelTabRefresh!: (() => void) | null;
   _fileDragCandidate!: {
     path: string;
     machine: string | null;
@@ -161,6 +174,10 @@ export default class KeepHeader extends View {
     this._cancelNoticeRecheck?.();
     this._cancelNoticeRecheck = null;
     stopDaemonSync({ disconnect: true });
+    this._tabScroll?.release();
+    this._tabScroll = null;
+    this._splitScroll?.release();
+    this._splitScroll = null;
     this.releaseRenameInput();
     this._renameTabId = null;
     this._scope?.close();
@@ -185,6 +202,14 @@ export default class KeepHeader extends View {
     this._hdrW = 960;
     this._lastSubtabsOverlaySig = "";
     this._subtabsOverlayId = null;
+    this._tabScroll = ScrollHandle.new();
+    this._splitScroll = ScrollHandle.new();
+    this._tabWidths = {};
+    this._tabSlotW = 0;
+    this._lastTabRevealSig = "";
+    this._stripTabId = "";
+    this._lastSplitRevealSig = "";
+    this._cancelTabRefresh = null;
     this._fileDragCandidate = null;
     this._fileDragActive = null;
 
@@ -316,6 +341,19 @@ export default class KeepHeader extends View {
     this._renameInput?.release?.();
     this._renameInput = null;
     clearFocusedField("header-rename");
+  }
+
+  /** The arrows read the scroll offset, which changes after the next layout; the second pass covers a slow frame. */
+  refreshTabStrip(): void {
+    this._cancelTabRefresh?.();
+    const refresh = (delays: number[]): void => {
+      this._cancelTabRefresh =
+        this._scope?.after(delays[0], () => {
+          this._scope?.notify();
+          if (delays.length > 1) refresh(delays.slice(1));
+        }) ?? null;
+    };
+    refresh([60, 250]);
   }
 
   commitRename(cx: KeepCx | null = null) {
@@ -833,6 +871,7 @@ export default class KeepHeader extends View {
         splitFileTabs.length * 114 +
         (splitFileTabs.length > 0 ? 52 : 0);
       const availForTabs = hdrW - 310;
+      const splitRailMaxW = Math.max(140, Math.round(availForTabs * 0.4));
       const resolvedPlacement: "header" | "overlay" =
         extraTabsCount === 0
           ? "header"
@@ -840,7 +879,7 @@ export default class KeepHeader extends View {
             ? "overlay"
             : prefPlacement === "header"
               ? "header"
-              : availForTabs >= neededTabsW
+              : availForTabs >= Math.min(neededTabsW, MIN_TABS_W + (splitFileTabs.length > 0 ? splitRailMaxW : 0))
                 ? "header"
                 : "overlay";
       setHeaderSubtabsMode(resolvedPlacement);
@@ -873,6 +912,8 @@ export default class KeepHeader extends View {
         }
       }
 
+      // Beside other tabs the main tab keeps its width; only the others scroll.
+      const pinMain = resolvedPlacement === "header" && extraTabsCount > 0;
       const mainTabActive = !shownAddr && fileStage.mode !== "file_full";
       const mainDotColor =
         info.ownActivity === "working"
@@ -1029,13 +1070,119 @@ export default class KeepHeader extends View {
         );
       };
 
+      const stripKeys = [
+        ...subChildren.map((ch) => ch.address),
+        ...leftFileTabs.map((ft) => fileTabKey(ft.path, ft.machine)),
+      ];
+      const activeStripKey =
+        fileStage.mode === "file_full"
+          ? fileTabKey(fileStage.activePath || "", fileStage.activeMachine)
+          : shownAddr || "";
+      const activeStripIdx = stripKeys.indexOf(activeStripKey);
+      const threadChanged = tab.id !== this._stripTabId;
+      if (threadChanged) {
+        this._stripTabId = tab.id;
+        this._tabWidths = {};
+      }
+      const revealSig = pinMain ? `${tab.id}:${activeStripKey}:${activeStripIdx}` : "";
+      if (revealSig !== this._lastTabRevealSig) {
+        this._lastTabRevealSig = revealSig;
+        // Selecting the main tab leaves the strip where it is; another thread's strip starts at its first tab.
+        if (pinMain && (activeStripIdx >= 0 || threadChanged)) {
+          this._tabScroll?.scroll_to_item(Math.max(0, activeStripIdx));
+          this.refreshTabStrip();
+        }
+      }
+      const activeSplitIdx = splitFileTabs.findIndex(
+        (ft) =>
+          fileStage.mode === "split" &&
+          fileStage.activeSplitPath === ft.path &&
+          (fileStage.activeSplitMachine ?? null) === (ft.machine ?? null)
+      );
+      const splitRevealSig = resolvedPlacement === "header" ? `${tab.id}:${activeSplitIdx}` : "";
+      if (splitRevealSig !== this._lastSplitRevealSig) {
+        this._lastSplitRevealSig = splitRevealSig;
+        if (splitRevealSig && activeSplitIdx >= 0) this._splitScroll?.scroll_to_item(activeSplitIdx);
+      }
+      const tabStrip = (tabs: Element[]): Element => {
+        const widths = stripKeys.map((key) => this._tabWidths[key] || 0);
+        const contentW = widths.reduce((sum, w) => sum + w, 0);
+        const overflowing = this._tabSlotW > 0 && contentW > this._tabSlotW + 1;
+        const from = Number(this._tabScroll?.offset().x) || 0;
+        const to = from + this._tabSlotW - 2 * TAB_ARROW_W;
+        // The tabs cut off at either edge, which the arrows bring in.
+        let left = 0;
+        let prev = -1;
+        let next = -1;
+        widths.forEach((w, i) => {
+          if (left < from - 1) prev = i;
+          if (next < 0 && left > from + 1 && left + w > to + 1) next = i;
+          left += w;
+        });
+        const arrow = (dir: "left" | "right", target: number): Element =>
+          zedIconBtn(c, {
+            id: `hdr-tabs-${dir}`,
+            icon: `chevron-${dir}`,
+            tip: t(dir === "left" ? "subtabs.scrollLeftTip" : "subtabs.scrollRightTip"),
+            size: TAB_ARROW_W,
+            iconSize: 14,
+            quiet: true,
+            disabled: target < 0,
+            onClick: () => {
+              this._tabScroll?.scroll_to_item(target);
+              this.refreshTabStrip();
+            },
+          });
+        return h_flex()
+          .id("hdr-tabs-slot")
+          .flex_initial()
+          .min_w(0)
+          .h_full()
+          .items_center()
+          .on_size_change((sz, c2) => {
+            const w = (Number(sz?.width) || 0) / hostZoom();
+            if (Math.abs(w - this._tabSlotW) <= 0.5) return;
+            this._tabSlotW = w;
+            c2?.notify?.();
+          })
+          .child(
+            zedScrollRegion(
+              h_flex()
+                .flex_initial()
+                .min_w(0)
+                .h_full()
+                .items_center()
+                .overflow_x_scroll()
+                .children(
+                  tabs.map((tabEl, i) =>
+                    div()
+                      .id(`hdr-strip-${tab.id}-${stripKeys[i]}`)
+                      .flex_none()
+                      .h_full()
+                      .on_size_change((sz, c2) => {
+                        const w = (Number(sz?.width) || 0) / hostZoom();
+                        if (Math.abs(w - (this._tabWidths[stripKeys[i]] || 0)) <= 0.5) return;
+                        this._tabWidths[stripKeys[i]] = w;
+                        c2?.notify?.();
+                      })
+                      .child(tabEl)
+                  )
+                ),
+              "hdr-tabs-scroll",
+              this._tabScroll,
+              { trackScroll: true, onScrollWheel: () => this.refreshTabStrip() }
+            )
+          )
+          .when(overflowing, (el) => el.child(arrow("left", prev)).child(arrow("right", next)));
+      };
+
       const mainTabEl = isRenamingCur
         ? zedInputBar(c, {
             id: "hdr-rename-wrap",
             input: this._renameInput!,
             cx,
             flex: true,
-            minW: 80,
+            minW: pinMain ? 200 : 80,
             maxW: 260,
             h: 28,
             px: 6,
@@ -1071,9 +1218,10 @@ export default class KeepHeader extends View {
             h_flex()
               .relative()
               .h_full()
-              .flex_initial()
+              .when(!pinMain, (el) => el.flex_initial())
+              .when(pinMain, (el) => el.flex_none())
               .min_w(0)
-              .max_w(extraTabsCount ? 230 : 360)
+              .max_w(pinMain && tight ? 140 : extraTabsCount ? 230 : 360)
               .overflow_hidden()
               .px(tight ? 6 : 12)
               .gap(tight ? 4 : 8)
@@ -1263,10 +1411,10 @@ export default class KeepHeader extends View {
                         .items_center()
                         .overflow_hidden()
                         .child(mainTabEl)
-                        .when(resolvedPlacement === "header", (rail) =>
-                          rail
-                            .children(
-                              subChildren.map((ch, idx) => {
+                        .when(resolvedPlacement === "header" && stripKeys.length > 0, (rail) =>
+                          rail.child(
+                            tabStrip([
+                              ...subChildren.map((ch, idx) => {
                                 const active = shownAddr === ch.address && fileStage.mode !== "file_full";
                                 const dotCol =
                                   ch.status === "working"
@@ -1331,9 +1479,10 @@ export default class KeepHeader extends View {
                                     },
                                   }
                                 );
-                              })
-                            )
-                            .children(leftFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, false)))
+                              }),
+                              ...leftFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, false)),
+                            ])
+                          )
                         )
                         .when(
                           !tight &&
@@ -1368,14 +1517,20 @@ export default class KeepHeader extends View {
                     )
                     .when(resolvedPlacement === "header" && splitFileTabs.length > 0, (rails) =>
                       rails.child(
-                        h_flex()
-                          .id("hdr-split-rail")
-                          .flex_none()
-                          .h_full()
-                          .items_center()
-                          .border_l_1()
-                          .border_color(c.borderStrong)
-                          .children(splitFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, true)))
+                        zedScrollRegion(
+                          h_flex()
+                            .flex_none()
+                            .max_w(splitRailMaxW)
+                            .overflow_x_scroll()
+                            .h_full()
+                            .items_center()
+                            .border_l_1()
+                            .border_color(c.borderStrong)
+                            .children(splitFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, true))),
+                          "hdr-split-rail",
+                          this._splitScroll,
+                          { trackScroll: true }
+                        )
                       )
                     )
                 ),
