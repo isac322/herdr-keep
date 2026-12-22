@@ -2600,6 +2600,8 @@ export function zedInputBar(
     invalid = false,
     focused = null,
     leading = null,
+    placeholderIcon = null,
+    placeholderIconSize = 13,
     trailing = null,
     inputPadX = null,
     inputPadR = null,
@@ -2623,6 +2625,9 @@ export function zedInputBar(
     invalid?: boolean;
     focused?: boolean | null;
     leading?: Element | null;
+    /** An icon that belongs to the placeholder: it shows while the field is empty. */
+    placeholderIcon?: string | null;
+    placeholderIconSize?: number;
     trailing?: Element | Array<Element | null | undefined | false> | null;
     inputPadX?: number | null;
     inputPadR?: number | null;
@@ -2663,13 +2668,27 @@ export function zedInputBar(
         : onKeyDown(ev, c2)
     );
   }
-  if (leading) wrap = wrap.child(leading);
+  const lead =
+    placeholderIcon && !input.value()
+      ? h_flex()
+          .flex_none()
+          .h_full()
+          .items_center()
+          .cursor_text()
+          .when(flush, (x) => x.pl(inputPadX ?? 8).pr(6))
+          .on_mouse_down("left", (_e, c2) => {
+            // A focusable ancestor would take the focus back as the press bubbles.
+            c2.stop_propagation();
+            input.focus();
+          })
+          .child(svg(I(placeholderIcon)).size(placeholderIconSize).flex_none().text_color(c.dim))
+      : leading;
+  if (lead) wrap = wrap.child(lead);
 
   let inpEl = Input.new(input).flex_1().min_w(0).text_size(textSize).text_color(c.fg);
-  if (inputPadX != null) inpEl = inpEl.px(inputPadX);
-  else if (flush && !leading) inpEl = inpEl.px(8);
+  if (flush && lead) inpEl = inpEl.pr(6);
+  else if (inputPadX != null || flush) inpEl = inpEl.px(inputPadX ?? 8);
   if (inputPadR != null) inpEl = inpEl.pr(inputPadR);
-  else if (flush && leading) inpEl = inpEl.pr(6);
   wrap = wrap.child(inpEl);
 
   const trailList = Array.isArray(trailing) ? trailing : trailing ? [trailing] : [];

@@ -6851,7 +6851,8 @@ export default class KeepSettings extends View {
           cx,
           h: 24,
           textSize: UI.fsControl,
-          leading: svg(I("search")).w(12).h(12).flex_none().text_color(c.muted),
+          placeholderIcon: "search",
+          placeholderIconSize: 12,
           trailing: hasQuery
             ? zedIconBtn(c, {
                 id: "set-search-clear",

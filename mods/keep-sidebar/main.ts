@@ -150,6 +150,9 @@ const SINGLE_PROJECT_ROW_H = 38;
 const PROJECT_ROW_H = 58;
 const CARD_PADDING = 8;
 const CARD_LINE_GAP = 2;
+/** Hover actions of a thread row. */
+const ROW_ACTION_SIZE = 28;
+const ROW_ACTION_ICON = 16;
 /** Rail, side padding and icon column: what a card's text column gives up of the sidebar's width. */
 const CARD_TEXT_INSET = 58;
 // Full cards keep one order at every width; the width only decides how many lines they take.
@@ -1478,7 +1481,7 @@ export default class KeepSidebar extends View {
     const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
     return zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
       h_flex()
-        .h(24)
+        .h(ROW_ACTION_SIZE)
         .gap(2)
         .items_center()
         .when(Boolean(item.isAwaitingChildren || item.canAwaitChildren), (el) =>
@@ -1493,8 +1496,8 @@ export default class KeepSidebar extends View {
               active: Boolean(item.isAwaitingChildren),
               activeBg: c.workingSurface,
               activeColor: c.working,
-              size: 24,
-              iconSize: 13,
+              size: ROW_ACTION_SIZE,
+              iconSize: ROW_ACTION_ICON,
               onClick: () => awaitChildrenThread(item.tabId, !item.isAwaitingChildren),
             })
           )
@@ -1507,8 +1510,8 @@ export default class KeepSidebar extends View {
             bg: c.raised,
             active: item.pinned,
             activeColor: c.fg,
-            size: 24,
-            iconSize: 13,
+            size: ROW_ACTION_SIZE,
+            iconSize: ROW_ACTION_ICON,
             onClick: () => (item.pinned ? unpinThread(item.tabId) : pinThread(item.tabId)),
           })
         )
@@ -1518,8 +1521,8 @@ export default class KeepSidebar extends View {
             icon: "alarm-clock",
             tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
             bg: c.raised,
-            size: 24,
-            iconSize: 13,
+            size: ROW_ACTION_SIZE,
+            iconSize: ROW_ACTION_ICON,
             onMouseDown: (ev) => {
               this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
             },
@@ -1542,8 +1545,8 @@ export default class KeepSidebar extends View {
             icon: item.settled ? "rotate-ccw" : "circle-check",
             tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
             bg: c.raised,
-            size: 24,
-            iconSize: 13,
+            size: ROW_ACTION_SIZE,
+            iconSize: ROW_ACTION_ICON,
             onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
           })
         )
@@ -1584,9 +1587,14 @@ export default class KeepSidebar extends View {
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
+    const narrowHover = isHov && tier === "narrow";
+    // The hover actions take the right edge from the time; a status that needs an answer stays,
+    // as an icon when the card is narrow.
     const status = dormantSlot
       ? dormantSlot.status
-      : this.rowStatus(c, item, now, age, inAttn, inert, isRecessive, isHov && tier === "narrow", innerId);
+      : isHov && !this.keepsStatusOnHover(item)
+        ? null
+        : this.rowStatus(c, item, now, age, inAttn, inert, isRecessive, narrowHover, innerId, narrowHover);
     const hoverActions = !isHov
       ? null
       : dormantSlot
@@ -1841,8 +1849,8 @@ export default class KeepSidebar extends View {
                     metaText(projectLabel, c.muted),
                     tier === "narrow" ? null : machineEl,
                   ]),
-                  hoverActions,
                   status,
+                  hoverActions,
                 ])
               )
               .child(
@@ -1882,6 +1890,16 @@ export default class KeepSidebar extends View {
               .bg(activeHandoff.status === "failed" ? c.error : c.accent)
           )
       );
+  }
+
+  /** The unread Settle pill is not kept: the Settle action takes its place. */
+  private keepsStatusOnHover(item: ResolvedSession): boolean {
+    return (
+      this.isWokeAttention(item) ||
+      Boolean(item.isOwnBlocked || item.children?.attention) ||
+      Boolean(item.children?.failed || item.recentFailedChildren?.length) ||
+      ["failed", "plan_ready", "pending_approval", "awaiting_input"].includes(item.badge?.id || "")
+    );
   }
 
   private rowStatus(
@@ -1927,11 +1945,14 @@ export default class KeepSidebar extends View {
         .text_color(color)
         .when(icon === "spinner", (el) => el.spin(900));
       const labelEl = div().text_size(UI.fsMeta).font_medium().text_color(color).child(label);
-      return h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .children(trailingIcon ? [labelEl, iconEl] : [iconEl, labelEl]);
+      const el = h_flex().h(20).flex_none().gap(4).items_center();
+      if (iconOnly) {
+        return el
+          .id(innerId(`ra-status-${item.tabId}`))
+          .tooltip(label)
+          .child(iconEl);
+      }
+      return el.children(trailingIcon ? [labelEl, iconEl] : [iconEl, labelEl]);
     };
     if (!item.isOwnBlocked && item.children?.attention)
       return status("alert-circle", c.blocked, t("sidebar.childWaitingBadge"));
@@ -1949,6 +1970,17 @@ export default class KeepSidebar extends View {
         isRecessive ? c.dim : c.working,
         t("sidebar.childWorkingBadge", { n: item.children.working })
       );
+    if (this.isWokeAttention(item) && iconOnly && !inert)
+      return zedIconBtn(c, {
+        id: innerId(`ra-woke-${item.tabId}`),
+        icon: "bell",
+        tip: t("sidebar.dismissWokeTip"),
+        bg: c.blockedSurface,
+        color: c.blocked,
+        size: 20,
+        iconSize: 12,
+        onClick: () => dismissWoke(item.tabId),
+      });
     if (this.isWokeAttention(item))
       return zedPill(c, {
         id: innerId(`ra-woke-${item.tabId}`),
@@ -2046,8 +2078,8 @@ export default class KeepSidebar extends View {
                   tip: t("sidebar.wakeThread"),
                   bg: c.raised,
                   activeColor: c.blocked,
-                  size: 24,
-                  iconSize: 13,
+                  size: ROW_ACTION_SIZE,
+                  iconSize: ROW_ACTION_ICON,
                   onClick: () => wakeThread(item.tabId),
                 })
               : zedIconBtn(c, {
@@ -2055,20 +2087,12 @@ export default class KeepSidebar extends View {
                   icon: "rotate-ccw",
                   tip: t("sidebar.unsettleThread"),
                   bg: c.raised,
-                  size: 24,
-                  iconSize: 13,
+                  size: ROW_ACTION_SIZE,
+                  iconSize: ROW_ACTION_ICON,
                   onClick: () => requestSettleThread(item.tabId, false, "manual"),
                 })
           );
-    const keepStatus =
-      !dormant &&
-      (this.isWokeAttention(item) ||
-        canShowUnreadSettlePill(item, mode === "attn") ||
-        Boolean(item.isOwnBlocked) ||
-        item.badge?.id === "failed" ||
-        item.badge?.id === "plan_ready" ||
-        item.badge?.id === "pending_approval" ||
-        item.badge?.id === "awaiting_input");
+    const keepStatus = !dormant && this.keepsStatusOnHover(item);
     const renderMoonSlot = () => {
       const reserveMoon = Boolean(this._shelfHasUnloaded[mode] || item.isUnloaded);
       return div()
@@ -2086,8 +2110,8 @@ export default class KeepSidebar extends View {
         .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim));
     };
     const tightHover = isHov && this.viewW > 0 && this.viewW < 300;
-    if (isHov && !keepStatus && !fullShelf) {
-      rightSlot = buildSlimHoverSlot();
+    if (isHov && !keepStatus) {
+      rightSlot = fullShelf ? null : buildSlimHoverSlot();
     } else if (!dormant) {
       rightSlot = this.rowStatus(
         c,
@@ -2102,7 +2126,9 @@ export default class KeepSidebar extends View {
         tightHover,
         compactShelf
       );
-      if (isHov) rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
+      if (isHov && !fullShelf) {
+        rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
+      }
     } else if (mode === "snoozed" && item.snoozedUntil) {
       const leftEl = div()
         .text_size(UI.fsMeta)
@@ -2133,8 +2159,8 @@ export default class KeepSidebar extends View {
       // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
       buildSlimHoverSlot();
     }
-    if (settledBadge && rightSlot) {
-      rightSlot = h_flex().gap(6).items_center().child(settledBadge).child(rightSlot);
+    if (settledBadge) {
+      rightSlot = rightSlot ? h_flex().gap(6).items_center().child(settledBadge).child(rightSlot) : settledBadge;
     }
 
     if (fullShelf) {
@@ -4145,7 +4171,8 @@ export default class KeepSidebar extends View {
                   textSize: UI.fsControl,
                   quiet: true,
                   hoverBg: c.hover,
-                  leading: svg(I("search")).w(15).h(15).flex_none().text_color(c.muted),
+                  placeholderIcon: "search",
+                  placeholderIconSize: 15,
                   trailing:
                     q.length > 0
                       ? zedInteractive(

@@ -1728,7 +1728,8 @@ export default class KeepFileViewer extends View {
                 flex: true,
                 textSize: UI.fsMeta,
                 focused: isInputFocused(this.findInput!, cx),
-                leading: svg(I("search")).w(12).h(12).flex_none().text_color(c.dim),
+                placeholderIcon: "search",
+                placeholderIconSize: 12,
                 onKeyDown: (ev, c2) => {
                   const nk = normalizeKey(ev);
                   if (nk.key === "escape" && nk.unmodified) {

@@ -925,19 +925,7 @@ export default class KeepNewThread extends View {
 
   /** Filter header shared by the host and base pickers. */
   private pickFilter(c: ThemePalette, cx: Context, input: InputState, id: string): Element {
-    return h_flex()
-      .w_full()
-      .flex_none()
-      .h(UI.listRowH)
-      .pl(8)
-      .gap(6)
-      .items_center()
-      .border_b(1)
-      .border_color(c.borderSubtle)
-      .child(svg(I("search")).w(12).h(12).flex_none().text_color(c.dim))
-      .child(
-        zedInputField(c, input, cx, { id, flex: true, quiet: true, h: UI.listRowH, px: 0, textSize: UI.fsControl })
-      );
+    return zedInputBar(c, { id, input, cx, h: UI.listRowH, flush: true, placeholderIcon: "search" });
   }
 
   private currentItem(): NewThreadTargetItem | null {
@@ -1496,27 +1484,22 @@ export default class KeepNewThread extends View {
                       flex: true,
                       flush: true,
                       textSize: UI.fsBody,
-                      leading: h_flex()
-                        .flex_none()
-                        .w(UI.dlgHeadH)
-                        .h_full()
-                        .items_center()
-                        .justify_center()
-                        .child(svg(I("search")).w(UI.icon).h(UI.icon).text_color(c.muted)),
+                      inputPadX: 10,
+                      placeholderIcon: "search",
+                      placeholderIconSize: UI.icon,
+                      trailing:
+                        this.query.length > 0
+                          ? zedIconBtn(c, {
+                              id: "nt-search-clear",
+                              icon: "x",
+                              tip: t("browser.clearFilterTip"),
+                              flush: true,
+                              size: UI.dlgHeadH,
+                              iconSize: 12,
+                              onClick: (_e, c2) => this.clearSearch(c2),
+                            })
+                          : null,
                     })
-                  )
-                  .when(this.query.length > 0, (el) =>
-                    el.child(
-                      zedIconBtn(c, {
-                        id: "nt-search-clear",
-                        icon: "x",
-                        tip: t("browser.clearFilterTip"),
-                        flush: true,
-                        size: UI.dlgHeadH,
-                        iconSize: 12,
-                        onClick: (_e, c2) => this.clearSearch(c2),
-                      })
-                    )
                   )
                   .child(
                     zedIconBtn(c, {
