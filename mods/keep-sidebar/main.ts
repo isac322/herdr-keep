@@ -1517,14 +1517,14 @@ export default class KeepSidebar extends View {
     inert: boolean,
     recessive: boolean,
     idPrefix: string,
-    dormantSlot: Element | null = null
+    /** Status and hover actions of a snoozed or settled card, which differ from an active thread's. */
+    dormantSlot: { status: Element | null; actions: Element | null } | null = null
   ): Element {
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
     const isRecessive = recessive && !isSel && !isHov;
     const rowH = this.cardHeight;
     const titleH = this.titleLineHeight * CARD_TITLE_LINES;
-    const compactActions = isHov && this.viewW > 0 && this.viewW < 300;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const pr = item.pr && !item.pr.none ? item.pr : null;
     // Only show diff totals when the counts describe a single tracked PR.
@@ -1540,8 +1540,14 @@ export default class KeepSidebar extends View {
       : item.projectName || item.space?.name || t("common.project");
     const hostBadge = item.machine ? zedPill(c, { label: item.machine, size: "xs" }) : null;
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
-    const rightSlot =
-      dormantSlot ?? this.rowStatus(c, item, now, age, inAttn, inert, isRecessive, compactActions, innerId);
+    const status = dormantSlot
+      ? dormantSlot.status
+      : this.rowStatus(c, item, now, age, inAttn, inert, isRecessive, false, innerId);
+    const hoverActions = !isHov
+      ? null
+      : dormantSlot
+        ? dormantSlot.actions
+        : this.activeActions(c, item, idPrefix, innerId);
     const hasDiff = diffAdds > 0 || diffDels > 0;
     if (!dormantSlot && !isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed row actions for QA bridge revealHover without altering GPUI unhovered badges.
@@ -1568,6 +1574,7 @@ export default class KeepSidebar extends View {
           )
       : null;
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
+    const hoverBg = isSel ? c.selected : c.hover;
 
     const activeHandoff = getActiveHandoffForTab(item.tabId);
     const hasActiveHandoff = Boolean(activeHandoff && !["completed", "cancelled"].includes(activeHandoff.status));
@@ -1598,7 +1605,7 @@ export default class KeepSidebar extends View {
       gap: ROW_GAP,
       railColor,
       bg,
-      hoverBg: isSel ? c.selected : c.hover,
+      hoverBg,
       borderTopColor,
       borderBottomColor,
       onHover: inert
@@ -1634,6 +1641,7 @@ export default class KeepSidebar extends View {
           },
       children: [
         h_flex()
+          .relative()
           .h(titleH)
           .flex_none()
           .gap(9)
@@ -1659,14 +1667,29 @@ export default class KeepSidebar extends View {
               .justify_center()
               .tooltip(item.title)
               .child(div().w_full().flex_none().max_h(titleH).overflow_hidden().child(title))
+          )
+          // Laid over the title's end, so hovering neither rewraps the title nor hides the metadata below.
+          .when(hoverActions !== null, (el) =>
+            el.child(
+              h_flex()
+                .id(innerId(`ra-actions-${item.tabId}`))
+                .absolute()
+                .top(0)
+                .right(0)
+                .h(titleH)
+                .pl(8)
+                .items_center()
+                .bg(hoverBg)
+                .child(hoverActions!)
+            )
           ),
         h_flex()
           .h(META_H)
           .flex_none()
-          .pl(compactActions ? 0 : 31)
+          .pl(31)
           .items_center()
           .gap(5)
-          .when(item.pinned && !isHov, (el) => el.child(svg(I("pin")).size(11).flex_none().text_color(c.muted)))
+          .when(item.pinned, (el) => el.child(svg(I("pin")).size(11).flex_none().text_color(c.muted)))
           .child(
             h_flex()
               .flex_1()
@@ -1728,7 +1751,7 @@ export default class KeepSidebar extends View {
                   .child(flexTruncateText(parts.join(" · "), { size: UI.fsMeta, color: c.muted, flex: false }));
               })
           )
-          .when(!isHov && !dormantSlot && Boolean(leadVis || pr), (row) =>
+          .when(!dormantSlot && Boolean(leadVis || pr), (row) =>
             row.child(
               h_flex()
                 .flex_none()
@@ -1762,14 +1785,9 @@ export default class KeepSidebar extends View {
                 )
             )
           )
-          .when(Boolean(hostBadge) && !isHov && !item.isScratch, (el) => el.child(hostBadge!))
-          .when(!compactActions || !item.badge, (el) =>
-            el.child(renderAgentIcon(item.agent, 13, { c, opacity: isRecessive ? 0.72 : 1 }).tooltip(item.agent.name))
-          )
-          .when((dormantSlot !== null || !isHov || Boolean(item.badge) || inAttn) && Boolean(rightSlot), (el) =>
-            el.child(rightSlot!)
-          )
-          .when(!dormantSlot && isHov, (el) => el.child(this.activeActions(c, item, idPrefix, innerId))),
+          .when(Boolean(hostBadge) && !item.isScratch, (el) => el.child(hostBadge!))
+          .child(renderAgentIcon(item.agent, 13, { c, opacity: isRecessive ? 0.72 : 1 }).tooltip(item.agent.name))
+          .when(status !== null, (el) => el.child(status!)),
       ],
     });
     if (!hasActiveHandoff || !activeHandoff) return rowEl;
@@ -1910,6 +1928,7 @@ export default class KeepSidebar extends View {
   ): Element {
     const recessive = mode === "working";
     const compactShelf = onShelf && s.uxCompactShelfRows !== false;
+    const fullShelf = onShelf && !compactShelf;
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
@@ -1997,7 +2016,7 @@ export default class KeepSidebar extends View {
         .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim));
     };
     const tightHover = isHov && this.viewW > 0 && this.viewW < 300;
-    if (isHov && !keepStatus) {
+    if (isHov && !keepStatus && !fullShelf) {
       rightSlot = buildSlimHoverSlot();
     } else if (!dormant) {
       rightSlot = this.rowStatus(
@@ -2048,8 +2067,11 @@ export default class KeepSidebar extends View {
       rightSlot = h_flex().gap(6).items_center().child(settledBadge).child(rightSlot);
     }
 
-    if (onShelf && s.uxCompactShelfRows === false) {
-      return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix, rightSlot);
+    if (fullShelf) {
+      return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix, {
+        status: rightSlot,
+        actions: isHov ? buildSlimHoverSlot() : null,
+      });
     }
     const rowH = onShelf ? this.shelfRowHeight(s) : this.rowHeight(s);
     const multiline = rowH === PROJECT_ROW_H;

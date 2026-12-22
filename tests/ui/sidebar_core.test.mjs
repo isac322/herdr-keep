@@ -406,6 +406,50 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         !Object.hasOwn(nodeProps(unselTitle), "font_semibold"),
         "Unselected non-attention title avoids semibold"
       );
+      // Hover actions sit over the title row and leave every piece of metadata in place.
+      const busyItem = {
+        ...unselectedItem,
+        machine: "gpu-box",
+        pinned: true,
+        trackedPrs: [{ repo: "github.com/org/repo", branch: "main", number: 42, state: "OPEN" }],
+      };
+      const dormantUntil = Date.now() + 3_600_000;
+      const cardCases = [
+        ["active", busyItem, "ra-pin-tb-unsel", {}],
+        ["working", busyItem, "ra-pin-tb-unsel", { uxCompactShelfRows: false }],
+        ["settled", { ...busyItem, settled: true }, "ra-unstl-tb-unsel", { uxCompactShelfRows: false }],
+        ["snoozed", { ...busyItem, snoozedUntil: dormantUntil }, "ra-wake-tb-unsel", { uxCompactShelfRows: false }],
+      ];
+      const prevViewW = view.viewW;
+      const prevHovered = view.hoveredRow;
+      for (const width of [240, 312]) {
+        view.viewW = width;
+        for (const [sec, item, actionId, overrides] of cardCases) {
+          const settings = { ...core.getSettings(), ...overrides };
+          const now = Date.now();
+          const draw = (hovered) => {
+            view.hoveredRow = hovered;
+            return view.rowNodeFor(core.C(), item, sec, settings, "tb1", now);
+          };
+          const rest = draw(null);
+          const hovered = draw("tb-unsel");
+          assert.deepEqual(
+            drv.collectText(hovered),
+            drv.collectText(rest),
+            `${sec} card at ${width}px keeps its text on hover`
+          );
+          assert.ok(!collectIds(rest).includes("ra-actions-tb-unsel"), `${sec} card shows no actions at rest`);
+          const { node: actions, path } = findById(hovered, "ra-actions-tb-unsel");
+          assert.ok(collectIds(actions).includes(actionId), `${sec} card shows its own actions`);
+          assert.ok(
+            path.some((n) => nodeChildren(n).includes(actions) && collectIds(n).includes("ra-title-tb-unsel")),
+            `${sec} card actions share the title row`
+          );
+          assert.equal(nodeProps(actions).top, 0);
+        }
+      }
+      view.viewW = prevViewW;
+      view.hoveredRow = prevHovered;
       const metaSizes = collectTextSizes(unselectedCard).filter((sz) => sz !== core.UI.fsBody);
       assert.ok(
         metaSizes.length > 0 && metaSizes.every((sz) => sz === core.UI.fsMeta),
