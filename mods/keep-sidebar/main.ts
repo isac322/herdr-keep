@@ -9,7 +9,7 @@ import type {
   MouseButtonEvent,
   ScrollWheelEvent,
 } from "gpui-kit";
-import { v_flex, h_flex, InputState, ScrollHandle, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
 import { checking, run, closeOverlay, nextCommand, setShared } from "herdr";
 import {
   ACTION_ICON,
@@ -115,6 +115,7 @@ import {
   zedHoverGroup,
   zedInertRegion,
   zedScrollRegion,
+  zedScrollThumb,
   setQaScopeMeta,
   getQaFrameCollector,
   t,
@@ -394,7 +395,8 @@ interface ShelfRow {
 interface BottomShelf {
   key: string;
   hdrH: number;
-  headerNode: Element;
+  /** The shelf's head; `count` stands in for its number of threads. */
+  head: (count?: string) => Element;
   /** Shut by the user; it may still show the open thread's row. */
   folded: boolean;
   /** Shows no row at all. */
@@ -506,8 +508,8 @@ export default class KeepSidebar extends View {
   /** The search of this frame, and the result the arrow keys are on while the field has focus. */
   private _query = "";
   private _cursorTab: string | null = null;
-  /** Room under a list whose last reveal had to end on a row boundary past its end. */
-  private _revealTail: Record<string, number> = {};
+  /** Where the view of a list ended after its last reveal; past the last row, the list keeps that room. */
+  private _revealEnd: Record<string, number> = {};
   private _cardTier: CardTier = "medium";
   _shelfBatchMs!: number;
   _shelfBatchUntil!: number;
@@ -519,6 +521,12 @@ export default class KeepSidebar extends View {
   _reveal!: { container: string; y: number; h: number } | null;
   /** The thread and mode whose row was last brought into view. */
   _revealSig!: string;
+  /** The open thread's row in the top list as the last frame laid it out. */
+  private _openRow: { y: number; h: number; viewH: number } | null = null;
+  /** The open thread's row had no room beside the waiting ones; it is shown once it has, unless the user scrolls. */
+  private _revealOwed = false;
+  /** The pointer over the list holds back a reveal. */
+  private _openHeld = false;
 
   private bindSearch(input: InputState) {
     onInputChange(input, (_e, c2) => {
@@ -822,31 +830,32 @@ export default class KeepSidebar extends View {
     this._scope?.after(SCROLL_SETTLE_MS, () => {
       if (this._reveal !== target) return;
       this._reveal = null;
-      if (this.rowWindowMoved()) this._scope?.notify?.();
+      // Also takes the mark out of the list, whose length the scrollbar shows.
+      this._scope?.notify?.();
     });
   }
 
-  /** Brings a row into view by `revealOffset`, through the mark drawn as the list's child 1. */
+  /** Brings a row into view by `revealOffset`, through the mark drawn as the list's child 1. False when it has no room. */
   private revealRow(
     container: string,
     row: { y: number; h: number },
     rows: Array<{ y: number }>,
     waiting: Array<{ y: number; h: number }>,
-    contentH: number,
     viewH: number
-  ): void {
+  ): boolean {
     const handle = container === "top" ? this.topScroll : this.shelfScrolls?.[container];
     // Herdr 0.1.17 cannot say where a list is scrolled to.
     if (typeof handle?.offset !== "function") {
       this.scrollList(container, 1, row.y, row.h);
-      return;
+      return true;
     }
     const at = Number(handle.offset()?.y) || 0;
     const target = revealOffset(row, rows, waiting, at, viewH, waiting.includes(row));
-    if (target === null) return;
-    this._revealTail[container] = Math.max(0, target + viewH - contentH);
+    if (target === null) return row.y >= at && row.y + row.h <= at + viewH;
+    this._revealEnd[container] = target + viewH;
     // As tall as the view: scrolling it into view puts its top at the top edge from either side.
     this.scrollList(container, 1, target, Number(handle.viewport_size?.()?.height) || viewH);
+    return true;
   }
 
   /** Which rows of a scrolling list to draw this frame: those near its visible part or near a pending scroll. */
@@ -873,6 +882,8 @@ export default class KeepSidebar extends View {
 
   /** Scrolling repaints without a render, so a list draws its next rows while the wheel turns. */
   private onListWheel(ev: ScrollWheelEvent, cx: Context): void {
+    this._revealOwed = false;
+    this._openRow = null;
     if (this.rowWindowMoved(Math.abs(Number(ev?.delta?.y) || 0) / hostZoom())) cx.notify();
     this.scheduleScrollEdgeSync(cx);
   }
@@ -3625,13 +3636,14 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "working",
             hdrH: UI.sectionHeadH,
-            headerNode: this.shelfHeader(
-              c,
-              "working",
-              t("shelf.titleWorking"),
-              shelfCount(rows, colWork),
-              workTelemetry
-            ),
+            head: (count) =>
+              this.shelfHeader(
+                c,
+                "working",
+                t("shelf.titleWorking"),
+                count ?? shelfCount(rows, colWork),
+                workTelemetry
+              ),
             folded: colWork,
             collapsed: contentH === 0,
             rows,
@@ -3649,7 +3661,8 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "snoozed",
             hdrH: UI.sectionHeadH,
-            headerNode: this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), shelfCount(rows, colSnz), nextWake),
+            head: (count) =>
+              this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), count ?? shelfCount(rows, colSnz), nextWake),
             folded: colSnz,
             collapsed: contentH === 0,
             rows,
@@ -3709,7 +3722,8 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "settled",
             hdrH: UI.sectionHeadH,
-            headerNode: this.shelfHeader(c, "settled", t("shelf.titleSettled"), shelfCount(rows, colSet), ""),
+            head: (count) =>
+              this.shelfHeader(c, "settled", t("shelf.titleSettled"), count ?? shelfCount(rows, colSet), ""),
             folded: colSet,
             collapsed: contentH === 0,
             rows,
@@ -3820,33 +3834,41 @@ export default class KeepSidebar extends View {
       const activeShelf = bottomShelves.find((sh) => sh.rows.some((r) => r.drawn && isActiveRow(r.item)));
       const activeShelfRow = activeShelf?.rows.find((r) => isActiveRow(r.item));
       const revealSig = `${activeTabId}|${s.boringSidebarEnabled ? 1 : 0}`;
-      if (this.viewH > 0 && revealSig !== this._revealSig && (activeTopRow || activeShelfRow)) {
-        // The first layout starts at the top, where the threads that wait are.
-        const first = this._revealSig === "";
-        this._revealSig = revealSig;
-        if (!first && activeTopRow && topContentH > topViewportH) {
+      const opened = revealSig !== this._revealSig;
+      if (this.viewH > 0 && activeTopRow) {
+        // Rows that arrive, grow or lose room must not push the open thread out of view. What the
+        // user scrolled away stays away, and nothing scrolls under the pointer.
+        const at = Number(this.topScroll?.offset?.()?.y) || 0;
+        const last = this._openRow;
+        const wasShown = last !== null && last.y >= at && last.y + last.h <= at + last.viewH;
+        const due = opened || ((this._revealOwed || wasShown) && this._hoveredLists.size === 0);
+        if (due && topContentH > topViewportH) {
           const waiting = new Set(
             [...attnRows, ...pinnedRows, ...activeRows].filter((i) => activeUrgency(i) > 0).map((i) => i.tabId)
           );
-          this.revealRow(
+          this._revealOwed = !this.revealRow(
             "top",
             activeTopRow,
             [...topHdrEntries, ...topRows],
             topRows.filter((r) => r.tabId !== null && waiting.has(r.tabId)),
-            topContentH,
             topViewportH
           );
-        } else if (!first && !activeTopRow && activeShelf?.needsScroll && activeShelfRow) {
-          const drawn = activeShelf.rows.filter((r) => r.drawn);
-          this.revealRow(activeShelf.key, activeShelfRow, drawn, [], activeShelf.contentH, activeShelf.allocH);
-        }
+        } else if (due) this._revealOwed = false;
+        this._openHeld = wasShown && !due;
+        // Until the pointer leaves, the row counts as shown where it was.
+        if (due || !wasShown) this._openRow = { y: activeTopRow.y, h: activeTopRow.h, viewH: topViewportH };
+      } else if (opened && this.viewH > 0 && activeShelf?.needsScroll && activeShelfRow) {
+        const drawn = activeShelf.rows.filter((r) => r.drawn);
+        this.revealRow(activeShelf.key, activeShelfRow, drawn, [], activeShelf.allocH);
       }
+      if (this.viewH > 0 && (activeTopRow || activeShelfRow)) this._revealSig = revealSig;
+      if (!activeTopRow) this._openRow = null;
       // Child 1 of a scrolling list while `revealRow` scrolls to it.
       const revealMark = (container: string): Element | null =>
         this._reveal?.container === container
           ? div().id("sb-reveal-mark").absolute().left(0).top(this._reveal.y).w(1).h(this._reveal.h)
           : null;
-      const topTail = topContentH > topViewportH ? this._revealTail.top || 0 : 0;
+      const topTail = topContentH > topViewportH ? Math.max(0, (this._revealEnd.top || 0) - topContentH) : 0;
 
       this._drawnAt = {};
       const inTopWindow = this.rowWindow("top", topContentH, topViewportH);
@@ -4259,7 +4281,7 @@ export default class KeepSidebar extends View {
         if (hovered) this._hoveredLists.add(list);
         else this._hoveredLists.delete(list);
         if (this._hoveredLists.size > 0) return;
-        if (this._capPending || this.titleLinesAt(this.viewW) !== this._titleLines) c2.notify();
+        if (this._capPending || this._openHeld || this.titleLinesAt(this.viewW) !== this._titleLines) c2.notify();
       };
 
       const onRootKey = (ev: any, c2: any) => {
@@ -4279,7 +4301,6 @@ export default class KeepSidebar extends View {
         }
       };
       const shelvesShown = q.length === 0 && hasBottomShelves && bottomShelves.length > 0;
-      const scrollThumb = (id: string) => Scrollbar.vertical(id).mode("always").absolute().inset_0();
       const tree = zedInteractive(
         div()
           .size_full()
@@ -4511,7 +4532,8 @@ export default class KeepSidebar extends View {
             })
               .child(
                 zedScrollRegion(
-                  v_flex().size_full().overflow_hidden().overflow_y_scroll().p(0).gap(0).children(buildTopNodes()),
+                  // `overflow_hidden` before `overflow_y_scroll` would make the host ignore `scroll_to_item`.
+                  v_flex().size_full().overflow_y_scroll().p(0).gap(0).children(buildTopNodes()),
                   "sb-top-scroll",
                   this.topScroll,
                   {
@@ -4520,7 +4542,7 @@ export default class KeepSidebar extends View {
                   }
                 )
               )
-              .when(topContentH > topViewportH, (el) => el.child(scrollThumb("sb-top-scroll")))
+              .when(topContentH > topViewportH, (el) => el.child(zedScrollThumb("sb-top-scroll")))
               .child(this.scrollEdge(c, "sb-top-edge-top", "top", Boolean(this._scrollEdgeState.top?.top), shadowMs))
               .child(
                 this.scrollEdge(
@@ -4574,18 +4596,24 @@ export default class KeepSidebar extends View {
                       .w_full()
                       .gap(0)
                       .child(
-                        sh.headerNode.when(idx > 0, (el) =>
-                          el.child(
-                            div()
-                              .id(`sec-hdr-sep-${sh.key}`)
-                              .absolute()
-                              .left(0)
-                              .right(0)
-                              .top(0)
-                              .border_t(1)
-                              .border_color(above?.bottom ? c.borderStrong : c.border)
+                        sh
+                          .head(
+                            sh === working && this._workingCapped && sh.needsScroll
+                              ? t("sidebar.shownOf", { n: 1, total: sh.rows.length })
+                              : undefined
                           )
-                        )
+                          .when(idx > 0, (el) =>
+                            el.child(
+                              div()
+                                .id(`sec-hdr-sep-${sh.key}`)
+                                .absolute()
+                                .left(0)
+                                .right(0)
+                                .top(0)
+                                .border_t(1)
+                                .border_color(above?.bottom ? c.borderStrong : c.border)
+                            )
+                          )
                       )
                       .child(
                         // Always-mounted container so GPUI animates both open (0 -> allocH) and close (allocH -> 0).
@@ -4607,10 +4635,8 @@ export default class KeepSidebar extends View {
                                       : measuredHeight(this._shelfBodyH, sh.key, sh.allocH)
                                 )
                                 .transition("height", shelfResize)
-                                .overflow_hidden()
-                                .when(isOpen && sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
-                                  scEl.overflow_y_scroll()
-                                )
+                                .when(isOpen && sh.needsScroll, (scEl) => scEl.overflow_y_scroll())
+                                .when(!isOpen || !sh.needsScroll, (scEl) => scEl.overflow_hidden())
                                 .gap(0)
                                 .child(
                                   measureHeight(
@@ -4620,7 +4646,11 @@ export default class KeepSidebar extends View {
                                     // A shut shelf holds its closing snapshot or nothing: not its rows.
                                     () => Boolean(this._closed) || !isOpen
                                   )
-                                    .pb(isOpen && sh.needsScroll ? this._revealTail[sh.key] || 0 : 0)
+                                    .pb(
+                                      isOpen && sh.needsScroll
+                                        ? Math.max(0, (this._revealEnd[sh.key] || 0) - sh.contentH)
+                                        : 0
+                                    )
                                     .opacity(isOpen ? 1 : 0)
                                     .transition("opacity", { duration: fadeMs, easing: "ease-out" })
                                     .child(
@@ -4642,7 +4672,7 @@ export default class KeepSidebar extends View {
                               }
                             )
                           )
-                          .when(isOpen && sh.needsScroll, (el) => el.child(scrollThumb(`sb-shelf-body-${sh.key}`)))
+                          .when(isOpen && sh.needsScroll, (el) => el.child(zedScrollThumb(`sb-shelf-body-${sh.key}`)))
                           .child(
                             div()
                               .id(`sb-shelf-ghosts-${sh.key}`)

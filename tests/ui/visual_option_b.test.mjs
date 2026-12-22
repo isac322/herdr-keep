@@ -89,19 +89,30 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
     const handle = gpuiBaseMock.ScrollHandle.new();
     handle._mockViewportSize = { width: 100, height: 100 };
     handle._mockContentSize = { width: 100, height: 300 };
-    const draw = () => core.zedScrollRegion(gpuiBaseMock.v_flex(), "cue", handle, { trackScroll: true, bar: "fill" });
+    const draw = () =>
+      core.zedScrollRegion(gpuiBaseMock.v_flex(), "cue", handle, {
+        trackScroll: true,
+        bar: "fill",
+        padY: 10,
+        children: [gpuiBaseMock.v_flex()],
+      });
     const marked = (tree) => nodeChildren(tree).some((n) => nodeProps(n)?.border_color === core.C().borderStrong);
-    assert.ok(marked(draw()), "200px remain below");
+    const overflowing = draw();
+    assert.ok(marked(overflowing), "200px remain below");
     let notified = 0;
     const cx = { notify: () => notified++ };
-    const wheel = (tree, y) =>
-      invokeHandler(drv.findById(tree, "cue").node, "scroll_wheel", { delta: { x: 0, y } }, cx);
-    wheel(draw(), -50);
-    assert.equal(notified, 0, "no redraw while the mark stays");
-    handle._mockOffset = { x: 0, y: 150 };
-    wheel(draw(), -50);
-    assert.equal(notified, 1);
-    assert.ok(!marked(draw()), "the end was reached");
+    invokeHandler(overflowing, "size_change", { width: 100, height: 100 }, cx);
+    assert.equal(notified, 0, "no redraw while the cue stays right");
+    handle._mockOffset = { x: 0, y: 200 };
+    const atEnd = draw();
+    assert.ok(!marked(atEnd), "the end was reached");
+    assert.equal(nodeChildren(atEnd).length, 2, "the thumb stays while the content overflows");
+    // The host reports a list that fits as its own height plus the padding.
+    handle._mockOffset = { x: 0, y: 0 };
+    handle._mockContentSize = { width: 100, height: 120 };
+    invokeHandler(atEnd, "size_change", { width: 100, height: 100 }, cx);
+    assert.equal(notified, 1, "a region that starts to fit is drawn again");
+    assert.equal(nodeChildren(draw()).length, 1, "a list that fits has no thumb");
     handle.release();
   });
 

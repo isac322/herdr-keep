@@ -567,44 +567,36 @@ export function zedDisclosureBody<T>(expanded: boolean, fn: () => T, parentId?: 
   }
 }
 
+interface ScrollRegionOpts {
+  qaId?: string | null;
+  onScrollTo?: (offset: number, cx: any) => void;
+  onScrollWheel?: ((ev: any, cx: any) => void) | null;
+  trackScroll?: boolean;
+  label?: string | null;
+  meta?: Record<string, unknown>;
+}
+
+/**
+ * Names a scroll area for the UI bridge. With `bar` it also scrolls `el` vertically and, while the
+ * content is taller than the area, shows a thumb and a solid bottom line until the end is reached.
+ * "fill" takes the space left in the parent column, "fit" the height of `el`. `el` is then the empty
+ * container without an overflow of its own. Its content goes into `children`, because a flex column
+ * would shrink children added directly instead of scrolling them, and its space above and below into
+ * `padY`, because the host counts padding as content that does not fit.
+ */
 export function zedScrollRegion(
   el: Element,
   id: string,
   scrollHandle: any,
-  opts?: {
-    qaId?: string | null;
-    onScrollTo?: (offset: number, cx: any) => void;
-    onScrollWheel?: ((ev: any, cx: any) => void) | null;
-    trackScroll?: boolean;
-    label?: string | null;
-    meta?: Record<string, unknown>;
-    /**
-     * Scrolls `el` vertically with a thumb that stays visible and a solid bottom line while content
-     * remains below. "fill" takes the space left in the parent column, "fit" the height of `el`.
-     * Needs `trackScroll`; `el` sets no overflow of its own.
-     */
-    bar?: "fill" | "fit";
-  }
+  opts?: ScrollRegionOpts &
+    (
+      | { bar?: undefined; children?: undefined; padY?: undefined }
+      | { bar: "fill" | "fit"; children: Element[]; padY?: number | [number, number] }
+    )
 ): Element {
   let out = el.id(id);
-  const bar = opts?.bar;
-  if (bar) out = out.overflow_y_scroll();
   if (opts?.trackScroll && scrollHandle && typeof (out as any).track_scroll === "function") {
     out = (out as any).track_scroll(scrollHandle);
-  }
-  const more = bar ? takeScrollMore(scrollHandle) : false;
-  const onWheel = opts?.onScrollWheel;
-  if (bar) {
-    out = out.on_scroll_wheel((ev, c2) => {
-      onWheel?.(ev, c2);
-      // The handle still holds the offset from before this event.
-      const next = scrollMoreBelow(scrollHandle, -ev.delta.y / hostZoom());
-      if (next === more) return;
-      _scrollMore.set(scrollHandle, next);
-      c2.notify();
-    });
-  } else if (onWheel && typeof (out as any).on_scroll_wheel === "function") {
-    out = (out as any).on_scroll_wheel(onWheel);
   }
   const onScrollTo =
     opts?.onScrollTo ||
@@ -617,31 +609,97 @@ export function zedScrollRegion(
     meta: opts?.meta,
     onScrollTo,
   } as any);
-  if (!bar) return out;
+  const onWheel = opts?.onScrollWheel;
+  if (!opts?.bar) {
+    return onWheel && typeof (out as any).on_scroll_wheel === "function" ? (out as any).on_scroll_wheel(onWheel) : out;
+  }
+
+  const [padTop, padBottom] = typeof opts.padY === "number" ? [opts.padY, opts.padY] : (opts.padY ?? [0, 0]);
+  const pad = padTop + padBottom;
+  const cue: ScrollCue = { handle: scrollHandle, pad, ...readScrollCue(scrollHandle, pad) };
+  _frameCues?.push(cue);
+  const scope = _frameScope;
+  if (opts.bar === "fill") out = out.flex_1().min_h(0).w_full();
+  out = out
+    .pt(padTop)
+    .pb(padBottom)
+    .overflow_y_scroll()
+    .children(opts.children.map((child) => child.flex_shrink_0()))
+    .on_scroll_wheel((ev, c2) => {
+      onWheel?.(ev, c2);
+      if (scope) watchScrollCues(scope, [cue]);
+    });
   const view = v_flex()
     .id(`${id}-view`)
     .relative()
     .w_full()
     .on_size_change((_sz, c2) => {
-      if (scrollMoreBelow(scrollHandle) !== more) c2.notify();
+      if (scrollCueChanged(cue)) c2.notify();
     })
     .child(out)
-    .child(Scrollbar.vertical(id).mode("always").absolute().inset_0())
-    .when(more, (x) => x.child(div().absolute().bottom(0).left(0).right(0).border_b(1).border_color(C().borderStrong)));
-  return bar === "fill" ? view.flex_1().min_h(0) : view.flex_none();
+    .when(cue.overflows, (x) => x.child(zedScrollThumb(id)))
+    .when(cue.more, (x) =>
+      x.child(div().absolute().bottom(0).left(0).right(0).border_b(1).border_color(C().borderStrong))
+    );
+  return opts.bar === "fill" ? view.flex_1().min_h(0) : view.flex_none();
 }
 
-/** What the next frame should show, when a wheel event moves an area across its end. */
-const _scrollMore = new WeakMap<ScrollHandle, boolean>();
-
-function scrollMoreBelow(handle: ScrollHandle, dy = 0): boolean {
-  return handle.offset().y + dy + handle.viewport_size().height < handle.content_size().height - 1;
+/**
+ * The thumb of the scroll area named `id`, which lies in the same `relative` box. The host draws it
+ * 6px wide and 4px off the edge; this box cuts it to 4px, inside the 12px inset and off the content.
+ */
+export function zedScrollThumb(id: string, axis: "vertical" | "horizontal" = "vertical", ownBox = false): Element {
+  const bar = (axis === "vertical" ? Scrollbar.vertical(id) : Scrollbar.horizontal(id)).mode("always").size_full();
+  const box = div()
+    .absolute()
+    .right(0)
+    .bottom(0)
+    .overflow_hidden()
+    .opacity(0.6)
+    .child(ownBox ? bar.viewport_from_layout() : bar);
+  return axis === "vertical" ? box.top(0).w(8) : box.left(0).h(8);
 }
 
-function takeScrollMore(handle: ScrollHandle): boolean {
-  const next = _scrollMore.get(handle);
-  _scrollMore.delete(handle);
-  return next ?? scrollMoreBelow(handle);
+/** What a scroll area showed when it was drawn. */
+interface ScrollCue {
+  handle: ScrollHandle | null;
+  pad: number;
+  overflows: boolean;
+  more: boolean;
+}
+
+function readScrollCue(handle: ScrollHandle | null, pad: number): { overflows: boolean; more: boolean } {
+  if (!handle) return { overflows: false, more: false };
+  const seen = handle.viewport_size().height;
+  const rest = handle.content_size().height - 1;
+  // `content_size` is the larger of content and view, plus the padding.
+  const overflows = seen + pad < rest;
+  return { overflows, more: overflows && handle.offset().y + seen < rest };
+}
+
+function scrollCueChanged(cue: ScrollCue): boolean {
+  const now = readScrollCue(cue.handle, cue.pad);
+  return now.overflows !== cue.overflows || now.more !== cue.more;
+}
+
+let _frameScope: ViewScope | null = null;
+let _frameCues: ScrollCue[] | null = null;
+const _cueWatch = new WeakMap<ViewScope, () => void>();
+
+/** A handle knows its sizes only after layout: draw again if they turn out different. The second
+ *  look comes after a row or section has finished opening. */
+function watchScrollCues(scope: ViewScope, cues: ScrollCue[]): void {
+  _cueWatch.get(scope)?.();
+  const look = (delay: number, later: number | null): void => {
+    _cueWatch.set(
+      scope,
+      scope.after(delay, () => {
+        if (cues.some(scrollCueChanged)) scope.notify();
+        else if (later !== null) look(later, null);
+      })
+    );
+  };
+  look(50, 200);
 }
 
 export function getActiveFrameSnapshot(): FrameSnapshot | null {
@@ -661,6 +719,9 @@ export function withFrameSnapshot<T>(fn: () => T, scope?: ViewScope | null): T {
   _frameSnap = null;
   _pinnedLocale = null;
   _ring = scope ? (_focusRings.get(scope) ?? null) : null;
+  _frameScope = scope ?? null;
+  const cues: ScrollCue[] = [];
+  _frameCues = cues;
   if (_ring) {
     const ring = _ring;
     ring.pending = new Map();
@@ -703,11 +764,15 @@ export function withFrameSnapshot<T>(fn: () => T, scope?: ViewScope | null): T {
         _qaFrame = activeSession.collector;
       }
     }
-    return fn();
+    const out = fn();
+    if (scope && cues.length > 0 && !(typeof checking === "function" && checking())) watchScrollCues(scope, cues);
+    return out;
   } finally {
     _qaFrame = null;
     _frameSnap = null;
     _ring = null;
+    _frameScope = null;
+    _frameCues = null;
     if (activeSession) {
       try {
         const elapsedMs = Math.max(0, qaNowMs() - t0);
@@ -1885,7 +1950,7 @@ export function C(): ThemePalette {
     raised,
     hover,
     selected,
-    segSelected: mixHex(raised, accent, isDark ? 0.45 : 0.35),
+    segSelected: mixHex(selected, accent, 0.18),
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
     inputBg,
@@ -2433,10 +2498,8 @@ export function zedVirtualList({
     .relative()
     .size_full()
     .child(listEl as Element)
-    .child(Scrollbar.vertical(id).mode("always").viewport_from_layout().absolute().inset_0());
-  if (scrollX) {
-    view = view.child(Scrollbar.horizontal(id).mode("always").viewport_from_layout().absolute().inset_0());
-  }
+    .child(zedScrollThumb(id, "vertical", true));
+  if (scrollX) view = view.child(zedScrollThumb(id, "horizontal", true));
   return view;
 }
 

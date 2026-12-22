@@ -1009,10 +1009,12 @@ export default class KeepProjectHome extends View {
         .child(zedSectionHead(c, { label: t("projectHome.grpMachines"), count: proj.bindings.length }))
         .child(
           zedScrollRegion(
-            zedMenuList(rows).when(rows.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) => el.h(scrollMaxH)),
+            v_flex()
+              .w_full()
+              .when(rows.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) => el.h(scrollMaxH)),
             "ph-pop-machine-scroll",
             this.popScroll,
-            { trackScroll: true, bar: "fit" }
+            { trackScroll: true, bar: "fit", padY: UI.menuPadY, children: rows }
           )
         )
         .child(zedMenuSep(c))
@@ -1129,12 +1131,12 @@ export default class KeepProjectHome extends View {
         .w_full()
         .child(
           zedScrollRegion(
-            zedMenuList(items).when(items.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) =>
-              el.h(scrollMaxH)
-            ),
+            v_flex()
+              .w_full()
+              .when(items.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) => el.h(scrollMaxH)),
             "ph-pop-base-scroll",
             this.popScroll,
-            { trackScroll: true, bar: "fit" }
+            { trackScroll: true, bar: "fit", padY: UI.menuPadY, children: items }
           )
         )
         .child(zedMenuSep(c))
@@ -1225,10 +1227,12 @@ export default class KeepProjectHome extends View {
         )
         .child(
           zedScrollRegion(
-            zedMenuList(rows).when(rows.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) => el.h(scrollMaxH)),
+            v_flex()
+              .w_full()
+              .when(rows.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) => el.h(scrollMaxH)),
             "ph-pop-wt-scroll",
             this.popScroll,
-            { trackScroll: true, bar: "fit" }
+            { trackScroll: true, bar: "fit", padY: UI.menuPadY, children: rows }
           )
         ),
     });
@@ -2233,16 +2237,11 @@ export default class KeepProjectHome extends View {
       ).child(
         zedScrollRegion(
           v_flex()
-            .w_full()
-            .flex_1()
-            .min_h(0)
             .px(stackLaunch ? 12 : 20)
-            .pb(24)
-            .items_center()
-            .children(page),
+            .items_center(),
           "ph-page",
           this.pageScroll,
-          { trackScroll: true, bar: "fill" }
+          { trackScroll: true, bar: "fill", padY: [0, 24], children: page }
         )
       );
     }, this._scope);

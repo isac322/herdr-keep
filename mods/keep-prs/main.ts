@@ -557,16 +557,12 @@ export default class KeepPullRequests extends View {
           .when(showErrors, (el) => el.child(this.renderErrors(c, failed)))
           .when(shown.length > 0, (el) =>
             el.child(
-              zedScrollRegion(
-                v_flex()
-                  .flex_1()
-                  .min_h(0)
-                  .py(UI.menuPadY)
-                  .children(this.renderRows(c, shown, st, allSpaces)),
-                "prs-list",
-                this.listScroll,
-                { trackScroll: true, bar: "fill" }
-              )
+              zedScrollRegion(v_flex(), "prs-list", this.listScroll, {
+                trackScroll: true,
+                bar: "fill",
+                padY: UI.menuPadY,
+                children: this.renderRows(c, shown, st, allSpaces),
+              })
             )
           )
           .when(shown.length === 0, (el) =>

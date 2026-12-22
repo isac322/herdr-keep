@@ -944,132 +944,122 @@ export default class KeepNewProject extends View {
           .child(
             (() => {
               setQaScopeMeta(this._scope, { busy: Boolean(this._submitting || this.scanning) });
-              return zedScrollRegion(
-                v_flex()
-                  .flex_1()
-                  .min_h(0)
-                  .bg(c.popover)
-                  .when(items.length > 0, (el) => el.py(UI.menuPadY))
-                  .when(this.scanning && items.length === 0, (el) =>
-                    el.child(zedEmpty(c, { title: t("newProject.scanning") }))
-                  )
-                  .when(!this.scanning && !this.error && items.length === 0, (el) =>
-                    el.child(
-                      zedEmpty(c, {
-                        title: t(this.query.trim() ? "newProject.noMatches" : "newProject.noRepos"),
-                        hint: t("newProject.addHint"),
-                      })
-                    )
-                  )
-                  .children(
-                    items.map((item, i) => {
-                      const on = i === safeIdx;
-                      const match = this.getMatchedItemInfo(item, this.machine ?? null, existingUnified);
-                      const badgeTxt = match.branchBadge;
-                      const prov = match.provenance;
-                      const provColor =
-                        prov?.kind === "merged" ? c.accentText : prov?.kind === "separate" ? c.muted : c.dim;
-                      const displayPath = item.displayPath || (item.kind !== "clone" ? item.path : "") || "";
-                      return zedListRow(
-                        h_flex()
-                          .w_full()
-                          .flex_none()
-                          .h(UI.listRowH)
-                          .px(UI.inset)
-                          .gap(8)
-                          .items_center()
-                          .bg(on ? c.selected : "#00000000")
-                          .hover((sh) => {
-                            if (!on) sh.bg(c.hover);
+              return zedScrollRegion(v_flex().bg(c.popover), "np-list", this.listScroll, {
+                trackScroll: true,
+                bar: "fill",
+                padY: items.length > 0 ? UI.menuPadY : 0,
+                children: [
+                  ...(this.scanning && items.length === 0 ? [zedEmpty(c, { title: t("newProject.scanning") })] : []),
+                  ...(!this.scanning && !this.error && items.length === 0
+                    ? [
+                        zedEmpty(c, {
+                          title: t(this.query.trim() ? "newProject.noMatches" : "newProject.noRepos"),
+                          hint: t("newProject.addHint"),
+                        }),
+                      ]
+                    : []),
+                  ...items.map((item, i) => {
+                    const on = i === safeIdx;
+                    const match = this.getMatchedItemInfo(item, this.machine ?? null, existingUnified);
+                    const badgeTxt = match.branchBadge;
+                    const prov = match.provenance;
+                    const provColor =
+                      prov?.kind === "merged" ? c.accentText : prov?.kind === "separate" ? c.muted : c.dim;
+                    const displayPath = item.displayPath || (item.kind !== "clone" ? item.path : "") || "";
+                    return zedListRow(
+                      h_flex()
+                        .w_full()
+                        .flex_none()
+                        .h(UI.listRowH)
+                        .px(UI.inset)
+                        .gap(8)
+                        .items_center()
+                        .bg(on ? c.selected : "#00000000")
+                        .hover((sh) => {
+                          if (!on) sh.bg(c.hover);
+                        })
+                        .child(
+                          item.icon
+                            ? div()
+                                .size(16)
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(svg(I(item.icon)).size(UI.icon).text_color(c.accentText))
+                            : renderProjectIcon(item.name, {
+                                size: 16,
+                                c,
+                                showFavicons,
+                                color: (match.displayProj?.color as `#${string}` | null) || null,
+                                faviconPath: match.displayProj?.faviconPath || null,
+                                faviconMachine: match.displayProj?.faviconMachine ?? null,
+                                icon: match.displayProj?.icon || null,
+                                seed:
+                                  match.itemIdentity || match.displayProj?.repoIdentity || match.canonPath || item.name,
+                              })
+                        )
+                        .child(
+                          flexTruncateText(item.name, {
+                            size: UI.fsControl,
+                            weight: "medium",
+                            color: c.fg,
+                            flex: false,
                           })
-                          .child(
-                            item.icon
-                              ? div()
-                                  .size(16)
-                                  .flex_none()
-                                  .flex()
-                                  .items_center()
-                                  .justify_center()
-                                  .child(svg(I(item.icon)).size(UI.icon).text_color(c.accentText))
-                              : renderProjectIcon(item.name, {
-                                  size: 16,
-                                  c,
-                                  showFavicons,
-                                  color: (match.displayProj?.color as `#${string}` | null) || null,
-                                  faviconPath: match.displayProj?.faviconPath || null,
-                                  faviconMachine: match.displayProj?.faviconMachine ?? null,
-                                  icon: match.displayProj?.icon || null,
-                                  seed:
-                                    match.itemIdentity ||
-                                    match.displayProj?.repoIdentity ||
-                                    match.canonPath ||
-                                    item.name,
-                                })
+                        )
+                        .child(flexTruncateText(displayPath, { size: UI.fsMeta, color: c.dim }))
+                        .when(Boolean(prov), (el) =>
+                          el.child(
+                            h_flex()
+                              .max_w(120)
+                              .min_w(0)
+                              .overflow_hidden()
+                              .gap(4)
+                              .items_center()
+                              .child(svg(I(prov!.icon)).size(UI.iconXs).flex_none().text_color(provColor))
+                              .child(flexTruncateText(prov!.text, { size: UI.fsMeta, color: provColor, flex: false }))
                           )
-                          .child(
-                            flexTruncateText(item.name, {
-                              size: UI.fsControl,
-                              weight: "medium",
-                              color: c.fg,
-                              flex: false,
+                        )
+                        .when(Boolean(badgeTxt), (el) =>
+                          el.child(
+                            zedPill(c, {
+                              label: badgeTxt!,
+                              icon: item.kind === "repo" || match.branchBadge !== item.badge ? "git-branch" : null,
+                              surface: "raised",
+                              size: "xs",
+                              maxW: 114,
                             })
                           )
-                          .child(flexTruncateText(displayPath, { size: UI.fsMeta, color: c.dim }))
-                          .when(Boolean(prov), (el) =>
-                            el.child(
-                              h_flex()
-                                .max_w(120)
-                                .min_w(0)
-                                .overflow_hidden()
-                                .gap(4)
-                                .items_center()
-                                .child(svg(I(prov!.icon)).size(UI.iconXs).flex_none().text_color(provColor))
-                                .child(flexTruncateText(prov!.text, { size: UI.fsMeta, color: provColor, flex: false }))
-                            )
-                          )
-                          .when(Boolean(badgeTxt), (el) =>
-                            el.child(
-                              zedPill(c, {
-                                label: badgeTxt!,
-                                icon: item.kind === "repo" || match.branchBadge !== item.badge ? "git-branch" : null,
-                                surface: "raised",
-                                size: "xs",
-                                maxW: 114,
-                              })
-                            )
-                          )
-                          .child(
-                            h_flex()
-                              .w(18)
-                              .flex_none()
-                              .items_center()
-                              .justify_center()
-                              .when(on, (el) => el.child(zedKbd(c, "↵")))
-                          ),
-                        {
-                          id: item.id,
-                          label: item.name,
-                          selected: on,
-                          onClick: (_e, c2) => {
-                            this.selectedIdx = i;
-                            this.error = null;
-                            this.queryInput.focus();
-                            c2.notify();
-                          },
-                          onDoubleClick: (_ev, c2) => {
-                            this.selectedIdx = i;
-                            this.error = null;
-                            this.queryInput.focus();
-                            this.triggerSubmit(c2);
-                          },
-                        }
-                      );
-                    })
-                  ),
-                "np-list",
-                this.listScroll,
-                { trackScroll: true, bar: "fill" }
-              );
+                        )
+                        .child(
+                          h_flex()
+                            .w(18)
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .when(on, (el) => el.child(zedKbd(c, "↵")))
+                        ),
+                      {
+                        id: item.id,
+                        label: item.name,
+                        selected: on,
+                        onClick: (_e, c2) => {
+                          this.selectedIdx = i;
+                          this.error = null;
+                          this.queryInput.focus();
+                          c2.notify();
+                        },
+                        onDoubleClick: (_ev, c2) => {
+                          this.selectedIdx = i;
+                          this.error = null;
+                          this.queryInput.focus();
+                          this.triggerSubmit(c2);
+                        },
+                      }
+                    );
+                  }),
+                ],
+              });
             })()
           )
           // Inline validation / clone error banner

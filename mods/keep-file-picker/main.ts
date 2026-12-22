@@ -9,7 +9,6 @@ import {
   createViewScope,
   listCursorIndex,
   zedEmpty,
-  zedMenuList,
   zedMenuRow,
   zedParentScope,
   zedPopupFrame,
@@ -152,8 +151,16 @@ export default class KeepFilePicker extends View {
           .when(files.length > 0, (el) =>
             el.child(
               zedScrollRegion(
-                zedMenuList(
-                  files.map((ft, idx) => {
+                v_flex()
+                  .w_full()
+                  .when(needsScroll, (x) => x.h(maxListH)),
+                "fp-list",
+                this.scroll,
+                {
+                  trackScroll: true,
+                  bar: "fit",
+                  padY: UI.menuPadY,
+                  children: files.map((ft, idx) => {
                     const isActive = ft.path === currentPath && (ft.machine ?? null) === (currentMachine ?? null);
                     const ext = fileExtensionOf(ft.name);
                     const rowId = `fp-row-${idx}-${fileTabKey(ft.path, ft.machine)}`;
@@ -204,11 +211,8 @@ export default class KeepFilePicker extends View {
                       },
                       onClick: () => selectIdx(idx),
                     });
-                  })
-                ).when(needsScroll, (x) => x.h(maxListH)),
-                "fp-list",
-                this.scroll,
-                { trackScroll: true, bar: needsScroll ? "fit" : undefined }
+                  }),
+                }
               )
             )
           )

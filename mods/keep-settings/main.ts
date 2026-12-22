@@ -2203,27 +2203,23 @@ export default class KeepSettings extends View {
       id: "set-scope-dd-menu",
       width: 280,
       elevation: "popup",
-      child: zedScrollRegion(
-        v_flex()
-          .w_full()
-          .max_h(260)
-          .child(
-            zedMenuList([
-              zedMenuRow(c, {
-                id: "set-scope-dd-all",
-                label: t("settings.scopeAllFull"),
-                icon: "server",
-                tooltip: t("settings.scopeAllHint"),
-                current: !this._targetScope,
-                onClick: (_e, c2) => this.selectTargetScope(null, c2),
-              }),
-              ...rows,
-            ])
-          ),
-        "set-scope-dd-scroll",
-        this.ddScroll,
-        { trackScroll: true, bar: "fit" }
-      ),
+      child: zedScrollRegion(v_flex().w_full().max_h(260), "set-scope-dd-scroll", this.ddScroll, {
+        trackScroll: true,
+        bar: "fit",
+        children: [
+          zedMenuList([
+            zedMenuRow(c, {
+              id: "set-scope-dd-all",
+              label: t("settings.scopeAllFull"),
+              icon: "server",
+              tooltip: t("settings.scopeAllHint"),
+              current: !this._targetScope,
+              onClick: (_e, c2) => this.selectTargetScope(null, c2),
+            }),
+            ...rows,
+          ]),
+        ],
+      }),
     });
   }
 
@@ -6208,11 +6204,10 @@ export default class KeepSettings extends View {
             ? zedScrollRegion(
                 v_flex()
                   .w_full()
-                  .h(4.5 * (AGENT_TILE_H + 8))
-                  .child(installedGrid),
+                  .h(4.5 * (AGENT_TILE_H + 8)),
                 "set-ag-grid-scroll",
                 this.agentGridScroll,
-                { trackScroll: true, bar: "fit" }
+                { trackScroll: true, bar: "fit", children: [installedGrid] }
               )
             : installedGrid
       )
@@ -6731,12 +6726,11 @@ export default class KeepSettings extends View {
       .bg(c.chrome)
       .child(head)
       .child(
-        zedScrollRegion(
-          v_flex().flex_1().min_h(0).w_full().px(UI.inset).children(rows).child(div().w_full().h(16).flex_none()),
-          "set-search-results",
-          this.searchScroll,
-          { trackScroll: true, bar: "fill" }
-        )
+        zedScrollRegion(v_flex().px(UI.inset), "set-search-results", this.searchScroll, {
+          trackScroll: true,
+          bar: "fill",
+          children: [...rows, div().w_full().h(16).flex_none()],
+        })
       );
   }
 
@@ -6889,27 +6883,27 @@ export default class KeepSettings extends View {
           const flow = this.lcFlowMode();
           if (empty) {
             bodyRegion = zedScrollRegion(
-              v_flex().flex_1().min_h(0).w_full().px(UI.inset).pt(UI.inset).pb(16).child(top),
+              v_flex().px(UI.inset),
               "set-body-scroll-automation",
               this.tabScrolls.automation,
-              { trackScroll: true, bar: "fill" }
+              { trackScroll: true, bar: "fill", padY: [UI.inset, 16], children: [top] }
             );
           } else if (flow) {
             bodyRegion = zedScrollRegion(
-              v_flex()
-                .flex_1()
-                .min_h(0)
-                .w_full()
-                .px(UI.inset)
-                .pt(UI.inset)
-                .pb(16)
-                .child(top)
-                .child(sep)
-                .child(v_flex().w_full().min_h(160).pt(10).pb(14).child(pane()))
-                .child(div().id("set-lc-flow-end").w_full().h(1).flex_none()),
+              v_flex().px(UI.inset),
               "set-body-scroll-automation",
               this.tabScrolls.automation,
-              { trackScroll: true, bar: "fill" }
+              {
+                trackScroll: true,
+                bar: "fill",
+                padY: [UI.inset, 16],
+                children: [
+                  top,
+                  sep,
+                  v_flex().w_full().min_h(160).pt(10).pb(14).child(pane()),
+                  div().id("set-lc-flow-end").w_full().h(1).flex_none(),
+                ],
+              }
             );
           } else {
             bodyRegion = v_flex()
@@ -6922,16 +6916,11 @@ export default class KeepSettings extends View {
               // The pane scrolls at the dialog's edge, so its thumb stays off the cards.
               .child(v_flex().w_full().flex_none().px(UI.inset).child(top).child(sep))
               .child(
-                zedScrollRegion(
-                  v_flex()
-                    .flex_1()
-                    .min_h(0)
-                    .w_full()
-                    .child(v_flex().w_full().flex_1().px(UI.inset).pt(10).pb(14).child(pane())),
-                  "set-lc-detail-scroll",
-                  this.lcDetailScroll,
-                  { trackScroll: true, bar: "fill" }
-                )
+                zedScrollRegion(v_flex(), "set-lc-detail-scroll", this.lcDetailScroll, {
+                  trackScroll: true,
+                  bar: "fill",
+                  children: [v_flex().w_full().flex_1().px(UI.inset).pt(10).pb(14).child(pane())],
+                })
               );
           }
         } else {
@@ -6944,19 +6933,15 @@ export default class KeepSettings extends View {
           // Cards are the scroll list's own items, so a search result can scroll one into view.
           // The bottom spacer plus the gap keeps 16px under the last card.
           bodyRegion = zedScrollRegion(
-            v_flex()
-              .flex_1()
-              .min_h(0)
-              .w_full()
-              .bg(c.chrome)
-              .px(UI.inset)
-              .pt(UI.inset)
-              .gap(12)
-              .children(sections.map(([, el]) => el))
-              .child(div().w_full().h(4).flex_none()),
+            v_flex().bg(c.chrome).px(UI.inset).gap(12),
             `set-body-scroll-${this._tab}`,
             this.tabScrolls[this._tab],
-            { trackScroll: true, bar: "fill" }
+            {
+              trackScroll: true,
+              bar: "fill",
+              padY: [UI.inset, 0],
+              children: [...sections.map(([, el]) => el), div().w_full().h(4).flex_none()],
+            }
           );
           if (this._reveal) {
             this.revealSection(

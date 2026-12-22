@@ -871,11 +871,10 @@ export default class KeepNewThread extends View {
     const list = zedScrollRegion(
       v_flex()
         .w_full()
-        .h((maxRows - (more ? 1 : 0)) * UI.listRowH)
-        .children(rows),
+        .h((maxRows - (more ? 1 : 0)) * UI.listRowH),
       scrollId,
       scroll,
-      { trackScroll: true, bar: "fit" }
+      { trackScroll: true, bar: "fit", children: rows }
     );
     if (!more) return list;
     return v_flex()
@@ -1450,174 +1449,165 @@ export default class KeepNewThread extends View {
               )
               .child(div().w_full().flex_none().border_b(1).border_color(c.ruleOnPopover))
               .child(
-                zedScrollRegion(
-                  v_flex()
-                    .flex_1()
-                    .min_h(0)
-                    .py(UI.menuPadY)
-                    .bg(c.popover)
-                    .when(noMatches, (el) =>
-                      el.child(zedEmpty(c, { title: t("newThread.noMatches", { q: this.query }) }))
-                    )
-                    .children(
-                      filtered.map((item) => {
-                        const on = this.selectedProjKey === item.key;
-                        const rowId = item.isScratch ? "nt-no-project" : `nt-pr-${item.key}`;
-                        const activeItemBinding =
-                          !item.isScratch && item.bindings
-                            ? (on ? item.bindings.find((b) => b.bindingKey === this.selectedBindingKey) : null) ||
-                              getDefaultOnlineBinding({ projectId: item.key, bindings: item.bindings } as any) ||
-                              item.bindings[0]
-                            : null;
-                        const rowMachine = activeItemBinding ? activeItemBinding.machine : item.machine;
-                        const rowFolder = activeItemBinding?.folder || item.folder;
-                        const rowRoot = activeItemBinding?.root || item.root;
-                        const gi =
-                          !item.isScratch && rowFolder
-                            ? st.gitCache?.[locKey(rowMachine ?? null, rowFolder)] ||
-                              st.gitCache?.[rowFolder] ||
-                              (rowRoot
-                                ? st.gitCache?.[locKey(rowMachine ?? null, rowRoot)] || st.gitCache?.[rowRoot]
-                                : null) ||
-                              null
-                            : null;
-                        const branchTxt = gi?.isGit && gi?.branch ? gi.branch : null;
-                        const multiHostEnv = machineOpts.length > 1;
-                        const isMultiBindingRow = Boolean(!item.isScratch && item.bindings && item.bindings.length > 1);
-                        const bindingHostsCount = isMultiBindingRow
-                          ? new Set((item.bindings || []).map((b) => b.machine || "__local__")).size
-                          : 1;
-                        const hostLabel = isMultiBindingRow
-                          ? formatBindingCountLabel(bindingHostsCount, item.bindings!.length)
-                          : multiHostEnv && !item.isScratch
-                            ? formatHostLabel(rowMachine, { namedLocal: false })
-                            : null;
-                        const label = item.isScratch ? t("common.noProject") : item.name;
+                zedScrollRegion(v_flex().bg(c.popover), "nt-list", this.listScroll, {
+                  trackScroll: true,
+                  bar: "fill",
+                  padY: UI.menuPadY,
+                  children: [
+                    ...(noMatches ? [zedEmpty(c, { title: t("newThread.noMatches", { q: this.query }) })] : []),
+                    ...filtered.map((item) => {
+                      const on = this.selectedProjKey === item.key;
+                      const rowId = item.isScratch ? "nt-no-project" : `nt-pr-${item.key}`;
+                      const activeItemBinding =
+                        !item.isScratch && item.bindings
+                          ? (on ? item.bindings.find((b) => b.bindingKey === this.selectedBindingKey) : null) ||
+                            getDefaultOnlineBinding({ projectId: item.key, bindings: item.bindings } as any) ||
+                            item.bindings[0]
+                          : null;
+                      const rowMachine = activeItemBinding ? activeItemBinding.machine : item.machine;
+                      const rowFolder = activeItemBinding?.folder || item.folder;
+                      const rowRoot = activeItemBinding?.root || item.root;
+                      const gi =
+                        !item.isScratch && rowFolder
+                          ? st.gitCache?.[locKey(rowMachine ?? null, rowFolder)] ||
+                            st.gitCache?.[rowFolder] ||
+                            (rowRoot
+                              ? st.gitCache?.[locKey(rowMachine ?? null, rowRoot)] || st.gitCache?.[rowRoot]
+                              : null) ||
+                            null
+                          : null;
+                      const branchTxt = gi?.isGit && gi?.branch ? gi.branch : null;
+                      const multiHostEnv = machineOpts.length > 1;
+                      const isMultiBindingRow = Boolean(!item.isScratch && item.bindings && item.bindings.length > 1);
+                      const bindingHostsCount = isMultiBindingRow
+                        ? new Set((item.bindings || []).map((b) => b.machine || "__local__")).size
+                        : 1;
+                      const hostLabel = isMultiBindingRow
+                        ? formatBindingCountLabel(bindingHostsCount, item.bindings!.length)
+                        : multiHostEnv && !item.isScratch
+                          ? formatHostLabel(rowMachine, { namedLocal: false })
+                          : null;
+                      const label = item.isScratch ? t("common.noProject") : item.name;
 
-                        return zedListRow(
-                          h_flex()
-                            .w_full()
-                            .flex_none()
-                            .h(UI.listRowH)
-                            .px(UI.inset)
-                            .bg(on ? c.selected : "#00000000")
-                            .items_center()
-                            .justify_between()
-                            .gap(8)
-                            .hover((sh) => {
-                              if (!on) sh.bg(c.hover);
-                            })
-                            .child(
-                              h_flex()
-                                .flex_1()
-                                .min_w(0)
-                                .gap(8)
-                                .items_center()
-                                .child(
-                                  renderProjectIcon(item.name, {
-                                    isScratch: item.isScratch,
-                                    size: 14,
-                                    c,
-                                    showFavicons,
-                                    color: item.color,
-                                    faviconPath: item.faviconPath,
-                                    faviconMachine: item.faviconMachine ?? null,
-                                    icon: item.icon || null,
-                                    seed: item.repoIdentity || item.key || item.name,
-                                  })
-                                )
-                                .child(
-                                  flexTruncateText(label, {
-                                    size: UI.fsControl,
-                                    weight: "medium",
-                                    color: c.fg,
-                                  })
-                                )
-                            )
-                            .child(
-                              h_flex()
-                                .flex_none()
-                                .gap(6)
-                                .items_center()
-                                .when(Boolean(branchTxt), (e2) =>
-                                  e2.child(
-                                    flexTruncateText(branchTxt, {
-                                      size: UI.fsMeta,
-                                      color: c.dim,
-                                      flex: false,
-                                      maxW: 120,
-                                    })
-                                  )
-                                )
-                                .when(Boolean(hostLabel), (e2) =>
-                                  e2.child(
-                                    flexTruncateText(hostLabel, {
-                                      size: UI.fsMeta,
-                                      color: c.dim,
-                                      flex: false,
-                                      maxW: 96,
-                                    })
-                                  )
-                                )
-                                .when(item.isScratch, (e2) =>
-                                  e2.child(zedPill(c, { label: t("newThread.scratchPill"), size: "xs" }))
-                                )
-                                // Permanent return-key slot keeps branch & machine tags aligned across active/inactive rows
-                                .child(
-                                  h_flex()
-                                    .w(18)
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(on, (e2) => e2.child(zedKbd(c, "↵")))
-                                )
-                            ),
-                          {
-                            id: rowId,
-                            label,
-                            selected: on,
-                            onClick: (_e, c2) => this.selectItem(item, c2),
-                            onDoubleClick: (_e, c2) => {
-                              this.selectItem(item, c2);
-                              this.triggerSubmit(c2);
-                            },
-                          }
-                        );
-                      })
-                    )
-                    .child(
-                      zedInteractive(
+                      return zedListRow(
                         h_flex()
                           .w_full()
                           .flex_none()
                           .h(UI.listRowH)
                           .px(UI.inset)
+                          .bg(on ? c.selected : "#00000000")
                           .items_center()
+                          .justify_between()
                           .gap(8)
-                          .hover((sh) => sh.bg(c.hover))
-                          .child(svg(I("plus")).size(UI.icon).flex_none().text_color(c.muted))
+                          .hover((sh) => {
+                            if (!on) sh.bg(c.hover);
+                          })
                           .child(
-                            div()
-                              .text_size(UI.fsControl)
-                              .font_medium()
-                              .text_color(c.muted)
-                              .child(t("newThread.addProjectRow"))
+                            h_flex()
+                              .flex_1()
+                              .min_w(0)
+                              .gap(8)
+                              .items_center()
+                              .child(
+                                renderProjectIcon(item.name, {
+                                  isScratch: item.isScratch,
+                                  size: 14,
+                                  c,
+                                  showFavicons,
+                                  color: item.color,
+                                  faviconPath: item.faviconPath,
+                                  faviconMachine: item.faviconMachine ?? null,
+                                  icon: item.icon || null,
+                                  seed: item.repoIdentity || item.key || item.name,
+                                })
+                              )
+                              .child(
+                                flexTruncateText(label, {
+                                  size: UI.fsControl,
+                                  weight: "medium",
+                                  color: c.fg,
+                                })
+                              )
+                          )
+                          .child(
+                            h_flex()
+                              .flex_none()
+                              .gap(6)
+                              .items_center()
+                              .when(Boolean(branchTxt), (e2) =>
+                                e2.child(
+                                  flexTruncateText(branchTxt, {
+                                    size: UI.fsMeta,
+                                    color: c.dim,
+                                    flex: false,
+                                    maxW: 120,
+                                  })
+                                )
+                              )
+                              .when(Boolean(hostLabel), (e2) =>
+                                e2.child(
+                                  flexTruncateText(hostLabel, {
+                                    size: UI.fsMeta,
+                                    color: c.dim,
+                                    flex: false,
+                                    maxW: 96,
+                                  })
+                                )
+                              )
+                              .when(item.isScratch, (e2) =>
+                                e2.child(zedPill(c, { label: t("newThread.scratchPill"), size: "xs" }))
+                              )
+                              // Permanent return-key slot keeps branch & machine tags aligned across active/inactive rows
+                              .child(
+                                h_flex()
+                                  .w(18)
+                                  .flex_none()
+                                  .items_center()
+                                  .justify_center()
+                                  .when(on, (e2) => e2.child(zedKbd(c, "↵")))
+                              )
                           ),
                         {
-                          id: "nt-add-proj-link",
-                          role: "button",
-                          label: t("newThread.addProjectRow"),
-                          onClick: () => {
-                            safeCloseOverlay(this.liveProps().overlay);
-                            openNewProjectDialog({});
+                          id: rowId,
+                          label,
+                          selected: on,
+                          onClick: (_e, c2) => this.selectItem(item, c2),
+                          onDoubleClick: (_e, c2) => {
+                            this.selectItem(item, c2);
+                            this.triggerSubmit(c2);
                           },
                         }
-                      )
+                      );
+                    }),
+                    zedInteractive(
+                      h_flex()
+                        .w_full()
+                        .flex_none()
+                        .h(UI.listRowH)
+                        .px(UI.inset)
+                        .items_center()
+                        .gap(8)
+                        .hover((sh) => sh.bg(c.hover))
+                        .child(svg(I("plus")).size(UI.icon).flex_none().text_color(c.muted))
+                        .child(
+                          div()
+                            .text_size(UI.fsControl)
+                            .font_medium()
+                            .text_color(c.muted)
+                            .child(t("newThread.addProjectRow"))
+                        ),
+                      {
+                        id: "nt-add-proj-link",
+                        role: "button",
+                        label: t("newThread.addProjectRow"),
+                        onClick: () => {
+                          safeCloseOverlay(this.liveProps().overlay);
+                          openNewProjectDialog({});
+                        },
+                      }
                     ),
-                  "nt-list",
-                  this.listScroll,
-                  { trackScroll: true, bar: "fill" }
-                )
+                  ],
+                })
               )
               .child(
                 h_flex()

@@ -155,6 +155,7 @@ import {
   zedHoverGroup,
   zedDisclosureBody,
   zedScrollRegion,
+  zedScrollThumb,
   zedInteractive,
   zedTab,
   zedListRow,
@@ -322,6 +323,7 @@ export {
   zedHoverGroup,
   zedDisclosureBody,
   zedScrollRegion,
+  zedScrollThumb,
   zedInteractive,
   zedTab,
   zedListRow,
@@ -1580,10 +1582,9 @@ export function renderAgentMenu(
   const list = v_flex()
     .w_full()
     .flex_none()
-    .when(rows.length * UI.listRowH > room, (el) => el.h(room))
-    .children(rows);
+    .when(rows.length * UI.listRowH > room, (el) => el.h(room));
   return zedMenuList([
-    zedScrollRegion(list, scrollId, scroll, { trackScroll: true, bar: "fit" }),
+    zedScrollRegion(list, scrollId, scroll, { trackScroll: true, bar: "fit", children: rows }),
     zedMenuSep(c),
     shell,
   ]);

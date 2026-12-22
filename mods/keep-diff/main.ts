@@ -1023,10 +1023,14 @@ export default class KeepDiff extends View {
                     .opacity(filesOpen ? 1 : 0)
                     .gap(0)
                     .transition("height", { duration: 160, easing: "ease-out" })
-                    .transition("opacity", { duration: 130, easing: "ease-out" })
-                    .when(filesOpen, (e2) =>
-                      zedDisclosureBody(filesOpen, () =>
-                        e2.child(
+                    .transition("opacity", { duration: 130, easing: "ease-out" }),
+                  "diff-sec-files",
+                  this.filesScroll,
+                  {
+                    trackScroll: true,
+                    bar: "fit",
+                    children: filesOpen
+                      ? zedDisclosureBody(filesOpen, () => [
                           measureHeight(v_flex().w_full().flex_none().gap(0), this._filesBodyH, "files", () =>
                             Boolean(this._closed)
                           ).children(
@@ -1129,13 +1133,10 @@ export default class KeepDiff extends View {
                                 )
                               );
                             })
-                          )
-                        )
-                      )
-                    ),
-                  "diff-sec-files",
-                  this.filesScroll,
-                  { trackScroll: true, bar: "fit" }
+                          ),
+                        ])
+                      : [],
+                  }
                 )
               )
             )

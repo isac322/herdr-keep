@@ -526,50 +526,44 @@ export default class KeepDetails extends View {
             )
           )
           .child(
-            zedScrollRegion(
-              v_flex()
-                .size_full()
-                .gap(0)
-                .child(this.sectionHead(c, "state", t("details.stateMachine")))
-                .child(
-                  v_flex()
-                    .id("dt-sec-state")
-                    .w_full()
-                    .flex_none()
-                    .h(stateOpen ? measuredHeight(this._sectionH, "state", renderedState.length * UI.listRowH) : 0)
-                    .opacity(stateOpen ? 1 : 0)
-                    .overflow_hidden()
-                    .gap(0)
-                    .transition("height", { duration: 180, easing: "ease-out" })
-                    .transition("opacity", { duration: 150, easing: "ease-out" })
-                    .child(
-                      measureHeight(v_flex().w_full().flex_none().gap(0), this._sectionH, "state", () =>
-                        Boolean(this._closed)
-                      ).children(renderedState)
-                    )
-                )
-                .child(this.sectionHead(c, "workspace", t("details.agentWorkspace")))
-                .child(
-                  v_flex()
-                    .id("dt-sec-ws")
-                    .w_full()
-                    .flex_none()
-                    .h(wsOpen ? measuredHeight(this._sectionH, "workspace", renderedWs.length * UI.listRowH) : 0)
-                    .opacity(wsOpen ? 1 : 0)
-                    .overflow_hidden()
-                    .gap(0)
-                    .transition("height", { duration: 180, easing: "ease-out" })
-                    .transition("opacity", { duration: 150, easing: "ease-out" })
-                    .child(
-                      measureHeight(v_flex().w_full().flex_none().gap(0), this._sectionH, "workspace", () =>
-                        Boolean(this._closed)
-                      ).children(renderedWs)
-                    )
-                ),
-              "dt-body-scroll",
-              this.bodyScroll,
-              { trackScroll: true, bar: "fill" }
-            )
+            zedScrollRegion(v_flex().gap(0), "dt-body-scroll", this.bodyScroll, {
+              trackScroll: true,
+              bar: "fill",
+              children: [
+                this.sectionHead(c, "state", t("details.stateMachine")),
+                v_flex()
+                  .id("dt-sec-state")
+                  .w_full()
+                  .flex_none()
+                  .h(stateOpen ? measuredHeight(this._sectionH, "state", renderedState.length * UI.listRowH) : 0)
+                  .opacity(stateOpen ? 1 : 0)
+                  .overflow_hidden()
+                  .gap(0)
+                  .transition("height", { duration: 180, easing: "ease-out" })
+                  .transition("opacity", { duration: 150, easing: "ease-out" })
+                  .child(
+                    measureHeight(v_flex().w_full().flex_none().gap(0), this._sectionH, "state", () =>
+                      Boolean(this._closed)
+                    ).children(renderedState)
+                  ),
+                this.sectionHead(c, "workspace", t("details.agentWorkspace")),
+                v_flex()
+                  .id("dt-sec-ws")
+                  .w_full()
+                  .flex_none()
+                  .h(wsOpen ? measuredHeight(this._sectionH, "workspace", renderedWs.length * UI.listRowH) : 0)
+                  .opacity(wsOpen ? 1 : 0)
+                  .overflow_hidden()
+                  .gap(0)
+                  .transition("height", { duration: 180, easing: "ease-out" })
+                  .transition("opacity", { duration: 150, easing: "ease-out" })
+                  .child(
+                    measureHeight(v_flex().w_full().flex_none().gap(0), this._sectionH, "workspace", () =>
+                      Boolean(this._closed)
+                    ).children(renderedWs)
+                  ),
+              ],
+            })
           )
       );
   }

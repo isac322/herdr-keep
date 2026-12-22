@@ -581,12 +581,13 @@ export default class KeepArchive extends View {
       )
       .child(
         items.length
-          ? zedScrollRegion(
-              v_flex().flex_1().min_h(0).w_full().py(UI.menuPadY).children(items),
-              "archive-list",
-              this.scroll,
-              { trackScroll: true, bar: "fill", label: t("archive.title") }
-            )
+          ? zedScrollRegion(v_flex(), "archive-list", this.scroll, {
+              trackScroll: true,
+              bar: "fill",
+              padY: UI.menuPadY,
+              children: items,
+              label: t("archive.title"),
+            })
           : zedEmpty(c, {
               title: rows.length ? t("archive.noMatches", { q }) : t("archive.empty"),
               hint: rows.length ? null : t("archive.emptyHint"),

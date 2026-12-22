@@ -1,4 +1,4 @@
-import { View, div } from "gpui-kit";
+import { View } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { props, spaces } from "herdr";
@@ -167,10 +167,14 @@ export default class KeepProjectFilter extends View {
             zedScrollRegion(
               v_flex()
                 .w_full()
-                // The rows stay direct children, which scroll_to_item counts.
-                .py(UI.menuPadY)
-                .when(pfNeedsScroll, (el) => el.h(pfMaxH))
-                .child(
+                .when(pfNeedsScroll, (el) => el.h(pfMaxH)),
+              "pf-list",
+              this.scroll,
+              {
+                trackScroll: true,
+                bar: "fit",
+                padY: UI.menuPadY,
+                children: [
                   zedMenuRow(c, {
                     id: "pf-all",
                     label: t("filter.allProjects"),
@@ -178,10 +182,8 @@ export default class KeepProjectFilter extends View {
                     cursor: this.at === 0,
                     current: !active,
                     onClick: () => selectFilter(null),
-                  })
-                )
-                .children(
-                  projects.map((up, i) => {
+                  }),
+                  ...projects.map((up, i) => {
                     const pid = projIdOf(up);
                     const defB = up.bindings?.[0] || null;
                     const isSel = active === pid;
@@ -297,11 +299,9 @@ export default class KeepProjectFilter extends View {
                         onRightClick: !isScratchProj ? (ev) => openProjMenu(ev) : null,
                       })
                     );
-                  })
-                ),
-              "pf-list",
-              this.scroll,
-              { trackScroll: true, bar: pfNeedsScroll ? "fit" : undefined }
+                  }),
+                ],
+              }
             )
           ),
       });

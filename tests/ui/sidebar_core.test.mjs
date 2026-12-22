@@ -270,7 +270,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
             });
           }
         });
-      assert.equal(view.topScroll.scrollToCalls.length, 0, "The first layout starts at the top");
+      assert.equal(view.topScroll.scrollToCalls.length, 0, "The first row needs no scroll");
 
       // Rows are 73px: r7 ends at 584, so the list must pass 184 and stops at the next row.
       assert.equal(target(open("r7")), 219);
@@ -282,7 +282,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       view.topScroll._mockOffset = { x: 0, y: 73 };
       await drv.clock.advance(60);
       assert.equal(target(open("r11")), 511, "The last row leaves room under the list instead of cutting the first");
-      assert.equal(12 * 73 + view._revealTail.top - listH, 511);
+      assert.equal(view._revealEnd.top - listH, 511);
       await drv.clock.advance(60);
 
       view.topScroll._mockOffset = { x: 0, y: 0 };
@@ -296,6 +296,46 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       await drv.clock.advance(60);
       view.topScroll._mockOffset = { x: 0, y: 365 };
       assert.notEqual(target(open("r8")), null, "A thread that waits itself is always revealed");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("The open thread stays in view when the layout changes, but not when the user scrolled it away", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, cx, open } = mountList(drv, 8, 900);
+    try {
+      const resize = (height) => {
+        nodeHandler(findById(view.render(cx), "keep-sidebar-root").node, "size_change")({ width: 312, height }, cx);
+        return view.render(cx);
+      };
+      const mark = (tree) => nodeProps(findById(tree, "sb-reveal-mark").node)?.top ?? null;
+      const listH = (rows) => rows * 73 + core.UI.barH + core.UI.statusH;
+      assert.equal(mark(open("r5")), null);
+      await drv.clock.advance(60);
+      assert.equal(mark(resize(listH(4))), 146, "A shorter window scrolls to the row it would cut off");
+      view.topScroll._mockOffset = { x: 0, y: 146 };
+      await drv.clock.advance(60);
+      view.render(cx);
+
+      view.topScroll._mockOffset = { x: 0, y: 0 };
+      nodeHandler(findById(view.render(cx), "sb-top-scroll").node, "scroll_wheel")({ delta: { x: 0, y: 40 } }, cx);
+      assert.equal(mark(resize(listH(3))), null, "The user scrolled the row away");
+
+      const list = findById(open("r1"), "sb-top-region").node;
+      await drv.clock.advance(60);
+      nodeHandler(list, "hover")(true, cx);
+      assert.equal(mark(resize(listH(1))), null, "Nothing scrolls under the pointer");
+      let notified = 0;
+      nodeHandler(list, "hover")(false, { ...cx, notify: () => notified++ });
+      assert.equal(notified, 1);
+      assert.equal(mark(view.render(cx)), 73);
+      assert.ok(
+        !("overflow_hidden" in nodeProps(findById(view.render(cx), "sb-top-scroll").node)),
+        "The host ignores scroll_to_item on an element that also hides overflow"
+      );
     } finally {
       view.close();
     }
@@ -2756,6 +2796,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       hover(false);
       const capped = body(560);
       assert.equal(capped.h, 42);
+      assert.ok(drv.collectText(findById(view.render(cx), "sec-hdr-working").node).includes("1 of 2"));
       assert.ok("overflow_y_scroll" in capped);
     } finally {
       view.close();

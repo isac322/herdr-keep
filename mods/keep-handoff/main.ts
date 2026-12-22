@@ -757,11 +757,10 @@ export default class KeepHandoff extends View {
         zedScrollRegion(
           v_flex()
             .w_full()
-            .when(columnH > 0, (el) => el.max_h(Math.max(0, columnH - UI.dlgHeadH - UI.dlgFootH - 2)))
-            .child(content),
+            .when(columnH > 0, (el) => el.max_h(Math.max(0, columnH - UI.dlgHeadH - UI.dlgFootH - 2))),
           "handoff-body-scroll",
           this.bodyScroll,
-          { trackScroll: true, bar: columnH > 0 ? "fit" : undefined }
+          { trackScroll: true, bar: "fit", children: [content] }
         );
       const frame = zedPopupFrame(c, {
         id: "keep-handoff-popup",
@@ -823,15 +822,14 @@ export default class KeepHandoff extends View {
                 .flex_none()
                 .child(
                   zedScrollRegion(
-                    zedMenuList(machines.map(renderMachineRow))
-                      .max_h(PEER_LIST_H)
-                      .border_t_1()
-                      .border_color(c.ruleOnPopover),
+                    v_flex().w_full().max_h(PEER_LIST_H).border_t_1().border_color(c.ruleOnPopover),
                     "handoff-peer-scroll",
                     this.peerScroll,
                     {
                       trackScroll: true,
-                      bar: machines.length * UI.listRowH + UI.menuPadY * 2 > PEER_LIST_H ? "fit" : undefined,
+                      bar: "fit",
+                      padY: UI.menuPadY,
+                      children: machines.map(renderMachineRow),
                     }
                   )
                 )

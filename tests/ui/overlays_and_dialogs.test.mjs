@@ -159,11 +159,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       const { view: pfView, cx: pfCx } = mountView("keep-project-filter", { triggerId: "sb-filter-proj" });
       const pfTree = pfView.render(pfCx);
       const pfListProps = nodeProps(findById(pfTree, "pf-list").node) || {};
-      assert.equal(
-        "overflow_y_scroll" in pfListProps,
-        false,
-        "Small project filter list does not scroll (no empty void)"
-      );
       assert.equal(pfListProps.h, undefined, "Small project filter list lets natural content size apply");
       const manyProjects = Array.from({ length: 15 }, (_, idx) => ({
         key: `local::/tmp/p-${idx}`,
