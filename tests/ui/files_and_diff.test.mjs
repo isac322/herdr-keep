@@ -2484,8 +2484,9 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       "diff --git a/long.ts b/long.ts",
       "--- a/long.ts",
       "+++ b/long.ts",
-      "@@ -1 +1 @@",
+      "@@ -1 +1,3 @@",
       `+${long}`,
+      "+  cache.delete(id); // don't return \"x",
     ];
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) =>
@@ -2506,7 +2507,13 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     const list = (path) => findById(view.render(cx), `keep-diff-patch:/tmp/alpha/${path}`).node;
     const rowsOf = (path) => {
       view.setFocus(`/tmp/alpha/${path}`, cx);
-      return nodeChildren(list(path)).map((row) => collectText(row).filter(Boolean));
+      return nodeChildren(list(path)).map((row) => {
+        const cells = nodeChildren(row);
+        // A code row is number, sign and code; the code is cut where its color changes.
+        return (cells.length === 3 ? cells.map((cell) => collectText(cell).join("")) : collectText(row)).filter(
+          Boolean
+        );
+      });
     };
 
     assert.deepEqual(rowsOf("new.ts"), [
@@ -2542,7 +2549,11 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     // Wrapping splits a long line into numbered-once rows that lose no text; the toggle is the viewer's setting.
     rowsOf("long.ts");
     nodeHandler(findById(view.render(cx), "diff-patch-area").node, "size_change")({ width: 400, height: 400 }, cx);
-    const wrapped = rowsOf("long.ts").slice(1);
+    const rows = rowsOf("long.ts").slice(1);
+    const wrapped = rows.slice(
+      0,
+      rows.findIndex((r) => r[0] === "2")
+    );
     assert.ok(wrapped.length > 2, "a line wider than the panel wraps");
     assert.deepEqual(wrapped[0].slice(0, 2), ["1", "+"]);
     assert.ok(wrapped.slice(1).every((r) => r.length === 1 && r[0].startsWith("  ")));
@@ -2551,6 +2562,15 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     clickElement(view.render(cx), "diff-wrap-toggle");
     assert.equal(core.getFileViewerSoftWrap(), false);
     assert.deepEqual(rowsOf("long.ts")[1], ["1", "+", long]);
+    const pieces = nodeChildren(nodeChildren(nodeChildren(list("long.ts"))[1])[2]);
+    const colored = pieces.filter((p) => nodeProps(p).text_color).map((p) => collectText(p)[0]);
+    assert.deepEqual(colored, ["const", "0"], "keywords and numbers are colored, names stay plain");
+    const second = nodeChildren(nodeChildren(nodeChildren(list("long.ts"))[2])[2]);
+    assert.deepEqual(
+      second.filter((p) => nodeProps(p).text_color).map((p) => collectText(p)[0]),
+      ["// don't return \"x"],
+      "a method named like a keyword stays plain and a comment hides what is in it"
+    );
 
     // Scrolled sideways, the head and notes move back by the same distance; the code does not.
     view._patchScrolls.get("/tmp/alpha/long.ts")._mockOffset = { x: 120, y: 0 };

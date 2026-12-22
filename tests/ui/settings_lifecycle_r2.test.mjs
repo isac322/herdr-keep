@@ -364,33 +364,60 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("dialog height follows the window only, the same on every tab", () => {
+  test("the dialog keeps its top edge on every tab and fits its content up to the window", () => {
     const { drv, view, cx } = mountLifecycle();
     try {
-      const height = () => nodeProps(findById(view.render(cx), "keep-settings-card").node)?.h;
       drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 820 }) };
-      const h820 = height();
-      assert.equal(h820, Math.floor(820 * 0.92));
+      const max = Math.floor((820 - 48) * 0.92);
+      assert.equal(view.settingsDialogMaxH(), max);
       drv.host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
       const tabHeight = nodeProps(findById(view.render(cx), "set-nav-display").node).h;
       for (const tab of ["display", "storage", "system", "automation"]) {
         drv.clickElement(view.render(cx), `set-nav-${tab}`);
         const tree = view.render(cx);
-        assert.equal(nodeProps(findById(tree, "keep-settings-card").node).h, h820, `${tab} keeps the height`);
+        const { node, path } = findById(tree, "keep-settings-card");
+        assert.equal(nodeProps(node).h, undefined, `${tab} fits its content`);
+        assert.ok(
+          path.some((el) => nodeProps(el)?.h === max),
+          `${tab} hangs from the top edge of the tallest dialog`
+        );
         if (tab === "storage" || tab === "automation") {
           assert.equal(nodeProps(findById(tree, "set-scope-bar").node).h, tabHeight, "scope bar fits the tab strip");
         }
       }
-      view._targetScope = "__local__";
-      assert.equal(height(), h820, "a machine banner does not resize the dialog");
-      drv.host.gpuiWindow = { viewport_size: () => ({ width: 640, height: 680 }) };
-      const small = view.render(cx);
-      drv.clickElement(small, "set-scope-dd-btn");
-      assert.ok(findById(view.render(cx), "set-scope-dd-all").node);
       drv.host.gpuiWindow = { viewport_size: () => ({ width: 1920, height: 1400 }) };
-      assert.equal(height(), 1000, "capped at 1000px");
+      assert.equal(view.settingsDialogMaxH(), 1000, "capped at 1000px");
     } finally {
       drv.host.gpuiWindow = undefined;
+      view.close?.();
+    }
+  });
+
+  test("System chooses machines with the same menu, one per section", () => {
+    const { drv, view, cx, core } = mountLifecycle({ tab: "system" });
+    try {
+      drv.host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
+      drv.clickElement(view.render(cx), "set-scope-dd-btn");
+      drv.clickElement(view.render(cx), "set-scope-dd-local");
+      const tree = view.render(cx);
+      assert.equal(view._targetScope, core.LOCAL_SCOPE_ID);
+      assert.ok(!collectIds(tree).includes("set-scope-dd-menu"), "picking a machine closes the menu");
+    } finally {
+      view.close?.();
+    }
+  });
+
+  test("an inherited project cell names the value in force", () => {
+    const { drv, view, cx, core } = mountLifecycle({ tab: "storage" });
+    try {
+      const cells = () => collectText(findById(view.render(cx), "pc-proj-0").node);
+      core.updateFleetSettings({ gitAutoFetchMinutes: 0 });
+      const inherited = core.t("settings.pcInherited", { value: core.t("settings.lcOff") });
+      assert.ok(cells().includes(inherited), "auto-fetch is off by default");
+      drv.clickElement(view.render(cx), "pc-proj-0-toggle");
+      drv.clickElement(view.render(cx), "pc-fetch-mode-0-custom");
+      assert.ok(!cells().includes(inherited) && cells().includes(core.t("time.min", { n: 15 })));
+    } finally {
       view.close?.();
     }
   });

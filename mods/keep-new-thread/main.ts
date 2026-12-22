@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, type InputState, ScrollHandle } from "gpui-base";
 import { props, spaces, focused, knownAgents, home, checking, nextCommand } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
@@ -64,14 +64,13 @@ import {
   zedMenuList,
   zedEmpty,
   zedPill,
-  zedKbd,
   zedFloatCard,
   zedDialogFrame,
   createViewScope,
   bindPopupEscapeKey,
   normalizeKey,
   onInputChange,
-  trackInputFocus,
+  newTextInput,
   setInputFocusTracked,
   isInputFocused,
   anyInputFocused,
@@ -100,17 +99,29 @@ import type {
   ViewScope,
 } from "../../src/keep_types.ts";
 
+const CARD_W = 640;
 /** One-click agent chips in the footer, at most. */
 const QUICK_AGENT_LIMIT = 5;
-/** Chip without its name: 8px padding + 14px icon + 8px padding. */
-const QUICK_CHIP_ICON_W = 30;
-const QUICK_CHIP_MAX_W = 132;
-/** Room for the chips beside the overflow button and the widest Start label. */
-const QUICK_CHIPS_W = 430;
+/** A chip around its name, with the gap after it: 8 + 14px icon + 6 + name + 8 + 4. */
+const QUICK_CHIP_PAD_W = 40;
+/** Room for the chips: the card's inner width less Start (88) and the "..." button (42) with its gap. */
+const QUICK_CHIPS_W = CARD_W - 2 - 2 * UI.inset - 88 - 46;
+/** What the menu button grows by when it names the chosen agent. */
+const QUICK_NAMED_MENU_W = 101;
+
+/** Width of a Latin name at the control size: the host cannot measure text, so three letter classes do. */
+function textWidth(text: string): number {
+  let w = 0;
+  for (const ch of text) w += /[ .,'\-IJfijlrt]/.test(ch) ? 4 : /[MOQWmw@]/.test(ch) ? 11 : 7.4;
+  return w;
+}
+
 /** Two rows of controls on one surface under the list, with its top line. */
 const CONTROLS_H = 1 + 3 * 8 + 2 * UI.ctlH;
+/** Everything around the project rows: card border, search bar with its line, list padding, controls. */
+const LAUNCH_CHROME_H = 2 + UI.dlgHeadH + 1 + 2 * UI.menuPadY + CONTROLS_H;
 /** Launch card height bounds; the card sizes to the project count once per opening. */
-const LAUNCH_MIN_H = UI.inputH + 2 * UI.menuPadY + 3 * UI.listRowH + CONTROLS_H;
+const LAUNCH_MIN_H = LAUNCH_CHROME_H + 3 * UI.listRowH;
 const LAUNCH_MAX_H = 640;
 /** Band pickers never show fewer rows than this before scrolling, nor more than the max. */
 const PICK_MIN_ROWS = 3;
@@ -290,7 +301,7 @@ export default class KeepNewThread extends View {
     });
     this.syncAgentStateForMachine(this.machine);
 
-    this.searchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.searchPlaceholder") }));
+    this.searchInput = newTextInput({ placeholder: t("newThread.searchPlaceholder") });
     onInputChange(this.searchInput, (_e, c2) => {
       this.query = this.searchInput.value();
       this.error = null;
@@ -299,14 +310,14 @@ export default class KeepNewThread extends View {
     });
     this.searchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
-    this.branchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.branchPlaceholder") }));
+    this.branchInput = newTextInput({ placeholder: t("newThread.branchPlaceholder") });
     onInputChange(this.branchInput, (_e, c2) => {
       this.error = null;
       c2?.notify?.();
     });
     this.branchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
-    this.baseInput = trackInputFocus(InputState.new({ placeholder: t("newThread.baseFilterPlaceholder") }));
+    this.baseInput = newTextInput({ placeholder: t("newThread.baseFilterPlaceholder") });
     onInputChange(this.baseInput, (_e, c2) => {
       const next = this.baseInput.value();
       if (next === this.baseQuery) return;
@@ -320,7 +331,7 @@ export default class KeepNewThread extends View {
       if (!this.enterCommitted && this.basePickerActive()) this.baseKey("enter", c2);
     });
 
-    this.hostInput = trackInputFocus(InputState.new({ placeholder: t("newThread.hostFilterPlaceholder") }));
+    this.hostInput = newTextInput({ placeholder: t("newThread.hostFilterPlaceholder") });
     onInputChange(this.hostInput, (_e, c2) => {
       const next = this.hostInput.value();
       if (next === this.hostQuery) return;
@@ -746,25 +757,21 @@ export default class KeepNewThread extends View {
   }
 
   /**
-   * Footer chips: the first agents of the picker, in its order. An agent beyond them is named on the
-   * overflow button instead, which takes the last chip's room.
+   * Footer chips: the picker's first agents, as many as fit with their full names. The others are only
+   * in the menu. When the chosen agent is one of them, the menu button names it and the chips make room.
    */
   getQuickAgents(buckets = this.getLauncherAgentBuckets()): AgentDef[] {
-    const chips = [...this.getAgentSlots(buckets), ...buckets.more].slice(0, QUICK_AGENT_LIMIT);
-    return chips.some((a) => a.id === this.agent) ? chips : chips.slice(0, QUICK_AGENT_LIMIT - 1);
-  }
-
-  /** Chips that show a name: the chosen one, then as many as fit in order. The others are icons. */
-  private namedQuickAgents(chips: AgentDef[]): Set<string> {
-    const nameW = (a: AgentDef) => Math.min(QUICK_CHIP_MAX_W - QUICK_CHIP_ICON_W, 6 + a.name.length * 8);
-    const named = new Set<string>();
-    let room = QUICK_CHIPS_W - chips.length * (QUICK_CHIP_ICON_W + 4);
-    for (const a of [...chips.filter((x) => x.id === this.agent), ...chips.filter((x) => x.id !== this.agent)]) {
-      room -= nameW(a);
-      if (room < 0) break;
-      named.add(a.id);
-    }
-    return named;
+    const all = [...this.getAgentSlots(buckets), ...buckets.more].slice(0, QUICK_AGENT_LIMIT);
+    const fitting = (room: number): AgentDef[] => {
+      let left = room;
+      const end = all.findIndex((a) => {
+        left -= QUICK_CHIP_PAD_W + textWidth(a.name);
+        return left < 0;
+      });
+      return end < 0 ? all : all.slice(0, end);
+    };
+    const chips = fitting(QUICK_CHIPS_W);
+    return chips.some((a) => a.id === this.agent) ? chips : fitting(QUICK_CHIPS_W - QUICK_NAMED_MENU_W);
   }
 
   /**
@@ -1325,7 +1332,7 @@ export default class KeepNewThread extends View {
       // Content need (every project row plus "Add project") is frozen per opening so filtering never
       // moves Start. The window cap is re-read each frame: at least LAUNCH_MIN_H, at most 75% of the
       // window, never past its edge, so a resize with the launcher open refits it.
-      this.launchNeed ||= UI.inputH + 2 * UI.menuPadY + (filtered.length + 1) * UI.listRowH + CONTROLS_H;
+      this.launchNeed ||= LAUNCH_CHROME_H + (filtered.length + 1) * UI.listRowH;
       this.launchHeight = launchDialogHeight(this.launchNeed, LAUNCH_MIN_H, LAUNCH_MAX_H);
       const noMatches = filtered.length === 0;
       const machineOpts = getMachineOptions();
@@ -1333,7 +1340,6 @@ export default class KeepNewThread extends View {
       const agentSlots = this.getAgentSlots(agentBuckets);
       const quickAgents = this.getQuickAgents(agentBuckets);
       const slotKeyById = new Map(agentSlots.map((a, i) => [a.id, formatStroke(`secondary-${i + 1}`)]));
-      const namedAgents = this.namedQuickAgents(quickAgents);
       const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
       const agentInQuick = quickAgents.some((a) => a.id === this.agent);
       const selectedAgentEntry = agentBuckets.installed.find((e) => e.id === this.agent) || null;
@@ -1365,7 +1371,7 @@ export default class KeepNewThread extends View {
 
       return zedDialogFrame(c, {
         id: "keep-new-thread-card",
-        width: 640,
+        width: CARD_W,
         captureEscape: Boolean(this.query || this.showAgents || baseActive || hostActive),
         height: this.launchHeight,
         // Tab cycles the agent here instead of moving between controls.
@@ -1509,8 +1515,10 @@ export default class KeepNewThread extends View {
                           .w_full()
                           .flex_none()
                           .h(UI.listRowH)
+                          .relative()
                           .px(UI.inset)
-                          .bg(on ? c.segSelected : "#00000000")
+                          .bg(on ? c.selected : "#00000000")
+                          .when(on, (el) => el.child(div().absolute().left(0).top(0).bottom(0).w(3).bg(c.selRail)))
                           .items_center()
                           .justify_between()
                           .gap(8)
@@ -1561,15 +1569,6 @@ export default class KeepNewThread extends View {
                               )
                               .when(item.isScratch, (e2) =>
                                 e2.child(zedPill(c, { label: t("newThread.scratchPill"), size: "xs" }))
-                              )
-                              // Permanent return-key slot keeps machine tags aligned across active/inactive rows
-                              .child(
-                                h_flex()
-                                  .w(18)
-                                  .flex_none()
-                                  .items_center()
-                                  .justify_center()
-                                  .when(on, (e2) => e2.child(zedKbd(c, "↵")))
                               )
                           ),
                         {
@@ -1973,13 +1972,12 @@ export default class KeepNewThread extends View {
                               return zedTab(
                                 h_flex()
                                   .flex_none()
-                                  .max_w(QUICK_CHIP_MAX_W)
                                   .h(UI.ctlH)
                                   .px(8)
                                   .gap(6)
                                   .items_center()
                                   .overflow_hidden()
-                                  .bg(on ? c.segSelected : "#00000000")
+                                  .bg(on ? c.selected : "#00000000")
                                   .hover((sh) => {
                                     if (!on) sh.bg(c.hover);
                                   })
@@ -1989,15 +1987,13 @@ export default class KeepNewThread extends View {
                                       .flex_none()
                                       .child(renderAgentIcon(def, 14, { c }))
                                   )
-                                  .when(namedAgents.has(id), (e2) =>
-                                    e2.child(
-                                      flexTruncateText(def.name, {
-                                        size: UI.fsControl,
-                                        weight: "medium",
-                                        color: on ? c.fg : c.muted,
-                                        flex: false,
-                                      })
-                                    )
+                                  .child(
+                                    flexTruncateText(def.name, {
+                                      size: UI.fsControl,
+                                      weight: "medium",
+                                      color: on ? c.accentText : c.muted,
+                                      flex: false,
+                                    })
                                   ),
                                 {
                                   id: `nt-qk-${id}`,
@@ -2022,7 +2018,7 @@ export default class KeepNewThread extends View {
                                 .px(6)
                                 .gap(5)
                                 .items_center()
-                                .bg(this.showAgents ? c.hover : agentInQuick ? "#00000000" : c.segSelected)
+                                .bg(this.showAgents ? c.hover : agentInQuick ? "#00000000" : c.selected)
                                 .hover((sh) => {
                                   if (!this.showAgents && agentInQuick) sh.bg(c.hover);
                                 })
@@ -2040,7 +2036,7 @@ export default class KeepNewThread extends View {
                                       flexTruncateText(curDef.name, {
                                         size: UI.fsControl,
                                         weight: "medium",
-                                        color: c.fg,
+                                        color: c.accentText,
                                         flex: false,
                                         maxW: 96,
                                       })

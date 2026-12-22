@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle, Size } from "gpui-kit";
-import { v_flex, h_flex, EditorState, InputState, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, EditorState, type InputState, ScrollHandle } from "gpui-base";
 import {
   checking,
   focused,
@@ -33,7 +33,7 @@ import {
   editorSyntaxColors,
   normalizeKey,
   onInputChange,
-  trackInputFocus,
+  newTextInput,
   isInputFocused,
   getState,
   getUi,
@@ -389,7 +389,7 @@ export default class KeepFileViewer extends View {
   }
 
   makeFindInput(value: string): InputState {
-    const input = trackInputFocus(InputState.new({ placeholder: t("files.findPlaceholder"), value }));
+    const input = newTextInput({ placeholder: t("files.findPlaceholder"), value });
     onInputChange(input, (_e, c2) => {
       const nextQ = this.findInput?.value() || "";
       if (nextQ !== this.findQuery) {

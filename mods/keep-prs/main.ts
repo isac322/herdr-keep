@@ -55,8 +55,9 @@ type PrFilter = "OPEN" | "MERGED" | "CLOSED" | "ALL";
 /** Unsettled threads and spaces by branch, so each row looks up its own few. */
 type BranchIndex = Map<string, { sessions: SessionView[]; spaces: SpaceInfo[] }>;
 
-const MIN_H = 240;
-const MAX_H = 470;
+const MAX_H = 640;
+/** Room for the message of an empty list. */
+const EMPTY_H = 72;
 const ERROR_STRIP_H = 80;
 
 interface PullRequestItem {
@@ -464,9 +465,8 @@ export default class KeepPullRequests extends View {
         UI.dlgHeadH +
         barH +
         (showErrors ? ERROR_STRIP_H : 0) +
-        // Every loaded row, not the filtered ones, so a filter never moves itself from under the pointer.
-        this.prs.length * UI.listRowH +
-        UI.menuPadY * 2 +
+        (shown.length ? shown.length * UI.listRowH + UI.menuPadY * 2 : failed && !this.loading ? 0 : EMPTY_H) +
+        (failed && !this.loading ? UI.dlgActionH : 0) +
         2;
       const refresh = (_e: unknown, c2: Context) => {
         if (!isKeepLayoutActive()) {
@@ -480,7 +480,9 @@ export default class KeepPullRequests extends View {
       return zedDialogFrame(c, {
         id: "keep-prs-card",
         width: 660,
-        height: Math.min(MAX_H, Math.max(MIN_H, wantH)),
+        height: Math.min(MAX_H, wantH),
+        // The top stays put, so the filter never moves from under the pointer.
+        anchorH: MAX_H,
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {

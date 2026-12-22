@@ -160,24 +160,20 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         assert.equal(cfCard?.rounded, 0, "keep-confirm card uses square corners (rounded 0)");
         cfCompactView.close?.();
 
-        // 4. keep-prs compact card: 660 wide, as tall as its rows between 240 and 470
+        // 4. keep-prs compact card: 660 wide, as tall as its rows, up to 640
         const { view: prCompactView, cx: prCompactCx } = mountView("keep-prs", {});
         await flushAsync();
         const prCard = findCardProps(prCompactView.render(prCompactCx), "keep-prs-card");
         assert.equal(prCard?.w, 660, "keep-prs compact width === 660");
-        assert.ok(prCard?.h >= 240 && prCard?.h <= 470, "keep-prs height stays between 240 and 470");
+        assert.ok(prCard?.h > 0 && prCard?.h <= 640, "keep-prs fits its rows, up to 640");
         assert.equal(prCard?.rounded, 0, "keep-prs card uses square corners (rounded 0)");
         prCompactView.close?.();
 
-        // 5. keep-settings Bento card: 940 wide, grows past 640 so the lifecycle edge pane gets room
+        // 5. keep-settings Bento card: 940 wide
         const { view: stCompactView, cx: stCompactCx } = mountView("keep-settings", {});
         await flushAsync();
         const stCard = findCardProps(stCompactView.render(stCompactCx), "keep-settings-card");
         assert.equal(stCard?.w, 940, "keep-settings Bento width === 940");
-        assert.ok(stCard?.h >= 640, "keep-settings Bento height never drops below 640");
-        stCompactView._lcH = { ...stCompactView._lcH, top: 471 };
-        const stTall = findCardProps(stCompactView.render(stCompactCx), "keep-settings-card");
-        assert.ok(stTall?.h > 640, "measured lifecycle block grows the dialog past 640");
         assert.equal(stCard?.rounded, 0, "keep-settings card uses square corners (rounded 0)");
         stCompactView.close?.();
 

@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
+import { v_flex, h_flex, type InputState } from "gpui-base";
 import { checking, props, panes, terminals, spaces } from "herdr";
 import {
   ACTION_ICON,
@@ -76,7 +76,7 @@ import {
   withFrameSnapshot,
   createViewScope,
   normalizeKey,
-  trackInputFocus,
+  newTextInput,
   setInputFocusTracked,
   anyInputFocused,
   flexTruncateText,
@@ -160,7 +160,7 @@ export default class KeepContextMenu extends View {
     this.handle = cx.focus_handle();
     this.selectedBindingKey = p.bindingKey || null;
     if (p?.mode === "project") {
-      this.renameInput = trackInputFocus(InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") }));
+      this.renameInput = newTextInput({ placeholder: t("ctx.renameProjectPlaceholder") });
       this._settingRename = true;
       this.renameInput.set_value(p.projectName || "");
       this._settingRename = false;
@@ -198,7 +198,7 @@ export default class KeepContextMenu extends View {
     const tb = sp?.tabs?.find((x) => x.id === tabId);
     const curTitle = sess?.title || (tb?.name && tb.name !== String(tb?.index) ? tb.name : "") || "";
     if (!this.renameInput) {
-      this.renameInput = trackInputFocus(InputState.new({ placeholder: t("header.renamePlaceholder") }));
+      this.renameInput = newTextInput({ placeholder: t("header.renamePlaceholder") });
       this.renameInput.on("submit", (_e, c2) => this.commitThreadRename(c2));
     }
     this._threadRenameActive = true;

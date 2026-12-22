@@ -187,11 +187,14 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         const swEl = core.zedSwitch(c, "optb-sw", true, () => {}, { label: "Option B switch" });
         assert.ok("rounded_full" in nodeProps(swEl), "Option B: zedSwitch preserves rounded_full");
 
-        // 1b. zedInputBar, zedInputField & trackInputFocus Option B invariants
+        // 1b. zedInputBar, zedInputField & newTextInput Option B invariants
         const barCx = makeCx();
-        const barInput = core.trackInputFocus(gpuiBaseMock.InputState.new(barCx, {}), {
-          onFocus: () => {},
-        });
+        const barInput = core.newTextInput(
+          { placeholder: "p" },
+          {
+            onFocus: () => {},
+          }
+        );
         assert.equal(core.isInputFocused(barInput), false);
         const barUnfocused = core.zedInputBar(c, {
           id: "optb-bar",
@@ -227,8 +230,8 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         let notifyCount = 0;
         const focusCx = { ...makeCx(), notify: () => notifyCount++ };
         barInput.emit("focus", {}, focusCx);
-        assert.equal(core.isInputFocused(barInput), true, "trackInputFocus flips focused true on focus");
-        assert.equal(notifyCount, 1, "trackInputFocus notifies by default on focus");
+        assert.equal(core.isInputFocused(barInput), true, "newTextInput flips focused true on focus");
+        assert.equal(notifyCount, 1, "newTextInput notifies by default on focus");
         const barFocused = core.zedInputBar(c, {
           id: "optb-bar",
           input: barInput,
@@ -241,8 +244,8 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           "focused zedInputBar draws the focus line"
         );
         barInput.emit("blur", {}, focusCx);
-        assert.equal(core.isInputFocused(barInput), false, "trackInputFocus flips focused false on blur");
-        assert.equal(notifyCount, 2, "trackInputFocus notifies by default on blur");
+        assert.equal(core.isInputFocused(barInput), false, "newTextInput flips focused false on blur");
+        assert.equal(notifyCount, 2, "newTextInput notifies by default on blur");
         const barInvalid = core.zedInputBar(c, {
           id: "optb-bar-err",
           input: barInput,
@@ -257,11 +260,11 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         );
         barInput.release();
 
-        const silentInput = core.trackInputFocus(gpuiBaseMock.InputState.new(barCx, {}), { notify: false });
+        const silentInput = core.newTextInput({ placeholder: "p" }, { notify: false });
         let silentNotified = 0;
         const silentCx = { ...makeCx(), notify: () => silentNotified++ };
         silentInput.emit("focus", {}, silentCx);
-        assert.equal(silentNotified, 0, "trackInputFocus({ notify: false }) suppresses cx.notify()");
+        assert.equal(silentNotified, 0, "newTextInput({ notify: false }) suppresses cx.notify()");
         const fieldDefault = core.zedInputField(c, silentInput, silentCx, {
           focused: core.isInputFocused(silentInput),
         });

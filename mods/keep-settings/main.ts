@@ -10,7 +10,7 @@ import {
   type Element,
   type FocusHandle,
 } from "gpui-kit";
-import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, type InputState, Popup, ScrollHandle } from "gpui-base";
 import { props, home, knownAgents, pickFolder, run, hc, updates, checking } from "herdr";
 import type { Locale } from "../../src/keep_i18n.ts";
 import type {
@@ -84,7 +84,6 @@ import {
   zedIconBtn,
   zedBtn,
   zedInputBar,
-  zedVRule,
   zedSearchBar,
   zedSectionHead,
   zedEmpty,
@@ -117,7 +116,7 @@ import {
   bindPopupEscapeKey,
   normalizeKey,
   onInputChange,
-  trackInputFocus,
+  newTextInput,
   flexTruncateText,
   withActiveLocale,
   getLanguageSetting,
@@ -342,9 +341,6 @@ const POLICY_PRESETS = [
     },
   },
 ] as const;
-
-/** Segment value of the shared settings, beside the scope of each machine. */
-const SCOPE_ALL = "__all__";
 
 interface BrowsingLocMeta {
   key: string;
@@ -895,7 +891,7 @@ const LC_KEEP_SHORT: Record<string, string> = {
 
 /** Below this much room for the detail pane (heading + four rows) the whole tab scrolls instead. */
 const LC_DETAIL_MIN = 260;
-/** Tallest the settings dialog gets; below that it is 92% of the window, on every tab. */
+/** Tallest the settings dialog gets on a large window. */
 const SETTINGS_DIALOG_MAX_H = 1000;
 const SETTINGS_TAB_H = 30;
 const SETTINGS_CHROME_FALLBACK_H = UI.dlgHeadH + SETTINGS_TAB_H + 1;
@@ -1150,7 +1146,8 @@ export default class KeepSettings extends View {
   _targetScope!: string | null;
   agentInspectScope!: string;
   scopeOnlyOverrides!: boolean;
-  machineMenuOpen!: boolean;
+  /** Id of the open machine menu. */
+  scopeMenu!: string | null;
   _rc!: SettingsRenderCache | null;
   agentsInfo!: Array<{ installed?: boolean } & Record<string, any>>;
   agentsLoaded!: boolean;
@@ -1199,6 +1196,8 @@ export default class KeepSettings extends View {
   } | null;
   /** Lifecycle tab measurements: `top` (presets + graph), `body` (area below the chrome). */
   _lcH!: Record<string, number>;
+  /** Height of the tab body on screen, which search results take over. */
+  _bodyH!: number;
   /** Lifecycle graph probe widths (`col0..2` and each edge id), in logical px. */
   _lcTW!: Record<string, number>;
   /** Laid-out width of each chip in the graph: its line stops there. */
@@ -1288,7 +1287,7 @@ export default class KeepSettings extends View {
     this._targetScope = rawMachine === "local" ? LOCAL_SCOPE_ID : rawMachine;
     this.agentInspectScope = rawMachine && rawMachine !== "local" ? rawMachine : LOCAL_SCOPE_ID;
     this.scopeOnlyOverrides = false;
-    this.machineMenuOpen = false;
+    this.scopeMenu = null;
     this.agentsInfo = [];
     this.agentsLoaded = false;
     this._agentProbeGen = 0;
@@ -1307,7 +1306,7 @@ export default class KeepSettings extends View {
 
     const initMs = getScopeSettings(this._targetScope);
     const mkLocInput = (key: string, placeholder: string, val: string = initMs[key] || ""): InputState => {
-      const inp = trackInputFocus(InputState.new({ value: val, placeholder }));
+      const inp = newTextInput({ value: val, placeholder });
       const flushLocInput = (notifyCx: KeepCx | Record<string, any> | null) => {
         if (this._syncingLocInputs || this._closed) return;
         if (!isKeepLayoutActive()) {
@@ -1384,6 +1383,7 @@ export default class KeepSettings extends View {
     this._lcPeek = null;
     this._lcToast = null;
     this._lcH = {};
+    this._bodyH = 0;
     this._lcTW = {};
     this._lcChipW = {};
     this._lcTWKey = "";
@@ -1459,9 +1459,9 @@ export default class KeepSettings extends View {
   }
 
   mkSearchInput(value = ""): InputState {
-    const inp = trackInputFocus(InputState.new({ value, placeholder: t("settings.searchPlaceholder") }));
+    const inp = newTextInput({ value, placeholder: t("settings.searchPlaceholder") });
     onInputChange(inp, (_e, c2) => {
-      this.machineMenuOpen = false;
+      this.scopeMenu = null;
       this._searchSel = 0;
       this.searchScroll?.scroll_to_item?.(0);
       c2?.notify?.();
@@ -1471,7 +1471,7 @@ export default class KeepSettings extends View {
 
   /** Switch tab the way the tab bar does (the system tab refreshes machines and agents). */
   selectTab(id: TabDef["id"], c2: Context | null): void {
-    this.machineMenuOpen = false;
+    this.scopeMenu = null;
     this._tab = id;
     if (id === "system") {
       this._scope?.spawn(async (c3, isClosed) => {
@@ -1610,7 +1610,7 @@ export default class KeepSettings extends View {
     }
     this.flushPendingLocEdits();
     this._targetScope = nextScope || null;
-    this.machineMenuOpen = false;
+    this.scopeMenu = null;
     this.browsingLoc = null;
     if (!this._targetScope) this.scopeOnlyOverrides = false;
     if (this._targetScope && this.agentInspectScope !== this._targetScope) {
@@ -2104,106 +2104,121 @@ export default class KeepSettings extends View {
     return this.getMachinesForScopeUi().length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
   }
 
-  /** A section's own machine choice after its label: segments, or buttons that wrap past three machines. */
-  machineChoice(
+  /**
+   * The one machine choice of Settings, "Applies to: X": in the tab bar when it governs the whole tab, in the
+   * section head when it governs that section. Blue only while something other than the default is chosen.
+   */
+  renderScopeMenu(
     c: ThemePalette,
-    idPrefix: string,
-    label: string,
-    current: string | null,
-    onPick: (scope: string | null, cx: Context) => void,
-    all: boolean
+    {
+      id,
+      label,
+      current,
+      all,
+      onPick,
+    }: {
+      id: string;
+      label: string;
+      current: string | null;
+      /** Offers the settings all machines share; their overrides are counted beside each machine. */
+      all: boolean;
+      onPick: (scope: string | null, cx: Context) => void;
+    }
   ): Element {
     const machines = this.getMachinesForScopeUi();
-    const options = [
-      ...(all ? [{ value: SCOPE_ALL, label: t("settings.scopeAll"), dot: null, tooltip: null }] : []),
-      ...machines.map((m) => ({
-        value: m.scope,
-        label: m.label,
-        dot: m.online ? null : c[machineTone({ online: false })],
-        tooltip: m.hostLabel,
-      })),
-    ];
-    const value = current ?? SCOPE_ALL;
-    const pick = (v: string, cx: Context) => onPick(v === SCOPE_ALL ? null : v, cx);
-    return h_flex()
-      .gap(8)
-      .items_center()
-      .child(div().flex_none().text_size(UI.fsSub).text_color(c.dim).whitespace_nowrap().child(label))
-      .child(
-        machines.length <= 3
-          ? zedSeg(c, idPrefix, options, value, pick)
-          : h_flex()
-              .flex_wrap()
-              .gap(4)
-              .children(
-                options.map((o) =>
-                  zedBtn(c, {
-                    id: `${idPrefix}-${o.value}`,
-                    label: o.label,
-                    size: "xs",
-                    onClick: (_e, cx) => pick(o.value, cx),
-                  }).when(o.value === value, (el) => el.bg(c.segSelected))
-                )
-              )
-      );
-  }
-
-  /** The machine choice of a whole tab: a quiet menu button, blue only while one machine is chosen. */
-  renderScopeSwitcher(c: ThemePalette, compact: boolean): Element | null {
-    if (!this.hasScopeSwitchUi()) return null;
-    const curObj = this.getMachinesForScopeUi().find((m) => m.scope === this._targetScope) || null;
-    const value = curObj ? curObj.label : t("settings.scopeAll");
-    const open = this.machineMenuOpen;
-    return div()
-      .id("set-scope-bar")
-      .relative()
-      .flex_none()
-      .h(SETTINGS_TAB_H)
-      .flex()
-      .items_center()
-      .child(
-        zedInteractive(
-          h_flex()
-            .h(UI.ctlH)
-            .px(8)
-            .gap(6)
-            .items_center()
-            .bg(open ? c.hover : curObj ? c.segSelected : c.raised)
-            .hover((sh) => sh.bg(c.hover))
-            .when(!compact, (el) =>
-              el.child(
-                div()
-                  .flex_none()
-                  .text_size(UI.fsControl)
-                  .text_color(c.muted)
-                  .whitespace_nowrap()
-                  .child(t("settings.appliesTo"))
-              )
-            )
+    const value = machines.find((m) => m.scope === current)?.label ?? t("settings.scopeAll");
+    const open = this.scopeMenu === id;
+    const chosen = current !== (all ? null : LOCAL_SCOPE_ID);
+    const pick = (scope: string | null, cx: Context) => {
+      this.scopeMenu = null;
+      onPick(scope, cx);
+      cx.notify();
+    };
+    const trigger = zedInteractive(
+      h_flex()
+        .flex_none()
+        .h(UI.ctlH)
+        .px(8)
+        .gap(6)
+        .items_center()
+        .bg(open ? c.hover : chosen ? c.selected : c.raised)
+        .hover((sh) => sh.bg(c.hover))
+        .child(div().flex_none().text_size(UI.fsControl).text_color(c.muted).whitespace_nowrap().child(`${label}:`))
+        .child(
+          div()
+            .max_w(180)
+            .overflow_hidden()
             .child(
-              div()
-                .max_w(compact ? 96 : 180)
-                .overflow_hidden()
-                .child(flexTruncateText(value, { size: UI.fsControl, weight: "medium", color: c.fg, flex: false }))
+              flexTruncateText(value, {
+                size: UI.fsControl,
+                weight: "medium",
+                color: chosen ? c.accentText : c.fg,
+                flex: false,
+              })
             )
-            .child(
-              svg(I(open ? "chevron-up" : "chevron-down"))
-                .size(UI.iconSm)
-                .flex_none()
-                .text_color(c.muted)
-            ),
-          {
-            id: "set-scope-dd-btn",
-            role: "button",
-            label: `${t("settings.appliesTo")}: ${value}`,
-            meta: { expanded: open },
-            onClick: (_e, c2) => {
-              this.machineMenuOpen = !open;
-              c2.notify();
-            },
-          }
         )
-      );
+        .child(
+          svg(I(open ? "chevron-up" : "chevron-down"))
+            .size(UI.iconSm)
+            .flex_none()
+            .text_color(c.muted)
+        ),
+      {
+        id: `${id}-dd-btn`,
+        role: "button",
+        label: `${label}: ${value}`,
+        meta: { expanded: open },
+        onClick: (_e, c2) => {
+          this.scopeMenu = open ? null : id;
+          c2.notify();
+        },
+      }
+    );
+    const popup = Popup.new(`${id}-dd`, trigger).anchor("top_right");
+    if (!open) return popup;
+    const rows = machines.map((m) => {
+      const n = all ? this.countTotalOverridesCached(m.scope) : 0;
+      return zedMenuRow(c, {
+        id: `${id}-dd-${m.machineName || "local"}`,
+        label: m.label,
+        icon: div().size(UI.icon).flex_none().flex().items_center().justify_center().child(this.machineDot(c, m)),
+        trailing: n > 0 ? t("settings.scopeBadgeCustomCount", { count: n }) : null,
+        tooltip: m.hostLabel,
+        selectable: true,
+        current: current === m.scope,
+        onClick: (_e, c2) => pick(m.scope, c2),
+      });
+    });
+    return popup.content(
+      div()
+        .pt(4)
+        .child(
+          zedFloatCard(c, {
+            id: `${id}-dd-menu`,
+            width: 280,
+            elevation: "popup",
+            child: zedScrollRegion(v_flex().w_full().max_h(260), `${id}-dd-scroll`, this.ddScroll, {
+              trackScroll: true,
+              bar: "fit",
+              children: [
+                zedMenuList([
+                  all &&
+                    zedMenuRow(c, {
+                      id: `${id}-dd-all`,
+                      label: t("settings.scopeAllFull"),
+                      icon: "server",
+                      tooltip: t("settings.scopeAllHint"),
+                      selectable: true,
+                      current: current == null,
+                      onClick: (_e, c2) => pick(null, c2),
+                    }),
+                  ...rows,
+                ]),
+              ],
+            }),
+          })
+        )
+    );
   }
 
   machineDot(c: ThemePalette, m: MachineListEntry): Element {
@@ -2212,46 +2227,6 @@ export default class KeepSettings extends View {
       .flex_none()
       .rounded_full()
       .bg(c[machineTone({ online: m.online })]);
-  }
-
-  renderScopeDropdownMenu(c: ThemePalette): Element | null {
-    if (!this.machineMenuOpen) return null;
-    const rows = this.getMachinesForScopeUi().map((m) => {
-      const n = this.countTotalOverridesCached(m.scope);
-      return zedMenuRow(c, {
-        id: `set-scope-dd-${m.machineName || "local"}`,
-        label: m.label,
-        icon: div().size(UI.icon).flex_none().flex().items_center().justify_center().child(this.machineDot(c, m)),
-        trailing: n > 0 ? t("settings.scopeBadgeCustomCount", { count: n }) : null,
-        tooltip: m.hostLabel,
-        selectable: true,
-        current: this._targetScope === m.scope,
-        onClick: (_e, c2) => this.selectTargetScope(m.scope, c2),
-      });
-    });
-    return zedFloatCard(c, {
-      id: "set-scope-dd-menu",
-      width: 280,
-      elevation: "popup",
-      child: zedScrollRegion(v_flex().w_full().max_h(260), "set-scope-dd-scroll", this.ddScroll, {
-        trackScroll: true,
-        bar: "fit",
-        children: [
-          zedMenuList([
-            zedMenuRow(c, {
-              id: "set-scope-dd-all",
-              label: t("settings.scopeAllFull"),
-              icon: "server",
-              tooltip: t("settings.scopeAllHint"),
-              selectable: true,
-              current: !this._targetScope,
-              onClick: (_e, c2) => this.selectTargetScope(null, c2),
-            }),
-            ...rows,
-          ]),
-        ],
-      }),
-    });
   }
 
   renderScopeBanner(c: ThemePalette, tabKeys: readonly string[]): Element | null {
@@ -2508,9 +2483,9 @@ export default class KeepSettings extends View {
               .min_w(0)
               .p(8)
               .gap(8)
-              .bg(on ? c.segSelected : c.popover)
+              .bg(on ? c.selected : c.popover)
               .border_1()
-              .border_color(on ? c.segSelected : c.ruleOnPopover)
+              .border_color(on ? c.selected : c.ruleOnPopover)
               .hover((sh) => {
                 if (!on) sh.bg(c.hover);
               })
@@ -2524,7 +2499,13 @@ export default class KeepSettings extends View {
                       .w_full()
                       .gap(6)
                       .items_center()
-                      .child(flexTruncateText(t(p.titleKey), { size: UI.fsControl, weight: "semibold", color: c.fg }))
+                      .child(
+                        flexTruncateText(t(p.titleKey), {
+                          size: UI.fsControl,
+                          weight: "semibold",
+                          color: on ? c.accentText : c.fg,
+                        })
+                      )
                       .when(on, (el) => el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText)))
                   )
                   .child(flexTruncateText(t(p.subKey), { size: UI.fsSub, color: on ? c.muted : c.dim, flex: false }))
@@ -3152,9 +3133,9 @@ export default class KeepSettings extends View {
           .min_w(0)
           .p(8)
           .gap(4)
-          .bg(on ? c.segSelected : c.popover)
+          .bg(on ? c.selected : c.popover)
           .border_1()
-          .border_color(on ? c.segSelected : c.ruleOnPopover)
+          .border_color(on ? c.selected : c.ruleOnPopover)
           .hover((sh) => {
             if (!on) sh.bg(c.hover);
           })
@@ -3165,7 +3146,13 @@ export default class KeepSettings extends View {
               .items_center()
               .justify_between()
               .gap(6)
-              .child(flexTruncateText(t(p.titleKey), { size: UI.fsControl, weight: "semibold", color: c.fg }))
+              .child(
+                flexTruncateText(t(p.titleKey), {
+                  size: UI.fsControl,
+                  weight: "semibold",
+                  color: on ? c.accentText : c.fg,
+                })
+              )
               .when(on, (el) => el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText)))
           )
           .child(lines(p.id, pv)),
@@ -3194,9 +3181,9 @@ export default class KeepSettings extends View {
         .min_w(0)
         .p(8)
         .gap(4)
-        .bg(custom ? c.segSelected : c.popover)
+        .bg(custom ? c.selected : c.popover)
         .border_1()
-        .border_color(custom ? c.segSelected : c.ruleOnPopover)
+        .border_color(custom ? c.selected : c.ruleOnPopover)
         .child(
           h_flex()
             .w_full()
@@ -3204,7 +3191,13 @@ export default class KeepSettings extends View {
             .items_center()
             .justify_between()
             .gap(6)
-            .child(flexTruncateText(t("settings.lcCustom"), { size: UI.fsControl, weight: "semibold", color: c.fg }))
+            .child(
+              flexTruncateText(t("settings.lcCustom"), {
+                size: UI.fsControl,
+                weight: "semibold",
+                color: custom ? c.accentText : c.fg,
+              })
+            )
             .when(custom && Boolean(base), (el) =>
               el.child(
                 zedBtn(c, {
@@ -3806,29 +3799,25 @@ export default class KeepSettings extends View {
       );
   }
 
-  /** Height the dialog has on every tab: 92% of the window, at most SETTINGS_DIALOG_MAX_H. */
-  settingsDialogH(): number {
-    const vp = settingsViewport();
-    const vh = Number(vp?.height) / hostZoom();
-    return vh > 0 ? Math.min(SETTINGS_DIALOG_MAX_H, Math.floor(vh * 0.92)) : SETTINGS_DIALOG_MAX_H;
+  /** The most height the dialog takes: 92% of the window inside its 24px margins, at most SETTINGS_DIALOG_MAX_H. */
+  settingsDialogMaxH(): number {
+    const vh = Number(settingsViewport()?.height) / hostZoom();
+    return vh > 0 ? Math.min(SETTINGS_DIALOG_MAX_H, Math.floor((vh - 48) * 0.92)) : SETTINGS_DIALOG_MAX_H;
   }
 
   /**
    * Whether the tab is too short to pin the presets and graph, so the whole body scrolls. Decided from
-   * the fixed dialog height and the presets + graph block (banners excluded), so a machine banner
+   * the largest dialog height and the presets + graph block (banners excluded), so a machine banner
    * appearing never flips the layout.
    */
   lcFlowMode(): boolean {
     const top = measuredHeight(this._lcH, "top", -1);
     if (top < 0) return false;
-    const body = this.settingsDialogH() - measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
+    const body = this.settingsDialogMaxH() - measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
     return body - UI.inset - top - 1 < LC_DETAIL_MIN;
   }
 
-  /**
-   * Banners (machine scope, offline) open inside the body over 240 ms and push the
-   * content down; they close over 150 ms. The dialog itself never changes size for them.
-   */
+  /** Banners (machine scope, offline) open inside the body over 240 ms, push the content down and close over 150 ms. */
   bannerReveal(id: string, banners: Element[]): Element {
     const open = banners.length > 0;
     const measured = measuredHeight(this._revealH, id, -1);
@@ -4880,22 +4869,26 @@ export default class KeepSettings extends View {
         idPrefix,
         title,
         desc,
-        zedInputBar(c, {
-          id: `${idPrefix}-input`,
-          label: title,
-          input: inputRef,
-          cx,
-          flush: true,
-          h: UI.ctlH,
-          minW: 276,
-          maxW: 276,
-          trailing: [
-            zedVRule(c, { mx: 0, color: c.borderStrong }),
+        h_flex()
+          .gap(4)
+          .child(
+            zedInputBar(c, {
+              id: `${idPrefix}-input`,
+              label: title,
+              input: inputRef,
+              cx,
+              flush: true,
+              h: UI.ctlH,
+              minW: 200,
+              maxW: 200,
+            })
+          )
+          .child(
             zedBtn(c, {
               id: `${idPrefix}-pick`,
               label: t("newProject.browse"),
+              icon: "folder",
               variant: "ghost",
-              flush: true,
               onClick: (_e, c2) => {
                 if (!isKeepLayoutActive()) {
                   this._keepLayoutRequired = true;
@@ -4930,9 +4923,8 @@ export default class KeepSettings extends View {
                   targetCx?.notify?.();
                 }
               },
-            }),
-          ],
-        }),
+            })
+          ),
         {
           scopeKey: key,
           highlightNeeds: hl,
@@ -5083,6 +5075,7 @@ export default class KeepSettings extends View {
 
     const pcInheritLabel = t("settings.pcInherit");
     const pcCustomLabel = t("settings.pcCustom");
+    const onOff = (on: boolean) => t(on ? "settings.lcOn" : "settings.lcOff");
     const projWarnNeverLabel = t("settings.projWarnNever");
     const projResetTip = t("settings.projReset");
     const ruleModeOpts = [
@@ -5095,7 +5088,8 @@ export default class KeepSettings extends View {
       { value: "custom", label: pcCustomLabel },
     ];
     // One header names the three columns; a row shows plain values and opens to its controls.
-    const pcColW = settingsDialogW() < 700 ? 84 : 124;
+    const pcNarrow = settingsDialogW() < 700;
+    const pcColW = pcNarrow ? [84, 84, 84] : [124, 124, 176];
     const pcHead = h_flex()
       .w_full()
       .h(UI.sectionHeadH)
@@ -5107,27 +5101,41 @@ export default class KeepSettings extends View {
       .items_center()
       .child(flexTruncateText(t("common.project"), { size: UI.fsSub, weight: "semibold", color: c.muted }))
       .children(
-        ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"].map((key) =>
+        ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"].map((key, i) =>
           div()
             .flex_none()
-            .w(pcColW)
+            .w(pcColW[i])
             .pr(8)
             .child(flexTruncateText(t(key), { size: UI.fsSub, weight: "semibold", color: c.muted, flex: false }))
         )
       );
-    const pcValue = (label: string, own: boolean) =>
-      div()
+    // An inherited cell names the value in force and stays quiet; an override of the project stands out.
+    const pcValues = (cells: Array<{ value: string; own: boolean }>) =>
+      h_flex()
         .flex_none()
-        .w(pcColW)
-        .pr(8)
-        .child(
-          flexTruncateText(label, {
-            size: UI.fsControl,
-            weight: own ? "medium" : null,
-            color: own ? c.accentText : c.dim,
-            flex: false,
-          })
+        .items_center()
+        .children(
+          cells.map(({ value, own }, i) =>
+            div()
+              .flex_none()
+              .w(pcColW[i])
+              .pr(8)
+              .child(
+                flexTruncateText(own || pcNarrow ? value : t("settings.pcInherited", { value }), {
+                  size: own ? UI.fsControl : UI.fsSub,
+                  weight: own ? "medium" : null,
+                  color: own ? c.fg : c.dim,
+                  flex: false,
+                })
+              )
+          )
         );
+    const hoModeLabel: Record<string, string> = {
+      auto: t("settings.handoffModeAutoShort"),
+      native_only: t("settings.handoffModeNativeShort"),
+      handoff_only: t("settings.handoffModeHandoffShort"),
+      offline_summary: t("settings.handoffModeOfflineShort"),
+    };
 
     // Which machine a project is on only matters when the table mixes machines.
     const severalScopes = projList.some((p) => p.scope !== projList[0].scope);
@@ -5140,7 +5148,7 @@ export default class KeepSettings extends View {
           ? div()
               .flex_none()
               .text_size(UI.fsSub)
-              .text_color(c.accentText)
+              .text_color(c.muted)
               .child(t("settings.scopeBadgeCustomCount", { count: customProjCount }))
           : null,
       bodyEl:
@@ -5190,8 +5198,6 @@ export default class KeepSettings extends View {
 
                   const openKey = `pc-${proj.ovKey}`;
                   const open = Boolean(this._open[openKey]);
-                  const modeLabel = (mode: string) =>
-                    mode === "inherit" ? pcInheritLabel : mode === "off" ? t("settings.pcOff") : pcCustomLabel;
                   const hasOwn = cMode !== "inherit" || fMode !== "inherit" || hoProjMode !== "inherit";
                   const item = v_flex()
                     .id(`pc-proj-${idx}`)
@@ -5255,16 +5261,26 @@ export default class KeepSettings extends View {
                                   .child(flexTruncateText(proj.folder, { size: UI.fsSub, color: c.dim, flex: false }))
                               )
                               .child(
-                                h_flex()
-                                  .flex_none()
-                                  .child(pcValue(modeLabel(cMode), cMode !== "inherit"))
-                                  .child(
-                                    pcValue(
-                                      fMode === "custom" ? t("time.min", { n: fMin }) : modeLabel(fMode),
-                                      fMode !== "inherit"
-                                    )
-                                  )
-                                  .child(pcValue(modeLabel(hoProjMode), hoProjMode !== "inherit"))
+                                pcValues([
+                                  {
+                                    value:
+                                      cMode === "custom"
+                                        ? pcCustomLabel
+                                        : onOff(cMode === "inherit" && pWc.mode !== "off"),
+                                    own: cMode !== "inherit",
+                                  },
+                                  {
+                                    value:
+                                      fMode === "off" || (fMode === "inherit" && !pFetchDefault)
+                                        ? onOff(false)
+                                        : t("time.min", { n: fMin }),
+                                    own: fMode !== "inherit",
+                                  },
+                                  {
+                                    value: hoProjMode === "custom" ? pcCustomLabel : hoModeLabel[effHo.mode || "auto"],
+                                    own: hoProjMode !== "inherit",
+                                  },
+                                ])
                               ),
                             {
                               id: `pc-proj-${idx}-toggle`,
@@ -6316,14 +6332,13 @@ export default class KeepSettings extends View {
         .child(statusBadge)
         .when(machinesUi.length > 1, (el) =>
           el.child(
-            this.machineChoice(
-              c,
-              "set-ag-host",
-              t("settings.agentsOn"),
-              activeInspect,
-              (scope, c2) => selectAgentHost(scope ?? LOCAL_SCOPE_ID, c2),
-              false
-            )
+            this.renderScopeMenu(c, {
+              id: "set-ag-host",
+              label: t("settings.agentsOn"),
+              current: activeInspect,
+              all: false,
+              onPick: (scope, c2) => selectAgentHost(scope ?? LOCAL_SCOPE_ID, c2),
+            })
           )
         ),
       bodyEl: agentsBody,
@@ -6489,14 +6504,13 @@ export default class KeepSettings extends View {
       id: "set-card-handoff",
       title: t("settings.cardHandoffTitle"),
       rightEl: this.hasScopeSwitchUi()
-        ? this.machineChoice(
-            c,
-            "set-scope",
-            t("settings.appliesTo"),
-            hoScope,
-            (scope, c2) => this.selectTargetScope(scope, c2),
-            true
-          )
+        ? this.renderScopeMenu(c, {
+            id: "set-scope",
+            label: t("settings.appliesTo"),
+            current: hoScope,
+            all: true,
+            onPick: (scope, c2) => this.selectTargetScope(scope, c2),
+          })
         : null,
       bodyEl: v_flex()
         .w_full()
@@ -6875,6 +6889,7 @@ export default class KeepSettings extends View {
 
         const chromeH = measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
         const isClosed = () => Boolean(this._closed);
+        const bodyMaxH = this.settingsDialogMaxH() - chromeH - 2;
         let bodyRegion: Element;
         const vp = settingsViewport();
         const compact = Boolean(vp && vp.width / hostZoom() < 800);
@@ -6890,7 +6905,6 @@ export default class KeepSettings extends View {
           // dialog leaves the pane less than LC_DETAIL_MIN px, when the whole tab scrolls as a page.
           const ms = this.getScopeSettingsCached(this._targetScope);
           const { banners, empty } = this.renderLcBanners(c);
-          // Banners slide open inside the body and push the content down; the dialog keeps its size.
           const bannerEl = this.bannerReveal("set-lc-banners", banners);
           const top = v_flex()
             .id("set-lc-top")
@@ -6919,37 +6933,36 @@ export default class KeepSettings extends View {
           const flow = this.lcFlowMode();
           if (empty) {
             bodyRegion = zedScrollRegion(
-              v_flex().px(UI.inset),
+              v_flex().max_h(bodyMaxH).px(UI.inset),
               "set-body-scroll-automation",
               this.tabScrolls.automation,
-              { trackScroll: true, bar: "fill", children: [top.pt(UI.inset).pb(16)] }
+              { trackScroll: true, bar: "fit", children: [top.pt(UI.inset).pb(16)] }
             );
           } else if (flow) {
             bodyRegion = zedScrollRegion(
-              v_flex().px(UI.inset),
+              v_flex().max_h(bodyMaxH).px(UI.inset),
               "set-body-scroll-automation",
               this.tabScrolls.automation,
               {
                 trackScroll: true,
-                bar: "fill",
+                bar: "fit",
                 children: [top.pt(UI.inset), sep, v_flex().w_full().min_h(160).pt(8).pb(30).child(pane())],
               }
             );
           } else {
+            const bannerH = banners.length ? measuredHeight(this._revealH, "set-lc-banners", 0) : 0;
+            const paneMaxH = bodyMaxH - UI.inset - measuredHeight(this._lcH, "top", 0) - bannerH - 1;
             bodyRegion = v_flex()
               .id("set-body-scroll-automation")
-              .flex_1()
-              .min_h(0)
               .w_full()
               .pt(UI.inset)
-              .overflow_hidden()
               // The pane scrolls at the dialog's edge, so its thumb stays off the cards.
               .child(v_flex().w_full().flex_none().px(UI.inset).child(top).child(sep))
               .child(
-                zedScrollRegion(v_flex(), "set-lc-detail-scroll", this.lcDetailScroll, {
+                zedScrollRegion(v_flex().max_h(paneMaxH), "set-lc-detail-scroll", this.lcDetailScroll, {
                   trackScroll: true,
-                  bar: "fill",
-                  children: [v_flex().w_full().flex_1().px(UI.inset).pt(8).pb(14).child(pane())],
+                  bar: "fit",
+                  children: [v_flex().w_full().px(UI.inset).pt(8).pb(14).child(pane())],
                 })
               );
           }
@@ -6962,12 +6975,12 @@ export default class KeepSettings extends View {
                 : this.systemSections(c);
           // Cards are the scroll list's own items, so a search result can scroll one into view.
           bodyRegion = zedScrollRegion(
-            v_flex().bg(c.chrome).px(UI.inset).gap(16),
+            v_flex().max_h(bodyMaxH).px(UI.inset).gap(16),
             `set-body-scroll-${this._tab}`,
             this.tabScrolls[this._tab],
             {
               trackScroll: true,
-              bar: "fill",
+              bar: "fit",
               // The space above and below belongs to the cards: as padding, the host would let a tab that
               // fits scroll by that much.
               children: sections.map(([, el], i) =>
@@ -6986,17 +6999,40 @@ export default class KeepSettings extends View {
             );
           }
         }
-        // Same height on every tab, set by the window alone: switching tab, machine or language never
-        // moves the dialog or its close button. Content that does not fit scrolls inside the body.
-        const dialogH = this.settingsDialogH();
+        // Results take the height of the tab they cover, so typing never resizes the dialog.
+        const bodyEl = query
+          ? v_flex()
+              .w_full()
+              .h(this._bodyH || bodyMaxH)
+              .child(bodyRegion)
+          : v_flex()
+              .w_full()
+              .child(bodyRegion)
+              .on_size_change((sz) => {
+                this._bodyH = sz.height / hostZoom();
+              });
         const toastEl = this._tab === "automation" ? this.renderLcToast(c) : null;
 
         const showScopeSwitcher = !query && (this._tab === "automation" || this._tab === "storage");
         // Tab order: search and tabs, the machine choice, then the body, which is built first.
-        const [scopeEl, ddMenu] = zedFocusOrder(-1, () => {
-          const el = showScopeSwitcher ? this.renderScopeSwitcher(c, compact) : null;
-          return [el, el ? this.renderScopeDropdownMenu(c) : null];
-        });
+        const scopeEl =
+          showScopeSwitcher && this.hasScopeSwitchUi()
+            ? zedFocusOrder(-1, () =>
+                h_flex()
+                  .id("set-scope-bar")
+                  .flex_none()
+                  .h(SETTINGS_TAB_H)
+                  .child(
+                    this.renderScopeMenu(c, {
+                      id: "set-scope",
+                      label: t("settings.appliesTo"),
+                      current: this._targetScope,
+                      all: true,
+                      onPick: (scope, c2) => this.selectTargetScope(scope, c2),
+                    })
+                  )
+              )
+            : null;
         const anyMachineBusy = Object.values(this.machineBusy || {}).some(Boolean);
         setQaScopeMeta(this._scope, {
           busy: Boolean(anyMachineBusy || this._agentProbeInFlight || this._rc?.state?.cleanupRunning),
@@ -7005,8 +7041,10 @@ export default class KeepSettings extends View {
         return zedDialogFrame(c, {
           id: "keep-settings-card",
           width: 940,
-          height: dialogH,
-          captureEscape: Boolean(ddMenu || this.searchInput.value()),
+          // The top edge is set by the window alone, so tabs and the close button never move; the bottom
+          // follows the content.
+          anchorH: this.settingsDialogMaxH(),
+          captureEscape: Boolean(this.scopeMenu || this.searchInput.value()),
           onClose: () => safeCloseOverlay(this.liveProps().overlay),
           focusHandle: this.handle,
           onKeyDown: (ev, c2) => {
@@ -7019,14 +7057,14 @@ export default class KeepSettings extends View {
               (isMacPlatform() ? nk.platform && !nk.control : nk.control && !nk.platform)
             ) {
               c2?.stop_propagation?.();
-              this.machineMenuOpen = false;
+              this.scopeMenu = null;
               this.searchInput.focus();
               (c2 || cx).notify();
               return;
             }
             if (nk.key === "escape" && nk.unmodified) {
-              if (this.machineMenuOpen) {
-                this.machineMenuOpen = false;
+              if (this.scopeMenu) {
+                this.scopeMenu = null;
                 c2?.stop_propagation?.();
                 (c2 || cx).notify();
                 return;
@@ -7040,20 +7078,15 @@ export default class KeepSettings extends View {
               safeCloseOverlay(this.liveProps().overlay);
             }
           },
-          // The chrome paints over the body so the scope menu can hang from its own control
-          // (`top: 100%`) and still cover the body; a constant `top` from the dialog edge drifts
-          // a device pixel from the control at fractional zooms. The body starts below the
-          // measured chrome, which rounds to exactly the chrome's edge. The offset is this box's
-          // padding, not the body's margin: a `flex_1` body with a top margin keeps the full box
-          // height and overflows it by the chrome height, so its last rows can never scroll in.
+          // The body starts below the measured chrome, which rounds to exactly the chrome's edge.
           child: v_flex()
             .relative()
-            .size_full()
+            .w_full()
             .pt(chromeH)
             .bg(c.chrome)
             .overflow_hidden()
-            .child(bodyRegion)
-            .when(Boolean(ddMenu), (el) =>
+            .child(bodyEl)
+            .when(Boolean(this.scopeMenu), (el) =>
               el.child(
                 zedInteractive(div().absolute().inset_0(), {
                   id: "set-scope-dd-backdrop",
@@ -7063,11 +7096,11 @@ export default class KeepSettings extends View {
                   tabStop: false,
                   stopProp: true,
                   onMouseDownLeft: (_e, c2) => {
-                    this.machineMenuOpen = false;
+                    this.scopeMenu = null;
                     c2.notify();
                   },
                   onClick: (_e, c2) => {
-                    this.machineMenuOpen = false;
+                    this.scopeMenu = null;
                     c2?.notify?.();
                   },
                 })
@@ -7147,15 +7180,7 @@ export default class KeepSettings extends View {
                             })
                           )
                       )
-                      .when(Boolean(scopeEl), (el) =>
-                        el.child(
-                          scopeEl!.when(Boolean(ddMenu), (wrap) =>
-                            wrap.child(
-                              div().id("set-scope-dd-anchor").absolute().top("100%").mt(4).right(0).child(ddMenu!)
-                            )
-                          )
-                        )
-                      )
+                      .when(Boolean(scopeEl), (el) => el.child(scopeEl!))
                   )
               )
             )

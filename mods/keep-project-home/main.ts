@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, ScrollHandle, Popup } from "gpui-base";
+import { v_flex, h_flex, type InputState, ScrollHandle, Popup } from "gpui-base";
 import { agents, checking, knownAgents, nextCommand, panes, spaces, terminals } from "herdr";
 import type {
   AgentDef,
@@ -35,7 +35,7 @@ import {
   createViewScope,
   normalizeKey,
   onInputChange,
-  trackInputFocus,
+  newTextInput,
   createPlaceholderSync,
   keepKeyboardAfterPress,
   isInputFocused,
@@ -285,9 +285,12 @@ export default class KeepProjectHome extends View {
   }
 
   private makeInput(placeholderKey: string, value = "", focused = false): InputState {
-    const input = trackInputFocus(InputState.new({ placeholder: t(placeholderKey), value }), {
-      initialFocused: focused,
-    });
+    const input = newTextInput(
+      { placeholder: t(placeholderKey), value },
+      {
+        initialFocused: focused,
+      }
+    );
     onInputChange(input, (_e, c2) => {
       this.threadCursor = null;
       c2.notify();
@@ -900,7 +903,11 @@ export default class KeepProjectHome extends View {
     }
     return [
       { id: "attn" as const, label: t("projectHome.threadsAttn"), rows: attn },
-      { id: "threads" as const, label: t("projectHome.threads"), rows: threads },
+      {
+        id: "threads" as const,
+        label: t(attn.length > 0 ? "projectHome.threadsOther" : "projectHome.threads"),
+        rows: threads,
+      },
       { id: "snoozed" as const, label: t("shelf.titleSnoozed"), rows: snoozed },
       { id: "settled" as const, label: t("shelf.titleSettled"), rows: settled },
     ].filter((g) => g.rows.length > 0);
@@ -1281,8 +1288,16 @@ export default class KeepProjectHome extends View {
   /** What the thread is doing and since when, with the sidebar's signals. */
   private threadStatus(c: ThemePalette, { view, updatedAt, attentionKind }: ThreadRow): Element {
     const quiet = (text: string) => div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(text);
-    // The pill names the state, so only its age is left to say.
-    if (attentionKind) return quiet(formatStatusAge(view.statusSince) || "");
+    if (attentionKind === "woke") {
+      return zedPill(c, {
+        label: t("badge.shortWoke"),
+        icon: "bell",
+        tone: "blocked",
+        size: "xs",
+        fontWeight: "semibold",
+      });
+    }
+    if (attentionKind) return attentionPill(c, attentionKind, { suffix: formatStatusAge(view.statusSince) });
     const now = Date.now();
     const age = formatRelativeAge(updatedAt);
     if (view.snoozedActive && view.snoozedUntil) {
@@ -1327,7 +1342,7 @@ export default class KeepProjectHome extends View {
 
   /**
    * One line, and a second one only for what differs from the page: another branch or another machine.
-   * What a thread waits for leads the second line, or follows the title when there is none.
+   * Every state sits in one column at the right end of the first line.
    */
   private renderThreadRow(
     c: ThemePalette,
@@ -1346,18 +1361,6 @@ export default class KeepProjectHome extends View {
     const twoLines = Boolean(subText) || elsewhere;
     const unnamed = row.isUntitled && !row.promotedBranchTitle;
     const live = !dormant && (row.view.unread || row.status === "working" || row.attentionKind !== null);
-    let pill: Element | null = null;
-    if (row.attentionKind === "woke") {
-      pill = zedPill(c, {
-        label: t("badge.shortWoke"),
-        icon: "bell",
-        tone: "blocked",
-        size: "xs",
-        fontWeight: "semibold",
-      });
-    } else if (row.attentionKind) {
-      pill = attentionPill(c, row.attentionKind);
-    }
     const titleLine = h_flex()
       .w_full()
       .min_w(0)
@@ -1367,20 +1370,11 @@ export default class KeepProjectHome extends View {
       .items_center()
       .child(renderAgentIcon(def, UI.icon, { c, opacity: dormant ? 0.65 : 1 }))
       .child(
-        h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(8)
-          .items_center()
-          .child(
-            flexTruncateText(row.title, {
-              size: UI.fsControl,
-              weight: "medium",
-              color: unnamed ? c.muted : live ? c.fg : c.dim,
-              flex: false,
-            })
-          )
-          .when(!twoLines && pill !== null, (el) => el.child(pill!))
+        flexTruncateText(row.title, {
+          size: UI.fsControl,
+          weight: "medium",
+          color: unnamed ? c.muted : live ? c.fg : c.dim,
+        })
       )
       .child(this.threadStatus(c, row));
     let lines = v_flex().w_full().min_w(0).child(titleLine);
@@ -1392,7 +1386,6 @@ export default class KeepProjectHome extends View {
         .pl(UI.icon + 8)
         .gap(6)
         .items_center();
-      if (pill) subLine = subLine.child(pill);
       if (subText) {
         if (!row.promotedBranchTitle) {
           subLine = subLine.child(svg(I("git-branch")).size(UI.iconXs).flex_none().text_color(c.dim));
@@ -1988,7 +1981,8 @@ export default class KeepProjectHome extends View {
           .min_w(0)
           .p(UI.inset)
           .gap(8)
-          .bg(c.chrome)
+          // Dark chrome is almost the page color.
+          .bg(c.isDark ? c.popover : c.chrome)
           .child(inputRow())
           .child(
             (stackLaunch ? v_flex() : h_flex())

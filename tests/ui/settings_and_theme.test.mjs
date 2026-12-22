@@ -109,10 +109,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         ntKo.includes("프로젝트 없음") && ntKo.includes("새 프로젝트 추가…") && ntKo.includes("시작"),
         "keep-new-thread launcher renders Korean"
       );
-      assert.equal(ntKoM.view.searchInput.placeholder, "프로젝트 검색");
+      assert.equal(ntKoM.view.searchInput.placeholder.trim(), "프로젝트 검색");
       await flushAsync();
       assert.equal(
-        sbM.view.search.placeholder,
+        sbM.view.search.placeholder.trim(),
         "검색",
         "keep-sidebar search InputState placeholder switches to Korean"
       );
@@ -231,8 +231,8 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       const ntEnM = mountView("keep-new-thread", {});
       const ntEn = textStr(ntEnM);
       await flushAsync();
-      assert.equal(sbM.view.search.placeholder, "Search");
-      assert.equal(ntEnM.view.searchInput.placeholder, "Search projects");
+      assert.equal(sbM.view.search.placeholder.trim(), "Search");
+      assert.equal(ntEnM.view.searchInput.placeholder.trim(), "Search projects");
       assert.ok(
         ntEn.includes("No project") && ntEn.includes("Add new project…") && ntEn.includes("Start"),
         "keep-new-thread launcher renders English"
@@ -710,7 +710,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
             ids2A.includes("set-scope-dd-gpu-box"),
           "24: the scope menu lists All | Local | @gpu-box"
         );
-        b2View.machineMenuOpen = false;
+        b2View.scopeMenu = null;
         const t2A = b2View.render(b2Cx);
         clickElement(t2A, "set-mem-grace-plus");
         assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "fleet", "24: All scope edit uses fleet");
@@ -756,15 +756,19 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         const ddTree = b4View.render(b4Cx);
         assert.ok(collectIds(ddTree).includes("set-scope-dd-menu"), "24: clicking dropdown button opens host menu");
         pressKey(ddTree, "keep-settings-card-wrap", "escape");
-        assert.equal(b4View.machineMenuOpen, false, "24: Escape closes scope dropdown cleanly");
+        assert.equal(b4View.scopeMenu, null, "24: Escape closes scope dropdown cleanly");
         clickElement(b4View.render(b4Cx), "set-scope-dd-btn");
         clickElement(b4View.render(b4Cx), "set-scope-dd-ml-box");
         assert.equal(b4View.targetMachine, "ml-box", "24: selecting host from dropdown switches active scope");
 
         // E2: System tab CLI agents includes 4th host without slice(0, 3) truncation & resets agentsLoaded on scope change
         b4View._tab = "system";
+        clickElement(b4View.render(b4Cx), "set-ag-host-dd-btn");
         const sys4Ids = collectIds(b4View.render(b4Cx));
-        assert.ok(sys4Ids.includes("set-ag-host-ml-box"), "24 (E2): 4+ hosts keep 4th host selectable in Agents card");
+        assert.ok(
+          sys4Ids.includes("set-ag-host-dd-ml-box"),
+          "24 (E2): 4+ hosts keep 4th host selectable in Agents card"
+        );
         b4View.agentsLoaded = true;
         b4View.selectTargetScope("arm-node", b4Cx);
         assert.equal(b4View.agentsLoaded, false, "24 (E2): changing target scope invalidates stale agent probe cache");

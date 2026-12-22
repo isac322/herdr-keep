@@ -11,7 +11,7 @@ import {
   TextView,
   Scrollbar,
   v_virtual_list,
-  type InputState,
+  InputState,
   type EditorState,
   type ScrollHandle,
 } from "gpui-base";
@@ -1641,26 +1641,22 @@ export function keepKeyboardAfterPress(
   });
 }
 
+interface TrackInputFocusOpts {
+  initialFocused?: boolean;
+  notify?: boolean;
+  /** Name for an input outside dialogs, so `keepKeyboardAfterPress` in another mod leaves it focused. */
+  field?: string | null;
+  onFocus?: ((ev: any, cx: Context) => void) | null;
+  onBlur?: ((ev: any, cx: Context) => void) | null;
+}
+
 /**
  * Tracks live InputState focus via gpui-base focus/blur events since
  * gpui-kit InputState exposes no is_focused()/focused() method.
  */
-export function trackInputFocus<T extends InputState | null | undefined>(
+function trackInputFocus<T extends InputState | null | undefined>(
   input: T,
-  {
-    initialFocused = false,
-    notify = true,
-    field = null,
-    onFocus = null,
-    onBlur = null,
-  }: {
-    initialFocused?: boolean;
-    notify?: boolean;
-    /** Name for an input outside dialogs, so `keepKeyboardAfterPress` in another mod leaves it focused. */
-    field?: string | null;
-    onFocus?: ((ev: any, cx: Context) => void) | null;
-    onBlur?: ((ev: any, cx: Context) => void) | null;
-  } = {}
+  { initialFocused = false, notify = true, field = null, onFocus = null, onBlur = null }: TrackInputFocusOpts = {}
 ): T {
   if (!input || typeof input !== "object") return input;
   const inpAny = input as Record<string, any>;
@@ -1689,6 +1685,17 @@ export function trackInputFocus<T extends InputState | null | undefined>(
     _inputFocusState.set(input, true);
   }
   return input;
+}
+
+/** The caret stands at the start of the text: a thin space keeps it off the placeholder's first letter. */
+const CARET_GAP = "\u2009";
+
+/** A text input that knows whether it has the focus. Creates a host handle: call it from `init` or a handler. */
+export function newTextInput(
+  { placeholder, value }: { placeholder: string; value?: string },
+  focus?: TrackInputFocusOpts
+): InputState {
+  return trackInputFocus(InputState.new({ placeholder: CARET_GAP + placeholder, value }), focus);
 }
 
 export function setInputFocusTracked(input: InputState | null | undefined, focused: boolean): boolean {
@@ -1959,7 +1966,6 @@ export function C(): ThemePalette {
     raised,
     hover,
     selected,
-    segSelected: mixHex(selected, accent, 0.18),
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
     inputBg,
@@ -2672,10 +2678,10 @@ export function zedMarkdownView({
   return el;
 }
 
-/** Box and glyph per icon button size. "row" is for the actions on a sidebar row. */
+/** Box and glyph per icon button size. "tray" is for the actions a list row shows on hover. */
 const ICON_BTN_SIZES = {
   md: { box: UI.iconBtn, icon: UI.icon },
-  row: { box: UI.iconBtn, icon: 16 },
+  tray: { box: UI.iconBtn, h: UI.btnSmH, icon: 16 },
   sm: { box: UI.btnSmH, icon: UI.iconSm },
   xs: { box: 18, icon: UI.iconXs },
 } as const;
@@ -2766,7 +2772,7 @@ export function zedIconBtn(
   });
   const box = typeof size === "number" ? size : ICON_BTN_SIZES[size].box;
   const glyph = iconSize ?? (typeof size === "number" ? UI.icon : ICON_BTN_SIZES[size].icon);
-  const fg = disabled ? c.disabled : active ? activeColor || c.fg : open ? c.fg : color || c.muted;
+  const fg = disabled ? c.disabled : active ? activeColor || c.accentText : open ? c.fg : color || c.muted;
   const hovBg: Color = active ? activeBg || c.active : hoverBg || c.hover;
   const idleBg: Color = open ? hovBg : active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
   let el = div()
@@ -2795,7 +2801,7 @@ export function zedIconBtn(
     )
     .child(svg(I(icon)).w(glyph).h(glyph).text_color(fg));
   if (id) el = el.id(id);
-  el = flush ? el.w(box || 38).h_full() : el.w(box).h(box);
+  el = flush ? el.w(box || 38).h_full() : el.w(box).h(size === "tray" ? ICON_BTN_SIZES.tray.h : box);
   if (tip && !open) el = el.tooltip(tip);
   if (disabled || !onClick) return el;
   return withFocusStop(el, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }));
@@ -2867,10 +2873,6 @@ export function zedBtn(
     bg = c.blockedSurface;
     fg = c.blocked;
     hovBg = mixHex(c.blockedSurface, c.blocked, 0.06);
-  } else if (variant === "dangerText") {
-    bg = "#00000000";
-    fg = c.error;
-    hovBg = c.errorSurface;
   } else if (variant === "ghost") {
     bg = "#00000000";
     fg = c.muted;
@@ -2889,9 +2891,7 @@ export function zedBtn(
     role: "button",
     label: label || tooltip || icon || id || "",
     enabled: !inactive,
-    confirmRequired: Boolean(
-      confirmRequired ?? (variant === "danger" || variant === "dangerGhost" || variant === "dangerText")
-    ),
+    confirmRequired: Boolean(confirmRequired ?? (variant === "danger" || variant === "dangerGhost")),
     allow,
     onClick: onClick ? (m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context) : null,
     onMouseDownLeft: onMouseDown
@@ -4238,6 +4238,7 @@ export function zedDialogFrame(
     width = 560,
     height = null,
     maxH = "92%",
+    anchorH = null,
     modal = false,
     onClose = null,
     focusHandle = null,
@@ -4251,6 +4252,8 @@ export function zedDialogFrame(
     width?: number;
     height?: number | `${number}%` | null;
     maxH?: number | `${number}%` | null;
+    /** The dialog's largest height: its top edge stays where that one is centered, whatever `height` is. */
+    anchorH?: number | null;
     modal?: boolean;
     onClose?: ((cx: Context) => void) | null;
     focusHandle?: FocusHandle | null;
@@ -4288,6 +4291,17 @@ export function zedDialogFrame(
           })
         )
       : null;
+  const card = zedFloatCard(c, {
+    id,
+    width,
+    height,
+    maxW: "96%",
+    maxH: anchorH == null ? maxH : "100%",
+    radius: 0,
+    bg: c.popover,
+    stopProp: true,
+    child,
+  });
   return (
     withFrameFocusKeys(div(), onKeyDown, captureEscape && Boolean(onKeyDown))
       .id(`${id}-wrap`)
@@ -4326,7 +4340,7 @@ export function zedDialogFrame(
             }
           })
       )
-      .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 0, bg: c.popover, stopProp: true, child }))
+      .child(anchorH == null ? card : v_flex().relative().w_full().h(anchorH).max_h("92%").items_center().child(card))
   );
 }
 
@@ -4494,12 +4508,12 @@ export function zedSeg<T extends string = string>(
           .px(8)
           .role("button")
           .aria_selected(on)
-          .bg(on ? (enabled ? c.segSelected : c.hover) : "#00000000")
+          .bg(on ? (enabled ? c.selected : mixHex(c.raised, c.fg, 0.08)) : "#00000000")
           .flex()
           .items_center()
           .justify_center()
           .text_size(UI.fsControl)
-          .text_color(enabled ? (on ? c.fg : c.muted) : c.disabled);
+          .text_color(enabled ? (on ? c.accentText : c.muted) : on ? c.dim : c.disabled);
         if (enabled) {
           cell = cell
             .cursor_pointer()
@@ -4836,20 +4850,27 @@ export function planSidebarMotion(
  */
 /**
  * Syntax colors for `EditorState.new`, from the theme's terminal palette. The host's own defaults
- * are for dark surfaces, so every kind it knows gets a color here.
+ * are for dark surfaces, so every kind it knows gets a color here. A color that is hard to read on
+ * one of the surfaces `on` gives way to its bright twin, where that one is readable on all of them.
  */
-export function editorSyntaxColors(): Record<string, string> {
+export function editorSyntaxColors(on: Color[] = []): Record<string, string> {
   const th = (frameTheme() || {}) as Record<string, string | undefined>;
+  const readable = (color: string) => on.every((bg) => hexContrast(color, bg) >= 4.5);
+  const ansi = (n: number): string | undefined => {
+    const base = th[`ansi${n}`];
+    const bright = th[`ansi${n + 8}`];
+    return base && bright && !readable(base) && readable(bright) ? bright : base;
+  };
   const map: Record<string, string | undefined> = {
-    keyword: th.ansi5,
-    string: th.ansi2,
-    "string.escape": th.ansi6,
+    keyword: ansi(5),
+    string: ansi(2),
+    "string.escape": ansi(6),
     comment: th.dim,
-    function: th.ansi4,
-    type: th.ansi3,
-    number: th.ansi1,
-    boolean: th.ansi6,
-    constant: th.ansi6,
+    function: ansi(4),
+    type: ansi(3),
+    number: ansi(1),
+    boolean: ansi(6),
+    constant: ansi(6),
     variable: th.foreground,
     operator: th.muted,
     punctuation: th.muted,

@@ -1629,7 +1629,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       core.settleThread("tb3", "manual");
       const { view: dmView, cx: dmCx } = mountView("keep-dormant", { tabId: "tb3" });
       const dmTree = dmView.render(dmCx);
-      for (const id of ["dormant-copy-sid", "dormant-resume-primary", "dormant-resume-keep", "dormant-delete"]) {
+      for (const id of ["dormant-copy-sid", "dormant-resume-primary", "dormant-resume-keep"]) {
         clickElement(dmTree, id);
       }
     }

@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { h_flex, InputState, ScrollHandle, v_flex } from "gpui-base";
+import { h_flex, type InputState, ScrollHandle, v_flex } from "gpui-base";
 import { props, spaces } from "herdr";
 import {
   ACTION_ICON,
@@ -31,7 +31,7 @@ import {
   setQaScopeMeta,
   statMachinePath,
   t,
-  trackInputFocus,
+  newTextInput,
   UI,
   unarchiveThread,
   withFrameSnapshot,
@@ -57,8 +57,9 @@ import type { SessionView, ThemePalette, ViewScope } from "../../src/keep_types.
 
 type SortMode = "recent" | "project";
 
-const MIN_H = 200;
-const MAX_H = 720;
+const MAX_H = 640;
+/** Room for the message of an empty list. */
+const EMPTY_H = 104;
 
 type ArchiveRow = {
   id: string;
@@ -126,8 +127,8 @@ export default class KeepArchive extends View {
   private search!: InputState;
   private scroll!: ScrollHandle;
   private sort: SortMode = "recent";
-  /** Fits the rows there were at opening, so searching and restoring never move the dialog. */
-  private openH = 0;
+  /** Height that shows every row of the last frame. */
+  private fitH = 0;
   private focusedRow: string | null = null;
   private hovered: string | null = null;
   private selected = new Set<string>();
@@ -161,11 +162,14 @@ export default class KeepArchive extends View {
     this._scope = createViewScope(this, cx, { modName: "keep-archive", overlay: this.overlay, autoReconnect: false });
     this.focus = cx.focus_handle();
     this.focus.focus();
-    this.search = trackInputFocus(InputState.new({ placeholder: t("archive.search"), value: String(p.query || "") }), {
-      onFocus: () => {
-        this.focusedRow = null;
-      },
-    });
+    this.search = newTextInput(
+      { placeholder: t("archive.search"), value: String(p.query || "") },
+      {
+        onFocus: () => {
+          this.focusedRow = null;
+        },
+      }
+    );
     this.scroll = ScrollHandle.new();
     onInputChange(this.search, (_ev, c2) => this.resetScroll(c2));
   }
@@ -484,11 +488,6 @@ export default class KeepArchive extends View {
   private renderArchive(c: ThemePalette, cx: Context): Element {
     const rows = archiveRows();
     this.checkWorktrees(rows);
-    if (!this.openH) {
-      const toolbarH = UI.inputH + 16 + 1;
-      const fit = UI.dlgHeadH + toolbarH + rows.length * UI.listRowH + UI.menuPadY * 2 + 2;
-      this.openH = Math.min(MAX_H, Math.max(MIN_H, fit));
-    }
     const q = this.search.value().trim();
     const query = q.toLowerCase();
     const visible = query
@@ -502,12 +501,14 @@ export default class KeepArchive extends View {
         a.id.localeCompare(b.id)
     );
     let lastGroup: string | null = null;
+    let groups = 0;
     const items: Element[] = [];
     for (const row of visible) {
       // Built before the head and the search field, but Tab reaches the rows after them.
       const item = zedFocusOrder(1, () => this.renderRow(c, row));
       if (byProject && lastGroup !== row.projectKey) {
         lastGroup = row.projectKey;
+        groups++;
         // Keep the section heading with its first row for scroll_to_item.
         items.push(
           v_flex()
@@ -519,11 +520,13 @@ export default class KeepArchive extends View {
     }
     const picked = this.selected.size ? rows.filter(({ id }) => this.selected.has(id)) : [];
     const toast = this.toast;
+    const listH = visible.length * UI.listRowH + groups * UI.sectionHeadH + UI.menuPadY * 2;
+    const footH = ((picked.length ? 1 : 0) + (toast ? 1 : 0)) * UI.dlgActionH;
+    this.fitH = UI.dlgHeadH + UI.inputH + 17 + (items.length ? listH : EMPTY_H) + footH + 2;
     const undo = t("common.undo");
     const search = t("archive.search");
 
     const child = v_flex()
-      .relative()
       .size_full()
       .bg(c.popover)
       .overflow_hidden()
@@ -595,38 +598,26 @@ export default class KeepArchive extends View {
       .when(picked.length > 0, (el) => el.child(zedFocusOrder(2, () => this.renderFooter(c, picked))))
       .when(toast != null, (el) =>
         el.child(
-          div()
-            .absolute()
-            .left(0)
-            .right(0)
-            .bottom((picked.length ? UI.dlgActionH : 0) + 8)
-            .px(UI.inset)
-            .flex()
-            .justify_center()
-            .child(
-              h_flex()
+          zedFocusOrder(2, () =>
+            zedDlgFoot(c, {
+              leftEl: h_flex()
                 .id("archive-toast")
-                .max_w_full()
-                .h(UI.dlgFootH)
-                .pl(UI.inset)
+                .min_w(0)
+                .flex_1()
                 .gap(8)
                 .items_center()
-                .bg(c.popover)
-                .border_1()
-                .border_color(c.border)
-                .child(svg(I("check")).size(13).flex_none().text_color(c.done))
-                .child(flexTruncateText(toast!.text, { size: UI.fsSub, color: c.fg }))
-                .child(
-                  zedBtn(c, {
-                    id: "archive-undo",
-                    label: undo,
-                    tooltip: undo,
-                    flush: true,
-                    disabled: this.busy,
-                    onClick: (_ev, c2) => this.undo(c2),
-                  })
-                )
-            )
+                .child(svg(I("check")).size(UI.icon).flex_none().text_color(c.done))
+                .child(flexTruncateText(toast!.text, { size: UI.fsSub, color: c.fg })),
+              rightEl: zedBtn(c, {
+                id: "archive-undo",
+                label: undo,
+                tooltip: undo,
+                minW: 64,
+                disabled: this.busy,
+                onClick: (_ev, c2) => this.undo(c2),
+              }),
+            })
+          )
         )
       );
 
@@ -662,7 +653,9 @@ export default class KeepArchive extends View {
       id: "keep-archive-card",
       width: this.confirming ? 420 : 720,
       captureEscape: Boolean(this.confirming || this.search.value()),
-      height: this.confirming ? null : this.openH,
+      height: this.confirming ? null : Math.min(MAX_H, this.fitH),
+      // The top stays put while searching, sorting and picking change the height.
+      anchorH: this.confirming ? null : MAX_H,
       focusHandle: this.focus,
       onClose: (cx) => this.dismiss(cx),
       onKeyDown: (ev, cx) => {

@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, type InputState, ScrollHandle } from "gpui-base";
 import { props, pickFolder, run, notify, home, checking } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -38,13 +38,11 @@ import {
   zedIconBtn,
   zedBtn,
   zedInputBar,
-  zedVRule,
   zedCheckbox,
   zedEmpty,
   machineTone,
   launchDialogHeight,
   zedPill,
-  zedKbd,
   zedDlgFoot,
   zedNotice,
   machineIcon,
@@ -53,7 +51,7 @@ import {
   AsyncLoader,
   normalizeKey,
   onInputChange,
-  trackInputFocus,
+  newTextInput,
   bindPopupEscapeKey,
   flexTruncateText,
   isKeepLayoutActive,
@@ -204,8 +202,8 @@ export default class KeepNewProject extends View {
     });
 
     const initialQ = linkedUProj?.remote?.url || "";
-    this.queryInput = trackInputFocus(
-      InputState.new({ placeholder: t("newProject.searchPlaceholder"), value: initialQ }),
+    this.queryInput = newTextInput(
+      { placeholder: t("newProject.searchPlaceholder"), value: initialQ },
       { initialFocused: !this.browsing }
     );
     if (initialQ) this.query = initialQ;
@@ -904,6 +902,9 @@ export default class KeepNewProject extends View {
             h_flex()
               .flex_none()
               .w_full()
+              .pr(4)
+              .gap(4)
+              .items_center()
               .border_b(1)
               .border_color(c.ruleOnPopover)
               .child(
@@ -931,20 +932,20 @@ export default class KeepNewProject extends View {
                             })
                           )
                       : null,
-                    zedVRule(c, { mx: 0, color: c.borderStrong }),
-                    zedBtn(c, {
-                      id: "np-browse",
-                      label: t("newProject.browse"),
-                      icon: "folder",
-                      variant: "ghost",
-                      flush: true,
-                      onClick: (_e, c2) => {
-                        const runBrowse = (c3: AsyncContext) => this.browse(c3);
-                        if (this._scope?.spawn) this._scope.spawn(runBrowse);
-                        else c2.spawn(runBrowse);
-                      },
-                    }),
                   ],
+                })
+              )
+              .child(
+                zedBtn(c, {
+                  id: "np-browse",
+                  label: t("newProject.browse"),
+                  icon: "folder",
+                  variant: "ghost",
+                  onClick: (_e, c2) => {
+                    const runBrowse = (c3: AsyncContext) => this.browse(c3);
+                    if (this._scope?.spawn) this._scope.spawn(runBrowse);
+                    else c2.spawn(runBrowse);
+                  },
                 })
               )
           )
@@ -989,14 +990,14 @@ export default class KeepNewProject extends View {
                         .child(
                           item.icon
                             ? div()
-                                .size(16)
+                                .size(UI.icon)
                                 .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(svg(I(item.icon)).size(UI.icon).text_color(c.accentText))
+                                .child(svg(I(item.icon)).size(UI.icon).text_color(c.muted))
                             : renderProjectIcon(item.name, {
-                                size: 16,
+                                size: UI.icon,
                                 c,
                                 showFavicons,
                                 color: (match.displayProj?.color as `#${string}` | null) || null,
@@ -1038,14 +1039,6 @@ export default class KeepNewProject extends View {
                               maxW: 114,
                             })
                           )
-                        )
-                        .child(
-                          h_flex()
-                            .w(18)
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .when(on, (el) => el.child(zedKbd(c, "↵")))
                         ),
                       {
                         id: item.id,

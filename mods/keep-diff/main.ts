@@ -23,6 +23,8 @@ import {
   I,
   UI,
   codeLineH,
+  editorSyntaxColors,
+  mixHex,
   hostCodeFont,
   hostZoom,
   createViewScope,
@@ -83,6 +85,8 @@ interface PatchLine {
   /** Code without its sign, the enclosing scope of a hunk, or a note's string key. */
   text: string;
   params?: Record<string, string>;
+  /** `tokenize` of `text`, made when the line is first drawn. */
+  tokens?: Token[];
 }
 
 interface PatchFile {
@@ -105,6 +109,8 @@ interface PatchRow {
   file: PatchFile;
   line: PatchLine | null;
   text: string;
+  /** Where `text` starts in the line's own text; less by the added indent of a wrapped rest. */
+  at: number;
   /** The rest of a wrapped line: no number, no sign. */
   cont: boolean;
 }
@@ -135,6 +141,8 @@ const FILE_HEAD_H = 28;
 /** Space above every file head. */
 const FILE_GAP = 8;
 const HUNK_H = 24;
+/** Puts the last glyph of a row's tray over the right inset, where the counts end. */
+const TRAY_RIGHT = 6;
 /** Space between the gutter and the code. */
 const CODE_PAD = 5;
 
@@ -287,11 +295,11 @@ function cellsOf(text: string): number {
 }
 
 /** Breaks a line into pieces of at most `cols` cells, after a space when one is near, keeping its indent. */
-function wrapText(text: string, cols: number): string[] {
+function wrapText(text: string, cols: number): Array<{ text: string; at: number }> {
   const lead = text.length - text.trimStart().length;
   const pad = " ".repeat(Math.min(lead, cols >> 1));
   const narrow = cellsOf(text) === text.length;
-  const out: string[] = [];
+  const out: Array<{ text: string; at: number }> = [];
   let start = 0;
   let room = cols;
   for (;;) {
@@ -309,7 +317,8 @@ function wrapText(text: string, cols: number): string[] {
       const space = text.lastIndexOf(" ", end);
       if (space > Math.max(start + room / 2, lead)) end = space + 1;
     }
-    out.push((start > 0 ? pad : "") + text.slice(start, end));
+    const indent = start > 0 ? pad : "";
+    out.push({ text: indent + text.slice(start, end), at: start - indent.length });
     if (end >= text.length) return out;
     start = end;
     room = cols - pad.length;
@@ -323,19 +332,19 @@ function layoutPatch(files: PatchFile[], cols: number, lineH: number): PatchLayo
   let cells = 0;
   let adds = 0;
   let dels = 0;
-  const push = (file: PatchFile, line: PatchLine | null, text: string, cont: boolean, h: number): void => {
+  const push = (file: PatchFile, line: PatchLine | null, text: string, at: number, cont: boolean, h: number): void => {
     const label = line ? (line.kind === "n" ? undefined : line.kind + text) : text;
-    rows.push({ key: String(rows.length), label, file, line, text, cont });
+    rows.push({ key: String(rows.length), label, file, line, text, at, cont });
     heights.push(h);
   };
   for (const file of files) {
     adds += file.adds;
     dels += file.dels;
-    if (file.path) push(file, null, file.path, false, FILE_GAP + FILE_HEAD_H);
+    if (file.path) push(file, null, file.path, 0, false, FILE_GAP + FILE_HEAD_H);
     for (const line of file.lines) {
       const { kind, text } = line;
       if (kind === "@" || kind === "n") {
-        push(file, line, text, false, kind === "@" ? HUNK_H : lineH);
+        push(file, line, text, 0, false, kind === "@" ? HUNK_H : lineH);
         continue;
       }
       // Only a line that could be too long is worth scanning for wide glyphs.
@@ -343,16 +352,82 @@ function layoutPatch(files: PatchFile[], cols: number, lineH: number): PatchLayo
         if (text.length * 2 > cols && cellsOf(text) > cols) {
           let cont = false;
           for (const part of wrapText(text, cols)) {
-            push(file, line, part, cont, lineH);
+            push(file, line, part.text, part.at, cont, lineH);
             cont = true;
           }
           continue;
         }
       } else if (text.length * 2 > cells) cells = Math.max(cells, cellsOf(text));
-      push(file, line, text, false, lineH);
+      push(file, line, text, 0, false, lineH);
     }
   }
   return { files, cols, lineH, rows, heights, cells, adds, dels };
+}
+
+/** A colored piece of a line: `kind` is a key of `editorSyntaxColors`. */
+interface Token {
+  start: number;
+  end: number;
+  kind: string;
+}
+
+const COMMENT_SLASH = String.raw`\/\/.*|\/\*.*?(?:\*\/|$)|^\s*\*(?:\s.*|\/|$)`;
+const COMMENT_HASH = String.raw`(?:^|(?<=\s))#.*`;
+const STRING = String.raw`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|` + "`(?:\\\\.|[^`\\\\])*(?:`|$)";
+/** Rust and Go: a single quote holds one character or marks a lifetime. */
+const STRING_CHAR = String.raw`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|` + "`[^`]*(?:`|$)";
+const REST = String.raw`(?<word>[A-Za-z_$][\w$]*)|(?<number>\b\d[\w.]*)`;
+
+const LITERALS = "true false null undefined nil None True False";
+// `async`, `await` and `new` stay plain, as the host editor leaves them in the file viewer.
+const JS_WORDS =
+  "as break case catch class const continue default delete do else enum export extends finally for from function if implements import in instanceof interface let of readonly return satisfies static super switch this throw try type typeof var void while with yield";
+const C_WORDS =
+  "abstract as auto break case catch class const continue default defer do else enum export extends extern final finally fn for func go if impl implements import in interface let loop match mod move mut namespace new override package private protected pub public ref return select self sizeof static struct super switch this throw throws trait try type typedef union unsafe use using var virtual void volatile where while";
+const PY_WORDS =
+  "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return self try while with yield begin end module require then unless until";
+const SH_WORDS = "case do done elif else esac exit export fi for function if in local return set then until while";
+
+interface Grammar {
+  re: RegExp;
+  words: Set<string>;
+}
+
+/** Only languages listed here are colored; any other file keeps plain text. */
+const GRAMMARS = new Map<string, Grammar>();
+for (const [exts, comment, string, words] of [
+  ["ts tsx mts cts js jsx mjs cjs", COMMENT_SLASH, STRING, JS_WORDS],
+  ["java kt swift dart c h cc cpp hpp cs php scala", COMMENT_SLASH, STRING, C_WORDS],
+  ["rs go", COMMENT_SLASH, STRING_CHAR, C_WORDS],
+  ["json jsonc", COMMENT_SLASH, STRING, ""],
+  ["py rb", COMMENT_HASH, STRING, PY_WORDS],
+  ["sh bash zsh", COMMENT_HASH, STRING, SH_WORDS],
+  ["yml yaml toml tf", COMMENT_HASH, STRING, ""],
+]) {
+  const grammar = {
+    re: new RegExp(`(?<comment>${comment})|(?<string>${string})|${REST}`, "g"),
+    words: new Set(words.split(" ")),
+  };
+  for (const ext of exts.split(" ")) GRAMMARS.set(ext, grammar);
+}
+const LITERAL_WORDS = new Set(LITERALS.split(" "));
+const DECLARES_FUNCTION = /\b(?:function\*?|fn|func|def)\s+$/;
+
+/** The colored pieces of one line. Each line stands alone: a hunk may start inside a comment or string. */
+function tokenize(text: string, grammar: Grammar): Token[] {
+  const out: Token[] = [];
+  for (const m of text.matchAll(grammar.re)) {
+    const g = m.groups ?? {};
+    const start = m.index;
+    let kind: string | null = g.comment ? "comment" : g.string ? "string" : g.number ? "number" : null;
+    if (g.word) {
+      if (LITERAL_WORDS.has(g.word)) kind = "boolean";
+      else if (grammar.words.has(g.word) && text[start - 1] !== ".") kind = "keyword";
+      else if (DECLARES_FUNCTION.test(text.slice(0, start))) kind = "function";
+    }
+    if (kind) out.push({ start, end: start + m[0].length, kind });
+  }
+  return out;
 }
 
 function splitPath(path: string): { name: string; dir: string } {
@@ -742,6 +817,31 @@ export default class KeepDiff extends View {
     return this._patch;
   }
 
+  /** The code of a row, cut where its color changes. */
+  codeParts(row: PatchRow, syntax: Record<string, string>): Element[] {
+    const { line, text, at, file } = row;
+    const grammar = line?.kind === "@" ? null : GRAMMARS.get(file.path.slice(file.path.lastIndexOf(".") + 1));
+    if (!line || !grammar) return [div().child(text)];
+    line.tokens ??= tokenize(line.text, grammar);
+    const out: Element[] = [];
+    let done = 0;
+    for (const tok of line.tokens) {
+      const from = Math.max(done, tok.start - at);
+      const to = Math.min(text.length, tok.end - at);
+      if (to <= from) continue;
+      if (from > done) out.push(div().flex_none().child(text.slice(done, from)));
+      out.push(
+        div()
+          .flex_none()
+          .text_color((syntax[tok.kind] ?? C().fg) as Color)
+          .child(text.slice(from, to))
+      );
+      done = to;
+    }
+    if (done < text.length || out.length === 0) out.push(div().flex_none().child(text.slice(done)));
+    return out;
+  }
+
   /** Name, status and counts of one file, over the rows of its patch. */
   renderFileHead(c: ThemePalette, file: PatchFile): Element {
     const { name, dir } = splitPath(file.path);
@@ -864,6 +964,7 @@ export default class KeepDiff extends View {
       const codeX = gutterW + signW;
       const cols = wrap && this._viewW > 0 ? Math.max(20, Math.floor((this._viewW - codeX - UI.inset) / cellW)) : 0;
       const patch = this.patchOf(shownFiles, cols, lineH);
+      const syntax = editorSyntaxColors([c.canvas, c.doneSurface, c.errorSurface]);
       const patchW = codeX + Math.ceil(patch.cells * cellW) + UI.inset;
       const busy = Boolean(this._loader.loading);
       const hasTarget = Boolean(targetLocKey);
@@ -1085,6 +1186,7 @@ export default class KeepDiff extends View {
                             changed.map((f) => {
                               const rowId = `diff-file-${f.path}`;
                               const on = f.path === focusPath;
+                              const hot = this._hoverPath === f.path;
                               const canOpen = !f.dir && !f.deleted;
                               const { name, dir } = splitPath(f.rel);
                               const printed = this.patchFilesAt(f.path);
@@ -1101,7 +1203,7 @@ export default class KeepDiff extends View {
                                   .h(UI.listRowH)
                                   .px(UI.inset)
                                   .gap(8)
-                                  .bg(on ? c.selected : "#00000000")
+                                  .bg(on ? c.selected : hot ? c.hover : "#00000000")
                                   .hover((sh) => sh.bg(on ? c.selected : c.hover))
                                   .flex_none()
                                   .items_center()
@@ -1156,19 +1258,27 @@ export default class KeepDiff extends View {
                               );
                               return zedHoverGroup(rowId, () =>
                                 row
+                                  .when(Boolean(counts), (el2) =>
+                                    counts ? el2.child(counts.opacity(hot ? 0 : 1)) : el2
+                                  )
                                   .child(
-                                    // Mounted at rest too, so pointing at a row moves nothing in it.
+                                    // Takes the place of the counts, so pointing at a row moves nothing in it.
                                     h_flex()
-                                      .flex_none()
-                                      .gap(2)
-                                      .opacity(this._hoverPath === f.path ? 1 : 0)
+                                      .absolute()
+                                      .top(0)
+                                      .bottom(0)
+                                      .right(TRAY_RIGHT)
+                                      .pl(8)
+                                      .items_center()
+                                      .bg(on ? c.selected : c.hover)
+                                      .opacity(hot ? 1 : 0)
                                       .when(canOpen, (el2) =>
                                         el2.child(
                                           zedIconBtn(c, {
                                             id: `${rowId}-open`,
                                             icon: "arrow-up-right",
                                             tip: t("files.openInStage"),
-                                            size: "sm",
+                                            size: "tray",
                                             onClick: (_e, c2) => this.openChangedFile(f, c2),
                                           })
                                         )
@@ -1178,12 +1288,11 @@ export default class KeepDiff extends View {
                                           id: `${rowId}-reveal`,
                                           icon: ACTION_ICON.showInFiles,
                                           tip: t("diff.showInFiles"),
-                                          size: "sm",
+                                          size: "tray",
                                           onClick: (_e, c2) => this.showInFiles(f, c2),
                                         })
                                       )
                                   )
-                                  .when(Boolean(counts), (el2) => (counts ? el2.child(counts) : el2))
                               );
                             })
                           ),
@@ -1296,43 +1405,36 @@ export default class KeepDiff extends View {
                                       }
                                       const { kind, no } = line;
                                       const tone = kind === "+" ? c.diffAdd : kind === "-" ? c.diffDel : c.dim;
-                                      // In a file that is all new or all gone every line changed, so a fill would mark nothing.
-                                      const fill = kind === "+" ? c.doneSurface : kind === "-" ? c.errorSurface : null;
+                                      const full = kind === "+" ? c.doneSurface : kind === "-" ? c.errorSurface : null;
+                                      // A file that is all new or all gone would be one solid block, so its tint is half as strong.
                                       const whole = item.file.code === "A" || item.file.code === "D";
-                                      const gutterFill = whole && fill ? fill : "#00000000";
+                                      const fill = full && whole ? mixHex(c.canvas, full, 0.5) : full;
                                       return row
                                         .items_center()
                                         .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
                                         .text_size(codeSize)
                                         .text_color(tone)
-                                        .when(!whole && fill !== null, (el) => (fill ? el.bg(fill) : el))
+                                        .when(fill !== null, (el) => (fill ? el.bg(fill) : el))
                                         .child(
                                           h_flex()
                                             .flex_none()
                                             .w(gutterW)
-                                            .h_full()
-                                            .items_center()
                                             .justify_end()
-                                            .bg(gutterFill)
                                             .child(kind === "@" ? "…" : no > 0 && !item.cont ? String(no) : "")
                                         )
                                         .child(
                                           h_flex()
                                             .flex_none()
                                             .w(signW - CODE_PAD)
-                                            .h_full()
-                                            .items_center()
-                                            .bg(gutterFill)
                                             .pl(6)
                                             .child((kind === "+" || kind === "-") && !item.cont ? kind : "")
                                         )
                                         .child(
-                                          div()
+                                          h_flex()
                                             .flex_none()
                                             .pl(CODE_PAD)
-                                            .when(kind === "+" || kind === "-", (el) => el.text_color(c.fg))
-                                            .when(kind === " ", (el) => el.text_color(c.muted))
-                                            .child(item.text)
+                                            .text_color(kind === "@" ? c.dim : kind === " " ? c.muted : c.fg)
+                                            .children(this.codeParts(item, syntax))
                                         );
                                     });
                                   },

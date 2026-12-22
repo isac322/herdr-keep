@@ -876,8 +876,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         !Object.hasOwn(nodeProps(unselTitle), "font_semibold"),
         "Unselected non-attention title avoids semibold"
       );
-      // Hover actions end the first line, clear of the title. They replace the time and nothing else;
-      // a status that needs an answer stays, to their left.
+      // Hover actions end the branch line: the status, the project and the title stay where they are.
       const busyItem = {
         ...unselectedItem,
         machine: "gpu-box",
@@ -890,15 +889,15 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         ["working", busyItem, "ra-pin-tb-unsel", { uxCompactShelfRows: false }],
         ["settled", { ...busyItem, settled: true }, "ra-unstl-tb-unsel", { uxCompactShelfRows: false }],
         ["snoozed", { ...busyItem, snoozedUntil: dormantUntil }, "ra-wake-tb-unsel", { uxCompactShelfRows: false }],
-        ["attn", { ...busyItem, badge: { id: "pending_approval" } }, "ra-pin-tb-unsel", {}, true],
-        ["active", { ...busyItem, children: { total: 2, attention: 1 } }, "ra-pin-tb-unsel", {}, true],
-        ["active", { ...busyItem, children: { total: 2, failed: 1 } }, "ra-pin-tb-unsel", {}, true],
+        ["attn", { ...busyItem, badge: { id: "pending_approval" } }, "ra-pin-tb-unsel", {}],
+        ["active", { ...busyItem, children: { total: 2, attention: 1 } }, "ra-pin-tb-unsel", {}],
+        ["active", { ...busyItem, children: { total: 2, failed: 1 } }, "ra-pin-tb-unsel", {}],
       ];
       const prevViewW = view.viewW;
       const prevHovered = view.hoveredRow;
       for (const width of [240, 312, 440]) {
         view.viewW = width;
-        for (const [sec, item, actionId, overrides, needsAnswer] of cardCases) {
+        for (const [sec, item, actionId, overrides] of cardCases) {
           const settings = { ...core.getSettings(), ...overrides };
           const now = Date.now();
           const draw = (hovered) => {
@@ -909,24 +908,18 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           const hovered = draw("tb-unsel");
           const hoveredText = drv.collectText(hovered);
           const lost = drv.collectText(rest).filter((text) => !hoveredText.includes(text));
-          if (!needsAnswer) {
-            assert.equal(lost.length, 1, `${sec} card at ${width}px loses only its time on hover (lost: ${lost})`);
-          } else if (width === 240) {
-            assert.ok(collectIds(hovered).includes("ra-status-tb-unsel"), `narrow ${sec} card keeps its status icon`);
-          } else {
-            assert.deepEqual(lost, [], `${sec} card at ${width}px keeps its status on hover`);
-          }
+          assert.deepEqual(
+            lost.filter((text) => text !== item.branch && !text.startsWith("2 sub")),
+            [],
+            `${sec} card at ${width}px gives up only the branch line's room on hover`
+          );
           assert.ok(!collectIds(rest).includes(actionId), `${sec} card shows no actions at rest`);
           const { path } = findById(hovered, actionId);
           assert.ok(path.length > 0, `${sec} card shows its own actions`);
-          const firstLine = path.findLast((n) => drv.collectText(n).includes("alpha"));
+          const branchLine = path.findLast((n) => drv.collectText(n).length > 0);
           assert.ok(
-            !collectIds(firstLine).includes("ra-title-tb-unsel"),
-            `${sec} card actions share the project line, not the title's`
-          );
-          assert.ok(
-            collectIds(nodeChildren(firstLine).at(needsAnswer ? -2 : -1)).includes(actionId),
-            `${sec} card at ${width}px ends its first line with the actions, or the status that stays`
+            !collectIds(branchLine).includes("ra-title-tb-unsel") && !drv.collectText(branchLine).includes("alpha"),
+            `${sec} card actions share neither the title's line nor the project's`
           );
         }
       }
@@ -1524,10 +1517,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       });
       assert.equal(dormantShadow2xl, 0, "keep-dormant Proposal A renders zero dialog shadow layers");
       assert.ok(
-        dmIds.includes("dormant-delete") &&
+        !dmIds.includes("dormant-delete") &&
           dmIds.includes("dormant-resume-primary") &&
           dmIds.includes("dormant-resume-keep"),
-        "keep-dormant settled status strip renders all 3 actions"
+        "keep-dormant settled status strip renders both resume choices; Delete is in the thread menu"
       );
       assert.ok(dmTxt.includes(core.t("dormant.promptHintSettled")), "keep-dormant renders shortcut resume hint");
       clickElement(dmTree, "dormant-resume-primary");
@@ -2750,7 +2743,13 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(nodeProps(row("r0")).bg, c.hover);
       assert.equal(nodeProps(row("r0")).border_color, undefined);
       assert.equal(nodeProps(row("r2")).bg, "#00000000");
-      assert.equal(nodeProps(nodeChildren(row("r2"))[0]).bg, c.selRail, "The open thread keeps its rail");
+      assert.equal(
+        nodeProps(nodeChildren(row("r2"))[0]).bg,
+        "#00000000",
+        "No blue rail competes with the picked result"
+      );
+      const says = (id) => drv.collectText(row(id)).some((text) => text.includes(core.t("sidebar.openTag")));
+      assert.deepEqual(["r0", "r1", "r2"].map(says), [false, false, true]);
       const hits = [];
       walkTree(findById(tree, "ra-title-r0").node, (n) => {
         if (nodeProps(n)?.text_color === c.accentText) hits.push(nodeChildren(n).join(""));
@@ -2895,8 +2894,16 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       hover(false);
       const capped = body(560);
       assert.equal(capped.h, 42);
-      assert.ok(!headText().some((text) => text.includes("1 of 2")), "The scroll thumb alone says rows are hidden");
-      assert.ok("overflow_y_scroll" in capped);
+      assert.ok(!("overflow_y_scroll" in capped), "No scrollbar of its own");
+      const shown = () => drv.collectIds(view.render(cx)).filter((id) => ["th-item-r6", "th-item-r7"].includes(id));
+      assert.equal(shown().length, 1);
+      assert.ok(headText().includes(core.t("sidebar.showMore", { n: 1 })));
+      hover(true);
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(shown().length, 2, "The head shows the rest, also under the pointer");
+      assert.ok(!headText().includes(core.t("sidebar.showMore", { n: 1 })));
+      hover(false);
+      assert.equal(shown().length, 2, "It stays open");
     } finally {
       view.close();
     }

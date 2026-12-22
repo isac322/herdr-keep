@@ -850,6 +850,9 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         nodeHandler(bgWorkRow, "hover")(false, timedCx);
 
         // 3. M4 close-linger keeps inert rows during 200ms close animation, then clears
+        // In this short window the first click shows every row, the second one folds the shelf.
+        clickElement(getTree(), "sec-hdr-working");
+        getTree();
         clickElement(getTree(), "sec-hdr-working");
         tree = getTree();
         assert.match(chevron(), /chevron-right/, "A folded shelf points right");

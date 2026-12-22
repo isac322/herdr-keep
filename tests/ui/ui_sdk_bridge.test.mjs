@@ -1045,14 +1045,12 @@ describe("UI SDK primitives & QA bridge", () => {
       assert.equal((await m.act({ id: "keep-toast", action: "click" })).ok, true);
     }
 
-    // 6. keep-dormant + confirmRequired on dormant-delete
+    // 6. keep-dormant
     {
       drv.host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
       const m = await track("keep-dormant");
       const snap = await assertSnap(m, "keep-dormant", 1);
       assert.ok(snap.nodes.some((n) => n.id === "dormant-resume-primary" || n.id === "dormant-resume-keep"));
-      assert.equal((await m.act({ id: "dormant-delete", action: "click" })).error?.code, "CONFIRM_REQUIRED");
-      assert.equal((await m.act({ id: "dormant-delete", action: "click", allowConfirm: true })).ok, true);
       drv.host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
     }
 

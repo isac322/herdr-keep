@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
+import { v_flex, h_flex, type InputState } from "gpui-base";
 import { props, focused } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -33,7 +33,7 @@ import {
   bindPopupEscapeKey,
   createViewScope,
   normalizeKey,
-  trackInputFocus,
+  newTextInput,
   onInputChange,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -84,9 +84,12 @@ export default class KeepSnooze extends View {
     bindPopupEscapeKey(cx);
     this.customText = getRememberedCustomSnooze();
     this.invalid = false;
-    this.input = trackInputFocus(InputState.new({ placeholder: t("snooze.placeholder"), value: this.customText }), {
-      initialFocused: true,
-    });
+    this.input = newTextInput(
+      { placeholder: t("snooze.placeholder"), value: this.customText },
+      {
+        initialFocused: true,
+      }
+    );
     onInputChange(this.input, (_e, c2) => {
       this.customText = this.input.value();
       this.invalid = false;

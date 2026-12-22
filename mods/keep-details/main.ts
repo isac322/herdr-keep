@@ -64,6 +64,7 @@ import {
 const LABEL_W = 104;
 /** Average glyph width of a value, to decide where a long one is cut in the middle. */
 const VALUE_CHAR_W = 7;
+const TRAY_BTN_W = 28;
 
 export default class KeepDetails extends View {
   _scope!: ViewScope | null;
@@ -150,9 +151,10 @@ export default class KeepDetails extends View {
     v: string,
     {
       valColor = null,
+      note = null,
       action = null,
       icons = null,
-    }: { valColor?: Color | null; action?: Element | null; icons?: (() => Element) | null } = {}
+    }: { valColor?: Color | null; note?: string | null; action?: Element | null; icons?: (() => Element) | null } = {}
   ): Element {
     const id = `dt-row-${k || v}`;
     const row = h_flex()
@@ -168,7 +170,10 @@ export default class KeepDetails extends View {
           .pr(8)
           .child(flexTruncateText(k, { size: UI.fsSub, color: c.dim, flex: false }))
       )
-      .child(flexTruncateText(v, { size: UI.fsControl, color: valColor || c.fg }));
+      .child(flexTruncateText(v, { size: UI.fsControl, color: valColor || c.fg, flex: !note }))
+      .when(Boolean(note), (el) =>
+        el.child(div().w(4).flex_none()).child(flexTruncateText(note, { size: UI.fsControl, color: c.dim }))
+      );
     if (action) return row.child(h_flex().flex_none().pl(8).items_center().child(action));
     if (!icons) return row;
     const hot = this._hoverRow === id;
@@ -180,6 +185,8 @@ export default class KeepDetails extends View {
             h_flex()
               .flex_none()
               .pl(8)
+              // The last glyph ends at the inset, like the text above it.
+              .mr(-6)
               .items_center()
               .opacity(hot ? 1 : 0)
               .child(icons())
@@ -201,7 +208,7 @@ export default class KeepDetails extends View {
   /** `v` cut in the middle, where a path or branch says least, to the room beside `icons` icon buttons. */
   fitValue(v: string, icons: number): string {
     if (this._viewW <= 0) return middleTruncate(v, 24);
-    const room = this._viewW - UI.inset * 2 - LABEL_W - 8 - icons * (UI.btnSmH + 2);
+    const room = this._viewW - UI.inset * 2 - LABEL_W - 8 - icons * TRAY_BTN_W;
     return middleTruncate(v, Math.max(12, Math.floor(room / VALUE_CHAR_W)));
   }
 
@@ -368,7 +375,7 @@ export default class KeepDetails extends View {
               id: "dt-copy-sid",
               icon: "copy",
               tip: t("dormant.copyId"),
-              size: "sm",
+              size: "tray",
               onClick: (_e, cx) => {
                 copyToClipboard(sid, cx);
                 showToast(t("common.copied"));
@@ -381,13 +388,12 @@ export default class KeepDetails extends View {
       const wsIcons = () =>
         h_flex()
           .items_center()
-          .gap(2)
           .child(
             zedIconBtn(c, {
               id: "dt-browse-files",
               icon: ACTION_ICON.showInFiles,
               tip: t("details.browseFiles"),
-              size: "sm",
+              size: "tray",
               disabled: knownOffline,
               onClick: (_e, cx) => this.browseFiles(tab.id, effCwd, effMachine ?? null, cx),
             })
@@ -398,7 +404,7 @@ export default class KeepDetails extends View {
                 id: "dt-open-ws",
                 icon: ACTION_ICON.openFolder,
                 tip: t("ctx.openInFinder"),
-                size: "sm",
+                size: "tray",
                 onClick: () => openLocalFolder(effCwd, effMachine ?? null),
               })
             )
@@ -408,7 +414,7 @@ export default class KeepDetails extends View {
               id: "dt-copy-ws",
               icon: "copy",
               tip: t("ctx.copyPath"),
-              size: "sm",
+              size: "tray",
               onClick: (_e, cx) => {
                 copyToClipboard(effCwd, cx);
                 showToast(t("toast.pathCopied"));
@@ -431,7 +437,7 @@ export default class KeepDetails extends View {
                 id: "dt-open-ph",
                 tip: t("projectHome.openTip"),
                 icon: "home",
-                size: "sm",
+                size: "tray",
                 onClick: () => openProjectHome(uProj.projectId, { bindingKey: activeBinding?.bindingKey }),
               }),
           })
@@ -444,13 +450,12 @@ export default class KeepDetails extends View {
           icons: () =>
             h_flex()
               .items_center()
-              .gap(2)
               .child(
                 zedIconBtn(c, {
                   id: "dt-view-changes",
                   icon: "file-diff",
                   tip: t("details.viewChanges"),
-                  size: "sm",
+                  size: "tray",
                   onClick: (_e, cx) => openRightPanel("diff", cx),
                 })
               )
@@ -459,7 +464,7 @@ export default class KeepDetails extends View {
                   id: "dt-copy-br",
                   icon: "copy",
                   tip: t("details.copyBranch"),
-                  size: "sm",
+                  size: "tray",
                   onClick: (_e, cx) => {
                     copyToClipboard(effBranch, cx);
                     showToast(t("common.copied"));
@@ -490,7 +495,7 @@ export default class KeepDetails extends View {
                   id: `dt-open-pr-${i}`,
                   icon: "external-link",
                   tip: t("details.openPr"),
-                  size: "sm",
+                  size: "tray",
                   onClick: (_e, cx) => openExternalUrl(url, cx),
                 })
             : null,
@@ -502,24 +507,21 @@ export default class KeepDetails extends View {
       const known = Array.isArray(info.trackedPrs);
       const vis = prVisual(c, info.pr);
       wsRows.push(() =>
-        this.kv(
-          c,
-          known ? t("details.branchPr") : t("details.pullRequest"),
-          known ? `#${info.pr.number} · ${vis.state} (${t("details.notOwned")})` : `#${info.pr.number} · ${vis.state}`,
-          {
-            valColor: known ? c.dim : vis.color,
-            icons: info.pr.url
-              ? () =>
-                  zedIconBtn(c, {
-                    id: "dt-open-pr",
-                    icon: "external-link",
-                    tip: t("details.openPr"),
-                    size: "sm",
-                    onClick: (_e, cx) => openExternalUrl(info.pr.url, cx),
-                  })
-              : null,
-          }
-        )
+        this.kv(c, known ? t("details.branchPr") : t("details.pullRequest"), `#${info.pr.number} · ${vis.state}`, {
+          // Another thread's pull request is a plain fact here; this thread's own shows its state color.
+          valColor: known ? null : vis.color,
+          note: known ? `(${t("details.notOwned")})` : null,
+          icons: info.pr.url
+            ? () =>
+                zedIconBtn(c, {
+                  id: "dt-open-pr",
+                  icon: "external-link",
+                  tip: t("details.openPr"),
+                  size: "tray",
+                  onClick: (_e, cx) => openExternalUrl(info.pr.url, cx),
+                })
+            : null,
+        })
       );
     }
 

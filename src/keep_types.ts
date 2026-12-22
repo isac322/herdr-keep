@@ -108,9 +108,8 @@ export interface ThemePalette {
   popover: Color;
   raised: Color;
   hover: Color;
+  /** A stored choice, with `accentText` label and icon, or the current item of a list, with the `selRail` line. */
   selected: Color;
-  /** A stored choice: segment, chip, card. `selected` is the open item of a list. Takes `fg` and `muted` text. */
-  segSelected: Color;
   active: Color;
   btnBg: Color;
   inputBg: Color;

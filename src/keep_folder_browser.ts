@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import type { Element } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
+import { v_flex, h_flex, type InputState } from "gpui-base";
 import type { KeepCx, ThemePalette, ViewScope } from "./keep_types.ts";
 import {
   I,
@@ -21,7 +21,7 @@ import {
   zedVirtualList,
   AsyncLoader,
   normalizeKey,
-  trackInputFocus,
+  newTextInput,
   flexTruncateText,
   setQaScopeMeta,
   scheduleSafeTimer,
@@ -143,8 +143,8 @@ export class FolderBrowserController {
     this._dirCache = new Map();
     this._homeByMachine = new Map();
     this._pendingRemembered = null;
-    this.pathInput = trackInputFocus(InputState.new({ placeholder: t("browser.pathPlaceholder") }));
-    this.filterInput = trackInputFocus(InputState.new({ placeholder: t("browser.filterPlaceholder") }));
+    this.pathInput = newTextInput({ placeholder: t("browser.pathPlaceholder") });
+    this.filterInput = newTextInput({ placeholder: t("browser.filterPlaceholder") });
     onInputChange(this.filterInput, (_e, c2) => {
       if (this._settingFilter || this._closed) return;
       this.filterQuery = this.filterInput.value();

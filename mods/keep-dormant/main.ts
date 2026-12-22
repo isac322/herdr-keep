@@ -23,7 +23,6 @@ import {
   formatTimeClock,
   resumeThread,
   unarchiveThread,
-  deleteThread,
   selectThread,
   resolveHandoffTabKey,
   getActiveHandoffForTab,
@@ -42,7 +41,6 @@ import {
   renderHostPill,
   zedBtn,
   zedIconBtn,
-  zedVRule,
   zedPill,
   zedInteractive,
   withFrameSnapshot,
@@ -799,21 +797,6 @@ export default class KeepDormant extends View {
                   .flex_none()
                   .gap(8)
                   .items_center()
-                  .child(
-                    zedBtn(c, {
-                      id: "dormant-delete",
-                      label: narrow ? null : t("common.delete"),
-                      tooltip: narrow ? t("common.delete") : null,
-                      icon: ACTION_ICON.delete,
-                      variant: "dangerText",
-                      size: "xs",
-                      disabled: isResuming,
-                      onClick: () => {
-                        if (tabId) deleteThread(tabId);
-                      },
-                    })
-                  )
-                  .child(zedVRule(c))
                   .when(Boolean(backup), (el) =>
                     el
                       .child(
@@ -848,6 +831,7 @@ export default class KeepDormant extends View {
                       zedBtn(c, {
                         id: "dormant-resume-keep",
                         label: settled ? t("dormant.resumeKeepSettled") : t("dormant.resumeKeepSnoozed"),
+                        variant: "ghost",
                         size: "xs",
                         disabled: isResuming,
                         onClick: () => triggerResume(true),

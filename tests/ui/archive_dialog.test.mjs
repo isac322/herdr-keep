@@ -167,6 +167,8 @@ describe("Archived threads", () => {
     await clickRowAction(m, "restore", "arch-api");
     await drv.flushAsync();
     const restored = m.render();
+    const cardH = (frame) => nodeProps(drv.findById(frame.tree, "keep-archive-card").node).h;
+    const restoredH = cardH(restored);
     assert.equal(drv.core.getState().sessions["arch-api"].shelf, "active");
     assert.equal(restored.has("archive-row-arch-api"), false);
     assert.match(restored.text(), /Restored “API notes” to the sidebar/);
@@ -176,6 +178,8 @@ describe("Archived threads", () => {
     assert.equal(drv.core.getState().sessions["arch-api"].shelf, "archived");
     assert.equal(undone.has("archive-row-arch-api"), true);
     assert.equal(undone.has("archive-toast"), false);
+    const { UI } = drv.core;
+    assert.equal(cardH(undone) - restoredH, UI.listRowH - UI.dlgActionH, "undo has its own strip, off the rows");
     assert.equal(drv.host.overlays.length, 0);
   });
 
@@ -361,7 +365,7 @@ describe("delete confirmation", () => {
 });
 
 describe("pull request list", () => {
-  test("lists pull requests of open threads first and keeps its height across filters", async () => {
+  test("lists pull requests of open threads first and fits its height to the filter", async () => {
     const drv = createUiDriver({ virtualClock: true });
     activeDrv = drv;
     drv.seedWorkspace();
@@ -392,8 +396,8 @@ describe("pull request list", () => {
       view.filter = filter;
       return nodeProps(drv.findById(view.render(drv.makeCx()), "keep-prs-card").node)?.h;
     };
-    assert.ok(height("OPEN") > 0);
-    assert.equal(height("OPEN"), height("ALL"));
+    assert.equal(height("ALL") - height("OPEN"), 7 * drv.core.UI.listRowH);
+    assert.ok(height("OPEN") > 2 * drv.core.UI.listRowH);
     view.close();
   });
 });

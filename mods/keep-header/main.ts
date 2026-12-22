@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
-import { h_flex, InputState, ScrollHandle } from "gpui-base";
+import { h_flex, type InputState, ScrollHandle } from "gpui-base";
 import { run, nextCommand, window as hostWindow, checking, setShared, openOverlay, closeOverlay } from "herdr";
 import {
   C,
@@ -90,7 +90,7 @@ import {
   zedInteractive,
   flexTruncateText,
   normalizeKey,
-  trackInputFocus,
+  newTextInput,
   clearFocusedField,
   focusThreadContent,
   setInputFocusTracked,
@@ -358,10 +358,13 @@ export default class KeepHeader extends View {
     const curTitle = sess?.title || (tab?.name && tab.name !== String(tab?.index) ? tab.name : "") || "";
     closeActivePopup("action");
     if (!this._renameInput) {
-      this._renameInput = trackInputFocus(InputState.new({ placeholder: t("header.renamePlaceholder") }), {
-        initialFocused: true,
-        field: "header-rename",
-      });
+      this._renameInput = newTextInput(
+        { placeholder: t("header.renamePlaceholder") },
+        {
+          initialFocused: true,
+          field: "header-rename",
+        }
+      );
       this._renameInput.on("submit", (_e, c2) => this.commitRename(c2));
     }
     this._renameTabId = tabId;
@@ -1650,7 +1653,6 @@ export default class KeepHeader extends View {
                             info.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
                             "keep-header.toggle_settle"
                           ),
-                          active: info.settled,
                           quiet,
                           onClick: () => requestSettleThread(tab.id, !info.settled, "manual"),
                         })

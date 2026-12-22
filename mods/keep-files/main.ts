@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
+import { v_flex, h_flex, type InputState } from "gpui-base";
 import type { VirtualListScrollHandle } from "gpui-base";
 import * as gpuiBase from "gpui-base";
 import {
@@ -46,7 +46,7 @@ import {
   zedNotice,
   zedSearchBar,
   createPlaceholderSync,
-  trackInputFocus,
+  newTextInput,
   clearFocusedField,
   normalizeKey,
   onInputChange,
@@ -216,9 +216,12 @@ export default class KeepFiles extends View {
   }
 
   makeFilterInput(value: string): InputState {
-    const input = trackInputFocus(InputState.new({ placeholder: t("files.filterPlaceholder"), value }), {
-      field: "files-filter",
-    });
+    const input = newTextInput(
+      { placeholder: t("files.filterPlaceholder"), value },
+      {
+        field: "files-filter",
+      }
+    );
     onInputChange(input, (_e, c2) => {
       this.filterQuery = this.filterInput?.value() || "";
       c2.notify();
