@@ -14120,7 +14120,8 @@ function threadTopTabs(): Array<{ active: boolean; open: () => void }> {
     showSubAgent(tabId, address);
   };
   const children: Array<{ address: string }> = applySubtabOrder(tabId, resolveSubtabChildren(tabId, st));
-  const inSplit = (file: OpenFileTab) => stage.splitFiles.includes(fileTabKey(file.path, file.machine));
+  const inSplit = (file: OpenFileTab) =>
+    stage.mode === "split" && stage.splitFiles.includes(fileTabKey(file.path, file.machine));
   const activeFile = !onFile
     ? ""
     : stage.mode === "split" && stage.activeSplitPath
@@ -14171,10 +14172,10 @@ export function runNavigationCommand(cmd: string, cx: KeepCx | null = null): boo
   const nth = /^select_(thread|tab)_([1-9])$/.exec(cmd);
   const command = NAVIGATION_COMMANDS[cmd];
   if (!nth && !command) return false;
-  const dialogs = (shared(OPEN_DIALOGS_KEY) as Record<string, string> | null) || {};
-  if (Object.keys(dialogs).length > 0) {
-    // The new thread dialog picks an agent with the same number keys.
-    if (nth && dialogs["keep-new-thread"]) run(`keep-new-thread.quick_agent_${nth[2]}`);
+  const dialogs = Object.keys((shared(OPEN_DIALOGS_KEY) as Record<string, string> | null) || {});
+  if (dialogs.length > 0) {
+    // The new thread dialog picks an agent with the same number keys, unless another dialog covers it.
+    if (nth && dialogs.length === 1 && dialogs[0] === "keep-new-thread") run(`keep-new-thread.quick_agent_${nth[2]}`);
   } else if (!nth) {
     command(cx);
   } else {

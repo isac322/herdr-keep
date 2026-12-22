@@ -157,6 +157,9 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     };
     assert.deepEqual(await pressBehind("next_thread"), []);
     assert.deepEqual(await pressBehind("select_thread_2"), ["keep-new-thread.quick_agent_2"]);
+    const { view: stacked } = mountView("keep-new-project", { overlay: "ov-np" });
+    assert.deepEqual(await pressBehind("select_thread_2"), [], "a dialog on top keeps the one below it");
+    stacked.close?.();
     dialog.close?.();
     assert.deepEqual(await pressBehind("select_thread_2"), ["tab.select"], "keys work again once it closes");
     header.close?.();
@@ -187,6 +190,12 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     assert.equal(await press("next_tab"), "terminal", "wraps back to the main terminal");
     assert.equal(await press("prev_tab"), files.at(-1));
     assert.equal(await press("select_tab_1"), "terminal");
+
+    // Leaving split view keeps the split list, but the header draws files in plain order again.
+    core.splitFileTab("tb1", files[0], null, "row");
+    core.setFileStageMode("tb1", "terminal_full");
+    core.activateFileTab("tb1", files[1], null);
+    assert.equal(await press("next_tab"), "terminal", "the last file in the header wraps to the terminal");
   });
   test("3-(3): keep-header tooltips, breadcrumb, popup toggle both orders & inline rename", async () => {
     const drv = createUiDriver();
