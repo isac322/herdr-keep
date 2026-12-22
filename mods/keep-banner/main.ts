@@ -66,7 +66,6 @@ export default class KeepBanner extends View {
               zedBtn(c, {
                 id: "banner-refresh-peers",
                 label: t("common.refresh"),
-                variant: "ghost",
                 size: "xs",
                 onClick: (_e, cx) => {
                   refreshDaemonPeers()
@@ -80,7 +79,6 @@ export default class KeepBanner extends View {
                 zedBtn(c, {
                   id: "banner-dismiss-peer",
                   label: t("common.dismiss"),
-                  variant: "ghost",
                   size: "xs",
                   onClick: () => {
                     mutateUi((u) => {

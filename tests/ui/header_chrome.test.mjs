@@ -782,7 +782,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           [true, false, false, 42, false],
           [false, true, true, 58, true],
           [true, true, true, 42, false],
-          [false, true, false, 38, false],
+          [false, true, false, 32, false],
         ]) {
           const settings = {
             ...core.getSettings(),
@@ -1076,23 +1076,15 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         );
         assert.deepEqual(subView.scroll.scrollToCalls, [], "initial Main render does not scroll child strip");
 
-        // Option A zero-jitter animated hover invariant: uniform LTI spring('width') + single w(44) target regardless of active tab
+        // Option A zero-jitter animated hover invariant: uniform LTI spring('width') + single w(44) target, held on the open tab
         const revealWidths = (tree) =>
           wtNames.map((_, i) => nodeProps(findById(tree, `subtab-actions-reveal-mbp/t-sub-${i + 1}`)?.node)?.w);
         host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-2" };
         const tActiveB = subView.render(subCx);
-        assert.deepEqual(
-          revealWidths(tActiveB),
-          [0, 0, 0, 0, 0, 0],
-          "active tab alone leaves every reveal wrapper at w(0)"
-        );
+        assert.deepEqual(revealWidths(tActiveB), [0, 44, 0, 0, 0, 0], "the open tab shows its buttons");
         hoverElement(tActiveB, "subtab-child-1", true);
         const tHoverB = subView.render(subCx);
-        assert.deepEqual(
-          revealWidths(tHoverB),
-          [0, 44, 0, 0, 0, 0],
-          "hovering active child B sets only B reveal wrapper to w(44)"
-        );
+        assert.deepEqual(revealWidths(tHoverB), [0, 44, 0, 0, 0, 0], "hovering the open tab changes no width");
         const revB = findById(tHoverB, "subtab-actions-reveal-mbp/t-sub-2")?.node;
         assert.equal(nodeProps(revB)?.spring?.[0], "width", "B uses unified LTI spring width");
         assert.equal(nodeProps(revB)?.spring?.[1]?.response, 150, "B spring response = 150");
@@ -1106,8 +1098,8 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         const tHoverC = subView.render(subCx);
         assert.deepEqual(
           revealWidths(tHoverC),
-          [0, 0, 44, 0, 0, 0],
-          "moving hover B->C switches target cleanly to [0, 0, 44, ...]"
+          [0, 44, 44, 0, 0, 0],
+          "moving hover B->C switches target cleanly and leaves the open tab as it was"
         );
         const revC = findById(tHoverC, "subtab-actions-reveal-mbp/t-sub-3")?.node;
         assert.equal(nodeProps(revC)?.spring?.[0], "width", "C uses identical LTI spring width");
@@ -1117,15 +1109,15 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         hoverElement(tHoverB, "subtab-child-1", false);
         assert.deepEqual(
           revealWidths(subView.render(subCx)),
-          [0, 0, 44, 0, 0, 0],
+          [0, 44, 44, 0, 0, 0],
           "stale leave from B preserves C hover state"
         );
-        // Leaving C outside closes all reveal wrappers back to w(0)
+        // Leaving C outside leaves only the open tab's buttons
         hoverElement(tHoverC, "subtab-child-2", false);
         assert.deepEqual(
           revealWidths(subView.render(subCx)),
-          [0, 0, 0, 0, 0, 0],
-          "cursor leaving C outside strip closes all reveal wrappers"
+          [0, 44, 0, 0, 0, 0],
+          "the pointer leaves the strip: only the open tab keeps its buttons"
         );
         host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
 

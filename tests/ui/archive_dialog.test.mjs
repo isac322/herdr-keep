@@ -264,7 +264,7 @@ describe("Archived threads", () => {
       }
     };
     await clickRowAction(m, "delete", "arch-api");
-    assert.match(m.render().text(), /“API notes” and its terminal session will be permanently deleted/);
+    assert.match(m.render().text(), /API notes alpha.*The thread and its terminal session will be permanently deleted/);
     assert.equal(drv.core.getState().sessions["arch-api"].shelf, "archived");
     assert.deepEqual(deleted, []);
     await click(m, "archive-confirm-cancel");
@@ -345,6 +345,13 @@ describe("delete confirmation", () => {
       }
     );
     assert.equal(core.worktreeDeleteNote(["main"]), null, "a local checkout stays");
+    core.mutateState((d) => {
+      d.sessions.far = drv.patchSessionView(session("far", "/srv/shop"), {
+        machine: "build-box",
+        snapshot: { agent: "shell", cwd: "/srv/shop", branch: "fix/cart", title: "far" },
+      });
+    });
+    assert.deepEqual({ ...core.deleteSubject("far") }, { title: "far", place: "shop · fix/cart · @build-box" });
     rule("never");
     assert.deepEqual(
       { ...core.worktreeDeleteNote(["wt", "main"]) },

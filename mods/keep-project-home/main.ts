@@ -69,6 +69,7 @@ import {
   shortFolder,
   modifiedPill,
   renderThreadStatus,
+  renderCompletion,
   workingLabel,
   formatTimeLeft,
   isWindowVisible,
@@ -1325,14 +1326,7 @@ export default class KeepProjectHome extends View {
         const label = t("sidebar.childWorkingBadge", { n: view.children.working });
         return renderThreadStatus(c, { icon: "spinner", color: c.working, label });
       }
-      if (view.badge?.id === "completed") {
-        return renderThreadStatus(c, {
-          icon: "check",
-          color: view.unread ? c.done : c.dim,
-          label: age,
-          labelColor: view.unread ? c.done : c.dim,
-        });
-      }
+      if (view.badge?.id === "completed") return renderCompletion(c, { unread: Boolean(view.unread), label: age });
       if (view.isUnloaded) {
         return renderThreadStatus(c, { icon: ACTION_ICON.sleep, color: c.dim, label: t("badge.sleeping") });
       }
@@ -1372,7 +1366,7 @@ export default class KeepProjectHome extends View {
       .child(
         flexTruncateText(row.title, {
           size: UI.fsControl,
-          weight: "medium",
+          weight: live ? "medium" : "normal",
           color: unnamed ? c.muted : live ? c.fg : c.dim,
         })
       )
@@ -1485,7 +1479,7 @@ export default class KeepProjectHome extends View {
       const hEff = this._viewH > 0 ? this._viewH : 700;
       const narrowHome = wEff < 700;
       // The launcher lives beside the sidebar, so size it from its own pane.
-      const stackLaunch = wEff < 520;
+      const stackLaunch = wEff < 500;
       const padTop = hEff < 700 ? 24 : 48;
       // Space under the launch row's triggers at the top scroll position: masthead, name field and
       // one or two control rows are above. 16 leaves the popup's gap and a margin.
@@ -1498,17 +1492,18 @@ export default class KeepProjectHome extends View {
       const wtPopOpen = effIsGit && worktreeList.length > 0 && this.popover === "worktrees";
 
       const currentBranch = binding.currentBranch || cachedInfo?.current || "HEAD";
+      // One width for every branch name, so neither the field nor anything else moves with it.
+      const baseW = stackLaunch ? 132 : narrowHome ? 164 : 220;
+      // What a worktree starts from, beside its branch. Without one the checkout is named above.
       const slotBaseEl = (): Element => {
-        // A Local thread runs in the checkout named beside the folder above.
-        if (!isWt) return div().flex_1();
         if (!baseSelectable) {
           const [icon, text] = existingWt
             ? ["folder-git", t("projectHome.existingWorktreeReadout")]
             : ["git-branch", t("projectHome.existingBranchReadout")];
           return h_flex()
             .id("ph-slot-branch")
-            .flex_1()
-            .min_w(0)
+            .w(baseW)
+            .flex_none()
             .overflow_hidden()
             .h_full()
             .pl(10)
@@ -1557,10 +1552,10 @@ export default class KeepProjectHome extends View {
           }
         );
         return Popup.new("ph-pop-wrap-base", baseTrigger)
-          .flex_1()
-          .min_w(0)
+          .w(baseW)
+          .flex_none()
           .h_full()
-          .anchor(narrowHome ? "top_right" : "top_left")
+          .anchor("top_right")
           .when(basePopOpen, (p) =>
             p.content(this.wrapPopoverContent("base", this.renderBasePopover(binding, resolvedBase, wEff, popMaxH)))
           );
@@ -1902,10 +1897,11 @@ export default class KeepProjectHome extends View {
           .id("ph-input-row")
           .w_full()
           .h(UI.inputH)
+          .gap(8)
           .items_center()
           .child(
             div()
-              .w(56)
+              .w(48)
               .flex_none()
               .text_size(UI.fsSub)
               .font_medium()
@@ -1960,7 +1956,8 @@ export default class KeepProjectHome extends View {
               .when(isOnline && isInputFocused(activeInput, cx), (el) =>
                 el.child(div().absolute().left(0).right(0).bottom(0).border_b(2).border_color(c.focusBorder))
               )
-          );
+          )
+          .when(isWt, (row) => row.child(slotBaseEl()));
 
       const modeKey = formatStroke("alt-w");
       const modeTip = t("newThread.modeTip", { key: modeKey });
@@ -2032,7 +2029,7 @@ export default class KeepProjectHome extends View {
                   .items_stretch()
                   .when(stackLaunch, (row) => row.w_full())
                   .when(!stackLaunch, (row) => row.flex_1())
-                  .child(slotBaseEl())
+                  .child(div().flex_1())
                   .child(
                     zedBtn(c, {
                       id: "ph-cta-start",

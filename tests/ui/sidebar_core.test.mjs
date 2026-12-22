@@ -374,6 +374,37 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
+  test("An unread result has a filled check and a heavier title than a read one", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { view, cx, open } = mountList(drv, 3, 900);
+    try {
+      open("r0");
+      const base = view._motionItems.get("r1");
+      const look = (unread, overrides) => {
+        const item = { ...base, unread, badge: { id: "completed" } };
+        const settings = { ...drv.core.getSettings(), ...overrides };
+        const sec = overrides.boringSidebarEnabled ? "folder" : "active";
+        const srcs = [];
+        const weights = new Set();
+        walkTree(view.rowNodeFor(drv.core.C(), item, sec, settings, "r0", drv.now()), (n) => {
+          const props = nodeProps(n);
+          if (/check/.test(props?.src || "")) srcs.push(path.basename(props.src));
+          if (nodeChildren(n)?.includes(item.title)) {
+            weights.add(Object.hasOwn(props, "font_medium") ? "medium" : "normal");
+          }
+        });
+        return { srcs, weights: [...weights] };
+      };
+      for (const overrides of [{ boringSidebarEnabled: false }, { boringSidebarEnabled: true }]) {
+        assert.deepEqual(look(true, overrides), { srcs: ["circle-check-filled.svg"], weights: ["medium"] });
+        assert.deepEqual(look(false, overrides), { srcs: ["check.svg"], weights: ["normal"] });
+      }
+    } finally {
+      view.close();
+    }
+  });
+
   test("On Project home the status bar names the machine, the repository and its open pull requests", () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -515,9 +546,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           assert.equal(height(base, {}, sec), 42, "Compact shelves ignore the width");
         }
         assert.equal(height({ ...base, pinned: false }, { uxCompactRows: true }), 42, "Compact lists ignore the width");
-        assert.equal(height({ ...base, pinned: false }, { boringSidebarEnabled: true }), 38);
+        assert.equal(height({ ...base, pinned: false }, { boringSidebarEnabled: true }), 32);
         assert.equal(height(base, { uxCompactRows: true }), expected, "Pins stay full cards in a compact list");
-        assert.equal(height(base, { boringSidebarEnabled: true }), 38, "Pins are one-line rows by project");
+        assert.equal(height(base, { boringSidebarEnabled: true }), 32, "Pins are one-line rows by project");
 
         const node = card(base);
         const text = drv.collectText(node);
@@ -837,7 +868,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(nodeProps(title).text_size > core.UI.fsMeta, "The session title is larger than the metadata");
       assert.equal(nodeProps(title).line_height, "19px", "GPUI treats numeric line heights as font multipliers");
       assert.equal(activeH, 73);
-      assert.ok(Object.hasOwn(nodeProps(title), "font_medium"), "Selecting a card does not reflow its title");
+      assert.ok(!Object.hasOwn(nodeProps(title), "font_medium"), "Selecting a read thread does not reflow its title");
       // Verify bottom shelf compact row title steps down to fsSub
       const shelfRow = findById(getTree(), "th-item-tb2").node;
       const collectTextSizes = (root) => {
@@ -871,7 +902,6 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       };
       const unselectedCard = view.rowNodeFor(core.C(), unselectedItem, "active", core.getSettings(), "tb1", Date.now());
       const unselTitle = findById(unselectedCard, "ra-title-tb-unsel").node;
-      assert.ok(Object.hasOwn(nodeProps(unselTitle), "font_medium"), "Unselected non-attention title uses medium");
       assert.ok(
         !Object.hasOwn(nodeProps(unselTitle), "font_semibold"),
         "Unselected non-attention title avoids semibold"
@@ -1522,7 +1552,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           dmIds.includes("dormant-resume-keep"),
         "keep-dormant settled status strip renders both resume choices; Delete is in the thread menu"
       );
-      assert.ok(dmTxt.includes(core.t("dormant.promptHintSettled")), "keep-dormant renders shortcut resume hint");
+      assert.ok(dmTxt.includes(core.t("dormant.promptHintActive")), "keep-dormant renders shortcut resume hint");
       clickElement(dmTree, "dormant-resume-primary");
       await flushAsync();
       await flushAsync();
@@ -2898,6 +2928,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const shown = () => drv.collectIds(view.render(cx)).filter((id) => ["th-item-r6", "th-item-r7"].includes(id));
       assert.equal(shown().length, 1);
       assert.ok(headText().includes(core.t("sidebar.showMore", { n: 1 })));
+      assert.ok(headText().some((text) => text.startsWith(core.t("sidebar.shownOf", { n: 1, total: 2 }))));
       hover(true);
       drv.clickElement(view.render(cx), "sec-hdr-working");
       assert.equal(shown().length, 2, "The head shows the rest, also under the pointer");

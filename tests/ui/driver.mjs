@@ -528,10 +528,37 @@ export function createUiDriver(opts = {}) {
     return cx;
   }
 
+  // The host's single-use rule, as `herdr-app check` reports it: a child takes no further calls and
+  // no second parent; an element in a named slot can still be styled but not placed again.
+  const nameOf = (m) => {
+    const text = m.id ? "" : collectText({ _meta: m }).join(" ").slice(0, 60);
+    return `\`${m.tag}\` (id: ${m.id ?? "none"}${text ? `, text: "${text}"` : ""})`;
+  };
+
+  function assertNotAttached(m, by) {
+    if (m.attached !== "child") return;
+    throw new Error(`element ${nameOf(m)} was already added to a parent; elements are single-use values (${by()})`);
+  }
+
+  function attach(parent, el, as) {
+    const m = el?._meta;
+    if (m) {
+      const by = () => `${as} of ${nameOf(parent)}`;
+      if (m === parent) throw new Error(`an element cannot be added to itself: ${nameOf(m)}`);
+      assertNotAttached(m, by);
+      if (m.attached === "slot") {
+        throw new Error(`element ${nameOf(m)} already fills a slot and cannot be added again (${by()})`);
+      }
+      m.attached = as;
+    }
+    parent.children.push(el);
+  }
+
   class MockElement {
     constructor(tag, initProps = {}) {
       this._meta = {
         tag,
+        attached: null,
         id: initProps.id || null,
         children: [],
         handlers: {},
@@ -543,23 +570,24 @@ export function createUiDriver(opts = {}) {
       const proxy = new Proxy(this, {
         get(target, prop) {
           if (prop in target) return target[prop];
-          if (prop === "then") return undefined;
+          if (prop === "then" || prop === "toJSON") return undefined;
           return (...args) => {
             const m = target._meta;
+            if (prop !== "when" && prop !== "map") assertNotAttached(m, () => `call to ${String(prop)}()`);
             if (prop === "id") {
               m.id = args[0];
             } else if (prop === "tooltip") {
               m.tooltip = args[0];
             } else if (prop === "child") {
-              if (args[0] !== null && args[0] !== undefined && args[0] !== false) m.children.push(args[0]);
+              if (args[0] !== null && args[0] !== undefined && args[0] !== false) attach(m, args[0], "child");
             } else if (prop === "children") {
               for (const c of args[0] || []) {
-                if (c !== null && c !== undefined && c !== false) m.children.push(c);
+                if (c !== null && c !== undefined && c !== false) attach(m, c, "child");
               }
             } else if (prop === "content") {
               if (args[0] !== null && args[0] !== undefined && args[0] !== false) {
                 m.props.content = args[0];
-                m.children.push(args[0]);
+                attach(m, args[0], "slot");
               }
             } else if (prop === "when") {
               if (args[0] && typeof args[1] === "function") {
@@ -798,7 +826,7 @@ export function createUiDriver(opts = {}) {
     Popup: {
       new: (id, trigger) => {
         const el = new MockElement("Popup", { id });
-        if (trigger !== null && trigger !== undefined && trigger !== false) el._meta.children.push(trigger);
+        if (trigger !== null && trigger !== undefined && trigger !== false) attach(el._meta, trigger, "slot");
         return el;
       },
     },

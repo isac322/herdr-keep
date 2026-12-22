@@ -440,7 +440,7 @@ export default class KeepSubtabs extends View {
         return { label, context: context !== label ? context : null };
       });
       // Names share the strip while it is theirs alone; beside open files they stay short. A tab adds
-      // its padding, dot and context to the name, and one hovered tab adds its two buttons.
+      // its padding, dot and context to the name, and the open tab and a hovered one each add their two buttons.
       const nameMaxW =
         showRightFileZone || this._availSlotWidth <= 0
           ? 138
@@ -449,7 +449,7 @@ export default class KeepSubtabs extends View {
               tabTexts.map(({ label }) => estimateTextW(label, UI.fsControl)),
               tabTexts.reduce(
                 (room, { context }) => room - 36 - (context ? 20 + Math.min(96, estimateTextW(context)) : 0),
-                this._availSlotWidth - 44
+                this._availSlotWidth - 88
               ),
               138,
               240
@@ -826,7 +826,7 @@ export default class KeepSubtabs extends View {
                 children.map((child, idx) => {
                   const { label, context: contextText } = tabTexts[idx];
                   const active = shownAddr === child.address;
-                  const hovered = this._hoveredChildAddr === child.address;
+                  const reveal = active || this._hoveredChildAddr === child.address;
                   const dragLeft = this._dragActive?.targetKey === child.address && !this._dragActive.after;
                   const dragRight = this._dragActive?.targetKey === child.address && this._dragActive.after;
                   const draggingSelf = this._dragActive?.key === child.address;
@@ -918,8 +918,8 @@ export default class KeepSubtabs extends View {
                                   .flex_none()
                                   .min_w(0)
                                   .h(18)
-                                  .w(hovered ? 44 : 0)
-                                  .opacity(hovered ? 1 : 0)
+                                  .w(reveal ? 44 : 0)
+                                  .opacity(reveal ? 1 : 0)
                                   .overflow_hidden()
                                   .spring("width", { response: 150, damping: 1 })
                                   .transition("opacity", { duration: 110, easing: "ease-out" })
@@ -934,32 +934,31 @@ export default class KeepSubtabs extends View {
                                       .justify_end()
                                       .gap(2)
                                       .child(
-                                        zedHoverGroup(`subtab-child-${idx}`, () =>
+                                        zedHoverGroup(active ? null : `subtab-child-${idx}`, () =>
                                           zedIconBtn(c, {
                                             id: `subtab-detach-${idx}`,
                                             icon: "arrow-up-right",
                                             tip: t("subtabs.detachTip"),
                                             size: "xs",
                                             onClick: () => {
-                                              if (this._hoveredChildAddr === child.address) {
+                                              if (active || this._hoveredChildAddr === child.address)
                                                 detachChild(tab.id, child.address);
-                                              }
                                             },
                                           })
                                         )
                                       )
                                       .child(
-                                        zedHoverGroup(`subtab-child-${idx}`, () =>
+                                        zedHoverGroup(active ? null : `subtab-child-${idx}`, () =>
                                           zedIconBtn(c, {
                                             id: `subtab-kill-${idx}`,
-                                            icon: isSubAgentRunning(child) ? "stop" : "x",
+                                            icon: isSubAgentRunning(child) ? "circle-stop" : "x",
                                             tip: t(isSubAgentRunning(child) ? "subtabs.killTip" : "subtabs.closeTip"),
                                             size: "xs",
+                                            iconSize: isSubAgentRunning(child) ? 14 : undefined,
                                             confirmRequired: true,
                                             onClick: () => {
-                                              if (this._hoveredChildAddr === child.address) {
+                                              if (active || this._hoveredChildAddr === child.address)
                                                 stopSubAgent(tab.id, child);
-                                              }
                                             },
                                           })
                                         )

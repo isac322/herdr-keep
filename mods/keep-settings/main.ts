@@ -641,24 +641,24 @@ const WC_DAYS_STEPPER_W = 96;
  * Only the locale, the host font size or the dialog width changes it. Every connector has a lane of
  * its own: its chip sits on that lane and no other line runs behind it.
  */
-const LC_NODE_H = 44;
+const LC_NODE_H = 40;
 const LC_CHIP_H = 22;
 /** Node centers. Row 4 is the worktree rule, which runs apart from the thread's own path. */
-const LC_ROW_TOP = 46;
-const LC_ROW_DELETED = 108;
-const LC_ROW_BOTTOM = 170;
-const LC_ROW_WORKTREE = 240;
+const LC_ROW_TOP = 20;
+const LC_ROW_DELETED = 68;
+const LC_ROW_BOTTOM = 116;
+const LC_ROW_WORKTREE = 170;
 const LC_GRAPH_H = LC_ROW_WORKTREE + LC_NODE_H / 2;
 /** Two lines that meet the same side of a node leave it this far above and below its center. */
-const LC_PORT = 12;
+const LC_PORT = 9;
 /** Padding, icon and gap around a node's text (12 + 14 + 8 on the left, 12 on the right). */
 const LC_NODE_PAD = 46;
 /** Clear room between a chip and a lane that runs past it. */
 const LC_LANE_GAP = 6;
 /** Bare line on each side of a chip: enough for the arrow head and a piece of the line. */
-const LC_LINE_END = 14;
+const LC_LINE_END = 16;
 /** From the cleanup fork to the result nodes. */
-const LC_FORK_W = 20;
+const LC_FORK_W = 14;
 const LC_COLUMN_OF: Record<LcNodeId, 0 | 1 | 2> = {
   act: 0,
   snz: 0,
@@ -679,7 +679,6 @@ const LC_NODE_META: Record<LcNodeId, { key: string; sub: string | null; icon: st
   del: { key: "settings.lcNodeDeleted", sub: "settings.lcSubDeleted", icon: ACTION_ICON.delete },
   wt: { key: "settings.lcNodeWorktree", sub: "settings.lcSubWorktree", icon: "git-branch" },
 };
-const LC_GROUP_KEYS = ["settings.lcGroupVisible", "settings.lcGroupAway", "settings.lcGroupGone"] as const;
 /** The rules in the order the narrow list shows them: along the thread's path, then the worktree rule. */
 const LC_EDGES: readonly LcEdgeId[] = [
   "settle",
@@ -734,7 +733,7 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
     chipW("snzsleep") + 2 * LC_LINE_END,
     chipW("resume") + 2 * LC_LANE_GAP
   );
-  const gap1 = chipW("cleanup") + 2 * LC_LINE_END + LC_FORK_W;
+  const gap1 = chipW("cleanup") + 2 * (LC_LINE_END + LC_FORK_W);
   const slack = avail - (w0 + gap0 + w1 + gap1 + w2);
   if (slack < 0) return null;
   const x1 = w0 + gap0 + Math.floor(slack / 2);
@@ -769,7 +768,7 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
       resume: chip("resume", mid0, LC_ROW_DELETED),
       snzsleep: chip("snzsleep", mid0, LC_ROW_BOTTOM + LC_PORT),
       sleep: chip("sleep", x1 + Math.round(w1 / 2), LC_ROW_DELETED),
-      cleanup: chip("cleanup", Math.round((x1 + w1 + forkX) / 2), LC_ROW_TOP),
+      cleanup: chip("cleanup", Math.round((x1 + w1 + x2) / 2), LC_ROW_TOP),
       worktree: chip("worktree", Math.round((w0 + x2) / 2), LC_ROW_WORKTREE),
     },
     forkX,
@@ -889,12 +888,24 @@ const LC_KEEP_SHORT: Record<string, string> = {
   never: "settings.lcKeepNeverTitle",
 };
 
-/** Below this much room for the detail pane (heading + four rows) the whole tab scrolls instead. */
-const LC_DETAIL_MIN = 260;
-/** Tallest the settings dialog gets on a large window. */
-const SETTINGS_DIALOG_MAX_H = 1000;
+/** Below this much room for the detail pane (heading + two rows) the whole tab scrolls instead. */
+const LC_DETAIL_MIN = 150;
+/** The settings dialog has one height on every tab, less only in a window that is too short for it. */
+const SETTINGS_DIALOG_H = 640;
+/** Page color kept free under the scrolling body. */
+const SETTINGS_FOOT_H = 4;
 const SETTINGS_TAB_H = 30;
 const SETTINGS_CHROME_FALLBACK_H = UI.dlgHeadH + SETTINGS_TAB_H + 1;
+
+/** The line above a row of a card. Every row draws one; the card hides the first. */
+function topRule(c: ThemePalette): Element {
+  return div().absolute().top(0).left(UI.inset).right(UI.inset).border_t(1).border_color(c.ruleOnPopover);
+}
+
+/** Rows on one surface without an outline: the step from the page is its edge. */
+function card(c: ThemePalette, body: Element): Element {
+  return v_flex().w_full().flex_none().bg(c.popover).overflow_hidden().child(body.mt(-1));
+}
 
 function settingsViewport() {
   const host = globalThis as { window?: { viewport_size?: () => { width: number; height: number } } };
@@ -1196,8 +1207,6 @@ export default class KeepSettings extends View {
   } | null;
   /** Lifecycle tab measurements: `top` (presets + graph), `body` (area below the chrome). */
   _lcH!: Record<string, number>;
-  /** Height of the tab body on screen, which search results take over. */
-  _bodyH!: number;
   /** Lifecycle graph probe widths (`col0..2` and each edge id), in logical px. */
   _lcTW!: Record<string, number>;
   /** Laid-out width of each chip in the graph: its line stops there. */
@@ -1383,7 +1392,6 @@ export default class KeepSettings extends View {
     this._lcPeek = null;
     this._lcToast = null;
     this._lcH = {};
-    this._bodyH = 0;
     this._lcTW = {};
     this._lcChipW = {};
     this._lcTWKey = "";
@@ -1512,7 +1520,7 @@ export default class KeepSettings extends View {
         this._lcHot = null;
         this.lcDetailScroll?.scroll_to_item?.(0);
         this.kickEnter("lcPane");
-        if (this.lcFlowMode()) this.revealLcDetailInFlow();
+        this.revealLcDetail();
       } else {
         this.tabScrolls.automation?.scroll_to_item?.(0);
       }
@@ -1542,15 +1550,7 @@ export default class KeepSettings extends View {
     const idx = this._reveal ? order.indexOf(this._reveal) : -1;
     this._reveal = null;
     if (idx < 0 || !handle) return;
-    // Scrolling to the last card first makes the second scroll come from below, which aligns the
-    // target's top edge with the body's (scroll_to_item only scrolls as far as needed).
-    handle.scroll_to_item?.(order.length - 1);
-    this._scope?.spawn(async (c3, isClosed) => {
-      await c3?.sleep?.(32);
-      if (isClosed()) return;
-      handle.scroll_to_item?.(idx);
-      c3.notify();
-    });
+    this.scrollToTop(handle, idx, order.length - 1);
   }
 
   syncLocationInputsForScope(onlyKey: string | null = null): void {
@@ -1860,7 +1860,7 @@ export default class KeepSettings extends View {
       hint = "",
       rightEl = null,
       bodyEl = null,
-      card = true,
+      grouped = true,
       collapse = null,
     }: {
       id: string;
@@ -1870,7 +1870,7 @@ export default class KeepSettings extends View {
       /** A section that folds passes a function, so Tab skips its controls while it is closed. */
       bodyEl?: Element | (() => Element) | null;
       /** False when the body is a set of cards itself. */
-      card?: boolean;
+      grouped?: boolean;
       /**
        * An advanced section folds to its title: `summary` stands beside it while folded, and
        * `initial` is the open state the first time the section shows in this dialog.
@@ -1882,18 +1882,7 @@ export default class KeepSettings extends View {
     const open = !collapse || this._open[id];
     const body = () => {
       const el = typeof bodyEl === "function" ? bodyEl() : bodyEl!;
-      // Rows draw the line above them, so the card leaves its top edge to the first one.
-      return card
-        ? v_flex()
-            .w_full()
-            .bg(c.popover)
-            .border_l(1)
-            .border_r(1)
-            .border_b(1)
-            .border_color(c.ruleOnPopover)
-            .overflow_hidden()
-            .child(el)
-        : el;
+      return grouped ? card(c, el) : el;
     };
     const chevron = () =>
       svg(I(open ? "chevron-down" : "chevron-right"))
@@ -1934,8 +1923,8 @@ export default class KeepSettings extends View {
   /** A label between the rows of a card: the row line above it and no fill, so it is not a table head. */
   cardSubhead(c: ThemePalette, spec: Omit<Parameters<typeof zedSectionHead>[1], "bg">): Element {
     return zedSectionHead(c, { ...spec, bg: null })
-      .border_t(1)
-      .border_color(c.ruleOnPopover);
+      .relative()
+      .child(topRule(c));
   }
 
   /** ‘Override’ pill in a machine scope, or the 'Custom · host' jump pill in Fleet Common, for one settings key. */
@@ -1970,6 +1959,7 @@ export default class KeepSettings extends View {
       resetAction = null,
       resetTip = null,
       dimOff = false,
+      indent = 0,
       highlightNeeds = true,
       bg = null,
       scopeKey = null,
@@ -1980,6 +1970,8 @@ export default class KeepSettings extends View {
       resetAction?: ((ev: ClickEvent, cx: Context) => void) | null;
       resetTip?: string | null;
       dimOff?: boolean;
+      /** Extra left inset of a row that depends on the one above it. */
+      indent?: number;
       highlightNeeds?: boolean;
       bg?: Color | null;
       scopeKey?: string | null;
@@ -2046,7 +2038,7 @@ export default class KeepSettings extends View {
       ? v_flex()
           .flex_1()
           .min_w(0)
-          .pl(UI.inset - 2)
+          .pl(UI.inset - 2 + indent)
           .pr(UI.inset)
           .py(6)
           .gap(8)
@@ -2070,7 +2062,7 @@ export default class KeepSettings extends View {
       : h_flex()
           .flex_1()
           .min_w(0)
-          .pl(UI.inset - 2)
+          .pl(UI.inset - 2 + indent)
           .pr(UI.inset)
           .py(6)
           .gap(12)
@@ -2086,14 +2078,13 @@ export default class KeepSettings extends View {
           )
           .child(h_flex().flex_none().gap(6).items_center().child(resetSlot).child(control));
 
-    // Every card row draws the line above it, so the last one never doubles the card's edge.
     return h_flex()
       .id(`${idPrefix}-row`)
       .w_full()
       .min_h(40)
       .items_stretch()
-      .border_t(1)
-      .border_color(c.ruleOnPopover)
+      .relative()
+      .child(topRule(c))
       .bg(rowBg)
       .child(div().w(2).flex_none().bg(railColor))
       .child(innerBody);
@@ -2239,8 +2230,6 @@ export default class KeepSettings extends View {
       .px(12)
       .py(9)
       .bg(c.accentSurface)
-      .border_1()
-      .border_color(c.accentBorder)
       .items_center()
       .justify_between()
       .gap(10)
@@ -2472,7 +2461,7 @@ export default class KeepSettings extends View {
             label: t("settings.presetSidebarCustom"),
             size: "xs",
           }),
-      card: false,
+      grouped: false,
       bodyEl: this.pairedCards(
         SIDEBAR_PRESETS.map((p) => {
           const on = activeSidebarPreset === p.id;
@@ -2484,8 +2473,6 @@ export default class KeepSettings extends View {
               .p(8)
               .gap(8)
               .bg(on ? c.selected : c.popover)
-              .border_1()
-              .border_color(on ? c.selected : c.ruleOnPopover)
               .hover((sh) => {
                 if (!on) sh.bg(c.hover);
               })
@@ -2526,6 +2513,13 @@ export default class KeepSettings extends View {
       ),
     });
 
+    const needsGrouping = () =>
+      projectGrouped
+        ? null
+        : div()
+            .text_size(UI.fsSub)
+            .text_color(c.dim)
+            .child(`· ${t("settings.needsGrouping")}`);
     const sidebarOrgCard = this.section(c, {
       id: "set-card-sidebar-org",
       title: t("settings.cardSidebarOrgTitle"),
@@ -2574,6 +2568,8 @@ export default class KeepSettings extends View {
             ),
             {
               dimOff: !projectGrouped,
+              indent: 20,
+              extraBadges: needsGrouping(),
               highlightNeeds: true,
               resetAction:
                 (s.sidebarProjectGroupingMode || "repository") !== DEFAULT_SETTINGS.sidebarProjectGroupingMode
@@ -2597,6 +2593,8 @@ export default class KeepSettings extends View {
             ),
             {
               dimOff: !projectGrouped,
+              indent: 20,
+              extraBadges: needsGrouping(),
               highlightNeeds: true,
               resetAction:
                 Boolean(s.boringSidebarMultilineRows) !== DEFAULT_SETTINGS.boringSidebarMultilineRows
@@ -3110,13 +3108,11 @@ export default class KeepSettings extends View {
   renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
     const active = this.getActivePolicyPreset(ms);
     const cur = this.lcScopeVals(ms);
-    // One line for threads and one for worktrees; full descriptions on hover.
+    // Threads first, then worktrees; full descriptions on hover.
+    const line = (text: string) =>
+      div().w_full().text_size(UI.fsMeta).line_height("16px").text_color(c.muted).child(text);
     const lines = (id: string, values: LcVals) => {
       const parts = lcPresetParts(values);
-      const line = (text: string) =>
-        h_flex()
-          .w_full()
-          .child(flexTruncateText(text, { size: UI.fsMeta, color: c.muted }));
       return v_flex()
         .id(`set-preset-${id}-values`)
         .w_full()
@@ -3134,8 +3130,6 @@ export default class KeepSettings extends View {
           .p(8)
           .gap(4)
           .bg(on ? c.selected : c.popover)
-          .border_1()
-          .border_color(on ? c.selected : c.ruleOnPopover)
           .hover((sh) => {
             if (!on) sh.bg(c.hover);
           })
@@ -3182,8 +3176,6 @@ export default class KeepSettings extends View {
         .p(8)
         .gap(4)
         .bg(custom ? c.selected : c.popover)
-        .border_1()
-        .border_color(custom ? c.selected : c.ruleOnPopover)
         .child(
           h_flex()
             .w_full()
@@ -3205,19 +3197,12 @@ export default class KeepSettings extends View {
                   label: t("settings.lcRevert"),
                   icon: "rotate-ccw",
                   size: "xs",
-                  variant: "ghost",
                   onClick: (_e, c2) => this.applyLcPreset(base!, ms, c2),
                 })
               )
             )
         )
-        .child(
-          custom
-            ? lines("custom", cur)
-            : h_flex()
-                .w_full()
-                .child(flexTruncateText(t("settings.lcCustomHint"), { size: UI.fsMeta, color: c.muted }))
-        ),
+        .child(custom ? lines("custom", cur) : line(t("settings.lcCustomHint"))),
       {
         id: "set-preset-policy-custom",
         role: "toggle",
@@ -3280,19 +3265,26 @@ export default class KeepSettings extends View {
   }
 
   /**
-   * Short window (whole tab scrolls): bring the opened edge pane into view. scroll_to_item keeps
-   * partly visible children put, so first scroll to the end sentinel (index 3), then, a frame
-   * later, reveal the pane itself (index 2), which only moves when its top went off screen.
+   * Puts a direct child of a scroll area at its top edge. scroll_to_item only scrolls as far as needed, so
+   * going to the last child first makes the second scroll come from below.
    */
-  revealLcDetailInFlow(): void {
-    const handle = this.tabScrolls?.automation;
-    handle?.scroll_to_item?.(3);
+  scrollToTop(handle: ScrollHandle | null | undefined, idx: number, last: number): void {
+    if (!handle) return;
+    handle.scroll_to_item?.(last);
     this._scope?.spawn(async (c3, isClosed) => {
       await c3?.sleep?.(32);
       if (isClosed()) return;
-      handle?.scroll_to_item?.(2);
+      handle.scroll_to_item?.(idx);
       c3.notify();
     });
+  }
+
+  /** Where the whole tab scrolls, brings the settings of the chosen edge into view. */
+  revealLcDetail(): void {
+    const handle = this.tabScrolls?.automation;
+    // In the list each rule is a child after the presets, with the end space last.
+    if (!this.lcGeomNow()) this.scrollToTop(handle, 1 + LC_EDGES.indexOf(this._lcSel), 1 + LC_EDGES.length);
+    else if (this.lcFlowMode()) this.scrollToTop(handle, 1, 1);
   }
 
   /**
@@ -3328,7 +3320,8 @@ export default class KeepSettings extends View {
     const pb = PathBuilder as any;
     const win = (globalThis as any).window;
     if (typeof pb?.stroke !== "function" || typeof win?.paint_path !== "function") return [];
-    const color: Color = active ? c.accentText : line.kind === "on" ? c.muted : c.dim;
+    // The dash alone tells the kinds apart, so the lines stay behind the values.
+    const color: Color = active ? c.accentText : c.disabled;
     const out: Element[] = [];
     const pts = line.pts.map(([x, y]): [number, number] => [x, y]);
     if (line.arrow) {
@@ -3366,7 +3359,7 @@ export default class KeepSettings extends View {
       break;
     }
     for (const piece of pieces) {
-      let b = pb.stroke(active ? 2.5 : 1.5);
+      let b = pb.stroke(active ? 2 : 1.5);
       // Selection recolors and thickens the line but keeps its dash, so an off rule still reads as off.
       if (line.kind !== "on") {
         const [dash, gap] = line.kind === "off" ? [5, 4] : [1.5, 3];
@@ -3509,7 +3502,8 @@ export default class KeepSettings extends View {
     const hot = this._lcHot === id && !sel;
     const peek =
       Boolean(peekVals) && lcChipLabel(id, v, true).join("|") + lcEdgeKind(id, v) !== `${name}|${fullValue}${kind}`;
-    const bg = sel || peek ? c.selected : hot ? c.hover : c.popover;
+    // In the graph the value is the control; in the list the whole row is.
+    const bg = sel || peek ? c.selected : hot ? c.hover : maxW != null ? c.raised : c.popover;
     const body = this.lcChipBody(
       name,
       value,
@@ -3539,7 +3533,7 @@ export default class KeepSettings extends View {
             .bg(bg)
             .child(flexTruncateText(`${from} → ${to}`, { size: UI.fsControl, weight: "medium", color: c.fg }))
             .child(body);
-    const rule = zedInteractive(el, {
+    return zedInteractive(el, {
       id: `set-lc-chip-${id}`,
       role: "button",
       label: t("settings.lcChipTip", { from, to, name, value: fullValue }),
@@ -3547,68 +3541,29 @@ export default class KeepSettings extends View {
       onHover: (hov, c2) => this.hoverLcEdge(id, hov, c2),
       onClick: (_e, c2) => this.pickLcEdge(id, c2),
     });
-    if (maxW == null || !(sel || hot)) return rule;
-    // The pencil hangs outside the label, so showing it moves nothing.
-    return div()
-      .relative()
-      .flex_none()
-      .child(rule)
-      .child(
-        div()
-          .absolute()
-          .top(0)
-          .left("100%")
-          .ml(-2)
-          .w(UI.iconXs + 2)
-          .h(LC_CHIP_H)
-          .flex()
-          .items_center()
-          .bg(bg)
-          .child(
-            svg(I("pencil"))
-              .size(UI.iconXs)
-              .text_color(sel ? c.accentText : c.fg)
-          )
-      );
   }
 
-  /** The rules as rows, for a dialog too narrow for the graph. */
-  renderLcList(c: ThemePalette, v: LcVals, peekVals: LcVals | null): Element {
-    return v_flex()
-      .id("set-lc-list")
-      .w_full()
-      .children(
-        LC_EDGES.map((id, i) =>
-          div()
-            .w_full()
-            .when(i > 0, (el) => el.border_t(1).border_color(c.ruleOnPopover))
-            .child(this.lcRule(c, id, v, peekVals, null))
-        )
-      );
+  /** The rules as rows, for a dialog too narrow for the graph: the chosen one opens its settings under itself. */
+  renderLcList(c: ThemePalette, ms: Record<string, any>, pane: () => Element): Element[] {
+    const { v, peekVals } = this.lcShown(ms);
+    return LC_EDGES.map((id, i) =>
+      v_flex()
+        .relative()
+        .w_full()
+        .bg(c.popover)
+        .child(this.lcRule(c, id, v, peekVals, null))
+        .when(i > 0, (el) => el.child(topRule(c)))
+        .when(this._lcSel === id, (el) => el.child(div().w_full().pl(UI.inset).pb(6).child(pane())))
+    );
   }
 
-  /** The graph: column labels, lines, nodes and value chips. */
+  /** The graph: lines, nodes and value chips. */
   renderLcGraph(c: ThemePalette, v: LcVals, peekVals: LcVals | null, g: LcGeom): Element {
     const shown = peekVals || v;
     const lines = lcLines(g, shown);
     const target = lcTarget(shown);
 
     const root = div().id("set-lc-graph").relative().w(g.W).h(LC_GRAPH_H).flex_none();
-
-    g.cols.forEach((col, i) => {
-      root.child(
-        div()
-          .id(`set-lc-col-${i}`)
-          .absolute()
-          .left(col.x)
-          .top(0)
-          .w(col.w)
-          .text_size(UI.fsSub)
-          .text_color(c.muted)
-          .whitespace_nowrap()
-          .child(t(LC_GROUP_KEYS[i]))
-      );
-    });
 
     const paths = div().absolute().top(0).left(0).w(g.W).h(LC_GRAPH_H);
     for (const line of lines) {
@@ -3665,7 +3620,7 @@ export default class KeepSettings extends View {
           .px(12)
           .gap(8)
           .items_center()
-          .bg(c.raised)
+          .bg(c.well)
           .child(svg(I(meta.icon)).size(UI.icon).flex_none().text_color(c.muted))
           .child(
             v_flex()
@@ -3706,15 +3661,17 @@ export default class KeepSettings extends View {
     c2?.notify?.();
   }
 
-  /** Select an edge: its settings open below and, if the tab scrolls as a page, come into view. */
+  /** Select an edge: its settings open and, where the tab scrolls as a page, come into view. */
   pickLcEdge(id: LcEdgeId, c2: Context | null): void {
     this._lcHot = null;
     if (this._lcSel !== id) {
+      // A list row keeps its place unless settings close above it.
+      const moves = this.lcGeomNow() != null || LC_EDGES.indexOf(this._lcSel) < LC_EDGES.indexOf(id);
       this._lcSel = id;
       this.lcDetailScroll?.scroll_to_item?.(0);
       this.kickEnter("lcPane");
+      if (moves) this.revealLcDetail();
     }
-    if (this.lcFlowMode()) this.revealLcDetailInFlow();
     c2?.notify?.();
   }
 
@@ -3723,13 +3680,12 @@ export default class KeepSettings extends View {
     const pb = PathBuilder as any;
     const win = (globalThis as any).window;
     const sample = (kind: LcKind) => {
-      const color: Color = kind === "on" ? c.muted : c.dim;
       const box = div().w(16).h(8).flex_none().relative();
       if (typeof pb?.stroke !== "function" || typeof win?.paint_path !== "function") return box;
       let b = pb.stroke(1.5);
       if (kind === "off") b = b.dash_array([5, 4]);
       else if (kind === "manual") b = b.dash_array([1.5, 3]);
-      return box.child(win.paint_path(b.move_to(0, 4).line_to(16, 4).build(), color));
+      return box.child(win.paint_path(b.move_to(0, 4).line_to(16, 4).build(), c.disabled));
     };
     const item = (kind: LcKind, key: string) =>
       h_flex()
@@ -3761,13 +3717,27 @@ export default class KeepSettings extends View {
       .when(Boolean(trailing), (el) => el.child(trailing!));
   }
 
-  /** Presets, heading and the graph (or its list form): the part of the tab that stays put. */
-  renderLcTop(c: ThemePalette, ms: Record<string, any>): Element {
+  /** The values on screen, and those of the preset under the pointer. */
+  lcShown(ms: Record<string, any>): {
+    v: LcVals;
+    peek: (typeof POLICY_PRESETS)[number] | null;
+    peekVals: LcVals | null;
+  } {
     const v = this.lcScopeVals(ms);
-    const peek = this._lcPeek ? POLICY_PRESETS.find((p) => p.id === this._lcPeek) : null;
-    const peekVals = peek ? lcVals(lcWithPatch(ms, peek.patch), v.snoozeCount) : null;
-    // The dialog less its border, the body's side padding, and the card's border and padding.
-    const g = lcGeom(this.lcMeasure(v), Math.floor(settingsDialogW() - 4 - 4 * UI.inset));
+    const peek = POLICY_PRESETS.find((p) => p.id === this._lcPeek) || null;
+    return { v, peek, peekVals: peek ? lcVals(lcWithPatch(ms, peek.patch), v.snoozeCount) : null };
+  }
+
+  /** The graph's layout, or null when the dialog is too narrow and the rules show as a list. */
+  lcGeomNow(): LcGeom | null {
+    const v = this.lcScopeVals(this.getScopeSettingsCached(this._targetScope));
+    // The dialog less its border, the body's side padding and the card's.
+    return lcGeom(this.lcMeasure(v), Math.floor(settingsDialogW() - 2 - 4 * UI.inset));
+  }
+
+  /** Presets, heading and the graph: the part of the tab that stays put. */
+  renderLcTop(c: ThemePalette, ms: Record<string, any>, g: LcGeom | null): Element {
+    const { v, peek, peekVals } = this.lcShown(ms);
     let hint = t("settings.lcGraphHint");
     if (peek && peekVals) {
       const n = LC_EDGES.filter(
@@ -3778,43 +3748,43 @@ export default class KeepSettings extends View {
       const name = t(peek.titleKey);
       hint = n > 0 ? t("settings.lcPeekChanges", { name, n }) : t("settings.lcPeekSame", { name });
     }
-    return v_flex()
-      .w_full()
-      .flex_none()
-      .child(this.renderLcPresets(c, ms))
-      .child(this.sectionHead(c, t("settings.lcGraphTitle"), hint, g ? this.renderLcLegend(c) : null))
-      .child(
-        v_flex()
-          .relative()
-          .w_full()
-          .mb(12)
-          .bg(c.popover)
-          .border_1()
-          .border_color(c.ruleOnPopover)
-          .overflow_hidden()
-          .when(Boolean(g), (el) => el.p(UI.inset))
-          // Three columns and every edge; once all are measured the probes are gone until locale or font change.
-          .when(Object.keys(this._lcTW).length < 3 + LC_EDGES.length, (el) => el.child(this.lcProbes(c, v)))
-          .child(g ? this.renderLcGraph(c, v, peekVals, g) : this.renderLcList(c, v, peekVals))
-      );
+    return (
+      v_flex()
+        .relative()
+        .w_full()
+        .flex_none()
+        // Three columns and every edge; once all are measured the probes are gone until locale or font change.
+        .when(Object.keys(this._lcTW).length < 3 + LC_EDGES.length, (el) => el.child(this.lcProbes(c, v)))
+        .child(this.renderLcPresets(c, ms))
+        .child(this.sectionHead(c, t("settings.lcGraphTitle"), hint, g ? this.renderLcLegend(c) : null))
+        .when(Boolean(g), (el) =>
+          el.child(
+            v_flex()
+              .w_full()
+              .mb(12)
+              .p(UI.inset)
+              .bg(c.popover)
+              .child(this.renderLcGraph(c, v, peekVals, g!))
+          )
+        )
+    );
   }
 
-  /** The most height the dialog takes: 92% of the window inside its 24px margins, at most SETTINGS_DIALOG_MAX_H. */
-  settingsDialogMaxH(): number {
+  /** 92% of the window inside its 24px margins, at most SETTINGS_DIALOG_H. */
+  settingsDialogH(): number {
     const vh = Number(settingsViewport()?.height) / hostZoom();
-    return vh > 0 ? Math.min(SETTINGS_DIALOG_MAX_H, Math.floor((vh - 48) * 0.92)) : SETTINGS_DIALOG_MAX_H;
+    return vh > 0 ? Math.min(SETTINGS_DIALOG_H, Math.floor((vh - 48) * 0.92)) : SETTINGS_DIALOG_H;
   }
 
   /**
-   * Whether the tab is too short to pin the presets and graph, so the whole body scrolls. Decided from
-   * the largest dialog height and the presets + graph block (banners excluded), so a machine banner
-   * appearing never flips the layout.
+   * Whether the tab is too short to pin the presets and graph, so the whole body scrolls. Banners do
+   * not count, so a machine banner appearing never flips the layout.
    */
   lcFlowMode(): boolean {
     const top = measuredHeight(this._lcH, "top", -1);
     if (top < 0) return false;
-    const body = this.settingsDialogMaxH() - measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
-    return body - UI.inset - top - 1 < LC_DETAIL_MIN;
+    const body = this.settingsDialogH() - measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
+    return body - UI.inset - top - SETTINGS_FOOT_H < LC_DETAIL_MIN;
   }
 
   /** Banners (machine scope, offline) open inside the body over 240 ms, push the content down and close over 150 ms. */
@@ -3883,8 +3853,8 @@ export default class KeepSettings extends View {
       .py(6)
       .gap(8)
       .items_start()
-      .border_t(1)
-      .border_color(c.ruleOnPopover)
+      .relative()
+      .child(topRule(c))
       .child(svg(I("info")).size(UI.iconSm).mt(2).flex_none().text_color(c.muted))
       .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.muted).child(text));
   }
@@ -3903,8 +3873,8 @@ export default class KeepSettings extends View {
         .py(6)
         .gap(8)
         .items_center()
-        .border_t(1)
-        .border_color(c.ruleOnPopover)
+        .relative()
+        .child(topRule(c))
         .text_size(UI.fsSub)
         .text_color(c.muted)
         .hover((sh) => sh.bg(c.hover).text_color(c.fg))
@@ -4438,7 +4408,7 @@ export default class KeepSettings extends View {
       .id("set-lc-snooze-times")
       .w_full()
       .when(Boolean(scopePill), (el) =>
-        el.child(h_flex().w_full().px(12).py(6).border_t(1).border_color(c.ruleOnPopover).child(scopePill!))
+        el.child(h_flex().w_full().px(12).py(6).relative().child(topRule(c)).child(scopePill!))
       )
       .children(
         presets.map((p: SnoozePreset, idx: number) => {
@@ -4448,8 +4418,8 @@ export default class KeepSettings extends View {
             .w_full()
             .px(12)
             .py(6)
-            .border_t(1)
-            .border_color(c.ruleOnPopover)
+            .relative()
+            .child(topRule(c))
             .items_center()
             .justify_between()
             .child(
@@ -4611,8 +4581,8 @@ export default class KeepSettings extends View {
               return h_flex()
                 .px(12)
                 .py(7)
-                .border_t(1)
-                .border_color(c.ruleOnPopover)
+                .relative()
+                .child(topRule(c))
                 .justify_between()
                 .gap(10)
                 .text_size(UI.fsSub)
@@ -4685,45 +4655,27 @@ export default class KeepSettings extends View {
     return { entries, footer };
   }
 
-  /** The detail pane under the separator: an empty hint, or the chosen edge's header and settings. */
-  renderLcDetail(c: ThemePalette, ms: Record<string, any>): Element {
+  /** The chosen edge's settings. In the list they open under the rule's own row, which already names it. */
+  renderLcDetail(c: ThemePalette, ms: Record<string, any>, inList: boolean): Element {
     const id = this._lcSel;
-    const v = this.lcScopeVals(ms);
-    const [from, to] = lcEdgeEnds(id, v);
+    const [from, to] = lcEdgeEnds(id, this.lcScopeVals(ms));
     const { rows, footer } = this.renderLcEdgeRows(c, id, ms);
     return v_flex()
       .id(`set-lc-detail-${id}`)
       .w_full()
-      .child(this.sectionHead(c, `${from} → ${to}`, t(LC_EDGE_Q[id])))
+      .when(!inList, (el) => el.child(this.sectionHead(c, `${from} → ${to}`, t(LC_EDGE_Q[id]))))
       .child(
-        v_flex()
-          .w_full()
-          .bg(c.popover)
-          .border_l(1)
-          .border_r(1)
-          .border_b(1)
-          .border_color(c.ruleOnPopover)
-          .overflow_hidden()
-          .child(
-            v_flex()
-              .w_full()
-              .gap(0)
-              .children(rows.length ? rows : [this.lcInfoRow(c, t("settings.lcNoOverridesHere"))])
-          )
-          .when(Boolean(footer), (el) =>
-            el.child(
-              h_flex()
-                .w_full()
-                .px(12)
-                .py(10)
-                .bg(c.popover)
-                .border_t(1)
-                .border_color(c.ruleOnPopover)
-                .items_center()
-                .gap(10)
-                .child(footer!)
+        card(
+          c,
+          v_flex()
+            .w_full()
+            .children(rows.length ? rows : [this.lcInfoRow(c, t("settings.lcNoOverridesHere"))])
+            .when(Boolean(footer), (el) =>
+              el.child(
+                h_flex().relative().w_full().px(12).py(10).items_center().gap(10).child(footer!).child(topRule(c))
+              )
             )
-          )
+        )
       );
   }
 
@@ -4798,8 +4750,6 @@ export default class KeepSettings extends View {
       .px(12)
       .py(12)
       .bg(c.popover)
-      .border_1()
-      .border_color(c.ruleOnPopover)
       .items_center()
       .justify_between()
       .gap(10)
@@ -4888,7 +4838,6 @@ export default class KeepSettings extends View {
               id: `${idPrefix}-pick`,
               label: t("newProject.browse"),
               icon: "folder",
-              variant: "ghost",
               onClick: (_e, c2) => {
                 if (!isKeepLayoutActive()) {
                   this._keepLayoutRequired = true;
@@ -5089,15 +5038,16 @@ export default class KeepSettings extends View {
     ];
     // One header names the three columns; a row shows plain values and opens to its controls.
     const pcNarrow = settingsDialogW() < 700;
-    const pcColW = pcNarrow ? [84, 84, 84] : [124, 124, 176];
+    const pcColW = pcNarrow ? [84, 84, 84] : [124, 124, 148];
+    const pcColsW = pcColW[0] + pcColW[1] + pcColW[2];
     const pcHead = h_flex()
       .w_full()
       .h(UI.sectionHeadH)
-      // Starts over the project names (chevron, icon and two gaps in) and ends before the reset button.
+      // Starts over the project names: chevron, icon and two gaps in.
       .pl(UI.inset + UI.iconSm + 8 + 22 + 8)
-      .pr(UI.inset + 24)
-      .border_t(1)
-      .border_color(c.ruleOnPopover)
+      .pr(UI.inset)
+      .relative()
+      .child(topRule(c))
       .items_center()
       .child(flexTruncateText(t("common.project"), { size: UI.fsSub, weight: "semibold", color: c.muted }))
       .children(
@@ -5105,7 +5055,9 @@ export default class KeepSettings extends View {
           div()
             .flex_none()
             .w(pcColW[i])
-            .pr(8)
+            .pl(8)
+            .flex()
+            .justify_end()
             .child(flexTruncateText(t(key), { size: UI.fsSub, weight: "semibold", color: c.muted, flex: false }))
         )
       );
@@ -5119,7 +5071,9 @@ export default class KeepSettings extends View {
             div()
               .flex_none()
               .w(pcColW[i])
-              .pr(8)
+              .pl(8)
+              .flex()
+              .justify_end()
               .child(
                 flexTruncateText(own || pcNarrow ? value : t("settings.pcInherited", { value }), {
                   size: own ? UI.fsControl : UI.fsSub,
@@ -5156,8 +5110,8 @@ export default class KeepSettings extends View {
           ? v_flex()
               .w_full()
               .h(96)
-              .border_t(1)
-              .border_color(c.ruleOnPopover)
+              .relative()
+              .child(topRule(c))
               .child(zedEmpty(c, { title: t("settings.pcEmpty") }))
           : v_flex()
               .w_full()
@@ -5202,19 +5156,19 @@ export default class KeepSettings extends View {
                   const item = v_flex()
                     .id(`pc-proj-${idx}`)
                     .w_full()
-                    .border_t(1)
-                    .border_color(c.ruleOnPopover)
+                    .relative()
+                    .child(topRule(c))
                     .child(
                       h_flex()
                         .w_full()
-                        .pr(UI.inset)
+                        .relative()
                         .items_center()
                         .child(
                           zedDisclosureHeader(
                             h_flex()
                               .flex_1()
                               .min_w(0)
-                              .pl(UI.inset)
+                              .px(UI.inset)
                               .py(6)
                               .gap(8)
                               .items_center()
@@ -5260,6 +5214,8 @@ export default class KeepSettings extends View {
                                   )
                                   .child(flexTruncateText(proj.folder, { size: UI.fsSub, color: c.dim, flex: false }))
                               )
+                              // Keeps the project text clear of the reset button.
+                              .when(hasOwn, (el) => el.child(div().w(24).flex_none()))
                               .child(
                                 pcValues([
                                   {
@@ -5293,12 +5249,16 @@ export default class KeepSettings extends View {
                             }
                           )
                         )
-                        .child(
-                          div()
-                            .w(24)
-                            .flex_none()
-                            .when(hasOwn, (el) =>
-                              el.child(
+                        .when(hasOwn, (el) =>
+                          el.child(
+                            div()
+                              .absolute()
+                              .top(0)
+                              .bottom(0)
+                              .right(UI.inset + pcColsW + 8)
+                              .flex()
+                              .items_center()
+                              .child(
                                 zedIconBtn(c, {
                                   id: `pc-reset-${idx}`,
                                   icon: "rotate-ccw",
@@ -5311,19 +5271,18 @@ export default class KeepSettings extends View {
                                   },
                                 })
                               )
-                            )
+                          )
                         )
                     );
                   // Closed rows build no controls: a long project list stays cheap to render.
                   if (!open) return item;
                   const pcRow = (idPrefix: string, title: string, control: Element) =>
-                    this.row(c, idPrefix, title, null, control, { bg: c.chrome });
+                    this.row(c, idPrefix, title, null, control);
                   // The controls start under the project name, so they read as part of its row.
                   return item.child(
                     v_flex()
                       .w_full()
                       .pl(UI.iconSm + 8 + 22 + 8)
-                      .bg(c.chrome)
                       .child(
                         pcRow(
                           `pc-mode-${idx}`,
@@ -5351,7 +5310,6 @@ export default class KeepSettings extends View {
                           cMode === "custom"
                             ? v_flex()
                                 .w_full()
-                                .bg(c.chrome)
                                 .pl(12)
                                 .child(
                                   this.row(
@@ -5376,7 +5334,7 @@ export default class KeepSettings extends View {
                                           effC.worktreeKeepWhen || "uncommitted-changes",
                                           (v) => patchPc({ worktreeKeepWhen: v })
                                         ),
-                                    { warn: isNever, bg: c.chrome }
+                                    { warn: isNever }
                                   )
                                 )
                                 .child(
@@ -5495,7 +5453,7 @@ export default class KeepSettings extends View {
                                   String(fMin),
                                   (v) => setPfRule({ mode: "custom", minutes: Number(v) })
                                 ),
-                                { bg: c.chrome }
+                                {}
                               )
                             : div(),
                           { duration: 200, opacityDuration: 150 }
@@ -5518,7 +5476,6 @@ export default class KeepSettings extends View {
                           hoProjMode === "custom"
                             ? v_flex()
                                 .w_full()
-                                .bg(c.chrome)
                                 .pl(12)
                                 .child(
                                   this.row(
@@ -5538,7 +5495,7 @@ export default class KeepSettings extends View {
                                       effHo.mode || "auto",
                                       (v) => patchPho({ mode: v })
                                     ),
-                                    { bg: c.chrome }
+                                    {}
                                   )
                                 )
                                 .child(
@@ -5558,7 +5515,7 @@ export default class KeepSettings extends View {
                                       effHo.sourceDisposition || "settle_unload",
                                       (v) => patchPho({ sourceDisposition: v })
                                     ),
-                                    { bg: c.chrome }
+                                    {}
                                   )
                                 )
                             : div(),
@@ -5581,8 +5538,6 @@ export default class KeepSettings extends View {
           .px(12)
           .py(12)
           .bg(c.popover)
-          .border_1()
-          .border_color(c.ruleOnPopover)
           .items_center()
           .justify_between()
           .gap(10)
@@ -5689,8 +5644,8 @@ export default class KeepSettings extends View {
           .min_h(44)
           .px(12)
           .py(6)
-          .border_t(1)
-          .border_color(c.ruleOnPopover)
+          .relative()
+          .child(topRule(c))
           .items_center()
           .justify_between()
           .gap(10)
@@ -5821,8 +5776,8 @@ export default class KeepSettings extends View {
             .w_full()
             .px(12)
             .py(6)
-            .border_t(1)
-            .border_color(c.ruleOnPopover)
+            .relative()
+            .child(topRule(c))
             .child(
               h_flex()
                 .items_center()
@@ -6266,8 +6221,8 @@ export default class KeepSettings extends View {
     const missingOpen = Boolean(this._open[AG_MISSING]);
     const agentsBody = v_flex()
       .w_full()
-      .border_t(1)
-      .border_color(c.ruleOnPopover)
+      .relative()
+      .child(topRule(c))
       .child(
         ordered.length === 0
           ? v_flex()
@@ -6422,8 +6377,8 @@ export default class KeepSettings extends View {
             .items_center()
             .justify_between()
             .bg(c.accentSurface)
-            .border_t(1)
-            .border_color(c.ruleOnPopover)
+            .relative()
+            .child(topRule(c))
             .child(
               h_flex()
                 .flex_1()
@@ -6468,8 +6423,8 @@ export default class KeepSettings extends View {
           .items_center()
           .justify_between()
           .bg(hasOv ? c.accentSurface : c.popover)
-          .border_t(1)
-          .border_color(c.ruleOnPopover)
+          .relative()
+          .child(topRule(c))
           .child(
             flexTruncateText(hasOv ? t("settings.handoffMachineOwn") : t("settings.handoffMachineInherits"), {
               size: UI.fsSub,
@@ -6719,7 +6674,7 @@ export default class KeepSettings extends View {
         .flex_1()
         .min_h(0)
         .w_full()
-        .bg(c.chrome)
+        .bg(c.well)
         .child(head)
         .child(
           zedEmpty(c, {
@@ -6743,8 +6698,8 @@ export default class KeepSettings extends View {
           .gap(8)
           .items_center()
           .bg(sel ? c.hover : c.popover)
-          .border_t(1)
-          .border_color(c.ruleOnPopover)
+          .relative()
+          .when(i > 0, (el) => el.child(topRule(c)))
           .hover((sh) => sh.bg(c.hover))
           .child(svg(I(tabDef.icon)).size(UI.icon).flex_none().text_color(c.muted))
           .child(
@@ -6773,7 +6728,7 @@ export default class KeepSettings extends View {
       .flex_1()
       .min_h(0)
       .w_full()
-      .bg(c.chrome)
+      .bg(c.well)
       .child(head)
       .child(
         zedScrollRegion(v_flex().px(UI.inset), "set-search-results", this.searchScroll, {
@@ -6889,7 +6844,6 @@ export default class KeepSettings extends View {
 
         const chromeH = measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
         const isClosed = () => Boolean(this._closed);
-        const bodyMaxH = this.settingsDialogMaxH() - chromeH - 2;
         let bodyRegion: Element;
         const vp = settingsViewport();
         const compact = Boolean(vp && vp.width / hostZoom() < 800);
@@ -6903,7 +6857,9 @@ export default class KeepSettings extends View {
         } else if (this._tab === "automation") {
           // Thread lifecycle: presets + graph stay put and only the detail pane scrolls, unless the
           // dialog leaves the pane less than LC_DETAIL_MIN px, when the whole tab scrolls as a page.
+          // The list form always scrolls as a page.
           const ms = this.getScopeSettingsCached(this._targetScope);
+          const g = this.lcGeomNow();
           const { banners, empty } = this.renderLcBanners(c);
           const bannerEl = this.bannerReveal("set-lc-banners", banners);
           const top = v_flex()
@@ -6914,13 +6870,16 @@ export default class KeepSettings extends View {
             .child(
               empty ||
                 measureHeight(
-                  v_flex().id("set-lc-main").w_full().flex_none().child(this.renderLcTop(c, ms)),
+                  v_flex()
+                    .id("set-lc-main")
+                    .w_full()
+                    .flex_none()
+                    .child(this.renderLcTop(c, ms, g)),
                   this._lcH,
                   "top",
                   isClosed
                 )
             );
-          const sep = div().w_full().flex_none().border_t(1).border_color(c.borderStrong);
           const pane = () =>
             v_flex()
               .w_full()
@@ -6929,40 +6888,36 @@ export default class KeepSettings extends View {
               .opacity(this._enter.lcPane ? 0 : 1)
               .transition("opacity", { duration: 150, easing: "ease-out" })
               .transition("top", { duration: 150, easing: "ease-out" })
-              .child(this.renderLcDetail(c, ms));
-          const flow = this.lcFlowMode();
-          if (empty) {
+              .child(this.renderLcDetail(c, ms, !g));
+          if (empty || !g || this.lcFlowMode()) {
             bodyRegion = zedScrollRegion(
-              v_flex().max_h(bodyMaxH).px(UI.inset),
-              "set-body-scroll-automation",
-              this.tabScrolls.automation,
-              { trackScroll: true, bar: "fit", children: [top.pt(UI.inset).pb(16)] }
-            );
-          } else if (flow) {
-            bodyRegion = zedScrollRegion(
-              v_flex().max_h(bodyMaxH).px(UI.inset),
+              v_flex().px(UI.inset),
               "set-body-scroll-automation",
               this.tabScrolls.automation,
               {
                 trackScroll: true,
-                bar: "fit",
-                children: [top.pt(UI.inset), sep, v_flex().w_full().min_h(160).pt(8).pb(30).child(pane())],
+                bar: "fill",
+                children: [
+                  top.pt(UI.inset),
+                  ...(empty ? [] : g ? [v_flex().w_full().child(pane())] : this.renderLcList(c, ms, pane)),
+                  div().w_full().h(UI.inset),
+                ],
               }
             );
           } else {
-            const bannerH = banners.length ? measuredHeight(this._revealH, "set-lc-banners", 0) : 0;
-            const paneMaxH = bodyMaxH - UI.inset - measuredHeight(this._lcH, "top", 0) - bannerH - 1;
             bodyRegion = v_flex()
               .id("set-body-scroll-automation")
+              .flex_1()
+              .min_h(0)
               .w_full()
               .pt(UI.inset)
               // The pane scrolls at the dialog's edge, so its thumb stays off the cards.
-              .child(v_flex().w_full().flex_none().px(UI.inset).child(top).child(sep))
+              .child(v_flex().w_full().flex_none().px(UI.inset).child(top))
               .child(
-                zedScrollRegion(v_flex().max_h(paneMaxH), "set-lc-detail-scroll", this.lcDetailScroll, {
+                zedScrollRegion(v_flex(), "set-lc-detail-scroll", this.lcDetailScroll, {
                   trackScroll: true,
-                  bar: "fit",
-                  children: [v_flex().w_full().px(UI.inset).pt(8).pb(14).child(pane())],
+                  bar: "fill",
+                  children: [v_flex().w_full().px(UI.inset).pb(UI.inset).child(pane())],
                 })
               );
           }
@@ -6975,12 +6930,12 @@ export default class KeepSettings extends View {
                 : this.systemSections(c);
           // Cards are the scroll list's own items, so a search result can scroll one into view.
           bodyRegion = zedScrollRegion(
-            v_flex().max_h(bodyMaxH).px(UI.inset).gap(16),
+            v_flex().px(UI.inset).gap(16),
             `set-body-scroll-${this._tab}`,
             this.tabScrolls[this._tab],
             {
               trackScroll: true,
-              bar: "fit",
+              bar: "fill",
               // The space above and below belongs to the cards: as padding, the host would let a tab that
               // fits scroll by that much.
               children: sections.map(([, el], i) =>
@@ -6999,18 +6954,6 @@ export default class KeepSettings extends View {
             );
           }
         }
-        // Results take the height of the tab they cover, so typing never resizes the dialog.
-        const bodyEl = query
-          ? v_flex()
-              .w_full()
-              .h(this._bodyH || bodyMaxH)
-              .child(bodyRegion)
-          : v_flex()
-              .w_full()
-              .child(bodyRegion)
-              .on_size_change((sz) => {
-                this._bodyH = sz.height / hostZoom();
-              });
         const toastEl = this._tab === "automation" ? this.renderLcToast(c) : null;
 
         const showScopeSwitcher = !query && (this._tab === "automation" || this._tab === "storage");
@@ -7041,9 +6984,8 @@ export default class KeepSettings extends View {
         return zedDialogFrame(c, {
           id: "keep-settings-card",
           width: 940,
-          // The top edge is set by the window alone, so tabs and the close button never move; the bottom
-          // follows the content.
-          anchorH: this.settingsDialogMaxH(),
+          // Set by the window alone, so nothing moves between tabs, machines or languages.
+          height: this.settingsDialogH(),
           captureEscape: Boolean(this.scopeMenu || this.searchInput.value()),
           onClose: () => safeCloseOverlay(this.liveProps().overlay),
           focusHandle: this.handle,
@@ -7081,11 +7023,12 @@ export default class KeepSettings extends View {
           // The body starts below the measured chrome, which rounds to exactly the chrome's edge.
           child: v_flex()
             .relative()
-            .w_full()
+            .size_full()
             .pt(chromeH)
-            .bg(c.chrome)
+            .pb(SETTINGS_FOOT_H)
+            .bg(c.well)
             .overflow_hidden()
-            .child(bodyEl)
+            .child(bodyRegion)
             .when(Boolean(this.scopeMenu), (el) =>
               el.child(
                 zedInteractive(div().absolute().inset_0(), {

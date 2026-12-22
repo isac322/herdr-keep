@@ -223,7 +223,6 @@ export default class KeepFilePicker extends View {
                 rightEl: zedBtn(c, {
                   id: "fp-close-all",
                   label: t("files.pickerCloseAll"),
-                  variant: "ghost",
                   onClick: () => {
                     if (tabId) {
                       closeAllFileTabs(tabId);

@@ -103,6 +103,8 @@ export interface ThemePalette {
   isDark: boolean;
   canvas: Color;
   chrome: Color;
+  /** A page that holds groups of rows, one clear step from their `popover` fill in both themes. */
+  well: Color;
   surface: Color;
   background: Color;
   popover: Color;

@@ -86,7 +86,7 @@ describe("Settings thread lifecycle (round 2)", () => {
           );
           const graph = nodeProps(findById(tree, "set-lc-graph").node);
           assert.ok(graph, `${at}: the graph fits`);
-          const cols = [0, 1, 2].map((i) => nodeBox(tree, `set-lc-col-${i}`));
+          const cols = ["act", "set", "arc"].map((k) => nodeBox(tree, `set-lc-node-${k}`));
           const nodes = NODES.map((k) => [k, nodeBox(tree, `set-lc-node-${k}`)]);
           // A click strip is its line segment grown by 7px on every side.
           const segments = collectIds(tree)
@@ -106,6 +106,19 @@ describe("Settings thread lifecycle (round 2)", () => {
               segments.some((s) => s.edge === "cleanup" && s.left + s.w === nodeBox(tree, "set-lc-node-del").left),
             `${at}: the cleanup line reaches both Archived and Deleted`
           );
+          for (const [edge, from, to] of [
+            ["settle", "act", "set"],
+            ["snzsleep", "snz", "slp"],
+            ["cleanup", "set", "arc"],
+            ["worktree", "any", "wt"],
+          ]) {
+            const [chip, a, b] = [`slot-${edge}`, `node-${from}`, `node-${to}`].map((id) =>
+              nodeBox(tree, `set-lc-${id}`)
+            );
+            const left = chip.left - (a.left + a.w);
+            const right = b.left - (chip.left + chip.w);
+            assert.ok(Math.min(left, right) >= 16 && Math.abs(left - right) <= 1, `${at}: ${edge} ${left}/${right}`);
+          }
           for (const edge of EDGES) {
             const chip = nodeBox(tree, `set-lc-slot-${edge}`);
             assert.ok(chip.left >= 0 && chip.left + chip.w <= graph.w, `${at}: ${edge} stays inside the graph`);
@@ -203,10 +216,14 @@ describe("Settings thread lifecycle (round 2)", () => {
       drv.host.gpuiWindow = { viewport_size: () => ({ width: 800, height: 900 }) };
       const tree = view.render(cx);
       const ids = collectIds(tree);
-      assert.ok(ids.includes("set-lc-list") && !ids.includes("set-lc-graph"), "list instead of graph");
+      assert.ok(!ids.includes("set-lc-graph"), "list instead of graph");
       for (const edge of EDGES) assert.ok(ids.includes(`set-lc-chip-${edge}`), `${edge} is listed`);
       drv.clickElement(tree, "set-lc-chip-worktree");
       assert.ok(collectIds(view.render(cx)).includes("set-wc-keep-never"), "the row opens the worktree pane");
+      drv.clickElement(view.render(cx), "set-lc-chip-settle");
+      const settled = collectIds(view.render(cx));
+      const at = (id) => settled.indexOf(id);
+      assert.ok(at("set-lc-chip-settle") < at("set-as-days-row") && at("set-as-days-row") < at("set-lc-chip-sleep"));
     } finally {
       drv.host.gpuiWindow = undefined;
       view.close?.();
@@ -364,29 +381,29 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("the dialog keeps its top edge on every tab and fits its content up to the window", () => {
+  test("the dialog has one height on every tab, less only in a short window", () => {
     const { drv, view, cx } = mountLifecycle();
     try {
-      drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 820 }) };
-      const max = Math.floor((820 - 48) * 0.92);
-      assert.equal(view.settingsDialogMaxH(), max);
       drv.host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
       const tabHeight = nodeProps(findById(view.render(cx), "set-nav-display").node).h;
-      for (const tab of ["display", "storage", "system", "automation"]) {
-        drv.clickElement(view.render(cx), `set-nav-${tab}`);
-        const tree = view.render(cx);
-        const { node, path } = findById(tree, "keep-settings-card");
-        assert.equal(nodeProps(node).h, undefined, `${tab} fits its content`);
-        assert.ok(
-          path.some((el) => nodeProps(el)?.h === max),
-          `${tab} hangs from the top edge of the tallest dialog`
-        );
-        if (tab === "storage" || tab === "automation") {
-          assert.equal(nodeProps(findById(tree, "set-scope-bar").node).h, tabHeight, "scope bar fits the tab strip");
+      for (const [height, expected] of [
+        [1400, 640],
+        [820, 640],
+        [640, Math.floor((640 - 48) * 0.92)],
+      ]) {
+        drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height }) };
+        for (const tab of ["display", "storage", "system", "automation"]) {
+          drv.clickElement(view.render(cx), `set-nav-${tab}`);
+          const tree = view.render(cx);
+          assert.equal(nodeProps(findById(tree, "keep-settings-card").node).h, expected, `${tab} at ${height}px`);
+          if (tab === "storage" || tab === "automation") {
+            assert.equal(nodeProps(findById(tree, "set-scope-bar").node).h, tabHeight, "scope bar fits the tab strip");
+          }
         }
+        view.searchInput.set_value("git");
+        assert.equal(nodeProps(findById(view.render(cx), "keep-settings-card").node).h, expected, "search results");
+        view.searchInput.set_value("");
       }
-      drv.host.gpuiWindow = { viewport_size: () => ({ width: 1920, height: 1400 }) };
-      assert.equal(view.settingsDialogMaxH(), 1000, "capped at 1000px");
     } finally {
       drv.host.gpuiWindow = undefined;
       view.close?.();

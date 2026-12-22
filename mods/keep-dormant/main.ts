@@ -388,10 +388,9 @@ export default class KeepDormant extends View {
         .filter(Boolean)
         .map((part) => `· ${part}`)
         .join(" ");
-      const resumeHint = settled
-        ? t("dormant.promptHintSettled")
-        : snoozed
-          ? t("dormant.promptHintSnoozed")
+      const resumeHint =
+        settled || snoozed
+          ? t("dormant.promptHintActive")
           : archived
             ? t("dormant.promptHintArchived")
             : t("dormant.promptHint");
@@ -443,11 +442,9 @@ export default class KeepDormant extends View {
       };
       const primaryLabel = archived
         ? t("common.restore")
-        : settled
-          ? t("dormant.unsettleAndResume")
-          : snoozed
-            ? t("dormant.wakeAndResume")
-            : t("dormant.resumeSession");
+        : settled || snoozed
+          ? t("dormant.activeAndResume")
+          : t("dormant.resumeSession");
       const renderSpecRow = (label: string, valueEl: Element): Element =>
         h_flex()
           .w_full()
@@ -569,7 +566,6 @@ export default class KeepDormant extends View {
                             label: this.showLogDrawer
                               ? t("handoff.logToggleHide")
                               : t("handoff.logToggleShow", { n: logs.length }),
-                            variant: "ghost",
                             size: "xs",
                             onClick: (_e, cx) => {
                               this.showLogDrawer = !this.showLogDrawer;
@@ -831,7 +827,6 @@ export default class KeepDormant extends View {
                       zedBtn(c, {
                         id: "dormant-resume-keep",
                         label: settled ? t("dormant.resumeKeepSettled") : t("dormant.resumeKeepSnoozed"),
-                        variant: "ghost",
                         size: "xs",
                         disabled: isResuming,
                         onClick: () => triggerResume(true),

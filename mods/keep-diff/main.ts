@@ -24,7 +24,6 @@ import {
   UI,
   codeLineH,
   editorSyntaxColors,
-  mixHex,
   hostCodeFont,
   hostZoom,
   createViewScope,
@@ -80,7 +79,7 @@ import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 interface PatchLine {
   /** "+", "-" or " " for code, "@" for a skipped stretch, "n" for a note about the file. */
   kind: "+" | "-" | " " | "@" | "n";
-  /** Line number: in the new file, or in the old one for a removed line. 0 when git gave none. */
+  /** Line number in the new file, so numbers only ever grow; in a deleted file, the old one. 0 for none. */
   no: number;
   /** Code without its sign, the enclosing scope of a hunk, or a note's string key. */
   text: string;
@@ -273,7 +272,7 @@ function parsePatch(src: Array<{ text: string }>): PatchFile[] {
       continue;
     }
     const kind = text[0] === "+" || text[0] === "-" ? text[0] : " ";
-    const no = kind === "-" ? oldNo : newNo;
+    const no = kind !== "-" ? newNo : file.code === "D" ? oldNo : 0;
     if (oldNo && kind !== "+") oldNo++;
     if (newNo && kind !== "-") newNo++;
     if (kind === "+") file.adds++;
@@ -294,10 +293,10 @@ function cellsOf(text: string): number {
   return text.length + (text.match(/[\u1100-\uffff]/g)?.length ?? 0);
 }
 
-/** Breaks a line into pieces of at most `cols` cells, after a space when one is near, keeping its indent. */
+/** Breaks a line into pieces of at most `cols` cells, after a space when one is near. The rest hangs under its indent. */
 function wrapText(text: string, cols: number): Array<{ text: string; at: number }> {
   const lead = text.length - text.trimStart().length;
-  const pad = " ".repeat(Math.min(lead, cols >> 1));
+  const pad = " ".repeat(Math.min(lead, cols >> 1) + 2);
   const narrow = cellsOf(text) === text.length;
   const out: Array<{ text: string; at: number }> = [];
   let start = 0;
@@ -1405,10 +1404,7 @@ export default class KeepDiff extends View {
                                       }
                                       const { kind, no } = line;
                                       const tone = kind === "+" ? c.diffAdd : kind === "-" ? c.diffDel : c.dim;
-                                      const full = kind === "+" ? c.doneSurface : kind === "-" ? c.errorSurface : null;
-                                      // A file that is all new or all gone would be one solid block, so its tint is half as strong.
-                                      const whole = item.file.code === "A" || item.file.code === "D";
-                                      const fill = full && whole ? mixHex(c.canvas, full, 0.5) : full;
+                                      const fill = kind === "+" ? c.doneSurface : kind === "-" ? c.errorSurface : null;
                                       return row
                                         .items_center()
                                         .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))

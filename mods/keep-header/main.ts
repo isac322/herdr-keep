@@ -9,6 +9,7 @@ import {
   ACTION_ICON,
   activityColor,
   zedVRule,
+  zedHoverGroup,
   renderAgentIcon,
   agentMeta,
   renderNextWaitingPill,
@@ -181,6 +182,8 @@ export default class KeepHeader extends View {
   _tabSlotW!: number;
   _lastTabRevealSig!: string;
   _stripTabId!: string;
+  /** The sub-agent tab under the pointer, by address. */
+  _hoveredSubtab!: string | null;
   _lastSplitRevealSig!: string;
   _cancelTabRefresh!: (() => void) | null;
   _fileDragCandidate!: {
@@ -238,6 +241,7 @@ export default class KeepHeader extends View {
     this._subtabsOverlayId = null;
     this._tabScroll = ScrollHandle.new();
     this._splitScroll = ScrollHandle.new();
+    this._hoveredSubtab = null;
     this._tabWidths = {};
     this._tabSlotW = 0;
     this._lastTabRevealSig = "";
@@ -675,7 +679,8 @@ export default class KeepHeader extends View {
         const prevTabId = st.ui.projectHomePrevTabId || null;
         const prevMeta = prevTabId ? lookupSessionView(st.sessions, prevTabId) : null;
         const prevTabObj = prevTabId ? allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.id === prevTabId) : null;
-        const backLabel = prevMeta?.title || prevTabObj?.name || t("projectHome.backToThread");
+        const prevTitle = prevMeta?.title || prevTabObj?.name;
+        const backLabel = prevTitle ? t("projectHome.backToThread", { title: prevTitle }) : t("projectHome.back");
         const hasBackTarget = Boolean(prevTabId && prevTabObj);
         return h_flex()
           .id("keep-header-root")
@@ -716,7 +721,7 @@ export default class KeepHeader extends View {
                     icon: "chevron-left",
                     variant: "ghost",
                     size: "xs",
-                    maxW: compactXs ? 140 : compactSm ? 200 : 280,
+                    maxW: compactXs ? 180 : compactSm ? 260 : 360,
                     onClick: () => closeProjectHome(),
                   })
                 )
@@ -1391,6 +1396,7 @@ export default class KeepHeader extends View {
                               ...subChildren.map((ch, idx) => {
                                 const active = shownAddr === ch.address && fileStage.mode !== "file_full";
                                 const running = isSubAgentRunning(ch);
+                                const showEnd = active || this._hoveredSubtab === ch.address;
                                 return zedTab(
                                   h_flex()
                                     .relative()
@@ -1417,24 +1423,35 @@ export default class KeepHeader extends View {
                                       })
                                     )
                                     .child(
-                                      zedIconBtn(c, {
-                                        id: `hdr-subtab-${idx}-kill`,
-                                        icon: running ? "stop" : "x",
-                                        tip: t(running ? "subtabs.killTip" : "subtabs.closeTip"),
-                                        size: "sm",
-                                        color: c.dim,
-                                        confirmRequired: true,
-                                        onClick: (_e, c2) => {
-                                          stopSubAgent(tab.id, ch);
-                                          c2?.notify?.();
-                                        },
-                                      })
+                                      // Its place is kept, so tabs do not change width under the pointer.
+                                      zedHoverGroup(active ? null : `hdr-subtab-${idx}`, () =>
+                                        zedIconBtn(c, {
+                                          id: `hdr-subtab-${idx}-kill`,
+                                          icon: running ? "circle-stop" : "x",
+                                          tip: t(running ? "subtabs.killTip" : "subtabs.closeTip"),
+                                          size: "sm",
+                                          iconSize: running ? 15 : undefined,
+                                          color: running ? c.muted : c.dim,
+                                          confirmRequired: true,
+                                          onClick: (_e, c2) => {
+                                            stopSubAgent(tab.id, ch);
+                                            c2?.notify?.();
+                                          },
+                                        })
+                                      ).opacity(showEnd ? 1 : 0)
                                     ),
                                   {
                                     id: `hdr-subtab-${idx}`,
                                     variant: "document",
                                     label: ch.name || ch.address,
                                     selected: active,
+                                    onHover: (over, c2) => {
+                                      const next = over ? ch.address : null;
+                                      if (this._hoveredSubtab === next || (!over && this._hoveredSubtab !== ch.address))
+                                        return;
+                                      this._hoveredSubtab = next;
+                                      c2?.notify?.();
+                                    },
                                     onClick: (_e, c2) => {
                                       if (fileStage.mode === "file_full") setFileStageMode(tab.id, "terminal_full");
                                       showSubAgent(tab.id, ch.address);

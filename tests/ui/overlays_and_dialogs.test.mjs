@@ -241,46 +241,30 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const originalAgent = ntView.agent;
         const closedBefore = host.closedOverlays.length;
         clickElement(ntTree, "nt-agent-toggle");
-        pressKey(ntView.render(ntCx), null, "home");
         pressKey(ntView.render(ntCx), null, "down");
         assert.equal(ntView.selectedProjKey, targetBefore, "The project behind the menu stays put");
         assert.equal(ntView.agent, originalAgent);
+        pressKey(ntView.render(ntCx), null, "escape");
+        assert.equal(ntView.agent, originalAgent, "Escape cancels the uncommitted choice");
+        assert.equal(ntView.showAgents, false);
+        clickElement(ntView.render(ntCx), "nt-agent-toggle");
         assert.equal(pressKey(ntView.render(ntCx), null, "enter")._stopped, true);
         await flushAsync();
-        assert.equal(ntView.agent, "codex");
+        assert.equal(ntView.agent, "shell", "Shell is the only row when every agent has a chip");
         assert.equal(ntView.showAgents, false);
         assert.equal(host.closedOverlays.length, closedBefore, "Enter picks a harness without launching");
-        clickElement(ntView.render(ntCx), "nt-agent-toggle");
-        pressKey(ntView.render(ntCx), null, "end");
-        pressKey(ntView.render(ntCx), null, "escape");
-        assert.equal(ntView.agent, "codex", "Escape cancels the uncommitted choice");
-        ntTree = ntView.render(ntCx);
 
-        // Toggle floating agent selector menu & pick OmO (zero layout shift on parent bands)
-        clickElement(ntTree, "nt-agent-toggle");
+        clickElement(ntView.render(ntCx), "nt-agent-toggle");
         ntTree = ntView.render(ntCx);
-        assert.ok(
-          collectIds(ntTree).includes("nt-agent-popover"),
-          "Clicking nt-agent-toggle mounts floating nt-agent-popover"
+        assert.ok(collectIds(ntTree).includes("nt-agent-popover"), "nt-agent-toggle opens nt-agent-popover");
+        assert.deepEqual(
+          collectIds(ntTree).filter((id) => /^nt-(ag|qk)-/.test(id)),
+          ["nt-qk-claude", "nt-qk-codex", "nt-qk-omo", "nt-ag-shell"],
+          "Each installed agent is a chip or a menu row, never both"
         );
-        assert.ok(
-          collectIds(ntTree).includes("nt-ag-claude") &&
-            collectIds(ntTree).includes("nt-ag-codex") &&
-            collectIds(ntTree).includes("nt-ag-omo") &&
-            collectIds(ntTree).includes("nt-ag-shell"),
-          "Floating agent popover lists installed agents + shell"
-        );
-        assert.ok(
-          !collectIds(ntTree).includes("nt-ag-agy") && !collectIds(ntTree).includes("nt-ag-omp"),
-          "Floating agent popover hides uninstalled agents"
-        );
-        assert.ok(
-          !collectIds(ntTree).includes("nt-ag-more-toggle"),
-          "Floating agent popover omits More disclosure when <= 5 installed agents"
-        );
-        clickElement(ntTree, "nt-ag-omo");
+        clickElement(ntTree, "nt-qk-omo");
         assert.equal(ntView.agent, "omo");
-        assert.equal(ntView.showAgents, false, "Selecting an agent collapses floating agent popover");
+        assert.equal(ntView.showAgents, false, "A chip closes the menu");
 
         // Tab cycles installed agents + shell forward and back
         pressKey(ntView.render(ntCx), null, "tab");
@@ -288,7 +272,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         pressKey(ntView.render(ntCx), null, "tab", { shift: true });
         assert.equal(ntView.agent, "omo");
 
-        // > 5 installed agents pin top 5 and collapse overflow into nt-ag-more-toggle
+        // Beyond five agents the menu lists the others directly
         const prevKaNt = host.knownAgents;
         const prevPinsNt = core.getSettings().pinnedAgentsByMachine;
         const prevSeenNt = core.getSettings().seenInstalledAgentsByMachine;
@@ -306,14 +290,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           await flushAsync();
           try {
             clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
-            let nt6Tree = nt6View.render(nt6Cx);
+            const nt6Tree = nt6View.render(nt6Cx);
             const nt6Ids = collectIds(nt6Tree);
-            assert.ok(nt6Ids.includes("nt-ag-omo"), "First 5 installed agents remain pinned");
-            assert.ok(nt6Ids.includes("nt-ag-more-toggle"), "6+ installed agents show collapsible More row");
-            assert.ok(!nt6Ids.includes("nt-ag-goose"), "Unpinned overflow agents start collapsed");
-            clickElement(nt6Tree, "nt-ag-more-toggle");
-            nt6Tree = nt6View.render(nt6Cx);
-            assert.ok(collectIds(nt6Tree).includes("nt-ag-goose"), "Expanding More reveals unpinned installed agents");
+            assert.ok(nt6Ids.includes("nt-qk-omo") && !nt6Ids.includes("nt-ag-omo"), "The fifth agent is a chip");
+            assert.ok(nt6Ids.includes("nt-ag-goose") && nt6Ids.includes("nt-ag-aider"), "The menu lists the others");
             clickElement(nt6Tree, "nt-ag-goose");
             assert.equal(nt6View.agent, "goose");
 
@@ -2156,7 +2136,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const launchTarget = drv.findById(slimHome, "ph-launch-target").node;
         assert.ok(collectIds(launchTarget).includes("ph-cta-start"));
         assert.ok(!collectIds(launchTarget).includes("ph-trigger-agent"));
-        assert.ok("w_full" in nodeProps(launchTarget), "Start and branch share a dedicated full-width row");
+        assert.ok("w_full" in nodeProps(launchTarget), "Start has a full-width row of its own");
         phView._viewW = 820;
         assert.ok(!collectIds(phTree).includes("ph-trigger-base"), "Local mode has no base branch to pick");
         clickElement(phTree, "ph-mode-worktree");
@@ -3074,6 +3054,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           collectIds(prsTree).includes("pr-open-0-1") && collectIds(prsTree).includes("pr-open-1-1"),
           "Duplicate PR numbers across repos get unique element IDs"
         );
+        const prsScope = `${core.t("prs.title")} · ${appProj.name}`;
+        assert.ok(collectText(prsTree).includes(prsScope), "the title names the project it lists");
         prsView.close?.();
 
         // 5. ScrollHandle clean release on keep-project-filter & keep-new-project & keep-new-thread
@@ -3226,7 +3208,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         setDirty(true);
         assert.ok(
           collectText(findById(phU2View.render(phU2Cx), "ph-modified").node).includes(core.t("projectHome.modified")),
-          "Local mode says the checkout has uncommitted changes"
+          "The current checkout says it has uncommitted changes"
         );
         setDirty(false);
         const grpTree = phU2View.render(phU2Cx);

@@ -1518,8 +1518,8 @@ export function renderAgentMenu(
   {
     idPrefix,
     pinned,
-    more,
-    showMore,
+    more = [],
+    showMore = false,
     current,
     cursor,
     shortcut,
@@ -1527,13 +1527,14 @@ export function renderAgentMenu(
     scroll,
     maxH,
     onPick,
-    onToggleMore,
+    onToggleMore = null,
     onHover = null,
   }: {
     idPrefix: string;
     pinned: readonly AgentDef[];
-    more: readonly AgentDef[];
-    showMore: boolean;
+    /** Agents behind a row that unfolds them; needs `onToggleMore`. */
+    more?: readonly AgentDef[];
+    showMore?: boolean;
     current: string;
     /** Key under the arrow keys, see `agentMenuKeys`. */
     cursor: string | null;
@@ -1542,7 +1543,7 @@ export function renderAgentMenu(
     scroll: ScrollHandle | null;
     maxH: number;
     onPick: (id: string, cx: Context) => void;
-    onToggleMore: (cx: Context) => void;
+    onToggleMore?: ((cx: Context) => void) | null;
     onHover?: ((key: string, hovered: boolean, cx: Context) => void) | null;
   }
 ): Element {
@@ -1573,7 +1574,7 @@ export function renderAgentMenu(
           .text_color(c.dim),
         cursor: cursor === "more",
         meta: { expanded: showMore },
-        onClick: (_e, cx) => onToggleMore(cx),
+        onClick: (_e, cx) => onToggleMore?.(cx),
         onHover: hover("more"),
       })
     );
@@ -1593,7 +1594,7 @@ export function renderAgentMenu(
   ]);
 }
 
-/** Beside a checkout with uncommitted changes, in both launchers: a Local thread shares them. */
+/** Beside a checkout with uncommitted changes, in both launchers: a thread in the current checkout shares them. */
 export function modifiedPill(c: ThemePalette, id: string): Element {
   return zedPill(c, { id, label: t("projectHome.modified"), size: "xs", tooltip: t("projectHome.dirtyFiles") });
 }
@@ -1603,13 +1604,18 @@ export function shortFolder(folder: string | null | undefined): string {
   return String(folder || "").replace(/^\/(?:Users|home)\/[^/]+/, "~");
 }
 
+/** Height of the window in layout pixels, 0 while unknown. */
+export function viewportHeight(): number {
+  const host = globalThis as { window?: { viewport_size?: () => { width: number; height: number } } };
+  return Number(host.window?.viewport_size?.()?.height || 0) / hostZoom();
+}
+
 /**
  * Height of a launch dialog: what its content needs between `min` and `max`, at most 75% of the
  * window, and always inside the window. Read on every render, so a resize refits an open dialog.
  */
 export function launchDialogHeight(need: number, min: number, max: number): number {
-  const host = globalThis as { window?: { viewport_size?: () => { width: number; height: number } } };
-  const winH = Number(host.window?.viewport_size?.()?.height || 0) / hostZoom();
+  const winH = viewportHeight();
   const wanted = Math.min(max, need);
   const h = winH > 0 ? Math.min(Math.max(min, Math.min(wanted, winH * 0.75)), winH - 48) : Math.max(min, wanted);
   return Math.max(200, Math.floor(h));
@@ -2478,6 +2484,25 @@ export function renderThreadStatus(
   if (!label) return el;
   const text = div().text_size(UI.fsMeta).line_height(UI.metaLine).font_medium().text_color(labelColor).child(label);
   return el.child(raiseHangul(text, label));
+}
+
+/** A finished turn: a filled mark until the user has seen it, then a plain check. */
+export function renderCompletion(
+  c: ThemePalette,
+  {
+    id = null,
+    unread,
+    label = null,
+    tooltip = null,
+  }: { id?: string | null; unread: boolean; label?: string | null; tooltip?: string | null }
+): Element {
+  return renderThreadStatus(c, {
+    id,
+    icon: unread ? "circle-check-filled" : "check",
+    color: unread ? c.done : c.dim,
+    label,
+    tooltip,
+  });
 }
 
 /** How long a thread has been working, as every list says it. */
@@ -13457,6 +13482,32 @@ const WORKTREE_NOTE_KEYS: Record<string, string> = {
   "any-local-files": "confirm.worktreeAnyFile",
 };
 
+/** Which thread a delete is about: its title, then project, branch and a machine other than this one. */
+export function deleteSubject(tabId: string): { title: string; place: string } {
+  const st = getState();
+  const m = lookupSessionView(st.sessions, tabId);
+  const allSpaces = spaces();
+  const space = allSpaces.find((sp) => sp.id === m?.spaceId || sp.tabs?.some((tb) => tb.id === tabId));
+  const machine = m?.machine ?? m?.snapshot?.machine ?? space?.machine ?? null;
+  const cwd = m?.snapshot?.cwd || space?.folder || "";
+  const git = st.gitCache[locKey(machine, cwd)] ?? (machine == null ? st.gitCache[cwd] : null);
+  const own =
+    cwd || space
+      ? resolveEffectiveProject(space ?? { machine, folder: cwd }, git, getSettings().sidebarProjectGroupingMode)
+      : null;
+  const unified =
+    getUnifiedProjects(st, allSpaces).find((p) => space && p.spaceIds.includes(space.id)) ??
+    (own?.folder ? findUnifiedProjectByKey(projectStorageKey(machine, own.folder), st, allSpaces) : null);
+  const project = unified?.name || (own && !own.isScratch ? own.name : t("common.noProject"));
+  const branch = m?.snapshot?.branch || m?.branch || git?.branch;
+  return {
+    title: threadLabel(tabId, m),
+    place: [project, branch, machine && machine !== "local" ? formatHostLabel(machine) : null]
+      .filter(Boolean)
+      .join(" · "),
+  };
+}
+
 /**
  * What a delete of these threads does to their Git worktrees, or null when it removes none. It follows
  * the daemon: the project's rule decides, and a worktree another thread uses stays.
@@ -14367,10 +14418,10 @@ export async function deleteThread(
 ): Promise<boolean> {
   const s = getSettings();
   if (s.confirmThreadDelete && !skipConfirm) {
-    const title = threadLabel(tabId, lookupSessionView(getState().sessions, tabId));
     openConfirmDialog({
       title: t("confirm.deleteTitle"),
-      message: t("archive.deleteOneMessage", { title }),
+      subject: deleteSubject(tabId),
+      message: t("archive.deleteOneMessage"),
       note: worktreeDeleteNote([tabId]),
       confirmLabel: t("common.delete"),
       destructive: true,

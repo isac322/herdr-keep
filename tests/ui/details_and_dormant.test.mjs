@@ -84,21 +84,18 @@ describe("Banner, details & AgentInfo.since timing", () => {
         const dmSnzTree = dmSnzView.render(dmSnzCx);
         const dmSnzIds = collectIds(dmSnzTree);
         const dmSnzTxt = collectText(dmSnzTree).join(" ");
-        assert.ok(dmSnzIds.includes("dormant-resume-keep"), "Dormant snoozed bar renders Resume here secondary button");
+        assert.ok(dmSnzIds.includes("dormant-resume-keep"), "Dormant snoozed bar offers to resume in Snoozed");
         assert.ok(
           collectText(findById(dmSnzTree, "dormant-resume-primary").node)
             .join(" ")
-            .includes(core.t("dormant.wakeAndResume")),
-          "Dormant snoozed primary button shows Wake & Resume"
+            .includes(core.t("dormant.activeAndResume")),
+          "Dormant snoozed primary button says where the thread goes"
         );
         assert.ok(
           dmSnzTxt.includes(core.t("dormant.statusSnoozed")),
           "Dormant snoozed bar renders Snoozed status label"
         );
-        assert.ok(
-          dmSnzTxt.includes(core.t("dormant.promptHintSnoozed")),
-          "Dormant snoozed footer shows wake & resume shortcut hint"
-        );
+        assert.ok(dmSnzTxt.includes(core.t("dormant.promptHintActive")), "Dormant snoozed footer shows the shortcut");
         core.mutateState((d) => {
           d.sessions.tb4 = mkSessionView({
             ...d.sessions.tb4,
@@ -214,6 +211,12 @@ describe("Banner, details & AgentInfo.since timing", () => {
       } finally {
         host.spaces = savedSpaces;
       }
+
+      // The PR number is a link, and the row's icon goes to the same page.
+      host.openedUrls.length = 0;
+      clickElement(getTree(), "dt-pr-link-0");
+      clickElement(getTree(), "dt-open-pr-0");
+      assert.deepEqual(host.openedUrls, Array(2).fill("https://github.com/org/repo/pull/42"));
 
       // Routes: the branch row opens Changes; the workspace row opens Files at the workspace folder.
       host.runs.length = 0;

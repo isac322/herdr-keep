@@ -215,7 +215,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         "keep-new-project A2 renders Korean without raw i18n keys"
       );
       const dmKo = textStr(dmM);
-      assert.ok(dmKo.includes("다시 열기 및 재개") && dmKo.includes("정리된 채로 재개"), "keep-dormant renders Korean");
+      assert.ok(
+        dmKo.includes("활성으로 옮기고 재개") && dmKo.includes("정리됨에 두고 재개"),
+        "keep-dormant renders Korean"
+      );
       host.props = shM.props;
       assert.ok(
         collectTooltips(shM.view.render(shM.cx)).get("side-toggle-btn")?.includes("사이드바 토글"),

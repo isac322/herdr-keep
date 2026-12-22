@@ -162,6 +162,7 @@ export default class KeepConfirm extends View {
         },
         child: zedConfirm(c, {
           title: p.title || t("confirm.defaultTitle"),
+          subject: p.subject,
           message: p.message || t("confirm.defaultMsg"),
           note: p.note,
           confirmLabel: p.confirmLabel || t("common.confirm"),

@@ -72,6 +72,7 @@ import {
   awaitChildrenThread,
   estimateTextW,
   renderThreadStatus,
+  renderCompletion,
   workingLabel,
   toastMessage,
   renderToastStrip,
@@ -165,7 +166,7 @@ const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
 // Upper rows and bottom shelves have independent densities. Pins keep full cards in a compact inbox.
 const COMPACT_ROW_H = 42;
-const SINGLE_PROJECT_ROW_H = 38;
+const SINGLE_PROJECT_ROW_H = 32;
 const PROJECT_ROW_H = 58;
 const PROJECT_HEAD_H = UI.sectionHeadH;
 /** Space above each shelf head, in place of a line. */
@@ -179,8 +180,8 @@ const INBOX_NEED_ROWS = 6;
 /** Title width a one-line row keeps before its status shrinks to an icon, and while its actions show. */
 const MIN_TITLE_W = 120;
 const MIN_HOVER_TITLE_W = 80;
-/** The scroll thumb's strip, inside the content inset. Row fills end before it. */
-const SCROLL_TRACK_W = 8;
+/** Between a one-line row's title and what follows it. */
+const TITLE_GAP = 10;
 const CARD_PADDING = 6;
 const CARD_LINE_GAP = 2;
 /** How much wider a semibold title runs than the medium one `estimateTextW` measures. */
@@ -239,12 +240,18 @@ function revealOffset(
   return rows.reduce((best, r) => (r.y >= least && r.y < best ? r.y : best), top);
 }
 
-/** The title color: `c.fg` for rows that need the eye, `c.dim` for read and finished ones. */
+/** A thread to look at: running, waiting for the user, or with an unread result. */
+function isLiveRow(item: ResolvedSession): boolean {
+  return (
+    Boolean(item.unread || item.isWorkingNow) || resolveSessionAttentionTone(item, { includeUnread: false }) != null
+  );
+}
+
+/** The title color: `c.fg` for live rows, `c.dim` for read and finished ones. */
 function rowTitleColor(c: ThemePalette, item: ResolvedSession, marked: boolean, recessive: boolean): Color {
   if (item.isUntitled && !item.promotedBranchTitle) return c.muted;
   if (marked) return c.fg;
-  const live = item.unread || item.isWorkingNow || resolveSessionAttentionTone(item, { includeUnread: false }) != null;
-  if (!live) return c.dim;
+  if (!isLiveRow(item)) return c.dim;
   return recessive ? c.muted : c.fg;
 }
 
@@ -1821,9 +1828,10 @@ export default class KeepSidebar extends View {
       .when(this.cardTitleLines !== 1, (el) => el.whitespace_normal())
       .line_height(`${this.titleLineHeight}px`)
       .text_size(UI.fsBody)
-      // The fill and the rail mark the open thread; a heavier title would wrap differently.
+      // The weight follows the thread's state alone: under the pointer it would make the title wrap differently.
       .when(inAttn, (el) => el.font_semibold())
-      .when(!inAttn, (el) => el.font_medium())
+      .when(!inAttn && isLiveRow(item), (el) => el.font_medium())
+      .when(!inAttn && !isLiveRow(item), (el) => el.font_normal())
       .text_color(titleColor)
       .child(
         // The marked text is one line, so a title that wraps stays plain.
@@ -2216,7 +2224,12 @@ export default class KeepSidebar extends View {
       );
     if (item.settled) return status(ACTION_ICON.settle, c.dim, t("shelf.titleSettled"), c.dim, asleep);
     if (badge && badge !== "sleeping")
-      return status("check", item.unread ? c.done : c.dim, age || t("badge.shortDone"));
+      return renderCompletion(c, {
+        id: statusId,
+        unread: Boolean(item.unread),
+        label: iconOnly ? null : age || t("badge.shortDone"),
+        tooltip: iconOnly ? age || t("badge.shortDone") : null,
+      });
     if (item.isUnloaded) return status(ACTION_ICON.sleep, c.dim, t("badge.sleeping"));
     return div().h(20).flex().items_center().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(age);
   }
@@ -2319,7 +2332,7 @@ export default class KeepSidebar extends View {
       UI.inset * 2 -
       (inGroup ? GROUP_INDENT : 0) -
       (compact ? 31 : 24) -
-      8 -
+      TITLE_GAP -
       (item.pinned && !isHov ? UI.iconXs + 6 : 0) -
       (openTag ? estimateTextW(openTag) + 8 : 0) -
       (isHov ? trayWidth(item) + 4 : 0) -
@@ -2401,7 +2414,7 @@ export default class KeepSidebar extends View {
         : pillW + (hideAge || !waitAge ? 0 : estimateTextW(` · ${waitAge}`))
       : estimateTextW(item.isWorkingNow ? workingLabel(item.workingSince, now) : age) + UI.iconXs + 4;
     // A running thread names its sub-threads even when that shortens the title.
-    const subRoom = room - statusW - 8 - estimateTextW(subText);
+    const subRoom = room - statusW - TITLE_GAP - estimateTextW(subText);
     const showSub =
       !hostLine &&
       !isHov &&
@@ -2431,11 +2444,13 @@ export default class KeepSidebar extends View {
       isSel || isHov || hasMenu || item.tabId === this._cursorTab,
       onShelf || dormant || isRecessive
     );
+    const live = isLiveRow(item);
+    const marked = matchedText(c, item.title, this._query, titleSize, titleColor);
     const title = flexTruncateText(item.title, {
       size: titleSize,
-      weight: "medium",
+      weight: live ? "medium" : "normal",
       color: titleColor,
-      childEl: matchedText(c, item.title, this._query, titleSize, titleColor)?.font_medium() ?? null,
+      childEl: (live ? marked?.font_medium() : marked) ?? null,
     }).tooltip(showSub || !subText ? item.title : `${item.title}\n${subText}`);
     const cornerDot = (color: Color) => div().absolute().left(-2).top(-2).w(6).h(6).rounded_full().bg(color);
     const attnTone = item.isWorkingNow ? null : resolveSessionAttentionTone(item, { includeUnread: false });
@@ -2577,7 +2592,7 @@ export default class KeepSidebar extends View {
           .pr(RAIL_W)
           .items_center()
           .justify_between()
-          .gap(8)
+          .gap(TITLE_GAP)
           .child(
             h_flex()
               .flex_1()
@@ -2595,11 +2610,7 @@ export default class KeepSidebar extends View {
                       .child(placeLine)
                   : title
               )
-              .when(showSub, (el) =>
-                el.child(
-                  div().flex_none().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(subText)
-                )
-              )
+              .when(showSub, (el) => el.child(metaNote(c, subText).ml(TITLE_GAP - 8)))
               .when(Boolean(openTag) && !hostLine, (el) => el.child(metaNote(c, openTag)))
               .when(showLocal, (el) =>
                 el.child(withTip(svg(I("monitor")).size(UI.iconXs).flex_none().text_color(c.dim), machine))
@@ -3590,12 +3601,12 @@ export default class KeepSidebar extends View {
                     .child(
                       flexTruncateText(pg.name, {
                         size: UI.fsSub,
-                        weight: "semibold",
-                        color: isMarked ? c.fg : c.muted,
+                        weight: "medium",
+                        color: c.fg,
                         flex: false,
                       })
                     )
-                    .when(col && pg.rows.length > 0, (e3) => e3.child(zedKbd(c, `${pg.rows.length}`)))
+                    .when(pg.rows.length > 0, (e3) => e3.child(zedKbd(c, `${pg.rows.length}`, c.muted)))
                     .when(Boolean(countTxt), (e3) => e3.child(zedPill(c, { label: countTxt, size: "xs" })))
                     .when(!countTxt && !pg.isMultiMachine && Boolean(pg.machine), (e3) =>
                       e3.child(zedPill(c, { label: `@${pg.machine}`, size: "xs" }))
@@ -3743,7 +3754,7 @@ export default class KeepSidebar extends View {
       ) => {
         const total = rows.length;
         const partial = folded && rows.some((r) => r.drawn);
-        let count = partial && total > 1 ? t("sidebar.shownOf", { n: 1, total }) : `${total}`;
+        let count = (partial || onMore) && total > 1 ? t("sidebar.shownOf", { n: 1, total }) : `${total}`;
         const pinned = key === "working" ? pinnedRows.filter((i) => i.isWorkingNow).length : 0;
         if (pinned > 0) count += ` + ${t("sidebar.pinnedCount", { n: pinned })}`;
         const trailing =
@@ -4436,7 +4447,6 @@ export default class KeepSidebar extends View {
           focusActiveTerminal();
         }
       };
-      const scrollTrack = () => div().absolute().top(0).bottom(0).right(0).w(SCROLL_TRACK_W).bg(c.chrome);
       const shelvesShown = q.length === 0 && hasBottomShelves && bottomShelves.length > 0;
       const tree = zedInteractive(
         div()
@@ -4679,7 +4689,7 @@ export default class KeepSidebar extends View {
                   }
                 )
               )
-              .when(topContentH > topViewportH, (el) => el.child(scrollTrack()).child(zedScrollThumb("sb-top-scroll")))
+              .when(topContentH > topViewportH, (el) => el.child(zedScrollThumb("sb-top-scroll")))
               .child(this.scrollEdge(c, "sb-top-edge-top", "top", Boolean(this._scrollEdgeState.top?.top), shadowMs))
               .child(
                 this.scrollEdge(
@@ -4789,9 +4799,7 @@ export default class KeepSidebar extends View {
                               }
                             )
                           )
-                          .when(isOpen && sh.needsScroll, (el) =>
-                            el.child(scrollTrack()).child(zedScrollThumb(`sb-shelf-body-${sh.key}`))
-                          )
+                          .when(isOpen && sh.needsScroll, (el) => el.child(zedScrollThumb(`sb-shelf-body-${sh.key}`)))
                           .child(
                             div()
                               .id(`sb-shelf-ghosts-${sh.key}`)

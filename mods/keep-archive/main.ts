@@ -9,6 +9,7 @@ import {
   bindPopupEscapeKey,
   C,
   createViewScope,
+  deleteSubject,
   deleteThread,
   flexTruncateText,
   formatHostLabel,
@@ -44,6 +45,7 @@ import {
   zedDlgHead,
   zedEmpty,
   zedFocusOrder,
+  zedInteractive,
   zedIconBtn,
   zedListRow,
   zedParentScope,
@@ -130,7 +132,6 @@ export default class KeepArchive extends View {
   /** Height that shows every row of the last frame. */
   private fitH = 0;
   private focusedRow: string | null = null;
-  private hovered: string | null = null;
   private selected = new Set<string>();
   private confirming: ArchiveRow[] | null = null;
   private busy = false;
@@ -361,12 +362,6 @@ export default class KeepArchive extends View {
         selected: checked,
         focused,
         cursorPointer: false,
-        onHover: (hovered, cx) => {
-          const next = hovered ? row.id : this.hovered === row.id ? null : this.hovered;
-          if (next === this.hovered) return;
-          this.hovered = next;
-          cx?.notify?.();
-        },
       }
     );
     return zedParentScope(id, () =>
@@ -390,7 +385,6 @@ export default class KeepArchive extends View {
             id: `archive-restore-${row.id}`,
             label: t("common.restore"),
             tooltip: t("archive.restoreThread", { title: row.title }),
-            variant: focused || this.hovered === row.id ? "default" : "ghost",
             size: "xs",
             disabled: this.busy,
             onClick: (_ev, cx) => this.restore([row], cx),
@@ -410,27 +404,36 @@ export default class KeepArchive extends View {
     );
   }
 
-  /** Heads the checkbox column: picks every row the search shows; with all of them picked, drops every pick. */
+  /** Heads the list: picks every row the search shows; with all of them picked, drops every pick. */
   private renderSelectAll(c: ThemePalette, picked: number, visible: ArchiveRow[]): Element {
-    const all = visible.length > 0 && visible.every(({ id }) => this.selected.has(id));
+    const all = visible.every(({ id }) => this.selected.has(id));
     const label = t(all ? "archive.deselectAll" : "archive.selectAll");
-    return div()
-      .flex_none()
-      .tooltip(label)
-      .child(
-        zedCheckbox(c, {
-          id: "archive-select-all",
-          label,
-          checked: all,
-          mixed: picked > 0 && !all,
-          disabled: this.busy || (!visible.length && !picked),
-          onToggle: (_next, cx) => {
-            if (all || !visible.length) this.selected.clear();
-            else for (const { id } of visible) this.selected.add(id);
-            cx?.notify?.();
-          },
-        })
-      );
+    return zedInteractive(
+      h_flex()
+        .flex_none()
+        .w_full()
+        .h(UI.listRowH)
+        .px(UI.inset)
+        .gap(8)
+        .items_center()
+        .border_b(1)
+        .border_color(c.ruleOnPopover)
+        .when(!this.busy, (el) => el.hover((sh) => sh.bg(c.hover)))
+        .child(zedCheckbox(c, { checked: all, mixed: picked > 0 && !all, disabled: this.busy }))
+        .child(div().text_size(UI.fsSub).text_color(c.muted).child(label)),
+      {
+        id: "archive-select-all",
+        role: "toggle",
+        label,
+        checked: all,
+        enabled: !this.busy,
+        onClick: (_ev, cx) => {
+          if (all) this.selected.clear();
+          else for (const { id } of visible) this.selected.add(id);
+          cx?.notify?.();
+        },
+      }
+    );
   }
 
   private renderFooter(c: ThemePalette, picked: ArchiveRow[]): Element {
@@ -468,12 +471,11 @@ export default class KeepArchive extends View {
 
   private renderDelete(c: ThemePalette, rows: ArchiveRow[]): Element {
     const title = rows.length === 1 ? t("confirm.deleteTitle") : t("archive.deleteManyTitle", { n: rows.length });
-    const message =
-      rows.length === 1 ? t("archive.deleteOneMessage", { title: rows[0].title }) : t("archive.deleteManyMessage");
     return zedConfirm(c, {
       idPrefix: "archive-confirm",
       title,
-      message,
+      subject: rows.length === 1 ? deleteSubject(rows[0].id) : null,
+      message: t(rows.length === 1 ? "archive.deleteOneMessage" : "archive.deleteManyMessage"),
       note: worktreeDeleteNote(
         rows.filter(({ worktree }) => !worktree || this.worktrees.get(worktree.key) !== false).map(({ id }) => id)
       ),
@@ -520,7 +522,7 @@ export default class KeepArchive extends View {
     }
     const picked = this.selected.size ? rows.filter(({ id }) => this.selected.has(id)) : [];
     const toast = this.toast;
-    const listH = visible.length * UI.listRowH + groups * UI.sectionHeadH + UI.menuPadY * 2;
+    const listH = UI.listRowH + visible.length * UI.listRowH + groups * UI.sectionHeadH + UI.menuPadY * 2;
     const footH = ((picked.length ? 1 : 0) + (toast ? 1 : 0)) * UI.dlgActionH;
     this.fitH = UI.dlgHeadH + UI.inputH + 17 + (items.length ? listH : EMPTY_H) + footH + 2;
     const undo = t("common.undo");
@@ -551,7 +553,6 @@ export default class KeepArchive extends View {
           .border_b(1)
           .border_color(c.borderSubtle)
           .items_center()
-          .child(this.renderSelectAll(c, picked.length, visible))
           .child(
             zedSearchBar(c, {
               id: "archive-search",
@@ -581,6 +582,7 @@ export default class KeepArchive extends View {
             ).tooltip(t("archive.sort"))
           )
       )
+      .when(items.length > 0, (el) => el.child(this.renderSelectAll(c, picked.length, visible)))
       .child(
         items.length
           ? zedScrollRegion(v_flex(), "archive-list", this.scroll, {

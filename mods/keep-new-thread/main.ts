@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, type InputState, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, type InputState, Popup, ScrollHandle } from "gpui-base";
 import { props, spaces, focused, knownAgents, home, checking, nextCommand } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
@@ -49,6 +49,8 @@ import {
   agentMenuKeys,
   renderAgentMenu,
   launchDialogHeight,
+  viewportHeight,
+  estimateTextW,
   listCursorIndex,
   measureHeight,
   measuredHeight,
@@ -104,17 +106,10 @@ const CARD_W = 640;
 const QUICK_AGENT_LIMIT = 5;
 /** A chip around its name, with the gap after it: 8 + 14px icon + 6 + name + 8 + 4. */
 const QUICK_CHIP_PAD_W = 40;
-/** Room for the chips: the card's inner width less Start (88) and the "..." button (42) with its gap. */
-const QUICK_CHIPS_W = CARD_W - 2 - 2 * UI.inset - 88 - 46;
+/** Room for the chips: the card's inner width less Start (88), the menu button and the gaps around it. */
+const QUICK_CHIPS_W = CARD_W - 2 - 2 * UI.inset - 88 - UI.ctlH - 8;
 /** What the menu button grows by when it names the chosen agent. */
-const QUICK_NAMED_MENU_W = 101;
-
-/** Width of a Latin name at the control size: the host cannot measure text, so three letter classes do. */
-function textWidth(text: string): number {
-  let w = 0;
-  for (const ch of text) w += /[ .,'\-IJfijlrt]/.test(ch) ? 4 : /[MOQWmw@]/.test(ch) ? 11 : 7.4;
-  return w;
-}
+const QUICK_NAMED_MENU_W = 115;
 
 /** Two rows of controls on one surface under the list, with its top line. */
 const CONTROLS_H = 1 + 3 * 8 + 2 * UI.ctlH;
@@ -178,7 +173,6 @@ export default class KeepNewThread extends View {
   _agentProbeGen!: number;
   agentEntries!: ResolvedMachineAgent[];
   agentsProbed!: boolean;
-  showMoreAgents!: boolean;
   agent!: string;
   worktreeMode!: "local" | "worktree";
   baseRef!: string | null;
@@ -237,7 +231,6 @@ export default class KeepNewThread extends View {
       this._agentProbeGen = 0;
       this.agentEntries = [];
       this.agentsProbed = false;
-      this.showMoreAgents = false;
       this.handle = cx.focus_handle();
       this.handle.focus();
       return;
@@ -274,7 +267,6 @@ export default class KeepNewThread extends View {
     this.selectedBindingKey = null;
     this.agentEntries = [];
     this.agentsProbed = false;
-    this.showMoreAgents = false;
 
     const savedAgent = String(p.agent || getRememberedLastAgent() || "claude").trim();
     this.agent = savedAgent || "claude";
@@ -537,7 +529,6 @@ export default class KeepNewThread extends View {
   }
 
   syncAgentStateForMachine(machine: string | null | undefined): void {
-    this.showMoreAgents = false;
     const cached = getCachedMachineAgents(machine);
     this.agentEntries = cached || [];
     this.agentsProbed = Boolean(cached && cached.length > 0);
@@ -765,13 +756,19 @@ export default class KeepNewThread extends View {
     const fitting = (room: number): AgentDef[] => {
       let left = room;
       const end = all.findIndex((a) => {
-        left -= QUICK_CHIP_PAD_W + textWidth(a.name);
+        left -= QUICK_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.03;
         return left < 0;
       });
       return end < 0 ? all : all.slice(0, end);
     };
     const chips = fitting(QUICK_CHIPS_W);
     return chips.some((a) => a.id === this.agent) ? chips : fitting(QUICK_CHIPS_W - QUICK_NAMED_MENU_W);
+  }
+
+  /** Rows of the overflow menu before Shell: only the agents that have no chip. */
+  getMenuAgents(buckets = this.getLauncherAgentBuckets()): AgentDef[] {
+    const chips = new Set(this.getQuickAgents(buckets).map((a) => a.id));
+    return [...this.getAgentSlots(buckets), ...buckets.more].filter((a) => !chips.has(a.id));
   }
 
   /**
@@ -786,7 +783,7 @@ export default class KeepNewThread extends View {
     return n <= MAX_PINNED_AGENTS ? n - 1 : -1;
   }
 
-  /** Worktree mode moves the caret to the branch name, Local mode back to the search. */
+  /** Worktree mode moves the caret to the branch name, the current checkout back to the search. */
   private setMode(mode: "local" | "worktree", cx: Context): void {
     this.closeOtherPopups();
     this.worktreeMode = mode;
@@ -829,7 +826,7 @@ export default class KeepNewThread extends View {
     if (keep !== "agents" && this.showAgents) {
       this.cancelPickerReveal?.();
       this.cancelPickerReveal = undefined;
-      this.showAgents = this.showMoreAgents = false;
+      this.showAgents = false;
     }
   }
 
@@ -1154,8 +1151,8 @@ export default class KeepNewThread extends View {
   private openAgents(cx: Context): void {
     this.closeOtherPopups("agents");
     this.showAgents = true;
-    this.agentCursor = this.agent;
-    this.showMoreAgents = this.getLauncherAgentBuckets().more.some((entry) => entry.id === this.agent);
+    const rows = this.agentMenuRows();
+    this.agentCursor = rows.includes(this.agent) ? this.agent : rows[0];
     // Keep Enter and arrows out of the text field while the picker owns the keyboard.
     this.handle.focus();
     this.startPickerReveal();
@@ -1165,25 +1162,25 @@ export default class KeepNewThread extends View {
   private closeAgents(cx: Context, choice?: string): void {
     this.cancelPickerReveal?.();
     this.cancelPickerReveal = undefined;
-    this.showAgents = this.showMoreAgents = false;
+    this.showAgents = false;
     if (choice) this.agent = choice;
     this.searchInput.focus();
     cx.notify();
   }
 
+  private agentMenuRows(): string[] {
+    return agentMenuKeys({ pinned: this.getMenuAgents(), more: [] }, false);
+  }
+
   private agentKey(key: string, shift: boolean, cx: Context): void {
-    const { pinned, more } = this.getLauncherAgentBuckets();
-    const rows = agentMenuKeys({ pinned, more }, this.showMoreAgents);
+    const rows = this.agentMenuRows();
     const current = Math.max(0, rows.indexOf(this.agentCursor));
     if (key === "escape") {
       this.closeAgents(cx);
       return;
     }
     if (key === "enter" || key === "space" || key === " ") {
-      if (rows[current] === "more") {
-        this.showMoreAgents = !this.showMoreAgents;
-        cx.notify();
-      } else this.closeAgents(cx, rows[current]);
+      this.closeAgents(cx, rows[current]);
       return;
     }
     const direction =
@@ -1341,6 +1338,12 @@ export default class KeepNewThread extends View {
       const quickAgents = this.getQuickAgents(agentBuckets);
       const slotKeyById = new Map(agentSlots.map((a, i) => [a.id, formatStroke(`secondary-${i + 1}`)]));
       const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
+      const menuAgents = this.getMenuAgents(agentBuckets);
+      // The menu opens below the card, clear of the branch line, unless the window leaves too little room.
+      // The card is centered and its foot ends 9px under the button; 12 is the menu's gap and a margin.
+      const winH = viewportHeight();
+      const roomBelow = winH > 0 ? (winH - this.launchHeight) / 2 + 9 - 12 : 300;
+      const menuBelow = roomBelow >= (Math.min(menuAgents.length, 3) + 1) * UI.listRowH + 2 * UI.menuPadY + 7;
       const agentInQuick = quickAgents.some((a) => a.id === this.agent);
       const selectedAgentEntry = agentBuckets.installed.find((e) => e.id === this.agent) || null;
       const shellFallback = shellAgentDef(c);
@@ -1376,7 +1379,11 @@ export default class KeepNewThread extends View {
         height: this.launchHeight,
         // Tab cycles the agent here instead of moving between controls.
         claimTab: true,
-        onClose: () => safeCloseOverlay(this.liveProps().overlay),
+        // The agent menu reaches past the card: a press out there closes the menu first.
+        onClose: (c2) => {
+          if (this.showAgents) this.closeAgents(c2);
+          else safeCloseOverlay(this.liveProps().overlay);
+        },
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
@@ -2007,70 +2014,69 @@ export default class KeepNewThread extends View {
                       )
                       // Overflow stays outside the clipping chip row so it is always in view.
                       .child(
-                        div()
-                          .relative()
-                          .flex_none()
-                          .child(
-                            zedInteractive(
-                              h_flex()
-                                .flex_none()
-                                .h(UI.ctlH)
-                                .px(6)
-                                .gap(5)
-                                .items_center()
-                                .bg(this.showAgents ? c.hover : agentInQuick ? "#00000000" : c.selected)
-                                .hover((sh) => {
-                                  if (!this.showAgents && agentInQuick) sh.bg(c.hover);
-                                })
-                                .tooltip(
-                                  t("common.withKey", { name: t("newThread.chooseAgent"), key: formatStroke("tab") })
-                                )
-                                .when(!agentInQuick, (e2) =>
-                                  e2
-                                    .child(
-                                      div()
-                                        .flex_none()
-                                        .child(renderAgentIcon(curDef, 14, { c }))
-                                    )
-                                    .child(
-                                      flexTruncateText(curDef.name, {
-                                        size: UI.fsControl,
-                                        weight: "medium",
-                                        color: c.accentText,
-                                        flex: false,
-                                        maxW: 96,
-                                      })
-                                    )
-                                )
-                                .when(agentInQuick, (e2) =>
-                                  e2.child(svg(I("more-horizontal")).w(UI.icon).h(UI.icon).text_color(c.muted))
-                                )
-                                .child(
-                                  svg(I(this.showAgents ? "chevron-up" : "chevron-down"))
-                                    .size(UI.iconXs)
-                                    .flex_none()
-                                    .text_color(c.dim)
-                                ),
-                              {
-                                id: "nt-agent-toggle",
-                                role: "button",
-                                label: `${t("newThread.chooseAgent")} · ${curDef.name}`,
-                                meta: { expanded: this.showAgents },
-                                onClick: (_e, c2) => {
-                                  if (this.showAgents) this.closeAgents(c2);
-                                  else this.openAgents(c2);
-                                },
-                              }
-                            )
+                        Popup.new(
+                          "nt-agent-pop",
+                          zedInteractive(
+                            h_flex()
+                              .flex_none()
+                              .h(UI.ctlH)
+                              .min_w(UI.ctlH)
+                              .px(6)
+                              .gap(5)
+                              .items_center()
+                              .justify_center()
+                              .bg(this.showAgents ? c.hover : agentInQuick ? "#00000000" : c.selected)
+                              .hover((sh) => {
+                                if (!this.showAgents && agentInQuick) sh.bg(c.hover);
+                              })
+                              .tooltip(
+                                t("common.withKey", { name: t("newThread.chooseAgent"), key: formatStroke("tab") })
+                              )
+                              .when(agentInQuick, (e2) =>
+                                e2.child(svg(I("more-horizontal")).size(UI.icon).text_color(c.muted))
+                              )
+                              .when(!agentInQuick, (e2) =>
+                                e2
+                                  .child(
+                                    div()
+                                      .flex_none()
+                                      .child(renderAgentIcon(curDef, 14, { c }))
+                                  )
+                                  .child(
+                                    flexTruncateText(curDef.name, {
+                                      size: UI.fsControl,
+                                      weight: "medium",
+                                      color: c.accentText,
+                                      flex: false,
+                                      maxW: 96,
+                                    })
+                                  )
+                                  .child(
+                                    svg(I(this.showAgents ? "chevron-up" : "chevron-down"))
+                                      .size(UI.iconXs)
+                                      .flex_none()
+                                      .text_color(c.dim)
+                                  )
+                              ),
+                            {
+                              id: "nt-agent-toggle",
+                              role: "button",
+                              label: `${t("newThread.chooseAgent")} · ${curDef.name}`,
+                              meta: { expanded: this.showAgents },
+                              onClick: (_e, c2) => {
+                                if (this.showAgents) this.closeAgents(c2);
+                                else this.openAgents(c2);
+                              },
+                            }
                           )
-                          .when(this.showAgents, (el) =>
-                            el.child(
+                        )
+                          .flex_none()
+                          .anchor(menuBelow ? "top_right" : "bottom_right")
+                          .when(this.showAgents, (p) =>
+                            p.content(
                               div()
-                                .absolute()
-                                // Right edges line up: the menu is wider than the room after its button.
-                                .right(0)
                                 .id("nt-agent-reveal")
-                                .bottom(UI.ctlH + 4)
+                                .py(4)
                                 .opacity(this.pickerOpening ? 0.4 : 1)
                                 .transition("opacity", { duration: 120, easing: "ease-out" })
                                 .child(
@@ -2082,21 +2088,14 @@ export default class KeepNewThread extends View {
                                     elevation: "popup",
                                     child: renderAgentMenu(c, {
                                       idPrefix: "nt-ag",
-                                      pinned: agentBuckets.pinned,
-                                      more: agentBuckets.more,
-                                      showMore: this.showMoreAgents,
+                                      pinned: menuAgents,
                                       current: this.agent,
                                       cursor: this.agentCursor,
                                       shortcut: (id) => slotKeyById.get(id) || null,
                                       scrollId: "nt-agent-pop-scroll",
                                       scroll: this.agentPopScroll,
-                                      maxH: Math.min(300, bodyH - UI.ctlH - 20),
+                                      maxH: Math.min(300, menuBelow ? roomBelow : bodyH - UI.ctlH - 20),
                                       onPick: (id, c2) => this.closeAgents(c2, id),
-                                      onToggleMore: (c2) => {
-                                        this.agentCursor = "more";
-                                        this.showMoreAgents = !this.showMoreAgents;
-                                        c2.notify();
-                                      },
                                     }),
                                   })
                                 )

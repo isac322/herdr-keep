@@ -2531,13 +2531,13 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       [core.t("diff.fromPath", { path: "src/old name.ts" })],
       ["…", "function load() {"],
       ["9", "keep"],
-      ["10", "-", "old"],
+      ["-", "old"],
       ["10", "+", "new"],
       ["11", "+", "more"],
       ["12", "after"],
       ["…"],
       ["141", "tail"],
-      ["141", "-", "cut"],
+      ["-", "cut"],
     ]);
     assert.deepEqual(rowsOf("run.sh"), [
       ["M", "run.sh"],
@@ -2556,7 +2556,10 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     );
     assert.ok(wrapped.length > 2, "a line wider than the panel wraps");
     assert.deepEqual(wrapped[0].slice(0, 2), ["1", "+"]);
-    assert.ok(wrapped.slice(1).every((r) => r.length === 1 && r[0].startsWith("  ")));
+    assert.ok(
+      wrapped.slice(1).every((r) => r.length === 1 && r[0].startsWith("    ")),
+      "the rest hangs under the indent"
+    );
     assert.equal(wrapped.map((r) => r.at(-1).trimStart()).join(""), long.trimStart());
     assert.equal(nodeProps(list("long.ts")).rowH.length, nodeProps(list("long.ts")).count);
     clickElement(view.render(cx), "diff-wrap-toggle");

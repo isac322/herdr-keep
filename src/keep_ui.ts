@@ -1960,6 +1960,7 @@ export function C(): ThemePalette {
     isDark,
     canvas,
     chrome,
+    well: isDark ? canvas : chrome,
     surface,
     background: baseBg,
     popover,
@@ -2807,6 +2808,10 @@ export function zedIconBtn(
   return withFocusStop(el, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }));
 }
 
+/**
+ * A text button. A secondary action that stands alone has the default tonal fill; `ghost` is for
+ * Cancel beside a primary button and for navigation.
+ */
 export function zedBtn(
   c: ThemePalette,
   {
@@ -4066,6 +4071,7 @@ export function zedConfirm(
   {
     idPrefix = "confirm",
     title,
+    subject = null,
     message,
     note = null,
     confirmLabel,
@@ -4079,6 +4085,8 @@ export function zedConfirm(
     /** Ids are `<prefix>-close`, `-cancel`, `-secondary` and `-ok`. */
     idPrefix?: string;
     title: string;
+    /** What the action is about, and where it lives: "orders-api · main · @build-box". */
+    subject?: { title: string; place: string } | null;
     /** Text, or a ready element that brings its own padding (a scroll region). */
     message: string | Element;
     /** A second paragraph: what else the action does. */
@@ -4107,6 +4115,20 @@ export function zedConfirm(
         onClose: cancel,
         closeId: `${idPrefix}-close`,
       })
+    )
+    .when(Boolean(subject), (el) =>
+      el.child(
+        v_flex()
+          .w_full()
+          .flex_none()
+          .px(UI.inset)
+          .pt(8)
+          .gap(2)
+          .child(flexTruncateText(subject!.title, { size: UI.fsBody, weight: "medium", color: c.fg, flex: false }))
+          .when(Boolean(subject!.place), (x) =>
+            x.child(flexTruncateText(subject!.place, { size: UI.fsSub, color: c.muted, flex: false }))
+          )
+      )
     )
     .child(
       typeof message === "string"
@@ -4513,7 +4535,7 @@ export function zedSeg<T extends string = string>(
           .items_center()
           .justify_center()
           .text_size(UI.fsControl)
-          .text_color(enabled ? (on ? c.accentText : c.muted) : on ? c.dim : c.disabled);
+          .text_color(enabled ? (on ? c.accentText : c.muted) : on ? c.dim : mixHex(c.disabled, c.dim, 0.4));
         if (enabled) {
           cell = cell
             .cursor_pointer()

@@ -30,6 +30,7 @@ import {
   lookupSessionView,
   locKey,
   type MachinePrListResult,
+  type UnifiedProject,
   zedBtn,
   zedIconBtn,
   zedDlgHead,
@@ -151,6 +152,12 @@ export default class KeepPullRequests extends View {
     this.handle?.release();
   }
 
+  /** The project the dialog was opened for; null lists every project. */
+  private scopeProject(st: KeepState, allSpaces: SpaceInfo[]): UnifiedProject | null {
+    const id = this.liveProps().projectId as string | undefined;
+    return id ? findUnifiedProjectByKey(id, st, allSpaces) : null;
+  }
+
   async loadPrs(cx: KeepCx | null = null): Promise<void> {
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
@@ -165,8 +172,7 @@ export default class KeepPullRequests extends View {
         }
         const st = getState();
         const s = getSettings();
-        const pId = this.liveProps().projectId as string | undefined;
-        const targetProj = pId ? findUnifiedProjectByKey(pId, st, spaces(), s) : null;
+        const targetProj = this.scopeProject(st, spaces());
         const projectsToQuery = targetProj
           ? [targetProj]
           : getUnifiedProjects(st, spaces(), s).filter((up) => !up.isScratch);
@@ -342,7 +348,7 @@ export default class KeepPullRequests extends View {
           .w_full()
           .h(UI.listRowH)
           .pl(UI.inset)
-          // The icons sit under Refresh and Close in the head.
+          // Open sits under Close in the head.
           .pr(4)
           .gap(8)
           .items_center()
@@ -375,6 +381,7 @@ export default class KeepPullRequests extends View {
               color: pr.state === "OPEN" ? c.fg : c.muted,
             })
           )
+          .when(threadId != null, (el) => el.child(this.threadBtn(c, `pr-thread-${idSuffix}`, threadId!, st)))
           .child(
             div()
               .max_w(200)
@@ -422,9 +429,6 @@ export default class KeepPullRequests extends View {
                   )
                 )
               )
-          )
-          .child(
-            threadId ? this.threadBtn(c, `pr-thread-${idSuffix}`, threadId, st) : div().size(UI.btnSmH).flex_none()
           )
           .child(
             zedIconBtn(c, {
@@ -503,7 +507,7 @@ export default class KeepPullRequests extends View {
           .child(
             zedDlgHead(c, {
               icon: "git-pull-request",
-              title: t("prs.title"),
+              title: `${t("prs.title")} · ${this.scopeProject(st, allSpaces)?.name || t("filter.allProjects")}`,
               rightEl: zedIconBtn(c, {
                 id: "prs-refresh",
                 icon: "refresh-cw",

@@ -44,6 +44,8 @@ import {
   zedSectionHead,
   zedListRow,
   zedHoverGroup,
+  zedParentScope,
+  zedInteractive,
   renderAgentIcon,
   flexTruncateText,
   createViewScope,
@@ -144,19 +146,36 @@ export default class KeepDetails extends View {
     });
   }
 
-  /** One fact. `action` changes something and stays; `icons` only copy or lead elsewhere and show on hover. */
+  /**
+   * One fact. `action` changes something. `rest` is the row's main icon, always drawn in the last column;
+   * `icons` stand before it and show on hover. With `link` the value opens it.
+   */
   kv(
     c: ThemePalette,
     k: string,
     v: string,
     {
       valColor = null,
-      note = null,
+      link = null,
+      tail = [],
       action = null,
       icons = null,
-    }: { valColor?: Color | null; note?: string | null; action?: Element | null; icons?: (() => Element) | null } = {}
+      rest = null,
+    }: {
+      valColor?: Color | null;
+      link?: { id: string; open: (cx: Context) => void } | null;
+      tail?: Array<{ text: string; color: Color }>;
+      action?: Element | null;
+      icons?: (() => Element) | null;
+      rest?: (() => Element) | null;
+    } = {}
   ): Element {
     const id = `dt-row-${k || v}`;
+    const value = flexTruncateText(v, {
+      size: UI.fsControl,
+      color: link ? c.accentText : valColor || c.fg,
+      flex: !link && tail.length === 0,
+    });
     const row = h_flex()
       .id(id)
       .w_full()
@@ -170,27 +189,53 @@ export default class KeepDetails extends View {
           .pr(8)
           .child(flexTruncateText(k, { size: UI.fsSub, color: c.dim, flex: false }))
       )
-      .child(flexTruncateText(v, { size: UI.fsControl, color: valColor || c.fg, flex: !note }))
-      .when(Boolean(note), (el) =>
-        el.child(div().w(4).flex_none()).child(flexTruncateText(note, { size: UI.fsControl, color: c.dim }))
+      .child(
+        link
+          ? zedInteractive(
+              value.hover((el) => el.underline()),
+              {
+                id: link.id,
+                role: "button",
+                label: v,
+                onClick: (_e, cx) => link.open(cx),
+              }
+            )
+          : value
+      )
+      .children(
+        tail.map(({ text, color }, i) =>
+          flexTruncateText(text, { size: UI.fsControl, color, flex: i === tail.length - 1 }).pl(4)
+        )
       );
     if (action) return row.child(h_flex().flex_none().pl(8).items_center().child(action));
-    if (!icons) return row;
+    if (!icons && !rest) return row;
     const hot = this._hoverRow === id;
     return zedListRow(
       row
         .when(hot, (el) => el.bg(c.hover))
         .child(
-          zedHoverGroup(id, () =>
-            h_flex()
-              .flex_none()
-              .pl(8)
-              // The last glyph ends at the inset, like the text above it.
-              .mr(-6)
-              .items_center()
-              .opacity(hot ? 1 : 0)
-              .child(icons())
-          )
+          h_flex()
+            .flex_none()
+            .pl(8)
+            // The last glyph ends at the inset, like the text above it.
+            .mr(-6)
+            .items_center()
+            .when(Boolean(icons), (el) =>
+              el.child(
+                zedHoverGroup(id, () =>
+                  div()
+                    .opacity(hot ? 1 : 0)
+                    .child(icons!())
+                )
+              )
+            )
+            .when(Boolean(rest), (el) =>
+              el.child(
+                div()
+                  .opacity(hot ? 1 : 0.72)
+                  .child(zedParentScope(id, rest!))
+              )
+            )
         ),
       {
         id,
@@ -370,7 +415,7 @@ export default class KeepDetails extends View {
     if (sid) {
       wsRows.push(() =>
         this.kv(c, t("details.sessionId"), middleTruncate(sid, 18), {
-          icons: () =>
+          rest: () =>
             zedIconBtn(c, {
               id: "dt-copy-sid",
               icon: "copy",
@@ -408,21 +453,20 @@ export default class KeepDetails extends View {
                 onClick: () => openLocalFolder(effCwd, effMachine ?? null),
               })
             )
-          )
-          .child(
-            zedIconBtn(c, {
-              id: "dt-copy-ws",
-              icon: "copy",
-              tip: t("ctx.copyPath"),
-              size: "tray",
-              onClick: (_e, cx) => {
-                copyToClipboard(effCwd, cx);
-                showToast(t("toast.pathCopied"));
-              },
-            })
           );
+      const wsCopy = () =>
+        zedIconBtn(c, {
+          id: "dt-copy-ws",
+          icon: "copy",
+          tip: t("ctx.copyPath"),
+          size: "tray",
+          onClick: (_e, cx) => {
+            copyToClipboard(effCwd, cx);
+            showToast(t("toast.pathCopied"));
+          },
+        });
       wsRows.push(() =>
-        this.kv(c, t("details.workspace"), this.fitValue(effCwd, effMachine ? 2 : 3), { icons: wsIcons })
+        this.kv(c, t("details.workspace"), this.fitValue(effCwd, effMachine ? 2 : 3), { icons: wsIcons, rest: wsCopy })
       );
       const projKey = projectStorageKey(effMachine, effCwd);
       const uProj = findUnifiedProjectByKey(projKey, st, spaces());
@@ -448,29 +492,24 @@ export default class KeepDetails extends View {
       wsRows.push(() =>
         this.kv(c, t("details.branch"), this.fitValue(effBranch, 2), {
           icons: () =>
-            h_flex()
-              .items_center()
-              .child(
-                zedIconBtn(c, {
-                  id: "dt-view-changes",
-                  icon: "file-diff",
-                  tip: t("details.viewChanges"),
-                  size: "tray",
-                  onClick: (_e, cx) => openRightPanel("diff", cx),
-                })
-              )
-              .child(
-                zedIconBtn(c, {
-                  id: "dt-copy-br",
-                  icon: "copy",
-                  tip: t("details.copyBranch"),
-                  size: "tray",
-                  onClick: (_e, cx) => {
-                    copyToClipboard(effBranch, cx);
-                    showToast(t("common.copied"));
-                  },
-                })
-              ),
+            zedIconBtn(c, {
+              id: "dt-view-changes",
+              icon: "file-diff",
+              tip: t("details.viewChanges"),
+              size: "tray",
+              onClick: (_e, cx) => openRightPanel("diff", cx),
+            }),
+          rest: () =>
+            zedIconBtn(c, {
+              id: "dt-copy-br",
+              icon: "copy",
+              tip: t("details.copyBranch"),
+              size: "tray",
+              onClick: (_e, cx) => {
+                copyToClipboard(effBranch, cx);
+                showToast(t("common.copied"));
+              },
+            }),
         })
       );
     }
@@ -483,13 +522,12 @@ export default class KeepDetails extends View {
     trackedPrs.forEach((pr: TrackedPr, i: number) => {
       const vis = prVisual(c, pr);
       const url = pr.url;
-      const value = pr.number
-        ? `${prRepoName(pr)} #${pr.number} · ${vis.state}`
-        : `${prRepoName(pr)} ${pr.branch} · ${vis.state}`;
+      const value = `${prRepoName(pr)} ${pr.number ? `#${pr.number}` : pr.branch}`;
       wsRows.push(() =>
         this.kv(c, i === 0 ? t("details.sessionPrs") : "", value, {
-          valColor: vis.color,
-          icons: url
+          link: url ? { id: `dt-pr-link-${i}`, open: (cx) => openExternalUrl(url, cx) } : null,
+          tail: [{ text: `· ${vis.state}`, color: vis.color }],
+          rest: url
             ? () =>
                 zedIconBtn(c, {
                   id: `dt-open-pr-${i}`,
@@ -507,11 +545,14 @@ export default class KeepDetails extends View {
       const known = Array.isArray(info.trackedPrs);
       const vis = prVisual(c, info.pr);
       wsRows.push(() =>
-        this.kv(c, known ? t("details.branchPr") : t("details.pullRequest"), `#${info.pr.number} · ${vis.state}`, {
+        this.kv(c, known ? t("details.branchPr") : t("details.pullRequest"), `#${info.pr.number}`, {
+          link: info.pr.url ? { id: "dt-pr-link", open: (cx) => openExternalUrl(info.pr.url, cx) } : null,
           // Another thread's pull request is a plain fact here; this thread's own shows its state color.
-          valColor: known ? null : vis.color,
-          note: known ? `(${t("details.notOwned")})` : null,
-          icons: info.pr.url
+          tail: [
+            { text: `· ${vis.state}`, color: known ? c.fg : vis.color },
+            ...(known ? [{ text: `(${t("details.notOwned")})`, color: c.dim }] : []),
+          ],
+          rest: info.pr.url
             ? () =>
                 zedIconBtn(c, {
                   id: "dt-open-pr",

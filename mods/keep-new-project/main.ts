@@ -902,8 +902,8 @@ export default class KeepNewProject extends View {
             h_flex()
               .flex_none()
               .w_full()
-              .pr(4)
-              .gap(4)
+              .pr(UI.inset)
+              .gap(8)
               .items_center()
               .border_b(1)
               .border_color(c.ruleOnPopover)
@@ -940,7 +940,6 @@ export default class KeepNewProject extends View {
                   id: "np-browse",
                   label: t("newProject.browse"),
                   icon: "folder",
-                  variant: "ghost",
                   onClick: (_e, c2) => {
                     const runBrowse = (c3: AsyncContext) => this.browse(c3);
                     if (this._scope?.spawn) this._scope.spawn(runBrowse);
