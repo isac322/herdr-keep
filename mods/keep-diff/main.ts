@@ -199,13 +199,14 @@ export default class KeepDiff extends View {
     this._fileLinesOf = null;
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._loader?.cancel();
     this.filesScroll?.release();
     this.filesScroll = null;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.stopWatch();
+    return closing;
   }
 
   stopWatch(): void {

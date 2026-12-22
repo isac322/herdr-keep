@@ -168,37 +168,33 @@ export default class KeepProjectHome extends View {
     onInputChange(this.titleInput, (_e, c2) => c2.notify());
     this.titleInput.on("submit", (_e, c2) => this.launch(c2));
 
-    this._scope?.spawn(async (cCmd, isClosed) => {
-      while (!isClosed()) {
-        const cmd = await nextCommand().catch(() => null);
-        if (!cmd || isClosed()) break;
-        if (cmd === "focus") {
-          const { binding } = this.resolveContext();
-          if (binding?.online) {
-            const effIsGit = this.effectiveIsGit(binding);
-            const isWt = effIsGit && getRememberedWorktreeMode(binding.machine, binding.folder) === "worktree";
-            const targetInp = isWt ? this.branchInput : this.titleInput;
-            targetInp?.focus();
-          } else {
-            this.handle?.focus();
-          }
-          cCmd.notify();
-        }
+    this._scope?.onCommand((cmd, cCmd) => {
+      if (cmd !== "focus") return;
+      const { binding } = this.resolveContext();
+      if (binding?.online) {
+        const effIsGit = this.effectiveIsGit(binding);
+        const isWt = effIsGit && getRememberedWorktreeMode(binding.machine, binding.folder) === "worktree";
+        const targetInp = isWt ? this.branchInput : this.titleInput;
+        targetInp?.focus();
+      } else {
+        this.handle?.focus();
       }
+      cCmd.notify();
     });
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._closed = true;
     for (const k of Object.keys(this._branchGenByKey)) {
       this._branchGenByKey[k] = (this._branchGenByKey[k] || 0) + 1;
     }
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.handle?.release();
     this.branchInput?.release();
     this.titleInput?.release();
     this.popScroll?.release();
+    return closing;
   }
 
   shortFolder(folder: string): string {

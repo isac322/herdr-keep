@@ -40,9 +40,10 @@ export default class KeepBanner extends View {
     this._scope = createViewScope(this, cx, { modName: "keep-banner" });
   }
 
-  close(): void {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
+    return closing;
   }
 
   render(_cx: Context): Element {

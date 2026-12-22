@@ -242,16 +242,17 @@ export default class KeepNewProject extends View {
     }
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._closed = true;
     this._loader?.cancel();
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.queryInput?.release();
     this.listScroll?.release();
     this.listScroll = null;
     this.browser?.release();
     this.handle?.release();
+    return closing;
   }
 
   async loadHostData(cx: KeepCx): Promise<void> {

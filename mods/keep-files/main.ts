@@ -207,10 +207,10 @@ export default class KeepFiles extends View {
     });
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._closed = true;
     this._loader?.cancel();
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.stopWatch();
     this.filterInput?.release();
@@ -218,6 +218,7 @@ export default class KeepFiles extends View {
     this.filterInput = null;
     this.listScroll?.release();
     this.listScroll = null;
+    return closing;
   }
 
   stopWatch(): void {

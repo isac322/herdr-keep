@@ -163,8 +163,8 @@ if [[ "$NO_BUILD" -eq 0 ]]; then
   echo "Building client bundle..."
   run_bun_build
 else
-  if [[ ! -f "$REPO_ROOT/dist/src/keep_core.js" ]]; then
-    echo "ERROR: --no-build set, but $REPO_ROOT/dist/src/keep_core.js is missing." >&2
+  if [[ ! -d "$REPO_ROOT/dist/bundle" ]]; then
+    echo "ERROR: --no-build set, but $REPO_ROOT/dist/bundle is missing." >&2
     exit 1
   fi
 fi

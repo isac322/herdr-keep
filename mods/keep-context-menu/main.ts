@@ -268,9 +268,9 @@ export default class KeepContextMenu extends View {
     item.run(cx);
   }
 
-  close() {
+  close(): void | Promise<void> {
     this._closed = true;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     const p = this.liveProps();
     if (p?.mode === "project" && !this._renameCancelled) {
@@ -281,6 +281,7 @@ export default class KeepContextMenu extends View {
     this._threadRenameActive = false;
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.handle?.release();
+    return closing;
   }
 
   buildItems(shortcut: (action: string, fallback?: string) => string): MenuItem[] {

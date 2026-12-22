@@ -156,14 +156,15 @@ export default class KeepArchive extends View {
     onInputChange(this.search, (_ev, c2) => this.resetScroll(c2));
   }
 
-  close(): void {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
     this.cancelToast = null;
     this.search.release();
     this.scroll.release();
     this.confirmScroll?.release();
     this.focus.release();
+    return closing;
   }
 
   private clearSearch(cx: Context): void {
