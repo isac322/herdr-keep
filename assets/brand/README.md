@@ -4,14 +4,16 @@ SVG-first brand assets for `herdr-keep`, built deterministically from one consta
 
 ## Concept
 
-Origin concept **`R20-07`**: a clockwise tapered spiral horn referencing Herdr's ram silhouette, encircling an inner circular track with three agent-state beads (**cyan** working, **amber** awaiting/snoozed, **emerald** done) and exiting through a sharp emerald directional arrowhead. All typography is outlined to `<path>` elements via `usvg` so committed SVGs require no installed fonts.
+The clockwise horn, arrow, track, and inner coil follow cubic Bézier curves fitted to the 1024 × 1024 R20-07 reference. The three beads mark agent states. Cyan means working, amber means awaiting input or snoozed, and jade means done. The small mark keeps the same horn, arrow, track centerline, and bead centers. It omits the coil, widens the track, and enlarges the beads for legibility.
+
+Both themes share the same geometry. The light icon uses median interior colors from the reference and a radial ivory gradient. The dark palette preserves the contrast order of the shapes against obsidian. The generator checks that paired SVGs differ only in fill, stroke, and gradient stop colors.
 
 ## Files
 
 | Folder | Files | Purpose | Ground |
 |---|---|---|---|
 | `mark/` | `mark-color-{light,dark}.svg` | Full mark (≥32 px) | Light / Dark |
-| `mark/` | `mark-small-{light,dark}.svg` | Simplified mark (16–24 px, thicker strokes, no inner coil) | Light / Dark |
+| `mark/` | `mark-small-{light,dark}.svg` | Simplified mark (16–24 px) | Light / Dark |
 | `mark/` | `mark-mono-{black,white,currentcolor}.svg` | Single-color & inline UI chrome marks | Any |
 | `logo/` | `logo-horizontal-{light,dark,mono}.svg` | Horizontal lockup (mark + outlined wordmark) | Light / Dark / Any |
 | `logo/` | `logo-stacked-{light,dark}.svg` | Stacked square lockup | Light / Dark |
@@ -33,18 +35,22 @@ Origin concept **`R20-07`**: a clockwise tapered spiral horn referencing Herdr's
 
 ## Palette (Contrast vs Theme Ground)
 
-| Role | Light | Ratio vs `#F5F2EA` | Dark | Ratio vs `#0B0D12` | Usage |
+| Role | Light | Ratio vs `#FAF5EC` | Dark | Ratio vs `#0B0D12` | Usage |
 |---|---|---:|---|---:|---|
-| `ground` | `#F5F2EA` | 1.00:1 | `#0B0D12` | 1.00:1 | Canvas background |
-| `surface` | `#FFFFFF` | 1.12:1 | `#12161F` | 1.07:1 | Pills, cards |
-| `border` | `#D9D2C5` | 1.34:1 | `#242B38` | 1.37:1 | Hairlines, frames |
-| `ink` | `#272C35` | 12.53:1 | `#F4F1E9` | 17.22:1 | Horn, wordmark, body text |
-| `muted` | `#59606D` | 5.66:1 | `#9CA6B8` | 7.92:1 | Subtitles, metadata |
-| `track` | `#D5BF9B` | 1.60:1 | `#384457` | 1.97:1 | Graphics only (inner ring) |
-| `cyan` | `#1E9AD6` | 2.82:1 | `#38BDF8` | 9.07:1 | Graphics only on light (working bead) |
-| `amber` | `#E8920A` | 2.20:1 | `#F59E0B` | 9.05:1 | Graphics only on light (awaiting bead) |
-| `emerald` | `#05A86B` | 2.75:1 | `#10B981` | 7.66:1 | Graphics only on light (arrowhead, done bead) |
-| `emeraldText` | `#047857` | 4.90:1 | `#34D399` | 10.11:1 | Accent text safe (AA) |
+| `ground` | `#FAF5EC` | 1.00:1 | `#0B0D12` | 1.00:1 | Canvas and gradient midpoint color |
+| `groundHighlight` | `#FDFBF7` | 1.05:1 | `#141923` | 1.10:1 | Gradient center |
+| `groundEdge` | `#F6F0E5` | 1.04:1 | `#06080C` | 1.03:1 | Gradient edge |
+| `surface` | `#FFFFFF` | 1.09:1 | `#12161F` | 1.07:1 | Pills and cards |
+| `border` | `#D9D2C5` | 1.38:1 | `#242B38` | 1.37:1 | Hairlines and frames |
+| `ink` | `#303339` | 11.66:1 | `#F4F1E9` | 17.22:1 | Horn, wordmark, and body text |
+| `coil` | `#32353A` | 11.33:1 | `#F1EEE6` | 16.76:1 | Inner coil |
+| `muted` | `#59606D` | 5.83:1 | `#9CA6B8` | 7.92:1 | Subtitles and metadata |
+| `track` | `#E1C7A1` | 1.50:1 | `#384457` | 1.97:1 | Inner ring |
+| `cyan` | `#2DBEEC` | 2.00:1 | `#3BBBF0` | 8.84:1 | Working bead |
+| `amber` | `#F8A101` | 1.92:1 | `#F2970B` | 8.52:1 | Awaiting or snoozed bead |
+| `jade` | `#0EB57C` | 2.44:1 | `#13D194` | 9.79:1 | Done bead |
+| `emerald` | `#11AE7D` | 2.62:1 | `#19D99C` | 10.59:1 | Arrowhead |
+| `emeraldText` | `#047857` | 5.05:1 | `#34D399` | 10.11:1 | Accent text (AA) |
 
 ## Typography
 

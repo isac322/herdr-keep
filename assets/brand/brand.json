@@ -14,17 +14,19 @@
   },
   "palette": {
     "light": {
-      "ground": "#F5F2EA",
-      "groundHighlight": "#FAF8F3",
-      "groundEdge": "#ECE7DB",
+      "ground": "#FAF5EC",
+      "groundHighlight": "#FDFBF7",
+      "groundEdge": "#F6F0E5",
       "surface": "#FFFFFF",
       "border": "#D9D2C5",
-      "ink": "#272C35",
+      "ink": "#303339",
+      "coil": "#32353A",
       "muted": "#59606D",
-      "track": "#D5BF9B",
-      "cyan": "#1E9AD6",
-      "amber": "#E8920A",
-      "emerald": "#05A86B",
+      "track": "#E1C7A1",
+      "cyan": "#2DBEEC",
+      "amber": "#F8A101",
+      "jade": "#0EB57C",
+      "emerald": "#11AE7D",
       "emeraldText": "#047857"
     },
     "dark": {
@@ -34,11 +36,13 @@
       "surface": "#12161F",
       "border": "#242B38",
       "ink": "#F4F1E9",
+      "coil": "#F1EEE6",
       "muted": "#9CA6B8",
       "track": "#384457",
-      "cyan": "#38BDF8",
-      "amber": "#F59E0B",
-      "emerald": "#10B981",
+      "cyan": "#3BBBF0",
+      "amber": "#F2970B",
+      "jade": "#13D194",
+      "emerald": "#19D99C",
       "emeraldText": "#34D399"
     }
   }
