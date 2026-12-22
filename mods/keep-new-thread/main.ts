@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import { props, spaces, focused, knownAgents, home, checking, nextCommand } from "herdr";
+import { props, spaces, focused, knownAgents, home, checking } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
   C,
@@ -225,17 +225,11 @@ export default class KeepNewThread extends View {
       return;
     }
     this._keepLayoutRequired = false;
-    if (!checking()) {
-      this._scope.spawn(async (c2, isClosed) => {
-        while (!isClosed()) {
-          const cmd = await nextCommand().catch(() => null);
-          if (!cmd || isClosed()) break;
-          const pick = /^quick_agent_([1-9])$/.exec(cmd);
-          const def = pick && this.getQuickAgents(this.getLauncherAgentBuckets())[Number(pick[1]) - 1];
-          if (def) this.pickAgent(String(def.id), c2);
-        }
-      });
-    }
+    this._scope.onCommand((cmd, c2) => {
+      const pick = /^quick_agent_([1-9])$/.exec(cmd);
+      const def = pick && this.getQuickAgents(this.getLauncherAgentBuckets())[Number(pick[1]) - 1];
+      if (def) this.pickAgent(String(def.id), c2);
+    });
     this.listScroll = ScrollHandle.new();
     this.agentPopScroll = ScrollHandle.new();
     this.basePopScroll = ScrollHandle.new();
@@ -347,9 +341,9 @@ export default class KeepNewThread extends View {
     }
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._closed = true;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.searchInput?.release();
     this.branchInput?.release();
@@ -364,6 +358,7 @@ export default class KeepNewThread extends View {
     this.hostPopScroll?.release();
     this.hostPopScroll = null;
     this.handle?.release();
+    return closing;
   }
 
   applyTarget(

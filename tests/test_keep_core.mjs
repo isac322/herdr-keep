@@ -130,6 +130,7 @@ const i18nMod = loadI18n();
 const mockModules = {
   "./keep_i18n.js": i18nMod,
   "gpui-kit": {
+    View: class {},
     div: chainProxy,
     svg: chainProxy,
     image: chainProxy,

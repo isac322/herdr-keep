@@ -111,7 +111,7 @@ nix run github:isac322/herdr-keep#install-client -- --use-path-daemon --reset-la
 - `--no-check`: Skip running `herdr-app check` on installed mods
 - `--reset-layout-state`: Clear cached `layouts/.state/keep.json` before activating
 - `--activate`: Switch the running Herdr window to the `keep` layout
-- `--qa-bridge`: Install the optional QA/test UI bridge helper (`keep_ui_bridge.js`) alongside mods
+- `--qa-bridge`: Install mods built with the optional QA/test UI bridge (source checkout only)
 
 ## Verify Tests
 

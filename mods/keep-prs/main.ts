@@ -116,14 +116,15 @@ export default class KeepPullRequests extends View {
     this._scope.spawn((c2) => this.loadPrs(c2));
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._closed = true;
     this._loader?.cancel();
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.listScroll?.release();
     this.listScroll = null;
     this.handle?.release();
+    return closing;
   }
 
   async loadPrs(cx: KeepCx | null = null): Promise<void> {

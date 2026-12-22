@@ -69,8 +69,8 @@ export default class KeepFilePicker extends View {
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
   }
 
-  close(): void {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
     const p = this.liveProps();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
@@ -78,6 +78,7 @@ export default class KeepFilePicker extends View {
     this.scroll = null;
     this.handle?.release();
     this.handle = null;
+    return closing;
   }
 
   render(_cx: Context): Element {

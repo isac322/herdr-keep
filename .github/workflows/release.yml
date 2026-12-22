@@ -196,16 +196,12 @@ jobs:
           bun run build
           mkdir -p dist/herdr-keep/src dist/herdr-keep/mods
           cp -R manifest.json protocol layouts themes config agent-hooks bin scripts README.md RECIPE.md LICENSE dist/herdr-keep/
-          cp dist/src/*.js dist/herdr-keep/src/
-          rm -f dist/herdr-keep/src/keep_ui_bridge.js
           cp -R src/icons dist/herdr-keep/src/
-          for m in dist/mods/*; do
-            name=$(basename "$m")
-            mkdir -p "dist/herdr-keep/mods/$name"
-            cp "$m"/*.js "dist/herdr-keep/mods/$name/"
-          done
+          cp -R dist/bundle/. dist/herdr-keep/mods/
           rm -f dist/herdr-keep/scripts/build.ts
           tar -C dist -czf dist/herdr-keep-client.tar.gz herdr-keep
+          # Source maps for reading minified stack traces; never installed.
+          tar -C dist -czf dist/herdr-keep-client-maps.tar.gz bundle-maps
           mkdir -p /tmp/client-smoke
           tar -xzf dist/herdr-keep-client.tar.gz -C /tmp/client-smoke
           python3 /tmp/client-smoke/herdr-keep/scripts/install.py --app-home /tmp/test-app --no-native --no-check --no-keys --no-programs
@@ -213,7 +209,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: asset-client
-          path: dist/herdr-keep-client.tar.gz
+          path: |
+            dist/herdr-keep-client.tar.gz
+            dist/herdr-keep-client-maps.tar.gz
 
   release:
     name: Publish GitHub Release

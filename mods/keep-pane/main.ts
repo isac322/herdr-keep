@@ -62,10 +62,11 @@ export default class KeepPane extends View {
     this.hovered = false;
   }
 
-  close(): void {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
     this.hovered = false;
+    return closing;
   }
 
   me(): PaneInfo | undefined {

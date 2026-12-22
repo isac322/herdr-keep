@@ -1629,14 +1629,14 @@ export default class KeepSettings extends View {
     }
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     if (isKeepLayoutActive()) {
       this.flushPendingLocEdits();
     } else {
       this.cancelPendingLocEdit();
     }
     this._closed = true;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.projectsDirInput?.release?.();
     this.worktreeDirInput?.release?.();
@@ -1660,6 +1660,7 @@ export default class KeepSettings extends View {
       h?.release?.();
     }
     this.tabScrolls = {};
+    return closing;
   }
 
   /**
