@@ -193,7 +193,7 @@ jobs:
   check-macos:
     name: Test (macOS)
     needs: [changes]
-    if: needs.changes.outputs.run_macos == 'true'
+    if: ${{ !cancelled() && needs.changes.result != 'cancelled' && (needs.changes.result != 'success' || needs.changes.outputs.run_macos == 'true') }}
     runs-on: macos-15
     timeout-minutes: 15
     steps:
