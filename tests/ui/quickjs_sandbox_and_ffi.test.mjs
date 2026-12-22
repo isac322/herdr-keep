@@ -890,8 +890,12 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
           d.gitCache = stressGit;
           d.prCache = stressPr;
         });
-        assert.equal(sharedWriteCount, 1, "26: 100-session state commit performs exactly 1 setShared call");
-        assert.deepEqual(writtenKeys, ["keep.state"], "26: only single keep.state key written (no shards)");
+        assert.equal(sharedWriteCount, 2, "26: 100-session state commit writes the revision key and the document once");
+        assert.deepEqual(
+          writtenKeys,
+          ["keep.stateRev", "keep.state"],
+          "26: the revision key goes first, then the single state document (no shards)"
+        );
 
         const storedStress = host.shared.get("keep.state");
         const storedBytes = JSON.stringify(storedStress).length;
