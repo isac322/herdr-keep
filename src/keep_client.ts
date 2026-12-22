@@ -487,7 +487,7 @@ export class KeepClient {
   _closed: boolean;
   _gen: number;
   _nextId: number;
-  _writeChain: Promise<void>;
+  _writeChain: Promise<void> | null;
   _pending: Map<string, PendingRequestEntry>;
   _pendingWaiters: Array<(idle: boolean) => void>;
   _activeRequestCount: number;
@@ -539,7 +539,7 @@ export class KeepClient {
     this._closed = false;
     this._gen = 0;
     this._nextId = 1;
-    this._writeChain = Promise.resolve();
+    this._writeChain = null;
     this._pending = new Map();
     this._pendingWaiters = [];
     this._activeRequestCount = 0;
@@ -777,7 +777,7 @@ export class KeepClient {
     this._ws = null;
     this._isTcp = false;
     this._eventQueue.length = 0;
-    this._writeChain = Promise.resolve();
+    this._writeChain = null;
     const msg = err?.message || "Connection closed";
     this._rejectAllPending("disconnected", msg);
     this._flushWsSlotWaiters(true);
@@ -804,33 +804,38 @@ export class KeepClient {
     const rawLine = typeof obj === "string" ? obj : JSON.stringify(obj);
     const isTcp = this._isTcp;
     const wireLine = isTcp && !rawLine.endsWith("\n") ? `${rawLine}\n` : rawLine;
-    const next = this._writeChain
-      .catch(() => {})
-      .then(async () => {
-        if (this._ws !== ws) throw new KeepClientError("disconnected", "Socket replaced");
-        if (beforeWrite && !beforeWrite()) return;
-        const writePromise = Promise.resolve(ws.write(wireLine));
-        if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
-          await writePromise;
-          return;
-        }
-        let cancelTimer: (() => void) | null = null;
-        try {
-          await Promise.race([
-            writePromise,
-            new Promise<never>((_, reject) => {
-              cancelTimer = scheduleSafeTimer(
-                writeTimeoutMs,
-                () => reject(new KeepClientError("disconnected", "Socket write timed out")),
-                this.timerProvider
-              );
-            }),
-          ]);
-        } finally {
-          (cancelTimer as (() => void) | null)?.();
-        }
-      });
+    // An idle write starts in the caller's turn. A promise job can run in a later turn that belongs to
+    // another mod; when that mod closes, the host drops the write and its timeout, and neither settles.
+    const start = async (): Promise<void> => {
+      if (this._ws !== ws) throw new KeepClientError("disconnected", "Socket replaced");
+      if (beforeWrite && !beforeWrite()) return;
+      const writePromise = Promise.resolve(ws.write(wireLine));
+      if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
+        await writePromise;
+        return;
+      }
+      let cancelTimer: (() => void) | null = null;
+      try {
+        await Promise.race([
+          writePromise,
+          new Promise<never>((_, reject) => {
+            cancelTimer = scheduleSafeTimer(
+              writeTimeoutMs,
+              () => reject(new KeepClientError("disconnected", "Socket write timed out")),
+              this.timerProvider
+            );
+          }),
+        ]);
+      } finally {
+        (cancelTimer as (() => void) | null)?.();
+      }
+    };
+    const next = this._writeChain ? this._writeChain.catch(() => {}).then(start) : start();
     this._writeChain = next;
+    const idle = (): void => {
+      if (this._writeChain === next) this._writeChain = null;
+    };
+    next.then(idle, idle);
     return next;
   }
 
@@ -903,7 +908,7 @@ export class KeepClient {
     this._ws = null;
     this._isTcp = false;
     this._eventQueue.length = 0;
-    this._writeChain = Promise.resolve();
+    this._writeChain = null;
     this._rejectAllPending("disconnected", "Client disconnected");
     this._flushWsSlotWaiters(true);
     this._resolveConnectWaiters(new KeepClientError("disconnected", "Client disconnected"));
@@ -1025,7 +1030,7 @@ export class KeepClient {
     const sendHelloAndSetup = async (sock: KeepSocketLike, tcpMode: boolean): Promise<boolean> => {
       this._ws = sock;
       this._isTcp = tcpMode;
-      this._writeChain = Promise.resolve();
+      this._writeChain = null;
       const replaceSlot = this._replaceSlot;
       const helloId = `hello-${this._nextId++}`;
       const helloPayload: Record<string, any> = {

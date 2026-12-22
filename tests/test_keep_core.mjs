@@ -8450,6 +8450,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   await wsCapClient.connect({ timeoutMs: 2000 });
   await Promise.all(Array.from({ length: 8 }, (_, i) => wsCapClient.request("protocol.describe", { i })));
   assert.ok(maxObservedInflight <= 4, `WS fallback caps concurrent in-flight RPCs <= 4 (saw ${maxObservedInflight})`);
+  // The host drops a write started in another mod's turn when that mod closes, so an idle client
+  // writes before `request` returns.
+  curInflight = 0;
+  const idleWrite = wsCapClient.request("protocol.describe", {});
+  assert.strictEqual(curInflight, 1, "an idle client writes in the caller's turn");
+  await idleWrite;
   await wsCapClient.disconnect();
 
   // 3. startup keep.daemonReconnectReq seed, secondaryPanes/paneLayout stripping + previewLines preserved + keep.stateRev
