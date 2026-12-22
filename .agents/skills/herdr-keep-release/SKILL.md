@@ -7,6 +7,8 @@ description: >-
 
 # `herdr-keep` Release Workflow
 
+This covers the desktop client and daemon (`vX.Y.Z`). Keep for Android has its own version line and `android-vX.Y.Z` tags: use [herdr-keep-android-release](../herdr-keep-android-release/SKILL.md), and do not bump `android/` here.
+
 ## 1. Synchronize All 6 Version Locations (`X.Y.Z`)
 1. `manifest.json` -> `"version": "X.Y.Z"`
 2. `protocol/schema_version.json` -> `client.release_version` & `server.release_version`

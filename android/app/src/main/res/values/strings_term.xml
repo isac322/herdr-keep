@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="term_copy">Copy</string>
+    <string name="term_select_all">Select all</string>
+    <string name="term_open_link">Open link</string>
+    <string name="term_no_link_handler">No app can open this link.</string>
+    <string name="term_screen_copied">Terminal screen copied</string>
+    <string name="term_link_title">Open this link?</string>
+    <string name="term_link_host">The link text shows a different address. This link opens %1$s.</string>
+</resources>

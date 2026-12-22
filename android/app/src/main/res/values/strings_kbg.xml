@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kbg_open_text">Open terminal text input</string>
+    <string name="kbg_back_to_keys">Back to key grid</string>
+    <string name="kbg_alternate">Send %1$s</string>
+    <string name="kbg_lock">Lock modifier</string>
+    <string name="kbg_unlock">Unlock modifier</string>
+    <string name="kbg_locked">Locked</string>
+</resources>

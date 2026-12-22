@@ -1,0 +1,8 @@
+# License notices for the crates linked into the app's native library.
+# scripts/build-core.sh renders about.hbs into the app's assets.
+targets = ["aarch64-linux-android"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+# In order of preference for crates that offer a choice.
+accepted = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "MPL-2.0"]

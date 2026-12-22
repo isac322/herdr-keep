@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ss_toggle_sidebar">Toggle main sidebar</string>
+    <string name="ss_pick_thread">Pick a thread</string>
+    <string name="ss_waiting_thread">Waiting for the thread…</string>
+    <string name="ss_starting_thread">Starting thread…</string>
+    <string name="ss_main_tab">Main</string>
+    <string name="ss_pane_tab">Pane %1$d</string>
+    <string name="ss_helper">Helper</string>
+    <string name="ss_thread_actions">Thread actions</string>
+    <string name="ss_end_helper">End this helper</string>
+    <string name="ss_helper_open">Open</string>
+    <string name="ss_helper_end">End</string>
+    <string name="ss_open_helper_named">Open helper: %1$s</string>
+    <string name="ss_copy_screen">Copy screen text</string>
+    <string name="ss_fit_desktop">Keep desktop size</string>
+    <string name="ss_fit_phone">Fit to phone</string>
+    <string name="ss_waiting_terminal">Waiting for this thread’s terminal…</string>
+    <string name="ss_terminal">Terminal</string>
+    <string name="ss_terminal_address">Terminal %1$s</string>
+    <string name="ss_jump_to_latest">Jump to latest</string>
+    <string name="ss_attaching">Attaching…</string>
+    <string name="ss_reconnecting">Reconnecting…</string>
+    <string name="ss_attach_error">Could not attach: %1$s</string>
+    <string name="ss_exited">Program exited</string>
+    <string name="ss_killed">Program was stopped</string>
+    <string name="ss_finished">Program finished</string>
+    <string name="ss_exit_code">%1$s (exit %2$d)</string>
+    <string name="ss_attach_image">Attach image</string>
+    <string name="ss_message">Live input</string>
+    <string name="ss_message_agent">Type to the agent (sent as you type)</string>
+    <string name="ss_send">Send</string>
+    <string name="ss_image_too_large">Image is larger than 8 MB.</string>
+    <string name="ss_image_no_path">The machine did not return a path.</string>
+    <string name="ss_image_unreadable">Could not read the image.</string>
+    <string name="ss_upload_error">Could not upload the image: %1$s</string>
+    <string name="ss_dormant">Dormant</string>
+    <string name="ss_dormant_body">This thread was unloaded to save resources. Resume to restart %1$s where it left off.</string>
+    <string name="ss_default_agent">the agent</string>
+    <string name="ss_loading_preview">Loading last lines…</string>
+    <string name="ss_no_preview">No preview</string>
+    <string name="ss_resume">Resume</string>
+    <string name="ss_resuming">Resuming…</string>
+    <string name="ss_resume_error">Could not resume the thread: %1$s</string>
+    <string name="ss_end_helper_error">Could not end the helper: %1$s</string>
+</resources>

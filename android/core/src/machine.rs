@@ -1,0 +1,680 @@
+//! One machine = one SSH connection carrying herdr-core and (when installed) herdr-keepd.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc, watch};
+
+use crate::hc::{Hc, StreamMsg};
+use crate::keepd::Keepd;
+use crate::lines::MAX_LINE;
+use crate::ssh::{self, SshHandle, Target};
+use crate::term::{AttachStream, TermTheme, TerminalListener, TerminalSession};
+use crate::{CoreError, KeySigner, runtime};
+
+#[derive(uniffi::Record, Clone)]
+pub struct MachineConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// `SHA256:…` fingerprint accepted earlier; None on first contact.
+    pub pinned_host_key: Option<String>,
+    pub client_version: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct ConnectInfo {
+    pub host_key_fingerprint: String,
+    pub used_legacy_key: bool,
+    pub core_id: String,
+    pub core_name: String,
+    pub core_version: String,
+    pub hc_features: Vec<String>,
+    pub keepd: KeepdInfo,
+}
+
+#[derive(uniffi::Record)]
+pub struct KeepdInfo {
+    pub available: bool,
+    pub version: Option<String>,
+    /// Why Keep features are off on this machine, if they are.
+    pub error: Option<String>,
+    /// No `herdr-keepd` command answered: it is probably not installed.
+    pub missing: bool,
+}
+
+impl From<Result<String, KeepdDown>> for KeepdInfo {
+    fn from(opened: Result<String, KeepdDown>) -> Self {
+        let (version, error, missing) = match opened {
+            Ok(version) => (Some(version), None, false),
+            Err(down) => (None, Some(down.error.to_string()), down.missing),
+        };
+        KeepdInfo {
+            available: version.is_some(),
+            version,
+            error,
+            missing,
+        }
+    }
+}
+
+struct KeepdDown {
+    error: CoreError,
+    missing: bool,
+}
+
+impl From<CoreError> for KeepdDown {
+    fn from(error: CoreError) -> Self {
+        KeepdDown {
+            error,
+            missing: false,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct AttachRequest {
+    /// `t7`, a name, or `machine/t7`.
+    pub terminal: String,
+    pub cols: u16,
+    pub rows: u16,
+    /// Watch only: never type or resize.
+    pub observe: bool,
+    /// Join passively: take the size only if nobody leads.
+    pub resumed: bool,
+}
+
+#[uniffi::export(with_foreign)]
+pub trait MachineListener: Send + Sync {
+    /// herdr-core notification (`event`, `heartbeat`, `missed`, or the
+    /// synthetic `snapshot` sent right after subscribing), as JSON.
+    fn on_hc_event(&self, json: String);
+    /// herdr-keepd push event (`{"type":"event","event":…,"data":…}`), as JSON.
+    fn on_keep_event(&self, json: String);
+    /// herdr-keepd went away; the SSH connection and its terminals live on.
+    /// Call `reopen_keepd` to get it back.
+    fn on_keep_closed(&self, reason: String);
+    fn on_disconnected(&self, reason: String);
+}
+
+struct Conn {
+    ssh: Arc<SshHandle>,
+    hc: Arc<Hc>,
+    keepd: Option<Arc<Keepd>>,
+}
+
+#[derive(uniffi::Object)]
+pub struct Machine {
+    cfg: MachineConfig,
+    listener: Arc<dyn MachineListener>,
+    conn: Mutex<Option<Conn>>,
+    down: Arc<AtomicBool>,
+    /// Set for good by `disconnect`, also while `connect` is still running.
+    closed: watch::Sender<bool>,
+}
+
+/// Run a future on the core runtime (UniFFI polls it from the foreign side).
+async fn on_rt<F>(f: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    runtime().spawn(f).await.expect("core task panicked")
+}
+
+/// Command variants tried in order: a plain PATH lookup, then a login shell
+/// (macOS/nix PATH set in profiles), then the installer's default location.
+fn command_variants(cmd: &str) -> Vec<String> {
+    vec![
+        cmd.to_owned(),
+        format!("exec \"${{SHELL:-/bin/sh}}\" -lc '{cmd}'"),
+        format!("exec ~/.local/bin/{cmd}"),
+    ]
+}
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(45);
+
+impl Machine {
+    fn target(&self) -> Target<'_> {
+        Target {
+            host: &self.cfg.host,
+            port: self.cfg.port,
+            user: &self.cfg.user,
+            pinned_host_key: self.cfg.pinned_host_key.as_deref(),
+        }
+    }
+
+    async fn open_hc(&self, ssh: &SshHandle, down: Arc<AtomicBool>) -> Result<Arc<Hc>, CoreError> {
+        let mut last = CoreError::Unavailable {
+            detail: "herdr-core (hc) not found on this machine".into(),
+        };
+        for cmd in command_variants("hc connect") {
+            let ch = ssh.channel_open_session().await.map_err(CoreError::other)?;
+            ch.exec(true, cmd.as_str())
+                .await
+                .map_err(CoreError::other)?;
+            let listener = self.listener.clone();
+            let on_event = Arc::new(move |v: Value| listener.on_hc_event(v.to_string()));
+            let listener = self.listener.clone();
+            let d = down.clone();
+            let on_close = Arc::new(move |reason: String| {
+                if !d.swap(true, Ordering::SeqCst) {
+                    listener.on_disconnected(reason);
+                }
+            });
+            match Hc::start(ch.into_stream(), on_event, on_close).await {
+                Ok(hc) => return Ok(hc),
+                Err(e @ CoreError::Unavailable { .. }) => last = e,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    async fn keepd_socket(ssh: &SshHandle) -> Result<(String, String), KeepdDown> {
+        let mut last = "herdr-keepd is not installed on this machine".to_string();
+        for cmd in command_variants("herdr-keepd status --json") {
+            let out = ssh::exec(ssh, &cmd, Duration::from_secs(20)).await?;
+            let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+                if !out.stderr.is_empty() {
+                    last = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                }
+                continue;
+            };
+            if v.get("running").and_then(Value::as_bool) != Some(true) {
+                return Err(CoreError::Unavailable {
+                    detail: "herdr-keepd is installed but not running".into(),
+                }
+                .into());
+            }
+            let sock =
+                v.get("socket")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CoreError::Unavailable {
+                        detail: "herdr-keepd did not report its socket".into(),
+                    })?;
+            let version = v
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            return Ok((sock.to_owned(), version));
+        }
+        Err(KeepdDown {
+            error: CoreError::Unavailable { detail: last },
+            missing: true,
+        })
+    }
+
+    async fn open_keepd(&self, ssh: &SshHandle) -> Result<(Arc<Keepd>, String), KeepdDown> {
+        let (sock, version) = Self::keepd_socket(ssh).await?;
+        let listener = self.listener.clone();
+        let on_event = Arc::new(move |v: Value| listener.on_keep_event(v.to_string()));
+        let listener = self.listener.clone();
+        let on_close = Arc::new(move |reason: String| listener.on_keep_closed(reason));
+        // Prefer a direct Unix-socket channel; fall back to `nc -U` when the
+        // server forbids stream-local forwarding.
+        let stream = match ssh.channel_open_direct_streamlocal(sock.clone()).await {
+            Ok(ch) => ch.into_stream(),
+            Err(_) => {
+                log::warn!("streamlocal refused; falling back to nc -U");
+                let ch = ssh.channel_open_session().await.map_err(CoreError::other)?;
+                ch.exec(
+                    true,
+                    format!("exec nc -U {}", ssh::shell_quote(&sock)).as_str(),
+                )
+                .await
+                .map_err(CoreError::other)?;
+                ch.into_stream()
+            }
+        };
+        let kd = Keepd::start(stream, &self.cfg.client_version, on_event, on_close).await?;
+        Ok((kd, version))
+    }
+
+    async fn subscribe_events(&self, hc: &Arc<Hc>) -> Result<(), CoreError> {
+        let res = hc.call("events.subscribe", json!({}), RPC_TIMEOUT).await?;
+        self.listener
+            .on_hc_event(json!({"method":"snapshot","params":res}).to_string());
+        if let Some(ch) = res.get("channel").and_then(Value::as_u64) {
+            let ch = ch as u32;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            hc.register(ch, tx);
+            let listener = self.listener.clone();
+            let hc2 = hc.clone();
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        StreamMsg::Data(bytes) => {
+                            hc2.credit(ch, bytes.len());
+                            if buf.len() + bytes.len() > MAX_LINE {
+                                buf.clear(); // Not a line we could use; resume at the next one.
+                            }
+                            buf.extend_from_slice(&bytes);
+                            // One JSON message per frame, or newline-delimited.
+                            if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                                listener.on_hc_event(v.to_string());
+                                buf.clear();
+                                continue;
+                            }
+                            while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                                let line: Vec<u8> = buf.drain(..=nl).collect();
+                                if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                                    listener.on_hc_event(v.to_string());
+                                }
+                            }
+                        }
+                        StreamMsg::Close(_) => break,
+                        StreamMsg::Resize(..) => {}
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Open herdr-core and herdr-keepd on a fresh SSH connection.
+    async fn open(
+        &self,
+        ssh: &Arc<SshHandle>,
+        host_key_fingerprint: String,
+        used_legacy_key: bool,
+    ) -> Result<ConnectInfo, CoreError> {
+        self.down.store(false, Ordering::SeqCst);
+        let hc = self.open_hc(ssh, self.down.clone()).await?;
+        let (keepd, opened) = match self.open_keepd(ssh).await {
+            Ok((k, v)) => (Some(k), Ok(v)),
+            Err(e) => (None, Err(e)),
+        };
+        let core = hc.hello.get("core").cloned().unwrap_or(Value::Null);
+        let info = ConnectInfo {
+            host_key_fingerprint,
+            used_legacy_key,
+            core_id: core
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            core_name: core
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            core_version: hc
+                .hello
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            hc_features: hc
+                .hello
+                .get("features")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            keepd: opened.into(),
+        };
+        *self.conn.lock().await = Some(Conn {
+            ssh: ssh.clone(),
+            hc: hc.clone(),
+            keepd,
+        });
+        self.subscribe_events(&hc).await?;
+        Ok(info)
+    }
+
+    /// Resolves once `disconnect` was called.
+    async fn disconnected(&self) {
+        let _ = self.closed.subscribe().wait_for(|closed| *closed).await;
+    }
+
+    async fn current(&self) -> Result<(Arc<Hc>, Option<Arc<Keepd>>, Arc<SshHandle>), CoreError> {
+        let g = self.conn.lock().await;
+        let c = g.as_ref().ok_or(CoreError::Closed)?;
+        Ok((c.hc.clone(), c.keepd.clone(), c.ssh.clone()))
+    }
+}
+
+#[uniffi::export]
+impl Machine {
+    #[uniffi::constructor]
+    pub fn new(cfg: MachineConfig, listener: Arc<dyn MachineListener>) -> Arc<Self> {
+        Arc::new(Machine {
+            cfg,
+            listener,
+            conn: Mutex::new(None),
+            down: Arc::new(AtomicBool::new(false)),
+            closed: watch::Sender::new(false),
+        })
+    }
+
+    /// Dial, authenticate, open herdr-core (required) and herdr-keepd (optional),
+    /// and start the herdr-core event subscription.
+    pub async fn connect(
+        self: Arc<Self>,
+        signer: Arc<dyn KeySigner>,
+        legacy_private_key: Option<String>,
+    ) -> Result<ConnectInfo, CoreError> {
+        on_rt(async move {
+            let dial = ssh::connect(self.target(), signer, legacy_private_key.as_deref());
+            let (ssh, host_key_fingerprint, used_legacy_key) = tokio::select! {
+                dialed = dial => dialed?,
+                _ = self.disconnected() => return Err(CoreError::Closed),
+            };
+            drop(legacy_private_key);
+            let ssh = Arc::new(ssh);
+            let mut opened = tokio::select! {
+                opened = self.open(&ssh, host_key_fingerprint, used_legacy_key) => opened,
+                _ = self.disconnected() => Err(CoreError::Closed),
+            };
+            if *self.closed.borrow() {
+                opened = Err(CoreError::Closed);
+            }
+            if opened.is_err() {
+                self.conn.lock().await.take();
+                ssh::disconnect(&ssh).await;
+            }
+            opened
+        })
+        .await
+    }
+
+    /// Look for herdr-keepd again over the live SSH connection, without a new
+    /// login and without touching open terminals.
+    pub async fn reopen_keepd(self: Arc<Self>) -> KeepdInfo {
+        on_rt(async move {
+            let opened = async {
+                let (_, _, ssh) = self.current().await?;
+                let (keepd, version) = self.open_keepd(&ssh).await?;
+                match self.conn.lock().await.as_mut() {
+                    Some(conn) if Arc::ptr_eq(&conn.ssh, &ssh) => conn.keepd = Some(keepd),
+                    _ => return Err(CoreError::Closed.into()),
+                }
+                Ok(version)
+            };
+            opened.await.into()
+        })
+        .await
+    }
+
+    /// Replace the pre-upgrade key without interrupting the live session. Succeeds
+    /// only once the server no longer accepts the old key.
+    pub async fn switch_key(
+        self: Arc<Self>,
+        signer: Arc<dyn KeySigner>,
+        legacy_private_key: String,
+    ) -> Result<(), CoreError> {
+        on_rt(async move {
+            let (_, _, live) = self.current().await?;
+            ssh::switch_key(&live, self.target(), signer, &legacy_private_key).await
+        })
+        .await
+    }
+
+    /// herdr-core JSON-RPC call; params and result are JSON text.
+    pub async fn hc_call(
+        self: Arc<Self>,
+        method: String,
+        params_json: String,
+    ) -> Result<String, CoreError> {
+        on_rt(async move {
+            let (hc, _, _) = self.current().await?;
+            let params: Value = serde_json::from_str(&params_json).map_err(CoreError::other)?;
+            Ok(hc.call(&method, params, RPC_TIMEOUT).await?.to_string())
+        })
+        .await
+    }
+
+    /// herdr-keepd v3 request; params and result are JSON text.
+    pub async fn keep_call(
+        self: Arc<Self>,
+        method: String,
+        params_json: String,
+    ) -> Result<String, CoreError> {
+        on_rt(async move {
+            let (_, keepd, _) = self.current().await?;
+            let keepd = keepd.ok_or_else(|| CoreError::Unavailable {
+                detail: "herdr-keepd is not connected on this machine".into(),
+            })?;
+            let params: Value = serde_json::from_str(&params_json).map_err(CoreError::other)?;
+            Ok(keepd.call(&method, params, RPC_TIMEOUT).await?.to_string())
+        })
+        .await
+    }
+
+    /// Attach to a live terminal.
+    pub async fn attach(
+        self: Arc<Self>,
+        request: AttachRequest,
+        theme: TermTheme,
+        listener: Arc<dyn TerminalListener>,
+    ) -> Result<Arc<TerminalSession>, CoreError> {
+        on_rt(async move {
+            let (hc, _, _) = self.current().await?;
+            let AttachRequest {
+                terminal,
+                cols,
+                rows,
+                observe,
+                resumed,
+            } = request;
+            let hex = |c: u32| format!("#{:06x}", c & 0xff_ffff);
+            let params = json!({
+                "terminal": terminal,
+                "cols": cols,
+                "rows": rows,
+                "observe": observe,
+                "resumed": resumed,
+                "history": 2000,
+                "display": {"fg": hex(theme.fg), "bg": hex(theme.bg), "cursor": hex(theme.cursor)},
+            });
+            let res = hc.call("terminal.attach", params, RPC_TIMEOUT).await?;
+            let channel = res
+                .get("channel")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| CoreError::other("attach reply without channel"))?
+                as u32;
+            let automatic = hc.has_feature("automatic_input")
+                && res.get("automatic_input").and_then(Value::as_bool) == Some(true);
+            let address = res
+                .pointer("/terminal/address")
+                .and_then(Value::as_str)
+                .unwrap_or(&terminal)
+                .to_owned();
+            let (tcols, trows) = (
+                res.pointer("/terminal/cols")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(cols as u64) as u16,
+                res.pointer("/terminal/rows")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(rows as u64) as u16,
+            );
+            let (c, r) = if observe || resumed {
+                (tcols, trows)
+            } else {
+                (cols, rows)
+            };
+            let stream = AttachStream {
+                hc,
+                channel,
+                address,
+                automatic_input: automatic,
+            };
+            Ok(TerminalSession::start(stream, c, r, theme, listener))
+        })
+        .await
+    }
+
+    /// Prove the connection still answers (after a network change or resume).
+    /// On no answer within `timeout_ms`, drop it so the caller reconnects now
+    /// instead of waiting for SSH keepalives to time out.
+    pub async fn ping(self: Arc<Self>, timeout_ms: u32) -> bool {
+        on_rt(async move {
+            let Ok((hc, _, ssh)) = self.current().await else {
+                return false;
+            };
+            let ok = hc
+                .call(
+                    "server.status",
+                    json!({}),
+                    Duration::from_millis(timeout_ms as u64),
+                )
+                .await
+                .is_ok();
+            if !ok {
+                if !self.down.swap(true, Ordering::SeqCst) {
+                    self.listener
+                        .on_disconnected("no answer after network change".into());
+                }
+                self.conn.lock().await.take();
+                ssh::disconnect(&ssh).await;
+            }
+            ok
+        })
+        .await
+    }
+
+    pub fn is_connected(&self) -> bool {
+        !self.down.load(Ordering::SeqCst)
+            && self.conn.try_lock().map(|g| g.is_some()).unwrap_or(true)
+    }
+
+    /// Close the connection, or give up on a `connect` in progress. Final: dial again with a
+    /// new `Machine`.
+    pub async fn disconnect(self: Arc<Self>) {
+        on_rt(async move {
+            self.closed.send_replace(true);
+            self.down.store(true, Ordering::SeqCst);
+            if let Some(c) = self.conn.lock().await.take() {
+                ssh::disconnect(&c.ssh).await;
+            }
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::keys::ssh_key::{LineEnding, private::Ed25519Keypair};
+    use russh::keys::{HashAlg, PrivateKey};
+    use russh::server::{self, Auth, Msg, Session};
+    use tokio::net::TcpListener;
+
+    /// Lets the phone in and then never answers a command.
+    struct SilentServer(mpsc::UnboundedSender<()>);
+
+    impl server::Handler for SilentServer {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            _key: server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _user: &str,
+            offer: server::PublicKeyOffer<'_>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(match offer.algorithm {
+                russh::keys::Algorithm::Ed25519 => Auth::Accept,
+                _ => Auth::reject(),
+            })
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            let _ = self.0.send(());
+            Ok(())
+        }
+    }
+
+    struct Signer;
+
+    impl KeySigner for Signer {
+        fn public_key_openssh(&self) -> Result<String, CoreError> {
+            // SEC 2's P-256 generator point.
+            let point = concat!(
+                "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+                "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+            );
+            let bytes = (0..point.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&point[i..i + 2], 16).unwrap())
+                .collect();
+            crate::encode_device_public_key(bytes, "phone".into())
+        }
+
+        fn sign(&self, _data: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct Ignore;
+
+    impl MachineListener for Ignore {
+        fn on_hc_event(&self, _json: String) {}
+        fn on_keep_event(&self, _json: String) {}
+        fn on_keep_closed(&self, _reason: String) {}
+        fn on_disconnected(&self, _reason: String) {}
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_connect_leaves_no_ssh_connection() {
+        let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+        let pinned = host_key.fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (opened, mut command) = mpsc::unbounded_channel();
+        let served = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = server::run_stream(config, stream, SilentServer(opened));
+            let _ = session.await.unwrap().await;
+        });
+
+        let machine = Machine::new(
+            MachineConfig {
+                host: "127.0.0.1".into(),
+                port,
+                user: "me".into(),
+                pinned_host_key: Some(pinned),
+                client_version: "0".into(),
+            },
+            Arc::new(Ignore),
+        );
+        let phone_key = PrivateKey::from(Ed25519Keypair::from_seed(&[8; 32]))
+            .to_openssh(LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let connect = tokio::spawn(machine.clone().connect(Arc::new(Signer), Some(phone_key)));
+        command.recv().await.expect("the phone logs in");
+        machine.disconnect().await;
+
+        let soon = Duration::from_secs(3);
+        let result = tokio::time::timeout(soon, connect).await;
+        assert!(matches!(result, Ok(Ok(Err(CoreError::Closed)))));
+        let closed = tokio::time::timeout(soon, served).await;
+        assert!(closed.is_ok(), "the server still has the connection");
+    }
+}
