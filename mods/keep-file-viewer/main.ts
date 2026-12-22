@@ -1990,11 +1990,19 @@ export default class KeepFileViewer extends View {
           },
           onMouseDownOut: (ev, c2) => {
             if (fileStage.mode === "file_full") {
+              // A focus still queued for the opening file would ignore what was pressed.
+              this._focusPendingOnLoad = false;
+              this.cancelViewerFocusTimer();
               keepKeyboardAfterPress(
                 this._scope,
                 this.focusHandle,
                 ev,
-                () => this.wasVisible && this.activeTabId() === tabId && getThreadFileStage(tabId).mode === "file_full"
+                () =>
+                  this.wasVisible &&
+                  !isInputFocused(this.findInput) &&
+                  !isProjectHomeOpen(getState()) &&
+                  this.activeTabId() === tabId &&
+                  getThreadFileStage(tabId).mode === "file_full"
               );
               return;
             }

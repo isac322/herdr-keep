@@ -2309,7 +2309,12 @@ export default class KeepProjectHome extends View {
           cx,
           cursorPointer: false,
           onMouseDownOut: (ev) =>
-            keepKeyboardAfterPress(this._scope, this.handle, ev, () => Boolean(this.resolveContext().binding)),
+            keepKeyboardAfterPress(
+              this._scope,
+              this.handle,
+              ev,
+              () => Boolean(this.resolveContext().binding) && !anyInputFocused([this.branchInput, this.titleInput])
+            ),
           onKeyDown: (e, c2) => {
             const nk = normalizeKey(e);
             const typing = anyInputFocused([this.branchInput, this.titleInput], c2);

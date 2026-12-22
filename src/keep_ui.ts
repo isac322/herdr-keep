@@ -1296,6 +1296,7 @@ export function trackInputFocus<T extends InputState | null | undefined>(
   const inpAny = input as Record<string, any>;
   if (!_inputFocusState.has(input)) {
     _inputFocusState.set(input, Boolean(initialFocused));
+    if (initialFocused && field) setShared(FOCUSED_FIELD_KEY, field);
     if (typeof inpAny.on === "function") {
       try {
         inpAny.on("focus", (ev: any, cx: Context) => {

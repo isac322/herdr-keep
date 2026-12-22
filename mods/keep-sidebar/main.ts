@@ -44,6 +44,7 @@ import {
   normalizeKey,
   trackInputFocus,
   clearFocusedField,
+  focusThreadContent,
   onInputChange,
   isInputFocused,
   flexTruncateText,
@@ -4062,11 +4063,7 @@ export default class KeepSidebar extends View {
 
       const focusActiveTerminal = () => {
         const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
-        const tp = curTabId
-          ? allPanes.find((p) => p.tab === curTabId && p.terminal)?.pane ||
-            allPanes.find((p) => p.tab === curTabId)?.pane
-          : null;
-        if (tp) run("pane.focus", { pane: tp });
+        if (curTabId) focusThreadContent(curTabId);
       };
 
       const onRootKey = (ev: any, c2: any) => {

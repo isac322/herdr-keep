@@ -91,6 +91,7 @@ import {
   normalizeKey,
   trackInputFocus,
   clearFocusedField,
+  focusThreadContent,
   setInputFocusTracked,
   loadSettingsFromDisk,
   refreshLocalHostLabel,
@@ -311,17 +312,6 @@ export default class KeepHeader extends View {
     cx?.notify?.();
   }
 
-  /** Returns the keyboard to what the thread shows: its file viewer when that covers the terminal. */
-  focusThread(tabId: string): void {
-    if (getThreadFileStage(tabId).mode === "file_full") {
-      run("keep-file-viewer.focus");
-      return;
-    }
-    const own = panes().filter((p) => p.tab === tabId);
-    const target = own.find((p) => p.terminal) || own[0];
-    if (target) run("pane.focus", { pane: target.pane });
-  }
-
   releaseRenameInput(): void {
     this._renameInput?.release?.();
     this._renameInput = null;
@@ -335,7 +325,7 @@ export default class KeepHeader extends View {
     this._renameTabId = null;
     this.releaseRenameInput();
     renameThread(tabId, val);
-    this.focusThread(tabId);
+    focusThreadContent(tabId);
     cx?.notify?.();
   }
 
@@ -344,7 +334,7 @@ export default class KeepHeader extends View {
     const tabId = this._renameTabId;
     this._renameTabId = null;
     this.releaseRenameInput();
-    if (tabId) this.focusThread(tabId);
+    if (tabId) focusThreadContent(tabId);
     cx?.notify?.();
   }
 

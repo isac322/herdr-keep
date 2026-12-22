@@ -156,6 +156,7 @@ export default class KeepFiles extends View {
   _lastClickAt!: number;
   /** Holds back the open-file row, which would push the list down between the clicks of a double-click. */
   _holdActiveRow!: boolean;
+  _cancelHoldActiveRow!: (() => void) | null;
   /** Entry Show-in-tree landed on; highlighted until the folder changes or another row is clicked. */
   revealName!: string | null;
   listScroll!: VirtualListScrollHandle | null;
@@ -193,6 +194,7 @@ export default class KeepFiles extends View {
     this._lastClickEntry = null;
     this._lastClickAt = 0;
     this._holdActiveRow = false;
+    this._cancelHoldActiveRow = null;
     this.revealName = null;
     this.listScroll = VListScroll ? VListScroll.new() : null;
 
@@ -454,10 +456,12 @@ export default class KeepFiles extends View {
     const openSwitchMode = getState().settings?.fileOpenMode === "split" ? "split_if_terminal" : "file_full";
     if (!getThreadFileStage(tabId).activePath) {
       this._holdActiveRow = true;
-      this._scope?.after(DOUBLE_CLICK_MS, () => {
-        this._holdActiveRow = false;
-        this._scope?.notify();
-      });
+      this._cancelHoldActiveRow?.();
+      this._cancelHoldActiveRow =
+        this._scope?.after(DOUBLE_CLICK_MS, () => {
+          this._holdActiveRow = false;
+          this._scope?.notify();
+        }) ?? null;
     }
     if (isDouble) {
       openFileInStage(tabId, {
