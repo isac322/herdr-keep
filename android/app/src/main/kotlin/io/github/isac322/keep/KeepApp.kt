@@ -56,7 +56,14 @@ class KeepApp : Application() {
         })
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) = hub.verifyAll()
+                override fun onAvailable(network: Network) {
+                    hub.network.value = network
+                    hub.verifyAll()
+                }
+
+                override fun onLost(network: Network) {
+                    hub.network.value = null
+                }
             },
         )
         WatchService.sync(this)

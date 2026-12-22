@@ -401,6 +401,9 @@ mod tests {
     use std::path::PathBuf;
     use std::process::Command;
 
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use tokio::net::TcpListener;
+
     const OLD: &str = "ssh-ed25519 OLDBLOB";
     const NEW: &str = "ecdsa-sha2-nistp256 NEWBLOB phone";
 
@@ -434,6 +437,60 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    struct Server;
+
+    impl russh::server::Handler for Server {
+        type Error = russh::Error;
+    }
+
+    /// The device key must not be offered to a host that isn't trusted.
+    struct NeverAsked;
+
+    impl KeySigner for NeverAsked {
+        fn public_key_openssh(&self) -> Result<String, CoreError> {
+            panic!("offered the device key")
+        }
+
+        fn sign(&self, _data: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+            panic!("signed for an untrusted host")
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_pinned_host_key_is_trusted() {
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+        let actual = key.fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![key],
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(russh::server::run_stream(config.clone(), stream, Server));
+            }
+        });
+        let target = |pinned_host_key| Target {
+            host: "127.0.0.1",
+            port,
+            user: "me",
+            pinned_host_key,
+        };
+
+        let old = "SHA256:the-key-trusted-before";
+        let changed = connect(target(Some(old)), Arc::new(NeverAsked), None).await;
+        assert!(
+            matches!(&changed, Err(CoreError::HostKeyMismatch { expected, actual: seen })
+                if expected == old && *seen == actual)
+        );
+        let first = connect(target(None), Arc::new(NeverAsked), None).await;
+        assert!(
+            matches!(&first, Err(CoreError::HostKeyUnknown { fingerprint }) if *fingerprint == actual)
+        );
+        assert_eq!(dial(&target(Some(&actual))).await.unwrap().1, actual);
     }
 
     #[test]

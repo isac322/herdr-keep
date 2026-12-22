@@ -13,6 +13,7 @@ coroutines = "1.11.0"
 serialization = "1.13.0"
 jna = "5.19.1"
 junit = "4.13.2"
+robolectric = "4.18.1"
 testRunner = "1.7.0"
 extJunit = "1.3.0"
 uiautomator = "2.4.1"
@@ -39,6 +40,7 @@ coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutin
 serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "serialization" }
 jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
 test-runner = { group = "androidx.test", name = "runner", version.ref = "testRunner" }
 test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "extJunit" }
 uiautomator = { group = "androidx.test.uiautomator", name = "uiautomator", version.ref = "uiautomator" }

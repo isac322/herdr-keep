@@ -1,5 +1,6 @@
 package io.github.isac322.keep.data
 
+import android.net.ConnectivityManager
 import android.util.Log
 import io.github.isac322.keep.core.CoreException
 import io.github.isac322.keep.ui.BiometricGate
@@ -77,9 +78,32 @@ internal data class KeySwitchState(
     val issues: Map<String, KeySwitchIssue> = emptyMap(),
 )
 
+/**
+ * The connection that carries a core's terminals, and the core's alias there. It depends on SSH
+ * alone: if it followed herdr-keepd, a daemon restart would detach the open terminal.
+ */
+private fun terminalRoute(coreId: String, views: List<MachineView>): Pair<MachineView, String?> {
+    var best: Pair<MachineView, String?>? = null
+    var bestRank = -1
+    for (view in views) {
+        val snap = view.snap
+        val direct = coreId == snap.localCoreId
+        val alias = if (direct) null else snap.aliases[coreId] ?: continue
+        val rank = (if (snap.status is ConnStatus.Online) 4 else 0) + (if (direct) 2 else 0) +
+            (if (alias != null && snap.terminals.keys.any { it.startsWith("$alias/") }) 1 else 0)
+        if (rank > bestRank) {
+            best = view to alias
+            bestRank = rank
+        }
+    }
+    return checkNotNull(best) // Something reported the core.
+}
+
 /** All machine connections, merged into one session list. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class Hub(private val store: Store, private val scope: CoroutineScope) {
+    /** Kept by KeepApp's callback: inside one, [ConnectivityManager.getActiveNetwork] can still name the old network. */
+    internal val network = MutableStateFlow(store.application.getSystemService(ConnectivityManager::class.java).activeNetwork)
     private val conns = MutableStateFlow<Map<String, MachineConn>>(emptyMap())
     private val faviconLock = Mutex()
     private val favicons = LinkedHashMap<ProjectFavicon, ByteArray>(16, 0.75f, true)
@@ -114,9 +138,12 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
             val existing = cur[e.id]
             if (existing == null || existing.entry != e) {
                 existing?.stop()
-                val c = MachineConn(e, store, scope, unlock = { biometricGate.unlock() }) { fp ->
-                    store.upsertMachine(e.copy(pinnedHostKey = fp))
-                }
+                val c = MachineConn(
+                    e, store, scope,
+                    unlock = { biometricGate.unlock() },
+                    onPinned = { fp -> store.upsertMachine(e.copy(pinnedHostKey = fp)) },
+                    network = network,
+                )
                 cur[e.id] = c
                 c.start()
             }
@@ -200,7 +227,8 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
         }
     }.stateIn(scope, SharingStarted.Eagerly, HubState())
 
-    private fun derive(views: List<MachineView>): HubState {
+    /** [HubState.cores] are the routes to herdr-keepd; sessions name the one to their terminals. */
+    internal fun derive(views: List<MachineView>): HubState {
         val preferred = linkedMapOf<String, Pair<CoreRoute, MachineView>>()
         for (view in views) {
             val snap = view.snap
@@ -228,6 +256,7 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
             val coreId = route.coreId
             val snap = view.snap
             val machine = snap.keep.getValue(coreId)
+            val (link, linkAlias) = terminalRoute(coreId, views)
             val git = buildMap {
                 for ((key, value) in machine["git_cache"].obj().orEmpty()) {
                     val info = parseGitInfo(value, key)
@@ -250,7 +279,7 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
                 if (transfer["status"].str() in setOf("completed", "cancelled", "failed")) null else tab to transfer
             }.toMap()
             val scratchBase = machine["settings"]["scratchBaseDir"].str()
-            val layouts = snap.layouts[coreId].orEmpty()
+            val layouts = (link.snap.layouts[coreId] ?: snap.layouts[coreId]).orEmpty()
             val viewsById = machine["sessions"].obj().orEmpty()
             // Preserve the Herdr document order for desktop's stable sort ties.
             val orderedTabIds = sequence {
@@ -259,13 +288,13 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
             }
             for (tabId in orderedTabIds) {
                 val view = viewsById[tabId].obj() ?: continue
-                val session = parseSession(view, coreId, route.peerAlias, route.connId, route.machineName) ?: continue
+                val session = parseSession(view, coreId, linkAlias, link.entry.id, route.machineName) ?: continue
                 val layout = layouts[tabId]
                 var liveCwd: String? = null
                 var terminalTitle: String? = null
                 if (!session.unloaded) {
                     for (pane in layout?.panes.orEmpty()) {
-                        val terminal = snap.terminals[address(session, pane.terminal)] ?: continue
+                        val terminal = link.snap.terminals[address(session, pane.terminal)] ?: continue
                         if (terminal.state == "finished") continue
                         liveCwd = liveCwd ?: terminal.cwd?.takeIf(String::isNotBlank)
                         terminalTitle = terminalTitle ?: (terminal.agentTitle ?: terminal.title)
@@ -643,7 +672,10 @@ data class ProjectCatalog(
     val projects: List<UnifiedProject>,
     val projectKeyBySession: Map<String, String>,
     val aliases: Map<String, String>,
-)
+) {
+    /** The order of the by-project view, as on desktop. */
+    val byActivity = projects.sortedByDescending { it.updatedAt }
+}
 
 private fun comparisonPath(path: String): String {
     val clean = path.replace('\\', '/').trimEnd('/').ifEmpty { if (path.isEmpty()) "" else "/" }

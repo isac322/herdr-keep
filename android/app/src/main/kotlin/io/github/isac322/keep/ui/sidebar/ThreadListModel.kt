@@ -29,15 +29,34 @@ internal fun threadMark(s: Session): ThreadMark {
     }
 }
 
+/** Desktop's order inside a list: most urgent first, then most recent. Ties keep the workspace order. */
+private fun <T> activeOrder(sortByCreated: Boolean, sessionOf: (T) -> Session): Comparator<T> =
+    compareByDescending<T> {
+        sessionOf(it).primaryAttention?.takeIf { attention -> attention.elevatesInActive }?.urgencyRank ?: 0
+    }.then(recentFirst(sortByCreated, sessionOf))
+
+/** lastActivityAt advances on completed turns, not on individual output lines. */
+private fun <T> recentFirst(sortByCreated: Boolean, sessionOf: (T) -> Session): Comparator<T> =
+    compareByDescending { sessionOf(it).run { if (sortByCreated) createdAt else lastActivityAt } }
+
+internal fun mostUrgentMark(rows: List<SidebarRow>): ThreadMark? =
+    rows.maxByOrNull { it.session.primaryAttention?.urgencyRank ?: 0 }?.let { threadMark(it.session) }?.takeIf { it.needsYou }
+
 internal data class SidebarBuckets<T>(
+    /** Every row below, in workspace order. */
+    val all: List<T>,
     val pinned: List<T>, val active: List<T>, val working: List<T>, val snoozed: List<T>, val settled: List<T>,
 ) {
+    fun filter(keep: (T) -> Boolean) = SidebarBuckets(
+        all.filter(keep), pinned.filter(keep), active.filter(keep), working.filter(keep), snoozed.filter(keep), settled.filter(keep),
+    )
     val needsFocus get() = pinned.size + active.size
 }
 
 internal fun <T> bucketThreads(
     rows: List<T>, pendingDeletes: Set<String>, sortByCreated: Boolean, sessionOf: (T) -> Session,
 ): SidebarBuckets<T> {
+    val all = mutableListOf<T>()
     val pinned = mutableListOf<T>()
     val active = mutableListOf<T>()
     val working = mutableListOf<T>()
@@ -45,29 +64,30 @@ internal fun <T> bucketThreads(
     val settled = mutableListOf<T>()
     for (row in rows) {
         val session = sessionOf(row)
-        if (session.key in pendingDeletes) continue
+        if (session.key in pendingDeletes || session.shelf == Shelf.Archived) continue
+        all += row
         when (session.shelf) {
             Shelf.Pinned -> pinned += row
-            Shelf.Active -> if (session.working && session.elevatedAttention() == Attention.None) working += row else active += row
+            // As on desktop, a working thread stays here while its helper needs an answer; its row and the shelf show that.
+            Shelf.Active -> if (session.working) working += row else active += row
             Shelf.Snoozed -> snoozed += row
             Shelf.Settled -> settled += row
             Shelf.Archived -> Unit
         }
     }
-    val byKey = compareBy<T> { sessionOf(it).key }
-    pinned.sortWith(compareByDescending<T> { sessionOf(it).pinnedAt }.then(byKey))
-    active.sortWith(compareByDescending<T> {
-        sessionOf(it).primaryAttention?.takeIf { attention -> attention.elevatesInActive }?.urgencyRank ?: 0
-    }.thenByDescending {
-        val session = sessionOf(it)
-        // lastActivityAt advances on completed turns, not on individual output lines.
-        if (sortByCreated) session.createdAt else session.primaryAttention?.sinceMs ?: session.lastActivityAt
-    }.then(byKey))
-    working.sortWith(compareBy<T> { sessionOf(it).workingSince ?: Long.MAX_VALUE }.then(byKey))
-    snoozed.sortWith(compareBy<T> { sessionOf(it).snoozedUntil ?: Long.MAX_VALUE }.then(byKey))
-    settled.sortWith(compareByDescending<T> { sessionOf(it).settledAt }.then(byKey))
-    return SidebarBuckets(pinned, active, working, snoozed, settled)
+    pinned.sortByDescending { sessionOf(it).pinnedAt }
+    active.sortWith(activeOrder(sortByCreated, sessionOf))
+    working.sortWith(recentFirst(sortByCreated, sessionOf))
+    snoozed.sortBy { sessionOf(it).snoozedUntil ?: 0 }
+    settled.sortByDescending { sessionOf(it).settledAt }
+    return SidebarBuckets(all, pinned, active, working, snoozed, settled)
 }
+
+/** The threads of each project in the by-project view, where desktop has no pinned or working section. */
+internal fun <T> threadsByProject(
+    buckets: SidebarBuckets<T>, sortByCreated: Boolean, sessionOf: (T) -> Session, projectOf: (T) -> String?,
+): Map<String?, List<T>> =
+    (buckets.pinned + buckets.active + buckets.working).sortedWith(activeOrder(sortByCreated, sessionOf)).groupBy(projectOf)
 
 internal const val RailPopoverMs = 80L
 internal const val ListHoldMs = 420L
@@ -103,18 +123,8 @@ internal fun foldedThreadNumbers(rows: List<SidebarRow>): Map<String, Int> {
     }
 }
 
-internal fun rankSidebarRows(rows: List<SidebarRow>, query: String): List<SidebarRow> {
-    fun score(text: String?, full: Int, prefix: Int, contains: Int): Int = when {
-        text == null -> 0
-        text.equals(query, ignoreCase = true) -> full
-        text.startsWith(query, ignoreCase = true) -> prefix
-        text.contains(query, ignoreCase = true) -> contains
-        else -> 0
-    }
-    return rows.mapNotNull { row ->
-        val (s, _, project, title, agent) = row
-        val rank = maxOf(score(title, 15, 14, 13), score(project, 12, 11, 10), score(s.branch, 9, 8, 7),
-            score(agent, 6, 5, 4), score(s.agent, 6, 5, 4), score(s.machineName, 3, 2, 1))
-        if (rank > 0) rank to row else null
-    }.sortedByDescending { it.first }.map { it.second }
-}
+/** As on desktop, a search lists every match by recency, with ties in workspace order. */
+internal fun searchThreads(buckets: SidebarBuckets<SidebarRow>, query: String, sortByCreated: Boolean): List<SidebarRow> = buckets.all.filter { row ->
+    val (s, _, project, title, agent) = row
+    listOf(title, project, s.branch, agent, s.agent, s.machineName).any { it?.contains(query, ignoreCase = true) == true }
+}.sortedWith(recentFirst(sortByCreated, SidebarRow::session))

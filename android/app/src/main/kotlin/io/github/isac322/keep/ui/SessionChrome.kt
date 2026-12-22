@@ -104,7 +104,9 @@ internal fun SessionChrome(
                         MachineLabel(machineTag, Modifier.widthIn(max = machineWidth))
                     }
                     if (!wide) ThreadAgentMark(row, assets)
-                    Box(Modifier.width(12.dp), contentAlignment = Alignment.Center) { ThreadStateMark(mark) }
+                    // The wide bar spells the status out next to the title.
+                    Box(Modifier.size(12.dp).then(if (wide) Modifier else Modifier.semantics { contentDescription = status }),
+                        contentAlignment = Alignment.Center) { ThreadStateMark(mark) }
                     if (wide) {
                         Row(Modifier.weight(1f).fillMaxHeight().then(renameSemantics).keepClickable(onClick = rename),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -179,7 +181,7 @@ private fun ThreadCount(count: Int, attention: Boolean, opened: Boolean, onClick
     }
 }
 
-/** One tappable line naming why a machine is not online and the action that fixes it. */
+/** One tappable line naming why a machine or its threads are not reachable and the action that fixes it. */
 @Composable
 internal fun ConnectionLine(machine: String?, connection: ConnStatus?, onReconnect: () -> Unit, onUnlock: () -> Unit, onMachines: () -> Unit) {
     if (connection == ConnStatus.Connecting) {
@@ -196,6 +198,7 @@ internal fun ConnectionLine(machine: String?, connection: ConnStatus?, onReconne
         is ConnStatus.HostKeyChanged -> { label = R.string.j_key_changed_review; action = onMachines }
         is ConnStatus.NeedsHostKey -> { label = R.string.j_review_host_key; action = onMachines }
         ConnStatus.KeyUnavailable -> { label = R.string.bio_key_retry; action = onReconnect }
+        is ConnStatus.Online if !connection.info.keepd.available -> { label = R.string.j_keep_lost_reconnect; action = onReconnect }
         else -> { label = R.string.j_offline_reconnect; action = onReconnect }
     }
     val text = stringResource(label)

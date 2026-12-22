@@ -2,6 +2,7 @@ package io.github.isac322.keep
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.text.InputType
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -14,13 +15,14 @@ import io.github.isac322.keep.term.TerminalCanvasView
 import io.github.isac322.keep.term.TerminalDisplay
 import io.github.isac322.keep.term.TerminalRange
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /** The IME path of the terminal: what reaches the program for each keyboard action. */
 @RunWith(AndroidJUnit4::class)
 class TerminalInputTest {
-    private class Recorder : TerminalCanvasView.Sink {
+    internal class Recorder : TerminalCanvasView.Sink {
         val out = mutableListOf<String>()
         val grids = mutableListOf<GridSize>()
         var lease = Any()
@@ -116,6 +118,20 @@ class TerminalInputTest {
         preview.performEditorAction(EditorInfo.IME_ACTION_DONE)
         v.onCreateInputConnection(EditorInfo()).commitText("ready", 1)
         assertEquals(listOf("ready"), rec.out)
+    }
+
+    @Test
+    fun eachCharacterReachesTheProgramAtOnce() = withView { v, rec ->
+        val editor = EditorInfo()
+        val ic = v.onCreateInputConnection(editor)
+        val sent = mutableListOf<String>()
+        for (char in listOf("/", "?", "#")) {
+            ic.commitText(char, 1)
+            sent += char
+            assertEquals(sent, rec.out)
+        }
+        // Without this flag a keyboard may hold a whole word back as a suggestion.
+        assertNotEquals(0, editor.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
     }
 
     @Test

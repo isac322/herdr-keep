@@ -146,7 +146,7 @@ class TerminalController(
     private fun onlineMachine(): Machine? =
         if (conn.state.value.status is ConnStatus.Online) conn.machine else null
 
-    private inner class Attempt(val machine: Machine) : TerminalListener {
+    private inner class Attempt(val machine: Machine, var replaces: TerminalSession?) : TerminalListener {
         val generation = Any()
         var session: TerminalSession? = null
         var framePending = false
@@ -159,6 +159,11 @@ class TerminalController(
         val vsync = Choreographer.FrameCallback {
             frameScheduled = false
             if (isCurrent()) publishFrame()
+        }
+
+        fun leaveReplaced() {
+            replaces?.detach()
+            replaces = null
         }
 
         fun isCurrent() = attempt === this && onlineMachine() === machine
@@ -243,9 +248,16 @@ class TerminalController(
             onlineMachine() === warmMachine && previewMatches(it.frame, mode) } == true
 
     private fun onMachine(online: Machine?) {
+        var leaving: TerminalSession? = null
         if (online !== machine) {
             if (machine != null) {
-                attempt?.let(::disposeAttempt)
+                attempt?.let { a ->
+                    if (online != null) {
+                        leaving = a.session
+                        a.session = null
+                    }
+                    disposeAttempt(a)
+                }
                 retry?.cancel()
                 retry = null
                 if (_state.value is AttachState.Ended) {
@@ -258,14 +270,21 @@ class TerminalController(
             machine = online
         }
         if (online !== warmMachine) clearPreview()
-        maybeAttach()
+        maybeAttach(leaving)
     }
 
-    private fun maybeAttach() {
-        val m = machine ?: return
-        if (closed || onlineMachine() !== m || phoneCols == 0 || attempt != null ||
-            retry?.isActive == true || _state.value != AttachState.Connecting) return
-        val a = Attempt(m)
+    /**
+     * [leaving] is the same terminal on a connection being replaced. It is detached only after
+     * the new attach: herdr-core resizes a terminal that has no viewer.
+     */
+    private fun maybeAttach(leaving: TerminalSession? = null) {
+        val m = machine
+        if (m == null || closed || onlineMachine() !== m || phoneCols == 0 || attempt != null ||
+            retry?.isActive == true || _state.value != AttachState.Connecting) {
+            leaving?.detach()
+            return
+        }
+        val a = Attempt(m, leaving)
         attempt = a
         scope.launch {
             val rec = conn.state.value.terminals[address]
@@ -284,6 +303,7 @@ class TerminalController(
                         a,
                     )
                 }
+                a.leaveReplaced()
                 if (!a.isCurrent()) {
                     s.detach()
                     return@launch
@@ -324,6 +344,7 @@ class TerminalController(
         if (a.frameScheduled) Choreographer.getInstance().removeFrameCallback(a.vsync)
         previews.remove(conn, a.machine, address)
         clearModifiers()
+        a.leaveReplaced()
         a.session?.detach()
     }
 

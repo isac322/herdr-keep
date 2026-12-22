@@ -99,19 +99,14 @@ internal fun InboxScreen(
     SideEffect { if (!presentation.moving) expandedMode = atRest }
 
     // Hold what was already on screen, including if a daemon update arrives in the down frame.
-    var lastIdleBuckets by remember { mutableStateOf(buckets) }
-    val ordered = if (presentation.pointerDown) lastIdleBuckets else buckets
-    SideEffect { if (!presentation.pointerDown) lastIdleBuckets = buckets }
+    val current = buckets to data.catalog.byActivity
+    var lastIdle by remember { mutableStateOf(current) }
+    val (ordered, orderedProjects) = if (presentation.pointerDown) lastIdle else current
+    SideEffect { if (!presentation.pointerDown) lastIdle = current }
     val filterKey = settings.projectFilter?.let { data.catalog.aliases[it] ?: it }.takeIf { expandedMode }
     val filter = projects.firstOrNull { it.key == filterKey }
     val displayed = remember(ordered, filter) {
-        if (filter == null) ordered else ordered.copy(
-            pinned = ordered.pinned.filter { it.project?.key == filter.key },
-            active = ordered.active.filter { it.project?.key == filter.key },
-            working = ordered.working.filter { it.project?.key == filter.key },
-            snoozed = ordered.snoozed.filter { it.project?.key == filter.key },
-            settled = ordered.settled.filter { it.project?.key == filter.key },
-        )
+        if (filter == null) ordered else ordered.filter { it.project?.key == filter.key }
     }
     val pinned = displayed.pinned
     val active = displayed.active
@@ -121,11 +116,12 @@ internal fun InboxScreen(
     val searching = expandedMode && queryText.isNotEmpty()
     val byProject = expandedMode && settings.boringSidebarEnabled && !searching
     val locked = usableCores.isEmpty() && state.machines.any { it.snap.status == ConnStatus.KeyLocked }
-    val matches = remember(displayed, queryText, searching) {
-        if (!searching) emptyList() else rankSidebarRows(pinned + active + working + snoozed + settled, queryText)
+    val byCreated = settings.sidebarThreadSortOrder == "created_at"
+    val matches = remember(displayed, queryText, searching, byCreated) {
+        if (!searching) emptyList() else searchThreads(displayed, queryText, byCreated)
     }
-    val byProjectRows = remember(displayed, byProject) {
-        if (byProject) (pinned + active + working + snoozed).groupBy { it.project?.key } else emptyMap()
+    val byProjectRows = remember(displayed, byProject, byCreated) {
+        if (byProject) threadsByProject(displayed, byCreated, SidebarRow::session) { it.project?.key } else emptyMap()
     }
     val hasWorking = working.isNotEmpty() || pinned.any { it.session.working }
     val angle = rememberWorkingAngle(hasWorking && (wide || expandedMode || presentation.moving))
@@ -184,7 +180,7 @@ internal fun InboxScreen(
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val showWorking = working.isNotEmpty() && !byProject
-        val showSnoozed = snoozed.isNotEmpty() && !byProject
+        val showSnoozed = snoozed.isNotEmpty()
         val showSettled = settled.isNotEmpty()
         val workingOpen = showWorking && SidebarShelf.Working.setting !in settings.collapsedShelves
         val snoozedOpen = showSnoozed && SidebarShelf.Snoozed.setting !in settings.collapsedShelves
@@ -311,8 +307,9 @@ internal fun InboxScreen(
                         ) item("inbox-empty-projects") {
                             InboxEmpty(R.string.sb_sidebar_nothing, R.string.sb_new_thread) { onNewThread(null) }
                         }
-                        for (p in projects) {
-                            if (filter != null && p != filter) continue
+                        for (p in orderedProjects) {
+                            // By key: while the list is touched, p can be older than filter.
+                            if (filter != null && p.key != filter.key) continue
                             val open = p.key !in settings.collapsedProjectKeys
                             item(key = "project:" + p.key) {
                                 ProjectHeading(p, wording.projectName(p), app, settings, activeCores, open, animateShelves, atRest,
@@ -354,11 +351,11 @@ internal fun InboxScreen(
             if (!searching) {
                 if (showWorking) {
                     val listState = rememberLazyListState()
-                    val started = working.first().session.workingSince
+                    val started = working.firstNotNullOfOrNull { it.session.workingSince }
                     val elapsed = started?.takeIf { expandedMode }?.let { compactDuration(now.value - it).format(context) }
                     val label = elapsed?.let { stringResource(R.string.sb_sidebar_working_elapsed, it) } ?: stringResource(R.string.j_working)
                     ShelfHeader(label, working.size, workingOpen, !presentation.moving, presentation, animateShelves,
-                        working = true, angle = angle) { toggleShelf(SidebarShelf.Working, !workingOpen) }
+                        working = true, angle = angle, asking = mostUrgentMark(working)) { toggleShelf(SidebarShelf.Working, !workingOpen) }
                     ShelfBody(workingOpen, animateShelves) {
                         ShelfRows(working, minOf(168.dp, shelfLimit.value), listState, presentation, workingOpen, rowContent)
                     }
@@ -530,10 +527,11 @@ private fun SidebarChevron(open: Boolean, animate: Boolean, modifier: Modifier) 
 @Composable
 private fun ShelfHeader(
     label: String, count: Int, open: Boolean, enabled: Boolean, presentation: SidebarPresentation, animate: Boolean,
-    working: Boolean = false, angle: State<Float>? = null, toggle: () -> Unit,
+    working: Boolean = false, angle: State<Float>? = null, asking: ThreadMark? = null, toggle: () -> Unit,
 ) {
     val state = stringResource(if (open) R.string.sb_expanded else R.string.sb_collapsed)
-    val description = stringResource(R.string.sb_sidebar_shelf_count, label, count)
+    // The shelf can be closed or scrolled, so its header also names the request inside.
+    val description = listOfNotNull(stringResource(R.string.sb_sidebar_shelf_count, label, count), asking?.attentionWord()).joinToString(" · ")
     Row(Modifier.fillMaxWidth().height(ShelfHeaderDp.dp).background(K.raised)
         .keepClickable(enabled = enabled, immediate = true, onClick = toggle).semantics {
             contentDescription = description
@@ -543,8 +541,8 @@ private fun ShelfHeader(
         if (working) Row(Modifier.width(RailWidthDp.dp).clearAndSetSemantics {},
             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically) {
-            WorkingArc(angle, Modifier.size(14.dp), sweep = 270f)
-            SidebarText(if (count > 99) "99+" else count.toString(), K.fg, 12.sp)
+            if (asking == null) WorkingArc(angle, Modifier.size(14.dp), sweep = 270f) else ThreadStateMark(asking)
+            SidebarText(if (count > 99) "99+" else count.toString(), asking?.wordColor() ?: K.fg, 12.sp)
         } else Spacer(Modifier.width(RailWidthDp.dp))
         Row(Modifier.weight(1f).padding(end = 8.dp).clearAndSetSemantics {}
             .graphicsLayer { alpha = smoothstep(0.30f, 0.80f, presentation.fraction) },

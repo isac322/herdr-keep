@@ -46,7 +46,7 @@ class SidebarModelTest {
     }
 
     @Test
-    fun approvalBeatsWorkingButUnreadDoesNot() {
+    fun aWorkingThreadStaysInWorkingAndShowsWhatItsHelperNeeds() {
         val unread = thread("unread").copy(unread = true, working = true, workingSince = 10, workingLeftAt = 20)
         val working = thread("working").copy(working = true, workingSince = 2)
         val approval = thread("approval").copy(
@@ -55,8 +55,11 @@ class SidebarModelTest {
         )
         val failed = thread("failed").copy(primaryAttention = PrimaryAttention("failed", 4, true, 99, "own"))
         val buckets = bucketThreads(listOf(unread, approval, working, failed))
-        assertEquals(listOf(approval, failed), buckets.active)
-        assertEquals(listOf(working, unread), buckets.working)
+        assertEquals(listOf(failed), buckets.active)
+        assertEquals(listOf(unread, approval, working), buckets.working)
+        val rows = buckets.working.map { SidebarRow(it, null, "", it.title, "") }
+        assertEquals(ThreadMark.Approval, mostUrgentMark(rows))
+        assertNull(mostUrgentMark(rows.filter { it.session != approval }))
         assertEquals(ThreadMark.Approval, threadMark(approval))
         assertEquals(ThreadMark.Working, threadMark(unread))
     }
@@ -65,10 +68,10 @@ class SidebarModelTest {
     fun activeOrderIgnoresOutputAndBareUnreadAndHonorsTheSortPreference() {
         val old = thread("old", last = 10).copy(createdAt = 15, unread = true)
         val recent = thread("recent", last = 40).copy(createdAt = 25)
-        val newerInput = thread("newer-input").copy(
+        val newerInput = thread("newer-input", last = 2).copy(
             createdAt = 3, primaryAttention = PrimaryAttention("awaiting_input", 5, true, 32, "own"),
         )
-        val olderInput = thread("older-input").copy(
+        val olderInput = thread("older-input", last = 1).copy(
             createdAt = 100, primaryAttention = PrimaryAttention("awaiting_input", 5, true, 31, "own"),
         )
         val rows = listOf(old, recent, olderInput, newerInput)
@@ -82,18 +85,18 @@ class SidebarModelTest {
     }
 
     @Test
-    fun searchRanksTitleThenMetadataAndMatchesBothAgentAndMachine() {
+    fun searchMatchesTitleProjectBranchAgentAndMachine() {
         fun row(id: String, title: String, project: String, branch: String? = null, agent: String = "", machine: String = "") =
             SidebarRow(thread(id).copy(branch = branch, machineName = machine), null, project, title, agent)
-        val matches = rankSidebarRows(listOf(
+        val matches = searchThreads(bucketThreads(listOf(
             row("agent", "Agent run", "Ops", agent = "Codex"),
             row("branch", "Rebuild", "Ops", branch = "codex-fix"),
             row("title", "Codex", "App"),
             row("machine", "Shell", "Tools", machine = "Codex relay"),
             row("project", "Deploy", "Codex framework"),
             row("unrelated", "Release", "Keep"),
-        ), "coDeX")
-        assertEquals(listOf("title", "project", "branch", "agent", "machine"), matches.map { it.session.tabId })
+        ), emptySet(), false, SidebarRow::session), "coDeX", sortByCreated = false)
+        assertEquals(listOf("agent", "branch", "title", "machine", "project"), matches.map { it.session.tabId })
     }
 
     @Test

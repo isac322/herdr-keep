@@ -39,4 +39,4 @@ strip = "debuginfo"
 panic = "unwind"
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "time"] }

@@ -191,4 +191,5 @@
     <string name="j_key_changed_review">Key changed · Review key</string>
     <string name="j_review_host_key">Review host key</string>
     <string name="j_offline_reconnect">Offline · Reconnect</string>
+    <string name="j_keep_lost_reconnect">Keep disconnected · Reconnect</string>
 </resources>

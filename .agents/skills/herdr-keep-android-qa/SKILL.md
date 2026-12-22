@@ -26,7 +26,7 @@ For readability, layout and accessibility reviews, use [mobile-hci-audit](../mob
 | Key, biometrics, host keys, permissions, manifest | Tier 2 from a clean install, plus the PIN-locked boot check |
 | R8 rules, dependencies, AGP, release | All tiers on the signed release APK, installed over the previous release |
 
-- **Tier 1 (no device):** the Android commands in `AGENTS.md`.
+- **Tier 1 (no device):** the Android commands in `AGENTS.md`. They include Robolectric tests of the whole app at both widths; [android-invariants.md](../../rules/android-invariants.md) lists what each one covers and what still needs a device.
 - **Tier 2 (emulator):** sections 2 to 5, on the flows the change touches and their neighbors.
 - **Tier 3 (instrumented):** `device.sh instrumented`, never Gradle directly. It refuses anything but an emulator, other attached devices, and an AVD that has Herdr Keep installed, because Gradle uninstalls the app afterwards and that deletes its SSH key and settings. Use a separate AVD. `DeviceKeyTest` needs a screen lock and must run more than 5 minutes after the last unlock.
 
@@ -92,7 +92,7 @@ KEEP_SMOKE_HOST=127.0.0.1 KEEP_SMOKE_PORT=42222 KEEP_SMOKE_KEY=$key \
 1. Tap **Allow nearby devices** and allow it. Tap **Show public key**, find the `ecdsa-sha2-nistp256 …` line in `device.sh labels`, and pass it to `stack.sh authorize`.
 2. Tap the host field by its placeholder (`device.sh tap '10.0.0.2 or mac.local'`) and type `10.0.2.2`. `KEYCODE_TAB` moves to the user name, then to the port: delete the `22` and type `42222`. Close the keyboard, scroll down and tap **Connect machine**.
 3. Tap **Review host key**, compare the fingerprint with `stack.sh fingerprint`, then tap **Trust and connect**.
-4. Run `device.sh finger` while the unlock prompt is open. **Settings → Machines** then shows the machine online.
+4. Run `device.sh finger` whenever the unlock prompt opens. It opens only while the key is locked, so it can come before step 3, after it, or not at all. **Settings → Machines** then shows the machine online.
 5. Tap **Allow notifications** on that page.
 6. Create a thread: **New thread**, Scratch, Shell, Start. `stack.sh run hc ls` shows its address, such as `t1`.
 

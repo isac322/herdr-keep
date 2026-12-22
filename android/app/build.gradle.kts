@@ -88,6 +88,9 @@ android {
     packaging {
         jniLibs { useLegacyPackaging = false }
     }
+
+    // Robolectric tests render the app with its real resources.
+    testOptions { unitTests { isIncludeAndroidResources = true } }
 }
 
 kotlin {
@@ -107,6 +110,16 @@ val buildCore by tasks.registering(Exec::class) {
 
 tasks.named("preBuild") {
     if (!providers.gradleProperty("keep.skipCore").isPresent) dependsOn(buildCore)
+}
+
+// Unit tests read these files directly.
+tasks.withType<Test>().configureEach {
+    inputs.files(
+        rootProject.file("../protocol/session_list.golden.json"),
+        rootProject.file("core/Cargo.lock"),
+        fileTree(rootProject.file("core/src")),
+        fileTree("src/main") { include("**/*.kt", "**/*.xml") },
+    ).withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 // Lists the Gradle libraries and their licenses in R.raw.aboutlibraries, for Settings > About.
@@ -145,6 +158,10 @@ dependencies {
     debugImplementation(libs.compose.ui.test.manifest)
 
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.test.ext.junit)
+    testImplementation(platform(libs.compose.bom))
+    testImplementation(libs.compose.ui.test.junit4)
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.ui.test.junit4)
     androidTestImplementation(libs.test.runner)

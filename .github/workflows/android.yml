@@ -6,9 +6,12 @@ on:
     branches: [main]
     paths: &paths
       - "android/**"
-      # Bundled into the APK as assets.
+      # Bundled into the APK as assets; protocol/ also holds the cases shared with desktop.
       - "protocol/**"
       - "src/icons/**"
+      # The desktop thread list that the Android one must match.
+      - "src/keep_core.ts"
+      - "mods/keep-sidebar/main.ts"
       - ".github/workflows/android.yml"
   pull_request:
     paths: *paths

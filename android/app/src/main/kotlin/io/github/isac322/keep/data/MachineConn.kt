@@ -1,5 +1,6 @@
 package io.github.isac322.keep.data
 
+import android.net.Network
 import android.os.SystemClock
 import android.util.Log
 import io.github.isac322.keep.core.ConnectInfo
@@ -12,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
@@ -30,7 +33,8 @@ import kotlinx.serialization.json.put
 sealed interface ConnStatus {
     data object Idle : ConnStatus
     data object Connecting : ConnStatus
-    data class Online(val info: ConnectInfo) : ConnStatus
+    /** [generation] tells apart two connections that report the same [info]. */
+    data class Online(val info: ConnectInfo, val generation: Int = 0) : ConnStatus
     data class NeedsHostKey(val fingerprint: String) : ConnStatus
     data class HostKeyChanged(val expected: String, val actual: String) : ConnStatus
     data object KeyLocked : ConnStatus
@@ -62,6 +66,8 @@ data class ConnSnapshot(
 
 private const val KEEP_RETRY_MAX_MS = 30_000L
 private const val KEEP_IDLE_RETRY_MS = 5 * 60_000L
+/** How long a replaced connection stays open. */
+private const val RETIRE_MS = 10_000L
 
 /**
  * How long to wait before looking for herdr-keepd again on a connected machine.
@@ -79,6 +85,8 @@ class MachineConn(
     private val scope: CoroutineScope,
     private val unlock: suspend () -> Boolean,
     private val onPinned: (String) -> Unit,
+    /** The phone's default network; null while it has none. */
+    private val network: StateFlow<Network?> = MutableStateFlow(null),
 ) {
     val id get() = entry.id
     private val _state = MutableStateFlow(ConnSnapshot(usesLegacyKey = store.needsKeySwitch(entry.id)))
@@ -94,6 +102,7 @@ class MachineConn(
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val keepWake = Channel<Unit>(Channel.CONFLATED)
     private var keepSeen = false
+    private var generation = 0
     private val keyRetry = MutableStateFlow(0L)
 
     init {
@@ -172,45 +181,11 @@ class MachineConn(
         var backoff = 1_000L
         while (wanted) {
             _state.update { it.copy(status = ConnStatus.Connecting) }
-            val disconnected = Channel<String>(Channel.CONFLATED)
-            val keepClosed = Channel<String>(Channel.CONFLATED)
-            val m = Machine(
-                MachineConfig(
-                    host = entry.host,
-                    port = entry.port.toUShort(),
-                    user = entry.user,
-                    pinnedHostKey = entry.pinnedHostKey,
-                    clientVersion = io.github.isac322.keep.BuildConfig.VERSION_NAME,
-                ),
-                Listener(disconnected, keepClosed),
-            )
+            val link = Link()
             try {
-                val legacy = withContext(Dispatchers.IO) {
-                    store.deviceKey.probe()
-                    store.legacyPrivateKey()
-                }
-                val info = m.connect(store.deviceKey, legacy)
-                val usesLegacy = withContext(Dispatchers.IO) {
-                    runCatching { store.noteConnectionKey(entry, info.usedLegacyKey) }
-                        .onFailure { Log.w(TAG, "Cannot save SSH key migration progress: ${it.javaClass.simpleName}") }
-                        .getOrElse { info.usedLegacyKey || store.needsKeySwitch(entry.id) }
-                }
-                machine = m
+                dial(link)
                 backoff = 1_000L
-                _state.update {
-                    it.copy(status = ConnStatus.Online(info), usesLegacyKey = usesLegacy, localCoreId = info.coreId)
-                }
-                coroutineScope {
-                    val keep = launch { followKeep(m, info.keepd, keepClosed) }
-                    refreshDoc(info.coreId, null)
-                    disconnected.receive()
-                    keep.cancel()
-                }
-                Log.i(TAG, "Disconnected")
-                machine = null
-                m.disconnect()
-                _state.update { it.copy(status = ConnStatus.Connecting) }
-                delay(300)
+                serve(link)
             } catch (e: CoreException.HostKeyUnknown) {
                 _state.update { it.copy(status = ConnStatus.NeedsHostKey(e.fingerprint)) }
                 wanted = false
@@ -229,13 +204,110 @@ class MachineConn(
                 keyRetry.first { it != retry }
             } catch (e: CoreException) {
                 machine = null
-                m.disconnect()
+                link.machine.disconnect()
                 _state.update { it.copy(status = ConnStatus.Failed(friendly(e), System.currentTimeMillis() + backoff)) }
                 Log.w(TAG, "Cannot connect: ${e.javaClass.simpleName}")
                 withTimeoutOrNull(backoff) { wake.receive() }
                 backoff = (backoff * 2).coerceAtMost(30_000L)
             }
         }
+    }
+
+    private suspend fun dial(link: Link) {
+        val legacy = withContext(Dispatchers.IO) {
+            store.deviceKey.probe()
+            store.legacyPrivateKey()
+        }
+        val info = link.machine.connect(store.deviceKey, legacy)
+        link.info = info
+        link.usesLegacyKey = withContext(Dispatchers.IO) {
+            runCatching { store.noteConnectionKey(entry, info.usedLegacyKey) }
+                .onFailure { Log.w(TAG, "Cannot save SSH key migration progress: ${it.javaClass.simpleName}") }
+                .getOrElse { info.usedLegacyKey || store.needsKeySwitch(entry.id) }
+        }
+    }
+
+    /** Stay online until the connection is lost, moving to a new one when the phone changes networks. */
+    private suspend fun serve(first: Link) {
+        var link = first
+        while (true) {
+            machine = link.machine
+            generation++
+            _state.update {
+                it.copy(status = ConnStatus.Online(link.info, generation), usesLegacyKey = link.usesLegacyKey, localCoreId = link.info.coreId)
+            }
+            val next = coroutineScope {
+                val updates = launch {
+                    launch { refreshDoc(link.info.coreId, null) }
+                    followKeep(link.machine, link.info.keepd, link.keepClosed)
+                }
+                replacement(link).also { updates.cancel() }
+            } ?: break
+            Log.i(TAG, "Moved to another network")
+            val old = link
+            old.retired = true
+            // Terminals attach to the new connection before they leave this one.
+            scope.launch {
+                delay(RETIRE_MS)
+                old.machine.disconnect()
+            }
+            link = next
+        }
+        Log.i(TAG, "Disconnected")
+        machine = null
+        link.machine.disconnect()
+        _state.update { it.copy(status = ConnStatus.Connecting) }
+        delay(300)
+    }
+
+    /**
+     * Android closes the connections of the network it left after about 30 s. Connect over the
+     * new one while the old connection still works: when a terminal's last viewer leaves,
+     * herdr-core resizes it to its headless size. Returns null when [link] is lost.
+     */
+    private suspend fun replacement(link: Link): Link? {
+        var current = link.dialedOn
+        while (true) {
+            current = coroutineScope {
+                val moved = async { network.first { it != null && it != current } }
+                select {
+                    link.disconnected.onReceive { null }
+                    moved.onAwait { it }
+                }.also { moved.cancel() }
+            } ?: return null
+            try {
+                return coroutineScope {
+                    val watch = launch {
+                        val reason = link.disconnected.receive()
+                        machine = null
+                        _state.update { it.copy(status = ConnStatus.Connecting) }
+                        link.disconnected.trySend(reason)
+                    }
+                    val next = try {
+                        dialed()
+                    } catch (e: CoreException.KeyLocked) {
+                        // Ask now, not after the old connection is gone. In the background this doesn't ask.
+                        if (!unlock()) throw e
+                        dialed()
+                    }
+                    watch.cancel()
+                    next
+                }
+            } catch (e: CoreException) {
+                Log.i(TAG, "Cannot move to another network: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private suspend fun dialed(): Link {
+        val link = Link()
+        try {
+            dial(link)
+        } catch (e: CoreException) {
+            link.machine.disconnect()
+            throw e
+        }
+        return link
     }
 
     /** Reopen herdr-keepd whenever it goes away, on the SSH connection the terminals keep using. */
@@ -263,7 +335,7 @@ class MachineConn(
 
     private fun setKeepd(keepd: KeepdInfo) = _state.update { s ->
         val online = s.status as? ConnStatus.Online ?: return@update s
-        s.copy(status = ConnStatus.Online(online.info.copy(keepd = keepd)))
+        s.copy(status = online.copy(info = online.info.copy(keepd = keepd)))
     }
 
     private fun friendly(e: CoreException): String = when (e) {
@@ -276,13 +348,31 @@ class MachineConn(
         else -> e.toString()
     }
 
-    private inner class Listener(val disconnected: Channel<String>, val keepClosed: Channel<String>) : MachineListener {
+    /** One SSH connection and the network it was opened on. */
+    private inner class Link : MachineListener {
+        val dialedOn: Network? = network.value
+        val disconnected = Channel<String>(Channel.CONFLATED)
+        val keepClosed = Channel<String>(Channel.CONFLATED)
+        lateinit var info: ConnectInfo
+        var usesLegacyKey = false
+        @Volatile var retired = false
+        val machine = Machine(
+            MachineConfig(
+                host = entry.host,
+                port = entry.port.toUShort(),
+                user = entry.user,
+                pinnedHostKey = entry.pinnedHostKey,
+                clientVersion = io.github.isac322.keep.BuildConfig.VERSION_NAME,
+            ),
+            this,
+        )
+
         override fun onHcEvent(json: String) {
-            inbox.trySend { applyHcEvent(json) }
+            if (!retired) inbox.trySend { applyHcEvent(json) }
         }
 
         override fun onKeepEvent(json: String) {
-            inbox.trySend { applyKeepEvent(json) }
+            if (!retired) inbox.trySend { applyKeepEvent(json) }
         }
 
         override fun onKeepClosed(reason: String) {

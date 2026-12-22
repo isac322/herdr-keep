@@ -168,8 +168,10 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         bucketThreads(data.live, pendingDeletes, settings.sidebarThreadSortOrder == "created_at", SidebarRow::session)
     }
     val available = remember(state.cores) { state.cores.filter { it.available }.mapTo(hashSetOf()) { it.coreId } }
+    // Working threads whose helper needs an answer.
+    val asking = remember(buckets) { buckets.working.count { threadMark(it.session).needsYou } }
     val attentionCount = remember(buckets) {
-        buckets.pinned.any { threadMark(it.session).needsYou || it.session.unread && !it.session.working } ||
+        asking > 0 || buckets.pinned.any { threadMark(it.session).needsYou || it.session.unread && !it.session.working } ||
             buckets.active.any { threadMark(it.session).needsYou || it.session.unread }
     }
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -268,7 +270,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                     }
                     val header: @Composable (@Composable () -> Unit, Boolean) -> Unit = { tabs, showTabs ->
                         SessionChrome(wide, row, assets, machine, session?.coreId in available,
-                            buckets.needsFocus, attentionCount, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
+                            buckets.needsFocus + asking, attentionCount, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
                             { action -> if (session != null) dispatch(session, action) }, { if (session != null) openActions(session) },
                             onReconnect = { session?.let {
                                 if (machine == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
