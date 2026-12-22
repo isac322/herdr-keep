@@ -1581,20 +1581,26 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     assert.ok(findById(strip(), "hdr-filetab-7").node);
     assert.equal(view._tabScroll.scrollToCalls.at(-1), 7, "the opened file is brought into view");
 
-    // Eight 100px tabs in a 300px slot, scrolled to 250px: tab 2 is cut off on the left, tab 5 on the right.
+    // Eight 100px tabs, 256px visible between the arrows, scrolled to 250px: tabs 2 and 5 are cut off.
     for (const slot of nodeChildren(strip())) nodeHandler(slot, "size_change")({ width: 100, height: 46 }, cx);
     nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 300, height: 46 }, cx);
     view._tabScroll._mockOffset = { x: 250, y: 0 };
-    view._tabScroll._mockViewportSize = { width: 300, height: 46 };
     clickElement(view.render(cx), "hdr-tabs-left");
     assert.equal(view._tabScroll.scrollToCalls.at(-1), 2);
     clickElement(view.render(cx), "hdr-tabs-right");
     assert.equal(view._tabScroll.scrollToCalls.at(-1), 5);
+    // A tab wider than the visible part must not trap the right arrow.
+    nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 120, height: 46 }, cx);
+    view._tabScroll._mockOffset = { x: 0, y: 0 };
+    clickElement(view.render(cx), "hdr-tabs-right");
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 1);
     nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 820, height: 46 }, cx);
     assert.equal(findById(view.render(cx), "hdr-tabs-left").node, null, "no arrows when every tab fits");
 
     resize(700);
     assert.equal(core.getHeaderSubtabsMode(), "overlay", "a narrow header still moves the tabs below it");
+    resize(960);
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 7, "back in the header, the active tab is in view again");
     view.close();
     assert.equal(stats.scrollReleased, stats.scrollCreated);
   });

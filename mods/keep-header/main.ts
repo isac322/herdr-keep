@@ -123,6 +123,7 @@ import type { ActivePopupState, KeepCx, ThemePalette, ViewScope } from "../../sr
 
 /** Header room that keeps the tabs in the header: the main tab and about two more, the rest scroll. */
 const MIN_TABS_W = 440;
+const TAB_ARROW_W = 22;
 
 export default class KeepHeader extends View {
   _closed!: boolean;
@@ -147,6 +148,7 @@ export default class KeepHeader extends View {
   _tabWidths!: Record<string, number>;
   _tabSlotW!: number;
   _lastTabRevealSig!: string;
+  _stripTabId!: string;
   _cancelTabRefresh!: (() => void) | null;
   _fileDragCandidate!: {
     path: string;
@@ -204,6 +206,7 @@ export default class KeepHeader extends View {
     this._tabWidths = {};
     this._tabSlotW = 0;
     this._lastTabRevealSig = "";
+    this._stripTabId = "";
     this._cancelTabRefresh = null;
     this._fileDragCandidate = null;
     this._fileDragActive = null;
@@ -859,6 +862,7 @@ export default class KeepHeader extends View {
         splitFileTabs.length * 114 +
         (splitFileTabs.length > 0 ? 52 : 0);
       const availForTabs = hdrW - 310;
+      const splitRailMaxW = Math.max(140, Math.round(availForTabs * 0.4));
       const resolvedPlacement: "header" | "overlay" =
         extraTabsCount === 0
           ? "header"
@@ -866,7 +870,7 @@ export default class KeepHeader extends View {
             ? "overlay"
             : prefPlacement === "header"
               ? "header"
-              : availForTabs >= Math.min(neededTabsW, MIN_TABS_W)
+              : availForTabs >= Math.min(neededTabsW, MIN_TABS_W + (splitFileTabs.length > 0 ? splitRailMaxW : 0))
                 ? "header"
                 : "overlay";
       setHeaderSubtabsMode(resolvedPlacement);
@@ -1065,12 +1069,18 @@ export default class KeepHeader extends View {
         fileStage.mode === "file_full"
           ? fileTabKey(fileStage.activePath || "", fileStage.activeMachine)
           : shownAddr || "";
-      const revealSig = `${tab.id}:${activeStripKey}:${stripKeys.length}`;
-      if (pinMain && revealSig !== this._lastTabRevealSig) {
+      const activeStripIdx = stripKeys.indexOf(activeStripKey);
+      const threadChanged = tab.id !== this._stripTabId;
+      if (threadChanged) {
+        this._stripTabId = tab.id;
+        this._tabWidths = {};
+      }
+      const revealSig = pinMain ? `${tab.id}:${activeStripKey}:${activeStripIdx}` : "";
+      if (revealSig !== this._lastTabRevealSig) {
         this._lastTabRevealSig = revealSig;
-        const at = stripKeys.indexOf(activeStripKey);
-        if (at >= 0) {
-          this._tabScroll?.scroll_to_item(at);
+        // Selecting the main tab leaves the strip where it is; another thread's strip starts at its first tab.
+        if (pinMain && (activeStripIdx >= 0 || threadChanged)) {
+          this._tabScroll?.scroll_to_item(Math.max(0, activeStripIdx));
           this.refreshTabStrip();
         }
       }
@@ -1079,14 +1089,14 @@ export default class KeepHeader extends View {
         const contentW = widths.reduce((sum, w) => sum + w, 0);
         const overflowing = this._tabSlotW > 0 && contentW > this._tabSlotW + 1;
         const from = Number(this._tabScroll?.offset().x) || 0;
-        const to = from + (Number(this._tabScroll?.viewport_size().width) || 0);
+        const to = from + this._tabSlotW - 2 * TAB_ARROW_W;
         // The tabs cut off at either edge, which the arrows bring in.
         let left = 0;
         let prev = -1;
         let next = -1;
         widths.forEach((w, i) => {
           if (left < from - 1) prev = i;
-          if (next < 0 && left + w > to + 1) next = i;
+          if (next < 0 && left > from + 1 && left + w > to + 1) next = i;
           left += w;
         });
         const arrow = (dir: "left" | "right", target: number): Element =>
@@ -1094,7 +1104,7 @@ export default class KeepHeader extends View {
             id: `hdr-tabs-${dir}`,
             icon: `chevron-${dir}`,
             tip: t(dir === "left" ? "subtabs.scrollLeftTip" : "subtabs.scrollRightTip"),
-            size: 22,
+            size: TAB_ARROW_W,
             iconSize: 14,
             quiet: true,
             disabled: target < 0,
@@ -1126,6 +1136,7 @@ export default class KeepHeader extends View {
                 .children(
                   tabs.map((tabEl, i) =>
                     div()
+                      .id(`hdr-strip-${tab.id}-${stripKeys[i]}`)
                       .flex_none()
                       .h_full()
                       .on_size_change((sz, c2) => {
@@ -1380,7 +1391,7 @@ export default class KeepHeader extends View {
                         .items_center()
                         .overflow_hidden()
                         .child(mainTabEl)
-                        .when(resolvedPlacement === "header", (rail) =>
+                        .when(resolvedPlacement === "header" && stripKeys.length > 0, (rail) =>
                           rail.child(
                             tabStrip([
                               ...subChildren.map((ch, idx) => {
@@ -1489,7 +1500,7 @@ export default class KeepHeader extends View {
                         zedScrollRegion(
                           h_flex()
                             .flex_none()
-                            .max_w(Math.max(140, Math.round(availForTabs * 0.4)))
+                            .max_w(splitRailMaxW)
                             .overflow_x_scroll()
                             .h_full()
                             .items_center()
