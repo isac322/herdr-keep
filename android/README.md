@@ -1,4 +1,4 @@
-# Keep for Android
+# Herdr Keep for Android
 
 A native Android client for herdr-keep. It lists your Keep threads from every machine, opens their live terminals, and alerts you when an agent needs an answer or finishes a turn. The phone connects to your machines directly over SSH, with no relay service in between.
 
@@ -13,7 +13,7 @@ Without `herdr-keepd` a machine still connects, but its Keep features (threads, 
 
 ## Install
 
-1. Open [Releases](https://github.com/isac322/herdr-keep/releases) and pick the newest one named **Keep for Android** (tag `android-vX.Y.Z`). The release marked "Latest" is always the desktop one.
+1. Open [Releases](https://github.com/isac322/herdr-keep/releases) and pick the newest one named **Herdr Keep for Android** (tag `android-vX.Y.Z`). The release marked "Latest" is always the desktop one.
 2. Download `keep-android-X.Y.Z.apk` and its `.sha256` file, and check them with `sha256sum -c keep-android-X.Y.Z.apk.sha256` (`shasum -a 256 -c` on macOS).
 3. Open the APK on the phone and allow installs from that app.
 

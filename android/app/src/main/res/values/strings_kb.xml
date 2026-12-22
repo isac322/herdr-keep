@@ -79,7 +79,7 @@
     <string name="kb_order">Key order</string>
     <string name="kb_add_key">Add key</string>
     <string name="kb_add_app_command">Add app command</string>
-    <string name="kb_app_description">App commands control Keep. They do not send a key to the terminal.</string>
+    <string name="kb_app_description">App commands control Herdr Keep. They do not send a key to the terminal.</string>
     <string name="kb_at_limit">The key bar holds up to %1$d keys.</string>
     <string name="kb_no_keys">The bar is empty. Add a key to start.</string>
     <string name="kb_size">%1$s · %2$d</string>

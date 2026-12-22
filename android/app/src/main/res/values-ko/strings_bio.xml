@@ -1,5 +1,5 @@
 <resources>
-    <string name="bio_unlock_title">잠금을 해제하고 Keep 연결</string>
+    <string name="bio_unlock_title">잠금을 해제하고 Herdr Keep 연결</string>
     <string name="bio_unlock_subtitle">지문이나 화면 잠금으로 SSH 키의 잠금을 해제하세요.</string>
     <string name="bio_key_protection">지문이나 화면 잠금으로 이 키를 보호합니다. 잠금 해제는 5분간 유지됩니다.</string>
     <string name="bio_key_locked">잠김</string>
@@ -21,7 +21,7 @@
     <string name="bio_switch_locked">전환을 완료하려면 SSH 키의 잠금을 해제하세요.</string>
     <string name="bio_switch_offline">먼저 이 머신에 연결하세요.</string>
     <string name="bio_switch_failed">키를 전환하지 못했습니다. ~/.ssh/authorized_keys를 확인한 뒤 다시 시도하세요.</string>
-    <string name="bio_unlock_notification">다시 연결하려면 Keep 잠금 해제</string>
+    <string name="bio_unlock_notification">다시 연결하려면 Herdr Keep 잠금 해제</string>
     <string name="bio_key_storage_strongbox">StrongBox에 저장됨</string>
     <string name="bio_key_storage_hardware">보안 하드웨어에 저장됨</string>
     <string name="bio_key_storage_software">Android Keystore에 저장됨 (소프트웨어)</string>

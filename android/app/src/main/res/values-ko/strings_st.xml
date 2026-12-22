@@ -70,7 +70,7 @@
     <string name="st_system">시스템</string>
     <string name="st_archived">보관된 스레드</string>
     <string name="st_about">앱 정보</string>
-    <string name="st_version">Android용 Keep %1$s</string>
+    <string name="st_version">Android용 Herdr Keep %1$s</string>
     <string name="st_licenses">오픈소스 라이선스</string>
     <string name="st_trademarks">에이전트 이름과 로고는 각 소유자의 상표입니다. 사용 중인 에이전트를 구분하기 위해 표시하며, 소유자의 보증을 뜻하지 않습니다.</string>
     <string name="st_license_android">Android 라이브러리</string>
@@ -152,7 +152,7 @@
     <string name="nt_starting">시작 중…</string>
     <string name="nt_start">시작</string>
 
-    <string name="nf_keep">Keep</string>
+    <string name="nf_keep">Herdr Keep</string>
     <string name="nf_connecting">연결 중…</string>
     <string name="nf_online_count">머신 %1$d/%2$d대 연결됨</string>
     <plurals name="nf_need_count">

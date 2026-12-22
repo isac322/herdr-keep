@@ -70,7 +70,7 @@
     <string name="st_system">System</string>
     <string name="st_archived">Archived threads</string>
     <string name="st_about">About</string>
-    <string name="st_version">Keep for Android %1$s</string>
+    <string name="st_version">Herdr Keep for Android %1$s</string>
     <string name="st_licenses">Open-source licenses</string>
     <string name="st_trademarks">Agent names and logos are trademarks of their owners. They identify the agents you run and do not imply endorsement.</string>
     <string name="st_license_android">Android libraries</string>
@@ -156,7 +156,7 @@
     <string name="nt_starting">Starting…</string>
     <string name="nt_start">Start</string>
 
-    <string name="nf_keep">Keep</string>
+    <string name="nf_keep">Herdr Keep</string>
     <string name="nf_connecting">Connecting…</string>
     <string name="nf_online_count">%1$d/%2$d machines online</string>
     <plurals name="nf_need_count">

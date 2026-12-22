@@ -1,4 +1,4 @@
-name: Release Keep for Android
+name: Release Herdr Keep for Android
 
 # Android has its own version line (android-vX.Y.Z). Desktop releases use vX.Y.Z and release.yml.
 on:
@@ -52,7 +52,7 @@ jobs:
             fi
           done
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Keep for Android $version ($code)"
+          echo "Herdr Keep for Android $version ($code)"
 
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@v6
@@ -190,7 +190,7 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v3
         with:
-          name: Keep for Android ${{ needs.build.outputs.version }}
+          name: Herdr Keep for Android ${{ needs.build.outputs.version }}
           body_path: notes.md
           files: |
             dist/keep-android-*.apk

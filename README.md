@@ -27,7 +27,7 @@ See [RECIPE.md](RECIPE.md) for the exact layout specification, agent checklist, 
 
 ### Android App
 
-[Keep for Android](android/README.md) shows the same threads and live terminals on your phone over SSH. It is released separately, under `android-v*` tags.
+[Herdr Keep for Android](android/README.md) shows the same threads and live terminals on your phone over SSH. It is released separately, under `android-v*` tags.
 
 ## Manual Install
 

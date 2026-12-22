@@ -2,9 +2,9 @@
 <resources>
     <string name="flow_machine_setup">Set up your first machine</string>
     <string name="flow_machine_setup_help">Install this phone’s public key on the machine, then enter its SSH connection details.</string>
-    <string name="flow_screen_lock_required">Set a PIN, pattern, or password on this phone so Keep can create a protected SSH key.</string>
+    <string name="flow_screen_lock_required">Set a PIN, pattern, or password on this phone so Herdr Keep can create a protected SSH key.</string>
     <string name="flow_screen_lock_settings">Open screen lock settings</string>
-    <string name="flow_install_command_help">Run the copied command in a terminal on the machine, signed in as the user Keep will connect as. It adds this phone’s public key to ~/.ssh/authorized_keys.</string>
+    <string name="flow_install_command_help">Run the copied command in a terminal on the machine, signed in as the user Herdr Keep will connect as. It adds this phone’s public key to ~/.ssh/authorized_keys.</string>
     <string name="flow_show_public_key">Show public key</string>
     <string name="flow_hide_public_key">Hide public key</string>
     <string name="flow_copy_public_key">Copy public key</string>
@@ -38,7 +38,7 @@
     <string name="flow_project_open_path">Open path</string>
     <string name="flow_project_browse_error">Couldn’t open the folder. Check the path and the machine connection, or go to the parent folder.</string>
     <string name="flow_project_save_error">Couldn’t add the project. Check the connection and try again.</string>
-    <string name="flow_snooze_hint">Enter a duration (45m, 2h) or a local time in 24-hour format (18:30). If that time has passed, Keep uses the next occurrence.</string>
+    <string name="flow_snooze_hint">Enter a duration (45m, 2h) or a local time in 24-hour format (18:30). If that time has passed, Herdr Keep uses the next occurrence.</string>
     <string name="flow_snooze_preview">Wakes %1$s</string>
     <string name="flow_snooze_today_at">today at %1$s</string>
     <string name="flow_snooze_tomorrow_at">tomorrow at %1$s</string>

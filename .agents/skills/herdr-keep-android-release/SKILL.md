@@ -1,11 +1,11 @@
 ---
 name: herdr-keep-android-release
 description: >-
-  Release Keep for Android: bump versionName/versionCode, dry-run and verify the signed APK, push an
+  Release Herdr Keep for Android: bump versionName/versionCode, dry-run and verify the signed APK, push an
   android-vX.Y.Z tag, and check the published release. Not for desktop herdr-keep releases (vX.Y.Z).
 ---
 
-# Keep for Android Release
+# Herdr Keep for Android Release
 
 Android and desktop have separate version lines. This one is `versionName` and `versionCode` in `android/app/build.gradle.kts`, with tags `android-vX.Y.Z`. Never touch the 6 desktop version locations here, and never push a `vX.Y.Z` tag for an Android release (that is [herdr-keep-release](../herdr-keep-release/SKILL.md)).
 
@@ -38,7 +38,7 @@ Only the owner sets these. Take the certificate digest from an APK that users al
 6. Tag the merged commit:
 
    ```bash
-   git tag -m "Keep for Android X.Y.Z" android-vX.Y.Z <merged-commit>
+   git tag -m "Herdr Keep for Android X.Y.Z" android-vX.Y.Z <merged-commit>
    git push origin android-vX.Y.Z
    GH_PAGER=cat gh run list --repo isac322/herdr-keep --workflow android-release.yml --limit 3 < /dev/null
    ```
