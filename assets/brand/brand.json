@@ -1,0 +1,49 @@
+{
+  "name": "herdr-keep",
+  "displayName": "herdr-keep",
+  "tagline": "An inbox for your coding agents in Herdr.",
+  "description": "An inbox for your coding agents in Herdr — triage, snooze, and resume local and remote threads.",
+  "homepage": "https://github.com/isac322/herdr-keep",
+  "license": "MIT",
+  "originConcept": "R20-07 (clockwise spiral horn queue loop with 3-state beads and emerald directional tip)",
+  "font": {
+    "family": "Plus Jakarta Sans",
+    "license": "SIL Open Font License 1.1",
+    "url": "https://raw.githubusercontent.com/google/fonts/8cd7d0de182c88592d6852c245fe48f66eef55ee/ofl/plusjakartasans/PlusJakartaSans%5Bwght%5D.ttf",
+    "sha256": "89b3fb38aa0d275d7a731d0d817a4f1622b316b4d7fbdedcf02ee9099ff68bc8"
+  },
+  "palette": {
+    "light": {
+      "ground": "#FAF5EC",
+      "groundHighlight": "#FDFBF7",
+      "groundEdge": "#F6F0E5",
+      "surface": "#FFFFFF",
+      "border": "#D9D2C5",
+      "ink": "#303339",
+      "coil": "#32353A",
+      "muted": "#59606D",
+      "track": "#E1C7A1",
+      "cyan": "#2DBEEC",
+      "amber": "#F8A101",
+      "jade": "#0EB57C",
+      "emerald": "#11AE7D",
+      "emeraldText": "#047857"
+    },
+    "dark": {
+      "ground": "#0B0D12",
+      "groundHighlight": "#141923",
+      "groundEdge": "#06080C",
+      "surface": "#12161F",
+      "border": "#242B38",
+      "ink": "#F4F1E9",
+      "coil": "#F1EEE6",
+      "muted": "#9CA6B8",
+      "track": "#384457",
+      "cyan": "#3BBBF0",
+      "amber": "#F2970B",
+      "jade": "#13D194",
+      "emerald": "#19D99C",
+      "emeraldText": "#34D399"
+    }
+  }
+}
