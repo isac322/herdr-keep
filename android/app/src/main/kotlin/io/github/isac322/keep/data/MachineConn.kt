@@ -526,7 +526,13 @@ class MachineConn(
                 } else {
                     val session = data["session"].obj() ?: return refreshKeep()
                     val id = session["id"].str() ?: return
-                    if (seq == null && (session["revision"].long() ?: 0) < (sessions[id]["revision"].long() ?: 0)) return
+                    if (seq == null) {
+                        val known = sessions[id]
+                        val newer = (session["revision"].long() ?: 0).compareTo(known["revision"].long() ?: 0)
+                        if (known != null && newer < 0) return
+                        // Removed since, or changed without a new revision: only the daemon knows which is newer.
+                        if (held && (known == null || newer == 0)) return if (session == known) Unit else refreshKeep()
+                    }
                     sessions + (id to session)
                 }
                 if (seq != null) keepSeq = keepSeq + (core to seq)
@@ -585,7 +591,7 @@ class MachineConn(
                 )
             }
         }
-        for (event in events) applySafely { applyKeepEvent(event, held = true) }
+        for (event in events) applySafely { applyKeepEvent(event, held = snapshot != null) }
     }
 
     private suspend fun readSnapshot(m: Machine): KeepSnapshot {

@@ -106,7 +106,7 @@ class KeepSnapshotTest {
         conn.refreshKeep()
         awaitRequest(2)
         upserted(session("b", "B", 1), seq = 11)
-        upserted(session("a", "A live", 5))
+        upserted(session("a", "A live", 6))
         removed("c", seq = 12)
         answer(2, 10, "a" to session("a", "A", 5), "c" to session("c", "C", 1))
         assertEquals(mapOf("a" to "A live", "b" to "B"), threads)
@@ -174,6 +174,23 @@ class KeepSnapshotTest {
         answer(2, 11, "a" to session("a", "A again", 1))
         assertEquals(mapOf("a" to "A again"), threads)
         awaitRequest(3)
+    }
+
+    // Guards: I3
+    @Test
+    fun aLiveUpdateOlderThanTheSnapshotDoesNotUndoIt() {
+        connect()
+        conn.refreshKeep()
+        awaitRequest(2)
+        upserted(session("a", "A old", 5))
+        upserted(session("gone", "Gone", 1))
+        answer(2, 12, "a" to session("a", "A new", 5))
+        assertEquals(mapOf("a" to "A new"), threads)
+        awaitRequest(3)
+        answer(3, 12, "a" to session("a", "A new", 5))
+        assertEquals(mapOf("a" to "A new"), threads)
+        settle()
+        assertEquals("snapshots", 3, machine.requests.size)
     }
 
     @Test
