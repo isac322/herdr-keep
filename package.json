@@ -17,6 +17,6 @@
     "test:install": "bun run build && bun tests/test_install_fallback.mjs"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10"
+    "@biomejs/biome": "2.6.11"
   }
 }
