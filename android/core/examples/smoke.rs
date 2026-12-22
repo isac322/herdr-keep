@@ -72,6 +72,20 @@ impl TerminalListener for T {
     }
 }
 
+fn screen(frame: &TermFrame) -> impl Iterator<Item = String> {
+    frame.lines.iter().map(|line| {
+        let mut text = String::new();
+        let mut col = 0;
+        for run in &line.runs {
+            // Runs drop blank cells, so a jump in columns is a gap on screen.
+            text.extend(std::iter::repeat_n(' ', usize::from(run.col - col)));
+            text.push_str(&run.text);
+            col = run.col + run.width;
+        }
+        text
+    })
+}
+
 fn main() {
     init_core();
     let env = |k: &str| std::env::var(k).expect(k);

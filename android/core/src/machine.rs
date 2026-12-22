@@ -184,9 +184,12 @@ impl Machine {
             Err(_) => {
                 log::warn!("streamlocal refused; falling back to nc -U");
                 let ch = ssh.channel_open_session().await.map_err(CoreError::other)?;
-                ch.exec(true, format!("exec nc -U '{sock}'").as_str())
-                    .await
-                    .map_err(CoreError::other)?;
+                ch.exec(
+                    true,
+                    format!("exec nc -U {}", ssh::shell_quote(&sock)).as_str(),
+                )
+                .await
+                .map_err(CoreError::other)?;
                 ch.into_stream()
             }
         };

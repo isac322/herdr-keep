@@ -22,7 +22,9 @@ pub trait KeySigner: Send + Sync {
 #[uniffi::export]
 pub fn encode_device_public_key(point: Vec<u8>, comment: String) -> Result<String, CoreError> {
     if point.len() != 65 || point[0] != 4 {
-        return Err(CoreError::other("expected an uncompressed ECDSA P-256 point"));
+        return Err(CoreError::other(
+            "expected an uncompressed ECDSA P-256 point",
+        ));
     }
     let key = EcdsaPublicKey::from_sec1_bytes(&point).map_err(CoreError::other)?;
     PublicKey::new(KeyData::Ecdsa(key), comment)
