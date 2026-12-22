@@ -1,0 +1,45 @@
+{
+  "name": "herdr-keep",
+  "displayName": "herdr-keep",
+  "tagline": "Persistent workspace daemon and triage mods for Herdr",
+  "description": "Persistent workspace keep-alive daemon (herdr-keepd), SQLite WAL state store, schema-versioned single-connection SDK (KeepClient), themes, and 26 workspace mods for Herdr.",
+  "homepage": "https://github.com/isac322/herdr-keep",
+  "license": "MIT",
+  "originConcept": "R20-07 (clockwise spiral horn queue loop with 3-state beads and emerald directional tip)",
+  "font": {
+    "family": "Archivo",
+    "license": "SIL Open Font License 1.1",
+    "url": "https://raw.githubusercontent.com/google/fonts/95f4904fc8bcf26d3420fe315560c96417c6dec7/ofl/archivo/Archivo%5Bwdth%2Cwght%5D.ttf",
+    "sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053"
+  },
+  "palette": {
+    "light": {
+      "ground": "#F5F2EA",
+      "groundHighlight": "#FAF8F3",
+      "groundEdge": "#ECE7DB",
+      "surface": "#FFFFFF",
+      "border": "#D9D2C5",
+      "ink": "#272C35",
+      "muted": "#59606D",
+      "track": "#D5BF9B",
+      "cyan": "#1E9AD6",
+      "amber": "#E8920A",
+      "emerald": "#05A86B",
+      "emeraldText": "#047857"
+    },
+    "dark": {
+      "ground": "#0B0D12",
+      "groundHighlight": "#141923",
+      "groundEdge": "#06080C",
+      "surface": "#12161F",
+      "border": "#242B38",
+      "ink": "#F4F1E9",
+      "muted": "#9CA6B8",
+      "track": "#384457",
+      "cyan": "#38BDF8",
+      "amber": "#F59E0B",
+      "emerald": "#10B981",
+      "emeraldText": "#34D399"
+    }
+  }
+}

@@ -1,3 +1,12 @@
+<p align="center">
+  <a href="https://github.com/isac322/herdr-keep">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/social/readme-banner-dark.svg">
+      <img src="assets/brand/social/readme-banner-light.svg" alt="herdr-keep — Persistent workspace daemon and triage mods for Herdr" width="640">
+    </picture>
+  </a>
+</p>
+
 # herdr-keep
 
 Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-connection SDK (`KeepClient`), light/dark themes, session hooks, and 26 workspace mods (`keep-*`) for [Herdr](https://herdr.dev) (`0.1.17+`) across **macOS and Linux** (plus best-effort **Windows `x86_64`** support with lower maintenance priority).

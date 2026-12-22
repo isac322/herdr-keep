@@ -1,0 +1,31 @@
+:root {
+  --hk-brand-ground: #F5F2EA;
+  --hk-brand-groundHighlight: #FAF8F3;
+  --hk-brand-groundEdge: #ECE7DB;
+  --hk-brand-surface: #FFFFFF;
+  --hk-brand-border: #D9D2C5;
+  --hk-brand-ink: #272C35;
+  --hk-brand-muted: #59606D;
+  --hk-brand-track: #D5BF9B;
+  --hk-brand-cyan: #1E9AD6;
+  --hk-brand-amber: #E8920A;
+  --hk-brand-emerald: #05A86B;
+  --hk-brand-emeraldText: #047857;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --hk-brand-ground: #0B0D12;
+    --hk-brand-groundHighlight: #141923;
+    --hk-brand-groundEdge: #06080C;
+    --hk-brand-surface: #12161F;
+    --hk-brand-border: #242B38;
+    --hk-brand-ink: #F4F1E9;
+    --hk-brand-muted: #9CA6B8;
+    --hk-brand-track: #384457;
+    --hk-brand-cyan: #38BDF8;
+    --hk-brand-amber: #F59E0B;
+    --hk-brand-emerald: #10B981;
+    --hk-brand-emeraldText: #34D399;
+  }
+}
