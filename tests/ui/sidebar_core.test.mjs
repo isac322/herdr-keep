@@ -98,13 +98,149 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         });
       pin("pinned");
       const pinned = sidebar.view.render(sidebar.cx);
-      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 82);
+      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 96);
       assert.ok(drv.findById(pinned, "ra-title-tb1").node);
       pin("active");
       assert.equal(nodeProps(drv.findById(sidebar.view.render(sidebar.cx), "th-item-tb1").node).h, 42);
     } finally {
       settings.view.close();
       sidebar.view.close();
+    }
+  });
+
+  test("Full cards take fewer lines as the sidebar widens and keep every field", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host } = drv;
+    const { view } = drv.mountView("keep-sidebar");
+    try {
+      const branch = "feat/usage-chart-timezone-and-export";
+      const base = {
+        tabId: "tx",
+        spaceId: "sp1",
+        space: host.spaces[0],
+        title: "Add a timezone picker and CSV export to the usage chart ".repeat(2),
+        projectName: "dashboard",
+        machine: "gpu-box",
+        machineLabel: "gpu-box",
+        branch,
+        agent: { name: "claude" },
+        badge: { id: "idle" },
+        pinned: true,
+        trackedPrs: [
+          { repo: "github.com/org/repo", branch, number: 906, state: "OPEN", additions: 12, deletions: 3 },
+          { repo: "github.com/org/repo", branch, number: 899, state: "MERGED" },
+        ],
+        children: { total: 4, working: 2 },
+        lastActivityAt: Date.now() - 60_000,
+      };
+      const card = (item, over = {}, sec = "active") =>
+        view.rowNodeFor(core.C(), item, sec, { ...core.getSettings(), ...over }, "tb1", Date.now());
+      const height = (item, over, sec) => nodeProps(drv.findById(card(item, over, sec), "th-item-tx").node).h;
+      const at = (width) => {
+        view.viewW = width;
+        return height(base);
+      };
+
+      // Boundaries hold for 10px past the width a tier was entered at.
+      assert.equal(at(0), 96, "An unmeasured sidebar uses the default layout");
+      assert.deepEqual([312, 300, 299, 305, 309, 310].map(at), [96, 96, 114, 114, 114, 96]);
+      assert.deepEqual([399, 400, 395, 390, 389, 395].map(at), [96, 77, 77, 77, 96, 96]);
+      assert.deepEqual([248, 440, 248].map(at), [114, 77, 114], "A jump skips the layout between");
+
+      // A drag reports every pixel; the switch lands on the boundary, not on the next 8px redraw.
+      const { cx } = drv.mountView("keep-side-head");
+      const drag = (width) => {
+        const root = drv.findById(view.render(cx), "keep-sidebar-root").node;
+        nodeHandler(root, "size_change")({ width, height: 900 }, cx);
+        return height(base);
+      };
+      const switches = (from, to) => {
+        const step = Math.sign(to - from);
+        const out = [];
+        let prev = drag(from);
+        for (let w = from; w !== to + step; w += step) {
+          const h = drag(w);
+          if (h !== prev) out.push([w, h]);
+          prev = h;
+        }
+        return out;
+      };
+      assert.deepEqual(switches(280, 420), [
+        [310, 96],
+        [400, 77],
+      ]);
+      assert.deepEqual(switches(420, 280), [
+        [389, 96],
+        [299, 114],
+      ]);
+
+      const variants = [
+        base,
+        { ...base, branch: null, machine: null, trackedPrs: [], children: null, title: "x" },
+        { ...base, pinned: false, badge: { id: "pending_approval" }, statusSince: Date.now() - 720_000 },
+        { ...base, promotedBranchTitle: true, untitledSubLabel: "Claude session" },
+        { ...base, branch: null, machine: null, isScratch: true, trackedPrs: null, pr: { number: 7, state: "OPEN" } },
+      ];
+      for (const [width, expected] of [
+        [248, 114],
+        [312, 96],
+        [440, 77],
+      ]) {
+        at(width);
+        for (const item of variants) assert.equal(height(item), expected, `One height for every card at ${width}px`);
+        for (const sec of ["working", "settled", "snoozed"]) {
+          assert.equal(height(base, { uxCompactShelfRows: false }, sec), expected);
+          assert.equal(height(base, {}, sec), 42, "Compact shelves ignore the width");
+        }
+        assert.equal(height({ ...base, pinned: false }, { uxCompactRows: true }), 42, "Compact lists ignore the width");
+        assert.equal(height({ ...base, pinned: false }, { boringSidebarEnabled: true }), 38);
+        assert.equal(height(base, { uxCompactRows: true }), expected, "Pins stay full cards in a compact list");
+        assert.equal(height(base, { boringSidebarEnabled: true }), expected, "Pins stay full cards by project");
+
+        const node = card(base);
+        const text = drv.collectText(node);
+        const title = drv.findById(node, "ra-title-tx");
+        const lines = nodeChildren(title.path.at(-3)).map((line) => drv.collectText(line).join(" "));
+        assert.equal(lines.length, width === 248 ? 4 : 3);
+        assert.ok(lines[0].includes("dashboard") && lines[1] === base.title);
+        assert.equal(lines[0].includes("gpu-box"), width !== 248, "The machine moves to its own line when narrow");
+        assert.ok(lines.at(-1).includes("#906"));
+        if (width === 248) assert.ok(lines[3].includes("gpu-box") && !lines[2].includes("#906"));
+        for (const field of [base.title, "dashboard", "gpu-box", "#906", "+1"]) {
+          assert.ok(text.includes(field), `${field} shows at ${width}px`);
+        }
+        assert.ok(
+          text.some((v) => v.startsWith(core.t("sidebar.subCount", { n: 4 }))),
+          `Sub-threads show at ${width}px`
+        );
+        assert.ok(
+          text.some((v) => v === branch || (/\w…\w/.test(v) && branch.startsWith(v.split("…")[0]))),
+          `The branch shows at ${width}px`
+        );
+        assert.ok([...drv.collectTooltips(card(base)).values()].length > 0);
+        const promoted = drv.collectText(card(variants[3]));
+        assert.ok(promoted.includes("Claude session") && !promoted.some((v) => v.startsWith("feat/")));
+        const scratch = drv.collectText(card(variants[4]));
+        assert.ok(scratch.includes("gpu-box") && scratch.includes("#7"));
+      }
+
+      // Line totals give way to the branch name.
+      const single = { ...base, children: null, trackedPrs: base.trackedPrs.slice(0, 1) };
+      at(440);
+      const roomy = drv.collectText(card({ ...single, branch: "fix/a" }));
+      assert.ok(roomy.includes("+12") && roomy.includes("−3"));
+      at(312);
+      assert.ok(!drv.collectText(card(single)).includes("+12"));
+      const branchScratch = drv.collectText(card({ ...single, isScratch: true, branch: "fix/a" }));
+      assert.ok(branchScratch.includes("fix/a") && !branchScratch.includes("gpu-box"));
+
+      // The boundary widths follow the UI font.
+      host.settings = { ...host.settings, ui_font_size: 18 };
+      assert.deepEqual([400, 440, 554, 540, 538].map(at), [154, 128, 101, 101, 128]);
+    } finally {
+      view.close();
     }
   });
 
@@ -360,13 +496,20 @@ describe("Sidebar core interactions & sort/regression guards", () => {
 
       const firstCard = findById(getTree(), "th-item-tb1").node;
       const firstText = drv.collectText(firstCard);
-      assert.ok(firstText[0].includes("Active"), "The task title leads, ahead of the project name");
+      assert.deepEqual(
+        [firstText.indexOf("alpha"), firstText.findIndex((v) => v.includes("Active"))].map((i) => i >= 0),
+        [true, true]
+      );
+      assert.ok(
+        firstText.indexOf("alpha") < firstText.findIndex((v) => v.includes("Active")),
+        "The project line leads, then the task title"
+      );
       const activeH = nodeProps(firstCard).h;
       const title = findById(firstCard, "ra-title-tb1").node;
       assert.equal(nodeProps(title).text_size, core.UI.fsBody, "Full-card title matches the body role");
       assert.ok(nodeProps(title).text_size > core.UI.fsMeta, "The session title is larger than the metadata");
       assert.equal(nodeProps(title).line_height, "19px", "GPUI treats numeric line heights as font multipliers");
-      assert.equal(activeH, 82);
+      assert.equal(activeH, 96);
       assert.ok(Object.hasOwn(nodeProps(title), "font_semibold"), "Selected card title uses semibold weight");
       // Verify bottom shelf compact row title steps down to fsSub
       const shelfRow = findById(getTree(), "th-item-tb2").node;
@@ -406,7 +549,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         !Object.hasOwn(nodeProps(unselTitle), "font_semibold"),
         "Unselected non-attention title avoids semibold"
       );
-      // Hover actions sit over the title row and leave every piece of metadata in place.
+      // Hover actions sit on the first line, clear of the title, and leave every piece of text in place.
       const busyItem = {
         ...unselectedItem,
         machine: "gpu-box",
@@ -422,7 +565,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       ];
       const prevViewW = view.viewW;
       const prevHovered = view.hoveredRow;
-      for (const width of [240, 312]) {
+      for (const width of [240, 312, 440]) {
         view.viewW = width;
         for (const [sec, item, actionId, overrides] of cardCases) {
           const settings = { ...core.getSettings(), ...overrides };
@@ -438,14 +581,14 @@ describe("Sidebar core interactions & sort/regression guards", () => {
             drv.collectText(rest),
             `${sec} card at ${width}px keeps its text on hover`
           );
-          assert.ok(!collectIds(rest).includes("ra-actions-tb-unsel"), `${sec} card shows no actions at rest`);
-          const { node: actions, path } = findById(hovered, "ra-actions-tb-unsel");
-          assert.ok(collectIds(actions).includes(actionId), `${sec} card shows its own actions`);
+          assert.ok(!collectIds(rest).includes(actionId), `${sec} card shows no actions at rest`);
+          const { path } = findById(hovered, actionId);
+          assert.ok(path.length > 0, `${sec} card shows its own actions`);
+          const firstLine = path.findLast((n) => drv.collectText(n).includes("alpha"));
           assert.ok(
-            path.some((n) => nodeChildren(n).includes(actions) && collectIds(n).includes("ra-title-tb-unsel")),
-            `${sec} card actions share the title row`
+            !collectIds(firstLine).includes("ra-title-tb-unsel"),
+            `${sec} card actions share the project line, not the title's`
           );
-          assert.equal(nodeProps(actions).top, 0);
         }
       }
       view.viewW = prevViewW;
@@ -459,12 +602,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const original = tab.name;
       const slotsBefore = [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]);
       tab.name = "테스트 제목 ".repeat(12);
-      view.viewW = 240;
       assert.equal(nodeProps(findById(getTree(), "th-item-tb1").node).h, activeH);
       assert.deepEqual(
         [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]),
         slotsBefore,
-        "Renaming and narrowing never push another row down"
+        "Renaming never pushes another row down"
       );
       tab.name = original;
       view.viewW = 312;
@@ -734,7 +876,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           (nodeProps(expSetBody)?.h || 0);
         assert.equal(
           expTotalH,
-          900 - core.UI.barH - core.UI.statusH - activeH,
+          900 - core.UI.barH - core.UI.statusH - nodeProps(findById(expTree, "th-item-tb1").node).h,
           "Uncapped expanded bottom shelves take the space left under the head, footer and one card at a 900px viewport"
         );
         assert.equal(
@@ -744,7 +886,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         );
         assert.equal(
           nodeProps(expSnzBody)?.h,
-          activeH,
+          nodeProps(findById(expTree, "th-item-tb1").node).h,
           "One snoozed row occupies the same space as a visible active row"
         );
         assert.equal(
