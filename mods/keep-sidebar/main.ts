@@ -1583,7 +1583,6 @@ export default class KeepSidebar extends View {
     const projectLabel = item.isScratch
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
-    const hostBadge = item.machine ? zedPill(c, { label: item.machine, size: "xs" }) : null;
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const status = dormantSlot
       ? dormantSlot.status
@@ -1661,8 +1660,6 @@ export default class KeepSidebar extends View {
       : pr
         ? `#${pr.number}`
         : "";
-    const machineEl = hostBadge && !item.isScratch ? hostBadge : null;
-
     let subText = "";
     let subDot = c.dim;
     const ch = item.children;
@@ -1689,11 +1686,24 @@ export default class KeepSidebar extends View {
           .child(flexTruncateText(subText, { size: UI.fsMeta, color: c.muted, flex: false }))
       : null;
 
+    const textRoom = (this.viewW > 0 ? this.viewW : 312) - CARD_TEXT_INSET;
+    // A long machine name is cut before it pushes the project or the sub-threads off its line.
+    const machineEl =
+      item.machine && !item.isScratch
+        ? zedPill(c, {
+            id: innerId(`ra-host-${item.tabId}`),
+            label: item.machine,
+            size: "xs",
+            maxW: Math.round(textRoom * (tier === "narrow" && !subText ? 0.62 : 0.45)),
+            tooltip: item.machine,
+          })
+        : null;
+
     // GPUI cannot shorten the middle of a text, so the branch is cut to the room the line leaves it.
     const branch = item.promotedBranchTitle ? "" : item.branch || "";
     const beside =
       tier === "narrow" ? 0 : (subText ? metaTextW(subText) + 15 : 0) + (prEl ? metaTextW(prText) + 20 : 0);
-    const branchRoom = (this.viewW > 0 ? this.viewW : 312) - CARD_TEXT_INSET - beside - 16;
+    const branchRoom = textRoom - beside - 16;
     const diffText = !dormantSlot && hasDiff ? `+${diffAdds} −${diffDels}` : "";
     // Line totals only take room the whole branch name leaves over; the PR tooltip always has them.
     const showDiff =
@@ -4053,7 +4063,7 @@ export default class KeepSidebar extends View {
             if (
               Math.abs(nextH - (this.viewH || 0)) >= 8 ||
               Math.abs(nextW - (this.viewW || 0)) >= 8 ||
-              this.cardTierAt(nextW) !== this.cardTier
+              this.cardTierAt(nextW) !== this._cardTier
             ) {
               this.viewH = nextH;
               this.viewW = nextW;

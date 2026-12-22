@@ -113,7 +113,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     activeDrv = drv;
     drv.seedWorkspace();
     const { core, host } = drv;
-    const { view } = drv.mountView("keep-sidebar");
+    const { view, cx } = drv.mountView("keep-sidebar");
     try {
       const branch = "feat/usage-chart-timezone-and-export";
       const base = {
@@ -150,7 +150,6 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.deepEqual([248, 440, 248].map(at), [114, 77, 114], "A jump skips the layout between");
 
       // A drag reports every pixel; the switch lands on the boundary, not on the next 8px redraw.
-      const { cx } = drv.mountView("keep-side-head");
       const drag = (width) => {
         const root = drv.findById(view.render(cx), "keep-sidebar-root").node;
         nodeHandler(root, "size_change")({ width, height: 900 }, cx);
@@ -233,6 +232,12 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(roomy.includes("+12") && roomy.includes("−3"));
       at(312);
       assert.ok(!drv.collectText(card(single)).includes("+12"));
+      for (const width of [248, 312]) {
+        at(width);
+        const pill = drv.findById(card({ ...base, machine: "prod-ml-training-worker-us-west-2" }), "ra-host-tx").node;
+        const cap = Math.max(...nodeChildren(pill).map((n) => nodeProps(n).max_w || 0));
+        assert.ok(cap > 0 && cap < (width - 58) / 2, `A long machine name leaves half the line at ${width}px`);
+      }
       const branchScratch = drv.collectText(card({ ...single, isScratch: true, branch: "fix/a" }));
       assert.ok(branchScratch.includes("fix/a") && !branchScratch.includes("gpu-box"));
 
