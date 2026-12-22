@@ -23,6 +23,7 @@ import {
   fileStageSignature,
   resolveSubtabChildren,
   applySubtabOrder,
+  runNavigationCommand,
   showSubAgent,
   killChild,
   activateFileTab,
@@ -208,7 +209,9 @@ export default class KeepHeader extends View {
         while (!isClosed()) {
           const cmd = await nextCommand().catch(() => null);
           if (!cmd || isClosed()) break;
-          if (cmd === "toggle_sidebar") {
+          if (runNavigationCommand(cmd, cCmd)) {
+            cCmd.notify();
+          } else if (cmd === "toggle_sidebar") {
             toggleLeftSidebar(cCmd);
             cCmd.notify();
           } else if (cmd === "toggle_panel") {

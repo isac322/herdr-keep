@@ -2433,6 +2433,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const shortcut = core.buildShortcutMap();
     assert.equal(typeof shortcut, "function");
     assert.equal(shortcut("tab.new"), "⇧⌘N", "buildShortcutMap prefers layout:keep over global");
+    host.keys = [
+      { section: "layout:keep", action: "mod.open:keep-new-thread", keys: "cmd-n" },
+      { section: "layout:keep", action: "mod.open:keep-new-thread", keys: "cmd-shift-n" },
+    ];
+    assert.equal(
+      core.buildShortcutMap()("mod.open:keep-new-thread"),
+      "⌘N",
+      "an action with several keys shows the shortest one"
+    );
 
     core.mutateState((d) => {
       d.sessions = {

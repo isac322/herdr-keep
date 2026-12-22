@@ -144,6 +144,7 @@ import {
   clearSyncTimerProvider,
   hasActiveModTimerEntries,
   bindModTimerContext,
+  OPEN_DIALOGS_KEY,
   createViewScope,
   getQaFrameCollector,
   setQaScopeMeta,
@@ -578,9 +579,14 @@ export function buildShortcutMap(): (action: string, fallback?: string) => strin
   let byAction = _cachedShortcutMap;
   if (!byAction || _cachedShortcutMac !== mac || _cachedShortcutSig !== sig) {
     byAction = new Map<string, string>();
+    // An action with several keys shows the one with the fewest modifiers.
+    const layoutTokens = new Map<string, number>();
     for (const b of list) {
       if (!b?.action || !b?.keys) continue;
       if (b.section === "layout:keep") {
+        const tokens = b.keys.split("-").length;
+        if (tokens > (layoutTokens.get(b.action) ?? Infinity)) continue;
+        layoutTokens.set(b.action, tokens);
         byAction.set(b.action, formatStroke(b.keys, mac));
       } else if (b.section === "global" && !byAction.has(b.action)) {
         byAction.set(b.action, formatStroke(b.keys, mac));
@@ -7161,6 +7167,7 @@ export function markKeepHeaderMounted(): void {
   if (typeof checking === "function" && checking()) return;
   _headerMountedLocal = true;
   setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
+  setShared(OPEN_DIALOGS_KEY, {});
 }
 
 export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } = {}): void {
@@ -14025,6 +14032,159 @@ export async function deleteThread(
   _pendingDeletedTabs.add(tabId);
   if (m?.id && m.id !== tabId) _pendingDeletedTabs.add(m.id);
   publishPendingDeletedTabs();
+  return true;
+}
+
+const THREAD_ORDER_KEY = "keep.threadOrder";
+
+/** keep-sidebar publishes the threads it draws, top to bottom, so thread navigation follows the list on screen. */
+export function publishThreadOrder(tabIds: string[]): void {
+  const prev = shared(THREAD_ORDER_KEY) as string[] | null | undefined;
+  if (Array.isArray(prev) && prev.length === tabIds.length && prev.every((id, i) => id === tabIds[i])) return;
+  setShared(THREAD_ORDER_KEY, tabIds);
+}
+
+/**
+ * Threads in sidebar order. A hidden sidebar stops publishing, so its last order is kept and
+ * threads opened since then go to the end.
+ */
+export function navigableThreadIds(): string[] {
+  const st = getState();
+  const open = frameSpaces()
+    .flatMap((sp) => (sp.tabs || []) as Array<{ id: string }>)
+    .map((tab) => tab.id)
+    .filter((id) => !isTabPendingDeletion(id));
+  const openSet = new Set(open);
+  const published = shared(THREAD_ORDER_KEY) as string[] | null | undefined;
+  const drawn = (Array.isArray(published) ? published : []).filter((id) => openSet.has(id));
+  if (!isSidebarHidden() || st.ui?.projectFilter) return drawn;
+  const known = new Set(drawn);
+  return [
+    ...drawn,
+    ...open.filter((id) => {
+      const shelf = lookupSessionView(st.sessions, id)?.shelf || "active";
+      return !known.has(id) && (shelf === "active" || shelf === "pinned");
+    }),
+  ];
+}
+
+export function stepThread(delta: 1 | -1): void {
+  const ids = navigableThreadIds();
+  if (ids.length === 0) return;
+  const current = resolveFocusedTab().tabId;
+  const at = current ? ids.indexOf(current) : -1;
+  const next = at < 0 ? (delta > 0 ? 0 : ids.length - 1) : (at + delta + ids.length) % ids.length;
+  if (ids[next] !== current || isProjectHomeOpen(getState())) selectThread(ids[next]);
+}
+
+/** Threads that need an answer, and the next one after the current thread. */
+export function nextWaitingThread(): { waiting: number; target: string | null } {
+  const state = getState();
+  const current = frameFocused()?.tab;
+  let waiting = 0;
+  let next: string | null = null;
+  let first: string | null = null;
+  let pastCurrent = !current;
+  // Only tasks requiring attention belong here. Unread completions
+  // remain in the inbox and must not interrupt the next action.
+  if (!state.ui.projectFilter && !state.ui.searchQuery) {
+    for (const space of frameSpaces()) {
+      for (const tab of space.tabs || []) {
+        const session = lookupSessionView(state.sessions, tab.id);
+        if (session?.shelf !== "archived" && session?.primaryAttention?.elevatesInActive) {
+          waiting++;
+          if (tab.id !== current) {
+            first ??= tab.id;
+            if (pastCurrent) next ??= tab.id;
+          }
+        }
+        if (tab.id === current) pastCurrent = true;
+      }
+    }
+  }
+  return { waiting, target: next ?? first };
+}
+
+/** The current thread's top tabs in header order: main terminal, sub-threads, files, split files. */
+function threadTopTabs(): Array<{ active: boolean; open: () => void }> {
+  const st = getState();
+  const f = focused() as Record<string, any> | null;
+  const { tabId } = resolveFocusedTab(f);
+  if (!tabId || isProjectHomeOpen(st)) return [];
+  const stage = getThreadFileStage(tabId);
+  const onFile = stage.mode !== "terminal_full" && stage.focus === "files";
+  const shown = typeof f?.shown === "string" && f.shown ? f.shown : null;
+  const openTerminal = (address: string | null) => () => {
+    if (stage.mode === "file_full") setFileStageMode(tabId, "terminal_full");
+    else setFileStageFocus(tabId, "terminal");
+    showSubAgent(tabId, address);
+  };
+  const children: Array<{ address: string }> = applySubtabOrder(tabId, resolveSubtabChildren(tabId, st));
+  const inSplit = (file: OpenFileTab) => stage.splitFiles.includes(fileTabKey(file.path, file.machine));
+  const activeFile = !onFile
+    ? ""
+    : stage.mode === "split" && stage.activeSplitPath
+      ? fileTabKey(stage.activeSplitPath, stage.activeSplitMachine)
+      : fileTabKey(stage.activePath || "", stage.activeMachine);
+  return [
+    { active: !onFile && !shown, open: openTerminal(null) },
+    ...children.map((child) => ({
+      active: !onFile && child.address === shown,
+      open: openTerminal(child.address),
+    })),
+    ...[...stage.files.filter((file) => !inSplit(file)), ...stage.files.filter(inSplit)].map((file) => ({
+      active: fileTabKey(file.path, file.machine) === activeFile,
+      open: () => {
+        activateFileTab(tabId, file.path, file.machine);
+      },
+    })),
+  ];
+}
+
+export function stepTopTab(delta: 1 | -1): void {
+  const tabs = threadTopTabs();
+  if (tabs.length < 2) return;
+  const at = Math.max(
+    0,
+    tabs.findIndex((tab) => tab.active)
+  );
+  tabs[(at + delta + tabs.length) % tabs.length].open();
+}
+
+const NAVIGATION_COMMANDS: Record<string, (cx: KeepCx | null) => void> = {
+  next_thread: () => stepThread(1),
+  prev_thread: () => stepThread(-1),
+  next_tab: () => stepTopTab(1),
+  prev_tab: () => stepTopTab(-1),
+  next_waiting: () => {
+    const { target } = nextWaitingThread();
+    if (target) selectThread(target);
+  },
+  search_threads: (cx) => {
+    if (isSidebarHidden()) toggleLeftSidebar(cx);
+    run("keep-sidebar.focus_search");
+  },
+};
+
+/** Runs a keyboard navigation command; false when `cmd` is not one. */
+export function runNavigationCommand(cmd: string, cx: KeepCx | null = null): boolean {
+  const nth = /^select_(thread|tab)_([1-9])$/.exec(cmd);
+  const command = NAVIGATION_COMMANDS[cmd];
+  if (!nth && !command) return false;
+  const dialogs = (shared(OPEN_DIALOGS_KEY) as Record<string, string> | null) || {};
+  if (Object.keys(dialogs).length > 0) {
+    // The new thread dialog picks an agent with the same number keys.
+    if (nth && dialogs["keep-new-thread"]) run(`keep-new-thread.quick_agent_${nth[2]}`);
+  } else if (!nth) {
+    command(cx);
+  } else {
+    const index = Number(nth[2]) - 1;
+    if (nth[1] === "tab") threadTopTabs()[index]?.open();
+    else {
+      const id = navigableThreadIds()[index];
+      if (id) selectThread(id);
+    }
+  }
   return true;
 }
 

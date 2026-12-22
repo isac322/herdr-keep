@@ -58,6 +58,7 @@ import {
   unpinThread,
   requestSettleThread,
   syncAgentOrder,
+  publishThreadOrder,
   wakeThread,
   dismissWoke,
   awaitChildrenThread,
@@ -3011,6 +3012,7 @@ export default class KeepSidebar extends View {
       const topRowEntries: Array<{ tabId: string; y: number; h: number; item: ResolvedSession; sec: string }> = [];
       const topHiddenRows: Array<{ item: ResolvedSession; y: number; h: number }> = [];
       const seenTopTabs = new Set<string>();
+      const drawnThreads: string[] = [];
       const pushTopHdr = (key: string, h: number, node: Element) => {
         topHdrEntries.push({ key, y: topCursorY, h, node });
         topCursorY += h;
@@ -3019,6 +3021,7 @@ export default class KeepSidebar extends View {
         if (seenTopTabs.has(item.tabId)) return;
         seenTopTabs.add(item.tabId);
         topRowEntries.push({ tabId: item.tabId, y: topCursorY, h, item, sec });
+        drawnThreads.push(item.tabId);
         topCursorY += h;
       };
 
@@ -3110,6 +3113,7 @@ export default class KeepSidebar extends View {
         searchStart = topFlowNodes.length;
         const marked = isInputFocused(this.search, cx) ? this.searchTarget : activeTabId;
         for (const item of searchMatches) {
+          drawnThreads.push(item.tabId);
           topFlowNodes.push(this.cardRow(c, item, s, marked, false, now));
           topCursorY += this.rowHeight(s, item.pinned);
         }
@@ -3134,6 +3138,7 @@ export default class KeepSidebar extends View {
           topCursorY += 32;
           if (!colAttn) {
             for (const item of attnRows) {
+              drawnThreads.push(item.tabId);
               topFlowNodes.push(this.cardRow(c, item, s, activeTabId, true, now));
               topCursorY += this.rowHeight(s, item.pinned);
             }
@@ -3333,6 +3338,7 @@ export default class KeepSidebar extends View {
             topCursorY += 36;
             if (!col) {
               for (const item of pg.rows) {
+                drawnThreads.push(item.tabId);
                 groupChildren.push(this.cardRow(c, item, s, activeTabId, false, now, false, Boolean(pg.isMultiHost)));
                 topCursorY += this.rowHeight(s, item.pinned);
               }
@@ -3607,6 +3613,11 @@ export default class KeepSidebar extends View {
           });
         }
       }
+
+      for (const sh of bottomShelves) {
+        for (const r of sh.rows) if (r.drawn) drawnThreads.push(r.item.tabId);
+      }
+      publishThreadOrder(drawnThreads);
 
       topRowEntries.sort((a, b) => a.tabId.localeCompare(b.tabId));
 

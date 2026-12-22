@@ -89,16 +89,104 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         !collectIds(animNode).includes("side-toggle-btn"),
         "side-toggle-btn stays outside side-head-anim slide container"
       );
-      clickElement(tree, "side-nav-back");
-      clickElement(tree, "side-nav-fwd");
       clickElement(tree, "side-toggle-btn");
-      assert.ok(host.runs.some((r) => r.cmd === "tab.prev"));
-      assert.ok(host.runs.some((r) => r.cmd === "tab.next"));
 
       resetLayout({ sideHidden: true });
       assert.deepEqual(collectIds(view.render(cx)), [], "keep-side-head hidden fast-path returns empty div");
       resetLayout({ sideHidden: false });
     }
+  });
+  test("thread keys and arrows follow the sidebar order across projects", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, resetLayout, mountView, collectIds, clickElement, flushAsync } = drv;
+    drv.seedWorkspace();
+    resetLayout();
+    const spaceOf = (id) => host.spaces.find((sp) => sp.tabs.some((tab) => tab.id === id)).id;
+    const draw = () => {
+      const { view, cx } = mountView("keep-sidebar");
+      const ids = collectIds(view.render(cx));
+      view.close?.();
+      return ids;
+    };
+    draw();
+    const order = core.navigableThreadIds();
+    assert.ok(order.length >= 2, "the seeded sidebar draws several threads");
+
+    const selected = () => host.runs.filter((r) => r.cmd === "tab.select").at(-1)?.args?.id;
+    const press = async (cmd) => {
+      const { view } = mountView("keep-header");
+      host.runs.length = 0;
+      host.commandQueue.push(cmd);
+      await flushAsync();
+      view.close?.();
+      return selected();
+    };
+    const focus = (id) => {
+      host.focused = { space: spaceOf(id), tab: id };
+    };
+
+    focus(order[0]);
+    assert.equal(await press("next_thread"), order[1]);
+    assert.equal(await press("prev_thread"), order.at(-1), "wraps from the first thread to the last");
+    assert.equal(await press("select_thread_2"), order[1]);
+    assert.equal(await press("select_thread_9"), order[8], "a number past the end selects nothing");
+
+    const { view: head, cx: headCx } = mountView("keep-side-head");
+    host.runs.length = 0;
+    clickElement(head.render(headCx), "side-nav-fwd");
+    assert.equal(selected(), order[1], "the arrow button follows the same order");
+    head.close?.();
+
+    // With the sidebar hidden the last order holds, minus closed threads.
+    resetLayout({ sideHidden: true });
+    draw();
+    assert.equal(core.navigableThreadIds().slice(0, order.length).join(), order.join());
+    assert.equal(await press("search_threads"), undefined);
+    assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sidebar"));
+    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"));
+    resetLayout();
+
+    // An open dialog keeps the threads behind it; number keys pick its agent instead.
+    const { view: header } = mountView("keep-header");
+    const { view: dialog } = mountView("keep-new-thread", { folder: "/tmp/alpha", overlay: "ov-nt" });
+    const pressBehind = async (cmd) => {
+      host.runs.length = 0;
+      core.runNavigationCommand(cmd);
+      return host.runs.map((r) => r.cmd);
+    };
+    assert.deepEqual(await pressBehind("next_thread"), []);
+    assert.deepEqual(await pressBehind("select_thread_2"), ["keep-new-thread.quick_agent_2"]);
+    dialog.close?.();
+    assert.deepEqual(await pressBehind("select_thread_2"), ["tab.select"], "keys work again once it closes");
+    header.close?.();
+  });
+  test("top tab keys step through the main terminal and open files", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, resetLayout, mountView, flushAsync } = drv;
+    drv.seedWorkspace();
+    resetLayout();
+    host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+    for (const name of ["a.ts", "b.ts"]) {
+      core.openFileInStage("tb1", { path: `/tmp/alpha/${name}`, name, machine: null, preview: false });
+    }
+    core.setFileStageMode("tb1", "terminal_full");
+    const files = core.getThreadFileStage("tb1").files.map((file) => file.path);
+    const press = async (cmd) => {
+      const { view } = mountView("keep-header");
+      host.commandQueue.push(cmd);
+      await flushAsync();
+      view.close?.();
+      const stage = core.getThreadFileStage("tb1");
+      return stage.mode === "terminal_full" ? "terminal" : stage.activePath;
+    };
+    const children = core.resolveSubtabChildren("tb1").length;
+    assert.equal(await press(`select_tab_${children + 2}`), files[0]);
+    assert.equal(await press("next_tab"), files[1]);
+    assert.equal(await press("next_tab"), "terminal", "wraps back to the main terminal");
+    assert.equal(await press("prev_tab"), files.at(-1));
+    assert.equal(await press("select_tab_1"), "terminal");
   });
   test("3-(3): keep-header tooltips, breadcrumb, popup toggle both orders & inline rename", async () => {
     const drv = createUiDriver();
