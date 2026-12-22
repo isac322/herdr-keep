@@ -1,0 +1,76 @@
+name: Android
+
+# Do not make this a required check: pull requests outside these paths never start it.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "android/**"
+      # Bundled into the APK as assets.
+      - "protocol/**"
+      - "src/icons/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths: *paths
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint, Test & Assemble (Android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Setup JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle.kts
+            android/gradle/libs.versions.toml
+            android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "android/core -> target"
+          shared-key: "ci-android"
+
+      - name: Setup Android SDK, NDK & Cargo tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          cargo install --locked cargo-ndk@4.1.2
+          cargo install --locked cargo-about@0.9.3 --features cli
+
+      - name: Lint & test the Rust core
+        run: |
+          sh -n android/scripts/build-core.sh
+          cargo fmt --manifest-path android/core/Cargo.toml -- --check
+          cargo clippy --manifest-path android/core/Cargo.toml --locked --all-targets --all-features -- -D warnings
+          cargo test --manifest-path android/core/Cargo.toml --locked
+
+      # Unsigned without signing inputs. Release is built here because only it runs R8.
+      - name: Unit tests, lint & release APK
+        working-directory: android
+        run: ./gradlew --console=plain :app:testDebugUnitTest :app:lintRelease :app:assembleRelease

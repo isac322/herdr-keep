@@ -1,0 +1,210 @@
+name: Release Keep for Android
+
+# Android has its own version line (android-vX.Y.Z). Desktop releases use vX.Y.Z and release.yml.
+on:
+  push:
+    tags:
+      - "android-v*"
+  # A manual run is always a dry run: it builds, signs and verifies the APK, and publishes nothing.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check version
+        id: version
+        run: |
+          gradle_file=android/app/build.gradle.kts
+          version=$(sed -nE 's/^ *versionName = "([^"]+)".*/\1/p' "$gradle_file")
+          code=$(sed -nE 's/^ *versionCode = ([0-9]+).*/\1/p' "$gradle_file")
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$code" =~ ^[0-9]+$ ]]; then
+            echo "::error file=$gradle_file::Expected versionName \"X.Y.Z\" and an integer versionCode, got '$version' and '$code'"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "android-v$version" ]; then
+            echo "::error file=$gradle_file::Tag $GITHUB_REF_NAME does not match versionName $version"
+            exit 1
+          fi
+          # Compare with every other Android tag, wherever it is in history.
+          for tag in $(git tag --list 'android-v*'); do
+            if [ "$GITHUB_REF_TYPE" = tag ] && [ "$tag" = "$GITHUB_REF_NAME" ]; then continue; fi
+            old_code=$(git show "$tag:$gradle_file" | sed -nE 's/^ *versionCode = ([0-9]+).*/\1/p' || true)
+            if ! [[ "$old_code" =~ ^[0-9]+$ ]]; then
+              echo "::error::Cannot read versionCode from $tag"
+              exit 1
+            fi
+            if [ "$code" -le "$old_code" ]; then
+              echo "::error file=$gradle_file::versionCode $code must be greater than $old_code from $tag"
+              exit 1
+            fi
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Keep for Android $version ($code)"
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      # No build caches here: everything that goes into the signed APK is built in this run.
+      - name: Setup JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android SDK, NDK & Cargo tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          cargo install --locked cargo-ndk@4.1.2
+          cargo install --locked cargo-about@0.9.3 --features cli
+
+      - name: Test & build
+        run: |
+          cargo test --manifest-path android/core/Cargo.toml --locked
+          cd android
+          ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+
+      - name: Write release notes
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match 'android-v*' HEAD^ 2>/dev/null || true)
+          {
+            echo "## Changes${previous:+ since $previous}"
+            echo
+            git log --no-merges --format='- %s' "${previous:+$previous..}HEAD" -- \
+              android src/icons protocol ':(exclude)protocol/schema_version.json'
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-apk
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: notes.md
+          if-no-files-found: error
+
+  # The only job that sees the signing key. It must never check out or run repository code.
+  # The android-release environment should allow deployments only from android-v* tags and main.
+  sign:
+    name: Sign & verify APK
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: android-release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-apk
+
+      - name: Setup build-tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;37.0.0"
+          echo "$ANDROID_HOME/build-tools/37.0.0" >> "$GITHUB_PATH"
+
+      - name: Sign
+        env:
+          KEEP_KEYSTORE_BASE64: ${{ secrets.KEEP_KEYSTORE_BASE64 }}
+          KEEP_KEYSTORE_PASSWORD: ${{ secrets.KEEP_KEYSTORE_PASSWORD }}
+          KEEP_KEY_ALIAS: ${{ secrets.KEEP_KEY_ALIAS }}
+          KEEP_KEY_PASSWORD: ${{ secrets.KEEP_KEY_PASSWORD }}
+          KEEP_CERT_SHA256: ${{ vars.KEEP_CERT_SHA256 }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          missing=0
+          for name in KEEP_KEYSTORE_BASE64 KEEP_KEYSTORE_PASSWORD KEEP_KEY_ALIAS KEEP_KEY_PASSWORD KEEP_CERT_SHA256; do
+            [ -n "${!name}" ] || { echo "::error::$name is not set in the android-release environment"; missing=1; }
+          done
+          [ "$missing" = 0 ] || exit 1
+
+          zipalign -c -P 16 4 app-release-unsigned.apk
+          keystore="$RUNNER_TEMP/keep-release.jks"
+          trap 'rm -f "$keystore"' EXIT
+          (umask 077; base64 --decode <<< "$KEEP_KEYSTORE_BASE64" > "$keystore")
+          mkdir dist
+          apksigner sign --ks "$keystore" --ks-key-alias "$KEEP_KEY_ALIAS" \
+            --ks-pass env:KEEP_KEYSTORE_PASSWORD --key-pass env:KEEP_KEY_PASSWORD \
+            --v4-signing-enabled false --out "dist/keep-android-$VERSION.apk" app-release-unsigned.apk
+
+      - name: Verify certificate
+        env:
+          EXPECTED: ${{ vars.KEEP_CERT_SHA256 }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd dist
+          certs=$(apksigner verify --print-certs "keep-android-$VERSION.apk")
+          actual=$(sed -nE 's/.*certificate SHA-256 digest: ([0-9a-f]{64}).*/\1/p' <<< "$certs" | sort -u)
+          expected=$(tr -d ': \n' <<< "$EXPECTED" | tr 'A-F' 'a-f')
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::APK certificate SHA-256 is '$actual', but KEEP_CERT_SHA256 is '$expected'"
+            exit 1
+          fi
+          sha256sum "keep-android-$VERSION.apk" | tee "keep-android-$VERSION.apk.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: keep-android
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, sign]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: keep-android
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: Keep for Android ${{ needs.build.outputs.version }}
+          body_path: notes.md
+          files: |
+            dist/keep-android-*.apk
+            dist/keep-android-*.apk.sha256
+          fail_on_unmatched_files: true
+          # Desktop installers download from releases/latest.
+          make_latest: false
+
+      - name: Check that the latest release is still a desktop one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          case "$latest" in
+            v*) echo "Latest release: $latest" ;;
+            *) echo "::error::Latest release is $latest; desktop installers are broken until a vX.Y.Z release is latest"; exit 1 ;;
+          esac

@@ -25,6 +25,10 @@ See [RECIPE.md](RECIPE.md) for the exact layout specification, agent checklist, 
 - The client's local `herdr-keepd` automatically discovers remote hosts registered in `hc machine ls` and maintains persistent SSH pipes (`ssh -T -o BatchMode=yes <target> ... herdr-keepd connect`), streaming `state.patch` and `sync.since` updates into a unified UI stream and forwarding remote RPCs transparently.
 - If a remote machine in Herdr does not have `herdr-keepd` installed yet, the banner and **Settings → Machines** flag it (`keepd not installed`) with a copyable remote install prompt.
 
+### Android App
+
+[Keep for Android](android/README.md) shows the same threads and live terminals on your phone over SSH. It is released separately, under `android-v*` tags.
+
 ## Manual Install
 
 ### Standard (macOS & Linux — no Nix or Rust required)

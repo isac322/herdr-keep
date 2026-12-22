@@ -8,11 +8,12 @@ Read [RECIPE.md](RECIPE.md) for install/layout, [docs/PROTOCOL.md](docs/PROTOCOL
 - `server/` — Rust daemon (`herdr-keepd`): SQLite WAL (`store.rs`), domain (`server/src/domain/`), `TabLockRegistry`, `CoreClient`, `Hub`, workers, opt-in `ui_bridge.rs` (debug/QA builds only; runtime `--ui-bridge` or `HERDR_KEEP_UI_BRIDGE=1`). **Read [.agents/rules/daemon-state-and-cas.md](.agents/rules/daemon-state-and-cas.md) before editing `server/**`.**
 - `src/` & `mods/keep-*` — Shared QuickJS SDK (`keep_client.ts`, `keep_core.ts`, `keep_ui_sdk.ts`, `keep_ui.ts`, `keep_i18n.ts`, `keep_types.ts`, QA-only `keep_ui_bridge.ts`) and 26 mods built via `bun run build` and installed atomically by `scripts/install.py` (never raw-copy `mods/keep-*`). **Read [.agents/rules/gpui-quickjs-mods.md](.agents/rules/gpui-quickjs-mods.md) before editing `mods/**`, `src/**`, `layouts/**`, `themes/**`, or `manifest.json`.**
 - `protocol/`, `layouts/`, `themes/`, `config/`, `scripts/`, `tests/` — Schema manifests, keybinds (`keys.{macos,linux,windows}.json`), parity checker (`scripts/check_parity.py`), and Rust/Bun/Python suites.
+- `android/` — Native Android client ([android/README.md](android/README.md)): Rust core (`android/core`, UniFFI) and Kotlin/Compose app (`android/app`). It speaks daemon schema `3` and bundles `protocol/` and `src/icons/` as assets, so changes there affect the APK. Its version lives only in `android/app/build.gradle.kts` (tags `android-vX.Y.Z`) and is separate from the 6 desktop version locations; neither bumps the other.
 - `tests/ui/` & QA tiers — In-process GPUI + UI Bridge verification uses `bun test tests/ui` (**read [.agents/rules/ui-testing-and-qa.md](.agents/rules/ui-testing-and-qa.md)**). Choose the right verification tier:
   - **Tier 1 (fast, headless JS/GPUI mock + bridge parity)**: `bun run build && bun test tests/ui`
   - **Tier 2 (local running daemon + UI Bridge CLI)**: `herdr-keepd serve --ui-bridge` (`--features ui-bridge` / debug build) + `herdr-keepd ui {instances,snapshot,query,act,wait,events}`
   - **Tier 3 (full Linux Xvfb real GPUI + visual PNG + xdotool QA)**: follow `.agents/skills/herdr-keep-real-gui-qa/SKILL.md`
-- Skills: `.agents/skills/herdr-keep-real-gui-qa/SKILL.md` (Linux Xvfb GUI + UI Bridge QA), `.agents/skills/herdr-keep-release/SKILL.md` (6-file release gate).
+- Skills: `.agents/skills/herdr-keep-real-gui-qa/SKILL.md` (Linux Xvfb GUI + UI Bridge QA), `.agents/skills/herdr-keep-release/SKILL.md` (6-file release gate), `.agents/skills/herdr-keep-android-qa/SKILL.md` (emulator + isolated stack), `.agents/skills/herdr-keep-android-release/SKILL.md` (`android-v*` releases).
 
 ## Locked Behavior & Parity Contracts
 - **Active list sort**: Only `pending_approval`, `awaiting_input`, `woke`, `failed`, and `plan_ready` elevate above active sort (never `unread`/`completed`).
@@ -30,3 +31,4 @@ Always re-run checks after your final edit (fix Biome formatting errors with `bu
   - Client/TS/Parity: `bun run check:biome`, `bun check`, `bun run build`, `python3 scripts/check_parity.py`
   - UI & Core suites: `bun test tests/ui`, `HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs`
   - Rust daemon: `cargo test --manifest-path server/Cargo.toml --locked`, `cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings`
+- Android (from `android/`): `cargo fmt --manifest-path core/Cargo.toml -- --check`, `cargo clippy --manifest-path core/Cargo.toml --all-targets --all-features -- -D warnings`, `cargo test --manifest-path core/Cargo.toml --locked`, `./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease`
