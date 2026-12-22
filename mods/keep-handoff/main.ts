@@ -91,6 +91,7 @@ export default class KeepHandoff extends View {
   _scope!: ViewScope | null;
   _props!: Record<string, any>;
   peerScroll!: ScrollHandle | null;
+  bodyScroll!: ScrollHandle | null;
   handle!: FocusHandle;
   _preflightSeq!: number;
   _lastTabId!: string | null;
@@ -134,6 +135,7 @@ export default class KeepHandoff extends View {
     this.handle = cx.focus_handle();
     this.handle.focus();
     this.peerScroll = ScrollHandle.new();
+    this.bodyScroll = ScrollHandle.new();
     this._preflightSeq = 0;
     this._lastTabId = this.tabId();
     this._lastPreflightKey = null;
@@ -168,6 +170,8 @@ export default class KeepHandoff extends View {
     this._scope = null;
     this.peerScroll?.release?.();
     this.peerScroll = null;
+    this.bodyScroll?.release?.();
+    this.bodyScroll = null;
     this.handle?.release();
     const p = this.liveProps();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
@@ -602,6 +606,14 @@ export default class KeepHandoff extends View {
         });
       };
 
+      const columnH = Number(this.liveProps().columnH) || 0;
+      // Between the head and the foot, so both stay in view when the column is short.
+      const bodyRegion = v_flex()
+        .id("handoff-body-scroll")
+        .track_scroll(this.bodyScroll!)
+        .w_full()
+        .overflow_y_scroll()
+        .when(columnH > 0, (el) => el.max_h(Math.max(0, columnH - UI.dlgHeadH - UI.dlgFootH - 2)));
       const frame = zedPopupFrame(c, {
         id: "keep-handoff-popup",
         width: POPUP_WIDTH,
@@ -634,386 +646,150 @@ export default class KeepHandoff extends View {
             })
           )
           .child(
-            v_flex()
-              .id("handoff-peer-scroll")
-              .track_scroll(this.peerScroll!)
-              .max_h(168)
-              .overflow_y_scroll()
-              .py(3)
-              .border_t_1()
-              .border_color(c.borderSubtle)
-              .children(machines.map(renderMachineRow))
-          )
-          // Empty remote state (current machine stays visible above)
-          .when(remoteMachines.length === 0, (el) =>
-            el.child(
+            bodyRegion.child(
               v_flex()
-                .px(10)
-                .py(10)
-                .gap(7)
-                .border_t_1()
-                .border_color(c.borderSubtle)
-                .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(t("handoff.noPeersTitle")))
-                .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("handoff.noPeersSub")))
+                .w_full()
+                .flex_none()
                 .child(
-                  zedBtn(c, {
-                    id: "ho-open-machines",
-                    label: t("projectHome.openMachines"),
-                    variant: "default",
-                    size: "sm",
-                    onClick: () => {
-                      closePopupAction(this.liveProps(), "machines");
-                      openSettingsDialog({ tab: "machines" });
-                    },
-                  })
-                )
-            )
-          )
-          .when(remoteMachines.length > 0, (el) =>
-            el
-              // Compact 1-line harness picker + inline expandable list
-              .child(
-                v_flex()
-                  .border_t_1()
-                  .border_color(c.borderSubtle)
-                  .child(
-                    zedInteractive(
-                      h_flex()
-                        .w_full()
-                        .h(UI.listRowH)
-                        .px(10)
-                        .gap(8)
-                        .items_center()
-                        .justify_between()
-                        .hover((sh) => sh.bg(c.hover))
-                        .child(
-                          div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(t("handoff.harnessLabel"))
-                        )
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .gap(5)
-                            .items_center()
-                            .justify_end()
-                            .child(renderAgentIcon(agentMeta(effectiveAgent, c), 13, { c }))
-                            .child(
-                              flexTruncateText(harnessValueText, {
-                                size: UI.fsSub,
-                                weight: "medium",
-                                color: c.fg,
-                                flex: false,
-                                maxW: 112,
-                              })
-                            )
-                            .child(
-                              div()
-                                .flex_none()
-                                .text_size(UI.fsMeta)
-                                .text_color(usesHandoffMd ? c.accentText : c.dim)
-                                .child(harnessModeLabel)
-                            )
-                            .child(
-                              svg(I(this.showHarnessMenu ? "chevron-up" : "chevron-down"))
-                                .w(12)
-                                .h(12)
-                                .flex_none()
-                                .text_color(c.dim)
-                            )
-                        ),
-                      {
-                        id: "ho-harness-toggle",
-                        role: "button",
-                        label: `${t("handoff.harnessLabel")}: ${harnessValueText}`,
-                        stopProp: true,
-                        onClick: (_e, c2) => {
-                          this.showHarnessMenu = !this.showHarnessMenu;
-                          c2.notify();
-                        },
-                      }
-                    )
-                  )
-                  .when(this.showHarnessMenu, (hEl) =>
-                    hEl.child(
-                      v_flex()
-                        .bg(c.raised)
-                        .border_t_1()
-                        .border_color(c.borderSubtle)
-                        .py(3)
-                        .children(
-                          harnessOptions.map((opt) => {
-                            const isSource = opt.id === srcAgent;
-                            const enabled = opt.id === "shell" || (opt.installed && opt.supportsPrompt);
-                            const selected =
-                              enabled && (isSource ? !this.explicitAgent : this.explicitAgent === opt.id);
-                            const useNative =
-                              isSource && (opt.handoffNative || opt.id === "shell") && !this.cleanHandoff;
-                            const label = isSource ? `${t("handoff.keepSource")} · ${opt.name}` : opt.name;
-                            const rightLabel = !opt.installed
-                              ? t("handoff.notInstalled")
-                              : !opt.supportsPrompt
-                                ? t("handoff.unsupported")
-                                : useNative
-                                  ? t("handoff.modeNative")
-                                  : t("handoff.modeHandoff");
-                            return zedInteractive(
-                              h_flex()
-                                .w_full()
-                                .h(26)
-                                .px(10)
-                                .gap(8)
-                                .items_center()
-                                .justify_between()
-                                .bg(selected ? c.selected : "#00000000")
-                                .when(!enabled, (x) => x.opacity(0.55))
-                                .when(enabled, (x) => x.hover((sh) => sh.bg(selected ? c.selected : c.hover)))
-                                .child(
-                                  h_flex()
-                                    .flex_1()
-                                    .min_w(0)
-                                    .gap(6)
-                                    .items_center()
-                                    .child(renderAgentIcon(agentMeta(opt.id, c), 13, { c, opacity: enabled ? 1 : 0.6 }))
-                                    .child(
-                                      flexTruncateText(label, {
-                                        size: UI.fsSub,
-                                        weight: selected ? "semibold" : "medium",
-                                        color: enabled ? c.fg : c.dim,
-                                      })
-                                    )
-                                )
-                                .child(
-                                  h_flex()
-                                    .flex_none()
-                                    .gap(4)
-                                    .items_center()
-                                    .child(
-                                      div()
-                                        .text_size(UI.fsMeta)
-                                        .text_color(enabled && !useNative ? c.accentText : c.dim)
-                                        .child(rightLabel)
-                                    )
-                                    .when(selected, (x) =>
-                                      x.child(svg(I("check")).w(11).h(11).flex_none().text_color(c.accentText))
-                                    )
-                                ),
-                              {
-                                id: isSource ? "ho-harness-opt-source" : `ho-harness-opt-${opt.id}`,
-                                role: "row",
-                                label,
-                                selected,
-                                enabled,
-                                stopProp: true,
-                                onClick: (_e, c2) => {
-                                  this.explicitAgent = isSource ? null : opt.id;
-                                  this.showHarnessMenu = false;
-                                  this.refreshPreflight(c2);
-                                },
-                              }
-                            );
-                          })
-                        )
-                    )
-                  )
-                  .when(isFallback || isExplicitCross, (hNote) =>
-                    hNote.child(
-                      h_flex()
-                        .w_full()
-                        .min_w(0)
-                        .px(10)
-                        .py(5)
-                        .gap(5)
-                        .items_start()
-                        .bg(c.accentSurface)
-                        .border_t_1()
-                        .border_color(c.borderSubtle)
-                        .child(
-                          div()
-                            .flex_none()
-                            .pt(2)
-                            .child(svg(I("info")).w(11).h(11).text_color(c.accentText))
-                        )
-                        .child(
-                          div()
-                            .flex_1()
-                            .min_w(0)
-                            .text_size(UI.fsMeta)
-                            .text_color(c.accentText)
-                            .child(
-                              isFallback
-                                ? t("handoff.fallbackNote", {
-                                    src: harnessShortName(srcAgent),
-                                    dst: harnessDisplayName(effectiveAgent),
-                                  })
-                                : t("handoff.crossNote", {
-                                    src: harnessShortName(srcAgent),
-                                    dst: harnessShortName(effectiveAgent),
-                                  })
-                            )
-                        )
-                    )
-                  )
-              )
-              // Single-line busy control (replaces both legacy busy box and duplicate session_busy banner)
-              .when(isSessionBusy, (el2) =>
-                el2.child(
-                  h_flex()
-                    .w_full()
-                    .px(10)
-                    .py(6)
-                    .gap(8)
-                    .items_center()
-                    .justify_between()
-                    .bg(c.workingSurface)
+                  v_flex()
+                    .id("handoff-peer-scroll")
+                    .track_scroll(this.peerScroll!)
+                    .max_h(168)
+                    .overflow_y_scroll()
+                    .py(3)
                     .border_t_1()
                     .border_color(c.borderSubtle)
-                    .child(
-                      h_flex()
-                        .gap(6)
-                        .items_center()
-                        .child(div().flex_none().size(6).rounded_full().bg(c.working))
-                        .child(
-                          div().text_size(UI.fsMeta).font_semibold().text_color(c.working).child(t("handoff.busyShort"))
-                        )
-                    )
-                    .child(
-                      zedSeg(
-                        c,
-                        "ho-busy",
-                        [
-                          { value: "wait", label: t("handoff.busyWaitShort") },
-                          { value: "now", label: t("handoff.busyNowShort") },
-                        ],
-                        this.waitForIdle ? "wait" : "now",
-                        (val, c2) => {
-                          this.waitForIdle = val === "wait";
-                          c2.notify();
-                        },
-                        { h: 22 }
-                      )
-                    )
+                    .children(machines.map(renderMachineRow))
                 )
-              )
-              // Slim Options disclosure (estimated size shown once in toggle header)
-              .child(
-                v_flex()
-                  .border_t_1()
-                  .border_color(c.borderSubtle)
-                  .child(
-                    zedInteractive(
-                      h_flex()
-                        .w_full()
-                        .h(26)
-                        .px(10)
-                        .items_center()
-                        .justify_between()
-                        .gap(6)
-                        .hover((sh) => sh.bg(c.hover))
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .gap(5)
-                            .items_center()
-                            .child(
-                              div()
-                                .flex_none()
-                                .text_size(UI.fsMeta)
-                                .font_medium()
-                                .text_color(c.muted)
-                                .child(t("handoff.optionsShort"))
-                            )
-                            .when(Boolean(optHeaderMeta), (x) =>
-                              x.child(flexTruncateText(optHeaderMeta, { size: UI.fsMeta, color: c.dim }))
-                            )
-                        )
-                        .child(
-                          svg(I(this.showOptions ? "chevron-up" : "chevron-down"))
-                            .w(12)
-                            .h(12)
-                            .flex_none()
-                            .text_color(c.dim)
-                        ),
-                      {
-                        id: "ho-opt-toggle",
-                        role: "button",
-                        label: t("handoff.optionsShort"),
-                        stopProp: true,
-                        onClick: (_e, c2) => {
-                          this.showOptions = !this.showOptions;
-                          c2.notify();
-                        },
-                      }
-                    )
+                // Empty remote state (current machine stays visible above)
+                .when(remoteMachines.length === 0, (el) =>
+                  el.child(
+                    v_flex()
+                      .px(10)
+                      .py(10)
+                      .gap(7)
+                      .border_t_1()
+                      .border_color(c.borderSubtle)
+                      .child(
+                        div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(t("handoff.noPeersTitle"))
+                      )
+                      .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("handoff.noPeersSub")))
+                      .child(
+                        zedBtn(c, {
+                          id: "ho-open-machines",
+                          label: t("projectHome.openMachines"),
+                          variant: "default",
+                          size: "sm",
+                          onClick: () => {
+                            closePopupAction(this.liveProps(), "machines");
+                            openSettingsDialog({ tab: "machines" });
+                          },
+                        })
+                      )
                   )
-                  .when(this.showOptions, (el3) =>
-                    el3.child(
+                )
+                .when(remoteMachines.length > 0, (el) =>
+                  el
+                    // Compact 1-line harness picker + inline expandable list
+                    .child(
                       v_flex()
-                        .px(10)
-                        .py(7)
-                        .gap(6)
-                        .bg(c.raised)
+                        .border_t_1()
+                        .border_color(c.borderSubtle)
                         .child(
-                          h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap(8)
-                            .child(
-                              div()
-                                .flex_1()
-                                .text_size(UI.fsMeta)
-                                .text_color(cleanForced ? c.dim : c.fg)
-                                .child(t("handoff.cleanHandoffShort"))
-                            )
-                            .child(
-                              zedSwitch(
-                                c,
-                                "ho-opt-clean",
-                                cleanForced || this.cleanHandoff,
-                                (_e, c2) => {
-                                  if (cleanForced) return;
-                                  this.cleanHandoff = !this.cleanHandoff;
-                                  this.refreshPreflight(c2);
-                                },
-                                { label: t("handoff.cleanHandoffShort"), disabled: cleanForced }
-                              )
-                            )
-                        )
-                        .when(cleanForced, (x) =>
-                          x.child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("handoff.cleanHandoffAuto")))
-                        )
-                        .when(Boolean(pf), (x) =>
-                          x.child(
-                            v_flex()
-                              .gap(2)
-                              .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("handoff.targetPath")))
+                          zedInteractive(
+                            h_flex()
+                              .w_full()
+                              .h(UI.listRowH)
+                              .px(10)
+                              .gap(8)
+                              .items_center()
+                              .justify_between()
+                              .hover((sh) => sh.bg(c.hover))
                               .child(
-                                flexTruncateText(pf!.targetCwdPreview || "—", {
-                                  size: UI.fsMeta,
-                                  color: c.muted,
-                                  fontFamily: hostCodeFont().family,
-                                })
+                                div()
+                                  .flex_none()
+                                  .text_size(UI.fsMeta)
+                                  .text_color(c.dim)
+                                  .child(t("handoff.harnessLabel"))
                               )
+                              .child(
+                                h_flex()
+                                  .flex_1()
+                                  .min_w(0)
+                                  .gap(5)
+                                  .items_center()
+                                  .justify_end()
+                                  .child(renderAgentIcon(agentMeta(effectiveAgent, c), 13, { c }))
+                                  .child(
+                                    flexTruncateText(harnessValueText, {
+                                      size: UI.fsSub,
+                                      weight: "medium",
+                                      color: c.fg,
+                                      flex: false,
+                                      maxW: 112,
+                                    })
+                                  )
+                                  .child(
+                                    div()
+                                      .flex_none()
+                                      .text_size(UI.fsMeta)
+                                      .text_color(usesHandoffMd ? c.accentText : c.dim)
+                                      .child(harnessModeLabel)
+                                  )
+                                  .child(
+                                    svg(I(this.showHarnessMenu ? "chevron-up" : "chevron-down"))
+                                      .w(12)
+                                      .h(12)
+                                      .flex_none()
+                                      .text_color(c.dim)
+                                  )
+                              ),
+                            {
+                              id: "ho-harness-toggle",
+                              role: "button",
+                              label: `${t("handoff.harnessLabel")}: ${harnessValueText}`,
+                              stopProp: true,
+                              onClick: (_e, c2) => {
+                                this.showHarnessMenu = !this.showHarnessMenu;
+                                c2.notify();
+                              },
+                            }
                           )
                         )
-                        .when(Boolean(pf?.gitignoredCandidates?.length), (x) =>
-                          x.child(
+                        .when(this.showHarnessMenu, (hEl) =>
+                          hEl.child(
                             v_flex()
-                              .gap(3)
-                              .pt(4)
+                              .bg(c.raised)
                               .border_t_1()
                               .border_color(c.borderSubtle)
+                              .py(3)
                               .children(
-                                (pf?.gitignoredCandidates || []).map((g, idx) => {
-                                  const checked = Boolean(this.gitignoredSelected[g.path]);
+                                harnessOptions.map((opt) => {
+                                  const isSource = opt.id === srcAgent;
+                                  const enabled = opt.id === "shell" || (opt.installed && opt.supportsPrompt);
+                                  const selected =
+                                    enabled && (isSource ? !this.explicitAgent : this.explicitAgent === opt.id);
+                                  const useNative =
+                                    isSource && (opt.handoffNative || opt.id === "shell") && !this.cleanHandoff;
+                                  const label = isSource ? `${t("handoff.keepSource")} · ${opt.name}` : opt.name;
+                                  const rightLabel = !opt.installed
+                                    ? t("handoff.notInstalled")
+                                    : !opt.supportsPrompt
+                                      ? t("handoff.unsupported")
+                                      : useNative
+                                        ? t("handoff.modeNative")
+                                        : t("handoff.modeHandoff");
                                   return zedInteractive(
                                     h_flex()
                                       .w_full()
-                                      .h(24)
-                                      .gap(6)
+                                      .h(26)
+                                      .px(10)
+                                      .gap(8)
                                       .items_center()
                                       .justify_between()
+                                      .bg(selected ? c.selected : "#00000000")
+                                      .when(!enabled, (x) => x.opacity(0.55))
+                                      .when(enabled, (x) => x.hover((sh) => sh.bg(selected ? c.selected : c.hover)))
                                       .child(
                                         h_flex()
                                           .flex_1()
@@ -1021,31 +797,41 @@ export default class KeepHandoff extends View {
                                           .gap(6)
                                           .items_center()
                                           .child(
-                                            div()
-                                              .size(13)
-                                              .flex_none()
-                                              .border_1()
-                                              .border_color(checked ? c.accent : c.borderStrong)
-                                              .bg(checked ? c.accent : "#00000000")
-                                              .items_center()
-                                              .justify_center()
-                                              .when(checked, (chk) =>
-                                                chk.child(svg(I("check")).w(10).h(10).text_color(c.accentFg))
-                                              )
+                                            renderAgentIcon(agentMeta(opt.id, c), 13, { c, opacity: enabled ? 1 : 0.6 })
                                           )
-                                          .child(flexTruncateText(g.path, { size: UI.fsMeta, color: c.fg }))
+                                          .child(
+                                            flexTruncateText(label, {
+                                              size: UI.fsSub,
+                                              weight: selected ? "semibold" : "medium",
+                                              color: enabled ? c.fg : c.dim,
+                                            })
+                                          )
                                       )
                                       .child(
-                                        div().text_size(UI.fsMeta).text_color(c.dim).child(formatSize(g.sizeBytes))
+                                        h_flex()
+                                          .flex_none()
+                                          .gap(4)
+                                          .items_center()
+                                          .child(
+                                            div()
+                                              .text_size(UI.fsMeta)
+                                              .text_color(enabled && !useNative ? c.accentText : c.dim)
+                                              .child(rightLabel)
+                                          )
+                                          .when(selected, (x) =>
+                                            x.child(svg(I("check")).w(11).h(11).flex_none().text_color(c.accentText))
+                                          )
                                       ),
                                     {
-                                      id: `ho-gi-${idx}`,
-                                      role: "toggle",
-                                      label: g.path,
-                                      checked,
+                                      id: isSource ? "ho-harness-opt-source" : `ho-harness-opt-${opt.id}`,
+                                      role: "row",
+                                      label,
+                                      selected,
+                                      enabled,
                                       stopProp: true,
                                       onClick: (_e, c2) => {
-                                        this.gitignoredSelected = { ...this.gitignoredSelected, [g.path]: !checked };
+                                        this.explicitAgent = isSource ? null : opt.id;
+                                        this.showHarnessMenu = false;
                                         this.refreshPreflight(c2);
                                       },
                                     }
@@ -1054,81 +840,341 @@ export default class KeepHandoff extends View {
                               )
                           )
                         )
-                    )
-                  )
-              )
-              // Deduplicated real blockers / warnings / errors
-              .when(Boolean(this.preflightErr || blockers.length > 0 || warnings.length > 0), (el4) =>
-                el4.child(
-                  v_flex()
-                    .w_full()
-                    .min_w(0)
-                    .px(10)
-                    .py(6)
-                    .gap(4)
-                    .border_t_1()
-                    .border_color(c.borderSubtle)
-                    .bg(this.preflightErr || blockers.length > 0 ? c.errorSurface : c.blockedSurface)
-                    .when(Boolean(this.preflightErr), (x) =>
-                      x.child(
-                        h_flex()
-                          .w_full()
-                          .min_w(0)
-                          .gap(5)
-                          .items_start()
-                          .child(
-                            div()
-                              .flex_none()
-                              .pt(2)
-                              .child(svg(I("alert-circle")).w(12).h(12).text_color(c.error))
-                          )
-                          .child(
-                            div().flex_1().min_w(0).text_size(UI.fsMeta).text_color(c.error).child(this.preflightErr!)
-                          )
-                      )
-                    )
-                    .children(
-                      blockers.map((b) =>
-                        h_flex()
-                          .w_full()
-                          .min_w(0)
-                          .gap(5)
-                          .items_start()
-                          .child(
-                            div()
-                              .flex_none()
-                              .pt(2)
-                              .child(svg(I("alert-circle")).w(12).h(12).text_color(c.error))
-                          )
-                          .child(
-                            div()
-                              .flex_1()
+                        .when(isFallback || isExplicitCross, (hNote) =>
+                          hNote.child(
+                            h_flex()
+                              .w_full()
                               .min_w(0)
-                              .text_size(UI.fsMeta)
-                              .text_color(c.error)
-                              .child(b.detail ? `${b.title}: ${b.detail}` : b.title)
+                              .px(10)
+                              .py(5)
+                              .gap(5)
+                              .items_start()
+                              .bg(c.accentSurface)
+                              .border_t_1()
+                              .border_color(c.borderSubtle)
+                              .child(
+                                div()
+                                  .flex_none()
+                                  .pt(2)
+                                  .child(svg(I("info")).w(11).h(11).text_color(c.accentText))
+                              )
+                              .child(
+                                div()
+                                  .flex_1()
+                                  .min_w(0)
+                                  .text_size(UI.fsMeta)
+                                  .text_color(c.accentText)
+                                  .child(
+                                    isFallback
+                                      ? t("handoff.fallbackNote", {
+                                          src: harnessShortName(srcAgent),
+                                          dst: harnessDisplayName(effectiveAgent),
+                                        })
+                                      : t("handoff.crossNote", {
+                                          src: harnessShortName(srcAgent),
+                                          dst: harnessShortName(effectiveAgent),
+                                        })
+                                  )
+                              )
+                          )
+                        )
+                    )
+                    // Single-line busy control (replaces both legacy busy box and duplicate session_busy banner)
+                    .when(isSessionBusy, (el2) =>
+                      el2.child(
+                        h_flex()
+                          .w_full()
+                          .px(10)
+                          .py(6)
+                          .gap(8)
+                          .items_center()
+                          .justify_between()
+                          .bg(c.workingSurface)
+                          .border_t_1()
+                          .border_color(c.borderSubtle)
+                          .child(
+                            h_flex()
+                              .gap(6)
+                              .items_center()
+                              .child(div().flex_none().size(6).rounded_full().bg(c.working))
+                              .child(
+                                div()
+                                  .text_size(UI.fsMeta)
+                                  .font_semibold()
+                                  .text_color(c.working)
+                                  .child(t("handoff.busyShort"))
+                              )
+                          )
+                          .child(
+                            zedSeg(
+                              c,
+                              "ho-busy",
+                              [
+                                { value: "wait", label: t("handoff.busyWaitShort") },
+                                { value: "now", label: t("handoff.busyNowShort") },
+                              ],
+                              this.waitForIdle ? "wait" : "now",
+                              (val, c2) => {
+                                this.waitForIdle = val === "wait";
+                                c2.notify();
+                              },
+                              { h: 22 }
+                            )
                           )
                       )
                     )
-                    .children(
-                      warnings.map((w) =>
-                        h_flex()
+                    // Slim Options disclosure (estimated size shown once in toggle header)
+                    .child(
+                      v_flex()
+                        .border_t_1()
+                        .border_color(c.borderSubtle)
+                        .child(
+                          zedInteractive(
+                            h_flex()
+                              .w_full()
+                              .h(26)
+                              .px(10)
+                              .items_center()
+                              .justify_between()
+                              .gap(6)
+                              .hover((sh) => sh.bg(c.hover))
+                              .child(
+                                h_flex()
+                                  .flex_1()
+                                  .min_w(0)
+                                  .gap(5)
+                                  .items_center()
+                                  .child(
+                                    div()
+                                      .flex_none()
+                                      .text_size(UI.fsMeta)
+                                      .font_medium()
+                                      .text_color(c.muted)
+                                      .child(t("handoff.optionsShort"))
+                                  )
+                                  .when(Boolean(optHeaderMeta), (x) =>
+                                    x.child(flexTruncateText(optHeaderMeta, { size: UI.fsMeta, color: c.dim }))
+                                  )
+                              )
+                              .child(
+                                svg(I(this.showOptions ? "chevron-up" : "chevron-down"))
+                                  .w(12)
+                                  .h(12)
+                                  .flex_none()
+                                  .text_color(c.dim)
+                              ),
+                            {
+                              id: "ho-opt-toggle",
+                              role: "button",
+                              label: t("handoff.optionsShort"),
+                              stopProp: true,
+                              onClick: (_e, c2) => {
+                                this.showOptions = !this.showOptions;
+                                c2.notify();
+                              },
+                            }
+                          )
+                        )
+                        .when(this.showOptions, (el3) =>
+                          el3.child(
+                            v_flex()
+                              .px(10)
+                              .py(7)
+                              .gap(6)
+                              .bg(c.raised)
+                              .child(
+                                h_flex()
+                                  .w_full()
+                                  .justify_between()
+                                  .items_center()
+                                  .gap(8)
+                                  .child(
+                                    div()
+                                      .flex_1()
+                                      .text_size(UI.fsMeta)
+                                      .text_color(cleanForced ? c.dim : c.fg)
+                                      .child(t("handoff.cleanHandoffShort"))
+                                  )
+                                  .child(
+                                    zedSwitch(
+                                      c,
+                                      "ho-opt-clean",
+                                      cleanForced || this.cleanHandoff,
+                                      (_e, c2) => {
+                                        if (cleanForced) return;
+                                        this.cleanHandoff = !this.cleanHandoff;
+                                        this.refreshPreflight(c2);
+                                      },
+                                      { label: t("handoff.cleanHandoffShort"), disabled: cleanForced }
+                                    )
+                                  )
+                              )
+                              .when(cleanForced, (x) =>
+                                x.child(
+                                  div().text_size(UI.fsMeta).text_color(c.dim).child(t("handoff.cleanHandoffAuto"))
+                                )
+                              )
+                              .when(Boolean(pf), (x) =>
+                                x.child(
+                                  v_flex()
+                                    .gap(2)
+                                    .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("handoff.targetPath")))
+                                    .child(
+                                      flexTruncateText(pf!.targetCwdPreview || "—", {
+                                        size: UI.fsMeta,
+                                        color: c.muted,
+                                        fontFamily: hostCodeFont().family,
+                                      })
+                                    )
+                                )
+                              )
+                              .when(Boolean(pf?.gitignoredCandidates?.length), (x) =>
+                                x.child(
+                                  v_flex()
+                                    .gap(3)
+                                    .pt(4)
+                                    .border_t_1()
+                                    .border_color(c.borderSubtle)
+                                    .children(
+                                      (pf?.gitignoredCandidates || []).map((g, idx) => {
+                                        const checked = Boolean(this.gitignoredSelected[g.path]);
+                                        return zedInteractive(
+                                          h_flex()
+                                            .w_full()
+                                            .h(24)
+                                            .gap(6)
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                              h_flex()
+                                                .flex_1()
+                                                .min_w(0)
+                                                .gap(6)
+                                                .items_center()
+                                                .child(
+                                                  div()
+                                                    .size(13)
+                                                    .flex_none()
+                                                    .border_1()
+                                                    .border_color(checked ? c.accent : c.borderStrong)
+                                                    .bg(checked ? c.accent : "#00000000")
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(checked, (chk) =>
+                                                      chk.child(svg(I("check")).w(10).h(10).text_color(c.accentFg))
+                                                    )
+                                                )
+                                                .child(flexTruncateText(g.path, { size: UI.fsMeta, color: c.fg }))
+                                            )
+                                            .child(
+                                              div()
+                                                .text_size(UI.fsMeta)
+                                                .text_color(c.dim)
+                                                .child(formatSize(g.sizeBytes))
+                                            ),
+                                          {
+                                            id: `ho-gi-${idx}`,
+                                            role: "toggle",
+                                            label: g.path,
+                                            checked,
+                                            stopProp: true,
+                                            onClick: (_e, c2) => {
+                                              this.gitignoredSelected = {
+                                                ...this.gitignoredSelected,
+                                                [g.path]: !checked,
+                                              };
+                                              this.refreshPreflight(c2);
+                                            },
+                                          }
+                                        );
+                                      })
+                                    )
+                                )
+                              )
+                          )
+                        )
+                    )
+                    // Deduplicated real blockers / warnings / errors
+                    .when(Boolean(this.preflightErr || blockers.length > 0 || warnings.length > 0), (el4) =>
+                      el4.child(
+                        v_flex()
                           .w_full()
                           .min_w(0)
-                          .gap(5)
-                          .items_start()
-                          .when(Boolean(w.detail), (x) => x.tooltip(w.detail))
-                          .child(
-                            div()
-                              .flex_none()
-                              .pt(2)
-                              .child(svg(I("alert-triangle")).w(12).h(12).text_color(c.blocked))
+                          .px(10)
+                          .py(6)
+                          .gap(4)
+                          .border_t_1()
+                          .border_color(c.borderSubtle)
+                          .bg(this.preflightErr || blockers.length > 0 ? c.errorSurface : c.blockedSurface)
+                          .when(Boolean(this.preflightErr), (x) =>
+                            x.child(
+                              h_flex()
+                                .w_full()
+                                .min_w(0)
+                                .gap(5)
+                                .items_start()
+                                .child(
+                                  div()
+                                    .flex_none()
+                                    .pt(2)
+                                    .child(svg(I("alert-circle")).w(12).h(12).text_color(c.error))
+                                )
+                                .child(
+                                  div()
+                                    .flex_1()
+                                    .min_w(0)
+                                    .text_size(UI.fsMeta)
+                                    .text_color(c.error)
+                                    .child(this.preflightErr!)
+                                )
+                            )
                           )
-                          .child(div().flex_1().min_w(0).text_size(UI.fsMeta).text_color(c.blocked).child(w.title))
+                          .children(
+                            blockers.map((b) =>
+                              h_flex()
+                                .w_full()
+                                .min_w(0)
+                                .gap(5)
+                                .items_start()
+                                .child(
+                                  div()
+                                    .flex_none()
+                                    .pt(2)
+                                    .child(svg(I("alert-circle")).w(12).h(12).text_color(c.error))
+                                )
+                                .child(
+                                  div()
+                                    .flex_1()
+                                    .min_w(0)
+                                    .text_size(UI.fsMeta)
+                                    .text_color(c.error)
+                                    .child(b.detail ? `${b.title}: ${b.detail}` : b.title)
+                                )
+                            )
+                          )
+                          .children(
+                            warnings.map((w) =>
+                              h_flex()
+                                .w_full()
+                                .min_w(0)
+                                .gap(5)
+                                .items_start()
+                                .when(Boolean(w.detail), (x) => x.tooltip(w.detail))
+                                .child(
+                                  div()
+                                    .flex_none()
+                                    .pt(2)
+                                    .child(svg(I("alert-triangle")).w(12).h(12).text_color(c.blocked))
+                                )
+                                .child(
+                                  div().flex_1().min_w(0).text_size(UI.fsMeta).text_color(c.blocked).child(w.title)
+                                )
+                            )
+                          )
                       )
                     )
                 )
-              )
+            )
           )
           .child(
             zedDlgFoot(c, {
@@ -1160,7 +1206,6 @@ export default class KeepHandoff extends View {
             })
           ),
       });
-      const columnH = this.liveProps().columnH;
       if (!columnH) return frame;
       // The popup covers the column over its trigger: the card sits at the bottom, and a press on
       // the empty part above it closes the popup like a press anywhere else outside.

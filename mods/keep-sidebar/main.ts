@@ -1592,7 +1592,7 @@ export default class KeepSidebar extends View {
     // as an icon when the card is narrow.
     const status = dormantSlot
       ? dormantSlot.status
-      : isHov && !this.keepsStatusOnHover(item, inAttn)
+      : isHov && !this.keepsStatusOnHover(item)
         ? null
         : this.rowStatus(c, item, now, age, inAttn, inert, isRecessive, narrowHover, innerId, narrowHover);
     const hoverActions = !isHov
@@ -1892,11 +1892,12 @@ export default class KeepSidebar extends View {
       );
   }
 
-  private keepsStatusOnHover(item: ResolvedSession, inAttn: boolean): boolean {
+  /** The unread Settle pill is not kept: the Settle action takes its place. */
+  private keepsStatusOnHover(item: ResolvedSession): boolean {
     return (
       this.isWokeAttention(item) ||
-      canShowUnreadSettlePill(item, inAttn) ||
-      Boolean(item.isOwnBlocked) ||
+      Boolean(item.isOwnBlocked || item.children?.attention) ||
+      Boolean(item.children?.failed || item.recentFailedChildren?.length) ||
       ["failed", "plan_ready", "pending_approval", "awaiting_input"].includes(item.badge?.id || "")
     );
   }
@@ -1944,11 +1945,14 @@ export default class KeepSidebar extends View {
         .text_color(color)
         .when(icon === "spinner", (el) => el.spin(900));
       const labelEl = div().text_size(UI.fsMeta).font_medium().text_color(color).child(label);
-      return h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .children(trailingIcon ? [labelEl, iconEl] : [iconEl, labelEl]);
+      const el = h_flex().h(20).flex_none().gap(4).items_center();
+      if (iconOnly) {
+        return el
+          .id(innerId(`ra-status-${item.tabId}`))
+          .tooltip(label)
+          .child(iconEl);
+      }
+      return el.children(trailingIcon ? [labelEl, iconEl] : [iconEl, labelEl]);
     };
     if (!item.isOwnBlocked && item.children?.attention)
       return status("alert-circle", c.blocked, t("sidebar.childWaitingBadge"));
@@ -1966,6 +1970,17 @@ export default class KeepSidebar extends View {
         isRecessive ? c.dim : c.working,
         t("sidebar.childWorkingBadge", { n: item.children.working })
       );
+    if (this.isWokeAttention(item) && iconOnly && !inert)
+      return zedIconBtn(c, {
+        id: innerId(`ra-woke-${item.tabId}`),
+        icon: "bell",
+        tip: t("sidebar.dismissWokeTip"),
+        bg: c.blockedSurface,
+        color: c.blocked,
+        size: 20,
+        iconSize: 12,
+        onClick: () => dismissWoke(item.tabId),
+      });
     if (this.isWokeAttention(item))
       return zedPill(c, {
         id: innerId(`ra-woke-${item.tabId}`),
@@ -2077,7 +2092,7 @@ export default class KeepSidebar extends View {
                   onClick: () => requestSettleThread(item.tabId, false, "manual"),
                 })
           );
-    const keepStatus = !dormant && this.keepsStatusOnHover(item, mode === "attn");
+    const keepStatus = !dormant && this.keepsStatusOnHover(item);
     const renderMoonSlot = () => {
       const reserveMoon = Boolean(this._shelfHasUnloaded[mode] || item.isUnloaded);
       return div()
@@ -2111,7 +2126,9 @@ export default class KeepSidebar extends View {
         tightHover,
         compactShelf
       );
-      if (isHov) rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
+      if (isHov && !fullShelf) {
+        rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
+      }
     } else if (mode === "snoozed" && item.snoozedUntil) {
       const leftEl = div()
         .text_size(UI.fsMeta)

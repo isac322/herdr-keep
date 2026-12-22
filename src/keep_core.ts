@@ -990,20 +990,20 @@ export function toggleAnchoredPopup({
   // open without bounds came from a click, so the pointer is where the user is looking.
   const at = popupAnchor(pressState?.bounds, width, align);
   const z = hostZoom();
-  const columnH = at && side === "above" ? Math.floor((pressState!.bounds.y - 4 * z - 8) / z) : null;
+  const columnH = at && side === "above" ? Math.max(0, Math.floor((pressState!.bounds.y - 4 * z - 8) / z)) : 0;
   const overlayId = openOverlay({
     mod,
     kind: "popup",
     frame: "none",
     width,
-    ...(at && columnH != null
+    ...(at && columnH
       ? { at: { x: at.x, y: 8 }, height: columnH }
       : at
         ? { at }
         : fromShortcut
           ? { at: "top", offset: UI.barH + 4 }
           : {}),
-    props: { ...props, triggerId, ...(columnH != null ? { columnH } : {}) },
+    props: { ...props, triggerId, ...(columnH ? { columnH } : {}) },
   });
   markPopupOpened(triggerId, overlayId);
   return true;

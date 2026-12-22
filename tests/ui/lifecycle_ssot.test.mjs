@@ -4146,7 +4146,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       }
       const startCall = hoRpcCalls.filter((c) => c.method === "session.handoff.start").at(-1);
       assert.equal(startCall?.params?.wait_for_idle, true, "28a: busyChildren>0 sends wait_for_idle: true");
-      assert.equal(stats.scrollCreated, preHoScrollCreated + 1, "28a: keep-handoff owns 1 ScrollHandle");
+      assert.equal(stats.scrollCreated, preHoScrollCreated + 2, "28a: keep-handoff owns 2 ScrollHandles");
       kh28.view.close();
       assert.equal(
         stats.scrollReleased,
