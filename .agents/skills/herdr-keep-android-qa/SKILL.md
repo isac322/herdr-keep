@@ -1,12 +1,12 @@
 ---
 name: herdr-keep-android-qa
 description: >-
-  Test Keep for Android (android/) on a foldable emulator against an isolated sshd, herdr-core and
+  Test Herdr Keep for Android (android/) on a foldable emulator against an isolated sshd, herdr-core and
   herdr-keepd: setup, onboarding, fingerprint, resize counting, thread-switch timing, screenshots,
   traps, test tiers, and teardown. Use before merging or releasing Android changes.
 ---
 
-# Keep for Android QA
+# Herdr Keep for Android QA
 
 Never test against your real sessions. The app can type into terminals, end threads and edit `~/.ssh/authorized_keys`. Use an emulator and the isolated stack below, not a personal phone or your own `sshd`.
 
@@ -28,7 +28,7 @@ For readability, layout and accessibility reviews, use [mobile-hci-audit](../mob
 
 - **Tier 1 (no device):** the Android commands in `AGENTS.md`.
 - **Tier 2 (emulator):** sections 2 to 5, on the flows the change touches and their neighbors.
-- **Tier 3 (instrumented):** `device.sh instrumented`, never Gradle directly. It refuses anything but an emulator, other attached devices, and an AVD that has Keep installed, because Gradle uninstalls the app afterwards and that deletes its SSH key and settings. Use a separate AVD. `DeviceKeyTest` needs a screen lock and must run more than 5 minutes after the last unlock.
+- **Tier 3 (instrumented):** `device.sh instrumented`, never Gradle directly. It refuses anything but an emulator, other attached devices, and an AVD that has Herdr Keep installed, because Gradle uninstalls the app afterwards and that deletes its SSH key and settings. Use a separate AVD. `DeviceKeyTest` needs a screen lock and must run more than 5 minutes after the last unlock.
 
 ## 2. Toolchain and emulator
 
@@ -89,11 +89,12 @@ KEEP_SMOKE_HOST=127.0.0.1 KEEP_SMOKE_PORT=42222 KEEP_SMOKE_KEY=$key \
 
 **Onboarding:** the emulator reaches the host's loopback at `10.0.2.2`.
 
-1. Allow the permission prompts. Tap **Show public key**, find the `ecdsa-sha2-nistp256 …` line in `device.sh labels`, and pass it to `stack.sh authorize`.
-2. Enter host `10.0.2.2`, port `42222` and your user name, then connect.
-3. Run `device.sh finger` while the unlock prompt is open.
-4. Compare the fingerprint with `stack.sh fingerprint`, then tap **Trust and connect**.
-5. Create a thread: **New thread**, Scratch, Shell. `stack.sh run hc ls` shows its address, such as `t1`.
+1. Tap **Allow nearby devices** and allow it. Tap **Show public key**, find the `ecdsa-sha2-nistp256 …` line in `device.sh labels`, and pass it to `stack.sh authorize`.
+2. Tap the host field by its placeholder (`device.sh tap '10.0.0.2 or mac.local'`) and type `10.0.2.2`. `KEYCODE_TAB` moves to the user name, then to the port: delete the `22` and type `42222`. Close the keyboard, scroll down and tap **Connect machine**.
+3. Tap **Review host key**, compare the fingerprint with `stack.sh fingerprint`, then tap **Trust and connect**.
+4. Run `device.sh finger` while the unlock prompt is open. **Settings → Machines** then shows the machine online.
+5. Tap **Allow notifications** on that page.
+6. Create a thread: **New thread**, Scratch, Shell, Start. `stack.sh run hc ls` shows its address, such as `t1`.
 
 **Fake agent**, for the working, approval and done states. Save it as `$KEEP_QA_DIR/home/fake-agent.sh` and start it with `stack.sh run hc send t1 'sh ~/fake-agent.sh'`:
 
@@ -104,15 +105,20 @@ echo 'Allow edit to README.md? (y/n)'; read ans
 printf '\033]7501;state=done:app=claude\033\\'; echo "got: $ans"; sleep 600
 ```
 
+`hc send` refuses to type into a blocked terminal. Answer with `stack.sh run hc send --force t1 y`, and press `stack.sh run hc keys t1 ctrl+c` before you run the agent again.
+
 For a helper tab, run `hc run --bg --name helper -- sleep 900` *inside* the thread's terminal, so that it gets a parent.
 
 ## 4. Drive and measure
 
-**Tap by label, not by coordinate:** `device.sh labels`, `device.sh tap 'Settings'`. For swipes and long presses, send `input motionevent DOWN`, `MOVE` and `UP` in a single `device.sh adb shell` call.
+Run one `device.sh` command at a time. Two at once fight over the screen, and `uiautomator` crashes.
+
+**Tap by label, not by coordinate:** `device.sh labels`, `device.sh tap 'Settings'`. **Settings** is at the bottom of the expanded sidebar. Swipe with `device.sh adb shell input swipe x1 y1 x2 y2 300`; for a long press, use the same point twice and `1000`. For a drag after a long press, send `input motionevent DOWN`, `sleep 1`, `MOVE` and `UP` in a single `device.sh adb shell` call.
 
 **Prove that input is live.** The app shows a cached frame while it attaches, so a screenshot does not prove a connection. Type a fresh value in the app, then read it on the host:
 
 ```bash
+$q/device.sh tap 'Live input'    # focuses the input field and opens the keyboard
 $q/device.sh adb shell input text 'echo%sQA-7f3a'   # %s is a space
 $q/device.sh adb shell input keyevent KEYCODE_ENTER
 $q/stack.sh run hc read t1 --lines 4
@@ -129,7 +135,7 @@ $q/stack.sh run hc read t1 --lines 4
 
 Expect 0 for opening and closing the keyboard and for expanding the sidebar, and one per settled fold, font or fit change. Use a plain shell: a program in the foreground delays the trap.
 
-**Time thread switches.** Fill the top of two shell threads with a solid color each. Then find the tap point of each thread in the collapsed sidebar and run the timer:
+**Time thread switches.** Fill the top of two shell threads with a solid color each. For a cold first round, run `device.sh restart` and unlock the key. Then find the tap point of each thread in the collapsed sidebar (activity reorders it, so look right before the run) and run the timer:
 
 ```bash
 $q/stack.sh run hc send t1 "clear; printf '\\033[48;2;10;220;20m%200s\\033[0m\\n' ''"
@@ -145,11 +151,18 @@ Report the first round (cold) apart from the warm ones, and compare two builds o
 
 - **Fold and unfold** with a thread open: `device.sh fold`, `device.sh unfold`. The thread stays open, and the PTY resizes once.
 - **PIN-locked boot:** `device.sh adb reboot`, and do not unlock. The app must not run or crash before the first unlock. Then run `device.sh unlock` and `launch`, and check that it asks for the key once and reconnects.
-- **Expired key:** wait 5 minutes, send the app to the background and restart the stack (`down`, `up`). Expect the "Unlock Keep to reconnect" notification and no prompt.
+- **Expired key:** wait 5 minutes, send the app to the background and restart the stack (`down`, `up`). Expect the "Unlock Herdr Keep to reconnect" notification and no prompt. Unlocking the device also unlocks the key.
+- **Notification:** open thread A, start the fake agent in thread B and press `KEYCODE_HOME`. When B asks for approval, `cmd statusbar expand-notifications` and tap the alert: B opens. Repeat after killing the process: `device.sh adb root`, `kill -9` the app's PID, `device.sh adb unroot`. `am force-stop` does not work here, because it also removes the notifications. Repeat on the cover with the thread list open.
+- **Lock screen:** set `settings put secure lock_screen_allow_private_notifications 0`, press `KEYCODE_SLEEP` before the agent asks, then `KEYCODE_WAKEUP`. The alert must not name the thread, agent or machine. Set the value back to 1.
+- **Launcher intent:** `device.sh adb shell am start -n io.github.isac322.keep/.MainActivity --es session <key>`, warm and after a force-stop, must not open the thread or mark it as read. The key is `<core.id>/<herdr.tab>`, from `hc server status` and `hc get t1`.
+- **Links:** print OSC 8 links with `printf '\033]8;;%s\033\\%s\033]8;;\033\\\n' <url> <text>`. Text that shows the target's host opens in one tap. Text that shows another host asks first and names the real host, also from a long press and with `\033[8m` concealed text in front. Read what opened from `device.sh adb logcat -d -s ActivityTaskManager:I`.
+- **Dropped connection:** `device.sh adb shell 'svc wifi disable; svc data disable'`, then `enable` both. The thread shows "Offline", then reconnects by itself; type a fresh value.
 - **Changed host key:** `stack.sh down`, `new-host-key`, `up`. The app must refuse and show both fingerprints.
-- **No keepd:** `stack.sh run herdr-keepd stop`, then reconnect. The machine is online with Keep features off.
+- **No keepd:** `stack.sh run herdr-keepd stop`, then `device.sh restart`. **Settings → Machines** shows the machine online with the Keep features off. Start it again with `stack.sh run herdr-keepd serve --daemon` and check that the threads come back.
+- **Key bar:** run a program in the thread that prints the raw bytes it reads, and press keys in every layout under **Settings → Key bar**. Current and Swipe grid show their keys only while the input field is focused. Rail / joystick is a rail on the wide display and a joystick on the cover.
 - **Denied permissions:** revoke Nearby devices and notifications, then allow them again from the app.
 - **Update:** install the new APK over the previous release with `device.sh adb install -r`. The key, machines and settings must survive.
+- **Old Ed25519 key:** install an APK older than 0.4.0 that has the same signer, connect it, then install the new APK over it. The machine still connects and Machines says "Uses an old SSH key". After **Switch to fingerprint key**, `authorized_keys` has the new ECDSA key, lacks the Ed25519 one and keeps every other line.
 - **Every run:** `device.sh adb logcat -b crash -c` before, `device.sh crashes` after. Expect 0.
 
 ## 6. Traps
@@ -157,7 +170,10 @@ Report the first round (cold) apart from the warm ones, and compare two builds o
 - Folding turns one display off and locks the device. Wait about 4 seconds and unlock before judging a frame; `device.sh fold` does both.
 - A fingerprint touch works only while a prompt is listening. Without the matching `finger remove 1`, which `device.sh finger` sends, the next touch may be ignored.
 - One unlock lasts 5 minutes, so a missing prompt can be correct. `am force-stop` does not end that window.
-- `input keyevent KEYCODE_BACK` first closes the keyboard and only then navigates.
+- `input keyevent KEYCODE_BACK` first closes the keyboard and only then navigates. From a thread with no keyboard open it leaves the app, and the next launch starts at "Pick a thread".
+- A black screenshot usually means that a secure window, such as the unlock prompt, is open. `device.sh labels` still reads it.
+- After a copy, Android's clipboard overlay covers the lower left for some seconds and takes the taps there.
+- App data is readable on this image after `device.sh adb root`. Run `device.sh adb unroot` afterwards: as root, `am start` can open activities that other apps cannot.
 - `uiautomator dump` fails while something animates, and does not see text drawn on the terminal canvas. Read the terminal with `hc read`.
 - `input text` cannot type Hangul or drive an IME. `TerminalInputTest` covers composition; check a real Korean keyboard by hand.
 - `assembleRelease` without signing inputs writes `app-release-unsigned.apk`, which cannot be installed.

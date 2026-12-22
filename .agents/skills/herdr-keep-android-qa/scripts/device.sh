@@ -1,19 +1,19 @@
 #!/bin/sh
-# Drive the Keep app on a QA emulator.
+# Drive the Herdr Keep app on a QA emulator.
 #
 #   device.sh prepare            PIN, screen always on; then enroll a finger by hand
 #   device.sh enroll             send the finger touches while the enroll screen waits
 #   device.sh finger             one fingerprint touch (unlocks the SSH key)
 #   device.sh unlock             wake the active display and enter the PIN
-#   device.sh launch | restart   open Keep, or force-stop and open it
+#   device.sh launch | restart   open the app, or force-stop and open it
 #   device.sh fold | unfold      change posture, wait, unlock again
 #   device.sh labels             visible texts and content descriptions
 #   device.sh tap '<label>'      tap the node with that text or description
 #   device.sh display            SurfaceFlinger ID of the display that is on
 #   device.sh shot <file.png>    screenshot of the display that is on
-#   device.sh crashes            number of fatal crashes in the crash log
+#   device.sh crashes            number of the app's crashes, Java and native, in the crash log
 #   device.sh adb <args>         any other adb command, on this emulator only
-#   device.sh instrumented       connectedDebugAndroidTest; needs an AVD without Keep
+#   device.sh instrumented       connectedDebugAndroidTest; needs an AVD without Herdr Keep
 #
 # ANDROID_SERIAL must be set, and must be an emulator.
 set -eu
@@ -140,7 +140,8 @@ case ${1:-} in
     ;;
   crashes)
     log=$(a logcat -d -b crash) || die "cannot read the crash log"
-    printf '%s\n' "$log" | grep -c FATAL || true
+    # uiautomator logs its own fatal exceptions here when two dumps overlap.
+    printf '%s\n' "$log" | grep -cE "Process: $app[,:]|>>> $app(:[^ ]+)? <<<" || true
     ;;
   adb)
     shift
@@ -158,7 +159,7 @@ case ${1:-} in
     packages=$(a shell pm list packages) || die "cannot list packages"
     # Gradle uninstalls the app when it finishes, which deletes its SSH key.
     if printf '%s\n' "$packages" | tr -d '\r' | grep -Fqx "package:io.github.isac322.keep"; then
-      die "Keep is installed on $serial; use a separate AVD"
+      die "Herdr Keep is installed on $serial; use a separate AVD"
     fi
     cd "$(dirname "$0")/../../../../android"
     ./gradlew :app:connectedDebugAndroidTest

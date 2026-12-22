@@ -12,6 +12,7 @@ bound. Compare builds on the same emulator only.
 """
 
 import argparse
+import gzip
 import json
 import os
 import subprocess
@@ -35,8 +36,10 @@ points = {"a": args.a.split(","), "b": args.b.split(",")}
 
 def sample():
     start = time.monotonic()
-    frame = subprocess.check_output([*adb, "exec-out", f"screencap -d {args.display} 2>/dev/null"])
+    # An uncompressed frame is 18 MB and takes much longer to transfer than to capture.
+    packed = subprocess.check_output([*adb, "exec-out", f"screencap -d {args.display} 2>/dev/null | gzip -1"])
     end = time.monotonic()
+    frame = gzip.decompress(packed)
     return start, end, {name for name, color in COLORS.items() if color in frame}
 
 
