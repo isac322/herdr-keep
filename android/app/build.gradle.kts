@@ -1,14 +1,34 @@
+import com.mikepenz.aboutlibraries.plugin.StrictMode
 import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.about.libraries)
 }
 
-val keystoreProps = Properties().apply {
-    val f = rootProject.file("keystore.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+/** Release signing from the environment (CI) or else keystore.properties. Without either, the release APK is unsigned. */
+val releaseSigning: Map<String, String>? = run {
+    val variables = mapOf(
+        "storeFile" to "KEEP_KEYSTORE_FILE",
+        "storePassword" to "KEEP_KEYSTORE_PASSWORD",
+        "keyAlias" to "KEEP_KEY_ALIAS",
+        "keyPassword" to "KEEP_KEY_PASSWORD",
+    )
+    val environment = variables.mapValues { (_, name) -> providers.environmentVariable(name).orNull.orEmpty() }
+    if (environment.values.any(String::isNotEmpty)) {
+        val missing = environment.filterValues(String::isEmpty).keys.map(variables::getValue)
+        if (missing.isNotEmpty()) throw GradleException("Release signing is incomplete; also set ${missing.joinToString()}.")
+        return@run environment
+    }
+    val file = rootProject.file("keystore.properties")
+    if (!file.exists()) return@run null
+    val properties = Properties().apply { file.inputStream().use(::load) }
+    val local = variables.keys.associateWith { properties.getProperty(it).orEmpty() }
+    val missing = local.filterValues(String::isEmpty).keys
+    if (missing.isNotEmpty()) throw GradleException("keystore.properties is incomplete; also set ${missing.joinToString()}.")
+    local
 }
 
 android {
@@ -29,12 +49,12 @@ android {
     }
 
     signingConfigs {
-        if (keystoreProps.isNotEmpty()) {
+        releaseSigning?.let { signing ->
             create("release") {
-                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
-                storePassword = keystoreProps.getProperty("storePassword")
-                keyAlias = keystoreProps.getProperty("keyAlias")
-                keyPassword = keystoreProps.getProperty("keyPassword")
+                storeFile = rootProject.file(signing.getValue("storeFile"))
+                storePassword = signing.getValue("storePassword")
+                keyAlias = signing.getValue("keyAlias")
+                keyPassword = signing.getValue("keyPassword")
             }
         }
     }
@@ -44,7 +64,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            // Never the debug key: whoever holds it could replace the app.
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -54,6 +75,8 @@ android {
             // Shared agent catalog and icons (single source of truth with the desktop mods).
             assets.directories += rootProject.file("../protocol").path
             assets.directories += rootProject.file("../src/icons").path
+            // License notices of the Rust crates.
+            assets.directories += "src/generated/assets"
         }
     }
 
@@ -75,14 +98,28 @@ val buildCore by tasks.registering(Exec::class) {
     description = "Builds the Rust core (.so) and its Kotlin bindings."
     val core = rootProject.file("core")
     inputs.dir(core.resolve("src"))
-    inputs.files(core.resolve("Cargo.toml"), core.resolve("Cargo.lock"), core.resolve("uniffi.toml"))
+    inputs.files(listOf("Cargo.toml", "Cargo.lock", "uniffi.toml", "about.toml", "about.hbs").map(core::resolve))
+    inputs.file(rootProject.file("scripts/build-core.sh"))
     outputs.dir(file("src/main/jniLibs"))
-    outputs.dir(file("src/generated/kotlin"))
+    outputs.dir(file("src/generated"))
     commandLine(rootProject.file("scripts/build-core.sh").absolutePath)
 }
 
 tasks.named("preBuild") {
     if (!providers.gradleProperty("keep.skipCore").isPresent) dependsOn(buildCore)
+}
+
+// Lists the Gradle libraries and their licenses in R.raw.aboutlibraries, for Settings > About.
+aboutLibraries {
+    offlineMode = true // The license text comes from aboutlibraries/, not from the network.
+    collect { configPath = file("aboutlibraries") }
+    license {
+        // A library under another license fails the build until its text is added too.
+        strictMode = StrictMode.FAIL
+        allowedLicenses.add("Apache-2.0")
+        // JNA offers this or Apache-2.0; Keep uses it under Apache-2.0.
+        allowedLicensesMap = mapOf("LGPL-2.1-or-later" to listOf("net.java.dev.jna"))
+    }
 }
 
 dependencies {

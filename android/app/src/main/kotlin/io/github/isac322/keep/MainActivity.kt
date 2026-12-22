@@ -65,7 +65,6 @@ import androidx.core.view.WindowCompat
 import io.github.isac322.keep.data.ConnStatus
 import io.github.isac322.keep.data.Project
 import io.github.isac322.keep.data.Settings
-import io.github.isac322.keep.term.TerminalSelectionTiming
 import io.github.isac322.keep.ui.EmphasizedAccelerate
 import io.github.isac322.keep.ui.EmphasizedDecelerate
 import io.github.isac322.keep.ui.FadeThroughInMillis
@@ -96,7 +95,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         WindowCompat.enableEdgeToEdge(window)
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) openRequest.value = intent.getStringExtra(EXTRA_SESSION)
+        if (savedInstanceState == null) openRequest.value = threadLink(intent)
         val app = application as KeepApp
         setContent {
             val settings by app.store.settings.collectAsState()
@@ -124,11 +123,18 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.getStringExtra(EXTRA_SESSION)?.let { openRequest.value = it }
+        threadLink(intent)?.let { openRequest.value = it }
     }
 
     companion object {
         const val EXTRA_SESSION = "session"
+
+        /** Non-exported alias of this activity in the manifest. */
+        const val THREAD_LINK = "io.github.isac322.keep.ThreadLink"
+
+        /** The launcher entry is open to every app, so its extras don't count. */
+        private fun threadLink(intent: Intent): String? =
+            if (intent.component?.className == THREAD_LINK) intent.getStringExtra(EXTRA_SESSION) else null
     }
 }
 
@@ -205,7 +211,6 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         expandList(true)
     }
     fun select(key: String) {
-        if (selected != key) TerminalSelectionTiming.selected(key)
         selected = key
         childAddress = null
     }

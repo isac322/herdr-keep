@@ -2,9 +2,7 @@ package io.github.isac322.keep.term
 
 import kotlin.math.floor
 
-internal enum class GridReason(val wire: String) {
-    Size("size"), Width("width"), Fit("fit"), Font("font"), ImeHold("ime_hold"),
-}
+internal enum class GridReason { Size, Width, Fit, Font }
 
 internal data class GridSize(val cols: Int, val rows: Int)
 

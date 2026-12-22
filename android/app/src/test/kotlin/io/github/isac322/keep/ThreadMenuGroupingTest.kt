@@ -16,7 +16,7 @@ import org.junit.Test
 
 class ThreadMenuGroupingTest {
     @Test
-    fun emptyGroupsAddNoDividersOrActionIndexes() {
+    fun emptyGroupsAddNoDividers() {
         fun dividerIndices(vararg sizes: Int) = buildList {
             forEachThreadSheetGroup(sizes.size, { sizes[it] }) { _, firstIndex ->
                 if (firstIndex > 0) add(firstIndex)

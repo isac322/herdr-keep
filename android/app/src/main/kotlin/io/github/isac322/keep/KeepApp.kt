@@ -10,13 +10,14 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import io.github.isac322.keep.core.initCore
 import io.github.isac322.keep.data.Hub
 import io.github.isac322.keep.data.Store
-import io.github.isac322.keep.diag.DiagSink
 import io.github.isac322.keep.notify.WatchService
 import io.github.isac322.keep.ui.K
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import java.io.File
 
 class KeepApp : Application() {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -31,7 +32,6 @@ class KeepApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        DiagSink.install(this, scope)
         initCore()
         io.github.isac322.keep.term.TermFonts.init(resources)
         store = Store(this)
@@ -41,18 +41,17 @@ class KeepApp : Application() {
             Configuration.UI_MODE_NIGHT_YES
         K.applyAppearance(settings.appearance, systemDark)
         hub = Hub(store, scope)
-        DiagSink.startUploads(hub::diagnosticMachine)
+        // Left behind by pre-release builds.
+        scope.launch(Dispatchers.IO) { File(filesDir, "diag").deleteRecursively() }
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 inForeground.value = true
-                DiagSink.foreground()
                 hub.verifyAll()
             }
 
             override fun onStop(owner: LifecycleOwner) {
                 inForeground.value = false
-                DiagSink.background()
             }
         })
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
@@ -61,10 +60,5 @@ class KeepApp : Application() {
             },
         )
         WatchService.sync(this)
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        DiagSink.configurationChanged(newConfig)
     }
 }

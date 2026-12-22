@@ -5,4 +5,6 @@
     <string name="term_open_link">링크 열기</string>
     <string name="term_no_link_handler">이 링크를 열 수 있는 앱이 없습니다.</string>
     <string name="term_screen_copied">터미널 화면을 복사했습니다</string>
+    <string name="term_link_title">이 링크를 열까요?</string>
+    <string name="term_link_host">링크 텍스트에 표시된 주소와 실제 주소가 다릅니다. 이 링크는 %1$s(으)로 연결됩니다.</string>
 </resources>

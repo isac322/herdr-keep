@@ -16,7 +16,6 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -31,7 +30,6 @@ import io.github.isac322.keep.core.TermFrame
 import io.github.isac322.keep.core.TermKey
 import io.github.isac322.keep.core.TermRun
 import io.github.isac322.keep.data.FitMode
-import io.github.isac322.keep.diag.Diag
 import io.github.isac322.keep.ui.K
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -50,7 +48,7 @@ import kotlin.math.roundToInt
 internal class TerminalCanvasView(context: Context, private val sink: Sink) : View(context) {
 
     interface Sink {
-        fun onGrid(size: GridSize, fit: FitMode, reason: GridReason)
+        fun onGrid(size: GridSize, fit: FitMode)
         fun text(text: String, ctrl: Boolean, alt: Boolean)
         fun key(key: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean)
         fun scroll(lines: Int)
@@ -62,6 +60,8 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         fun inputLease(): Any?
         fun canDisplayPreview(): Boolean
         fun requestComposer(): Boolean
+        /** Ask before following a link whose text names another place than `host`. */
+        fun confirmLink(host: String, open: () -> Unit)
         fun onFrameDrawn(display: TerminalDisplay): Boolean
         fun zoom(factor: Float)
         /** Modifiers latched on the on-screen key bar; consumed by the next key. */
@@ -101,10 +101,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
 
     private var frame: TermFrame? = null
         set(value) {
-            if (field === value) {
-                invalidatesSkipped++
-                return
-            }
+            if (field === value) return
             val previous = field
             field = value
             val selected = selection
@@ -180,20 +177,18 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
     private val gridPolicy = TerminalGridPolicy()
     private var pendingGridReason: GridReason? = null
     private var committedGrid: GridSize? = null
-    private var imeVisible = false
-    private var imeBucket = 0
     private val commitGrid = Runnable {
         val reason = pendingGridReason ?: return@Runnable
         val insets = ViewCompat.getRootWindowInsets(this)
         val (size, _) = gridPolicy.measure(width, height, imeOcclusion(insets), phoneCellW, phoneCellH, reason)
             ?: return@Runnable
-        publishGrid(size, reason)
+        publishGrid(size)
     }
 
-    private fun publishGrid(size: GridSize, reason: GridReason) {
+    private fun publishGrid(size: GridSize) {
         pendingGridReason = null
         committedGrid = size
-        sink.onGrid(size, fit, reason)
+        sink.onGrid(size, fit)
     }
 
     private fun measureCells() {
@@ -218,30 +213,11 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         return (ime - systemBars).coerceAtLeast(0)
     }
 
-    private val reportImeSettled = Runnable {
-        Diag.event("term.ime", "visible" to imeVisible, "heightPx" to imeBucket)
-        if (imeVisible) committedGrid?.let {
-            Diag.event("term.grid", "cols" to it.cols, "rows" to it.rows, "reason" to GridReason.ImeHold.wire, "remote" to false)
-        }
-    }
-
-    private fun reportIme(insets: WindowInsetsCompat?) {
-        // Inset animations deliver one value per frame; report the state once it settles.
-        val bucket = ((insets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0) / 64) * 64
-        val visible = bucket > 0
-        if (visible == imeVisible && bucket == imeBucket) return
-        imeVisible = visible
-        imeBucket = bucket
-        removeCallbacks(reportImeSettled)
-        postDelayed(reportImeSettled, 300)
-    }
-
     private fun updateGrid(reason: GridReason? = null) {
         val insets = ViewCompat.getRootWindowInsets(this)
-        reportIme(insets)
         val measurement = gridPolicy.measure(width, height, imeOcclusion(insets), phoneCellW, phoneCellH, reason)
         if (committedGrid == null && measurement != null) {
-            publishGrid(measurement.first, measurement.second)
+            publishGrid(measurement.first)
             return
         }
         pendingGridReason = measurement?.second ?: reason ?: pendingGridReason
@@ -251,11 +227,6 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
             removeCallbacks(commitGrid)
             postDelayed(commitGrid, 150)
         }
-    }
-
-    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
-        reportIme(WindowInsetsCompat.toWindowInsetsCompat(insets, this))
-        return super.onApplyWindowInsets(insets)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -270,52 +241,19 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
     var preedit: String = ""
         private set
 
-    private val drawTimes = IntArray(201)
-    private var drawCount = 0
-    private var invalidatesSkipped = 0
-    private val reportDraw = object : Runnable {
-        override fun run() {
-            if (drawCount > 0 || invalidatesSkipped > 0) {
-                Diag.event("term.draw", "count" to drawCount, "p50Ms" to drawPercentile(50),
-                    "p95Ms" to drawPercentile(95), "invalidatesSkipped" to invalidatesSkipped)
-            }
-            drawTimes.fill(0)
-            drawCount = 0
-            invalidatesSkipped = 0
-            postDelayed(this, 10_000)
-        }
-    }
-
-    private fun drawPercentile(percentile: Int): Float {
-        if (drawCount == 0) return 0f
-        var remaining = (drawCount * percentile + 99) / 100
-        for (i in drawTimes.indices) {
-            remaining -= drawTimes[i]
-            if (remaining <= 0) return i / 2f
-        }
-        return 0f
-    }
-
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         updateGrid()
-        postDelayed(reportDraw, 10_000)
     }
 
     override fun onDetachedFromWindow() {
         clearSelection()
-        removeCallbacks(reportDraw)
-        removeCallbacks(reportImeSettled)
         removeCallbacks(commitGrid)
         super.onDetachedFromWindow()
     }
 
     override fun onDraw(canvas: Canvas) {
-        val start = System.nanoTime()
         val painted = drawTerminal(canvas)
-        val bucket = ((System.nanoTime() - start + 250_000) / 500_000).toInt().coerceIn(drawTimes.indices)
-        drawTimes[bucket]++
-        drawCount++
         if (painted && !reportedDraw) display?.let { reportedDraw = sink.onFrameDrawn(it) }
     }
 
@@ -612,22 +550,46 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
     private fun isWebLink(uri: String): Boolean =
         uri.startsWith("https://", ignoreCase = true) || uri.startsWith("http://", ignoreCase = true)
 
-    private fun openLink(text: String): Boolean {
-        if (!isWebLink(text)) return false
+    private fun openLink(cell: TerminalCell): Boolean {
+        val run = runAt(cell) ?: return false
+        val text = run.uri?.takeIf(::isWebLink) ?: return false
         val uri = Uri.parse(text).normalizeScheme()
-        if (uri.host.isNullOrBlank() || uri.encodedAuthority.orEmpty().any { it <= ' ' || it == '\\' }) return false
-        Diag.event("term.link", "scheme" to uri.scheme.orEmpty())
+        val host = uri.host
+        if (host.isNullOrBlank() || uri.encodedAuthority.orEmpty().any { it <= ' ' || it == '\\' }) return false
+        // Only an OSC 8 link can show a different text than its target.
+        if (run.flags.toInt() and 64 != 0 && labelNamesAnotherHost(linkLabel(cell, text), host)) {
+            sink.confirmLink(asciiHost(host)) { startLink(uri) }
+        } else startLink(uri)
+        return true
+    }
+
+    private fun startLink(uri: Uri) {
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
         } catch (_: ActivityNotFoundException) {
             Toast.makeText(context, R.string.term_no_link_handler, Toast.LENGTH_SHORT).show()
         }
-        return true
+    }
+
+    /** The visible text of the link around `cell`, across wrapped rows. */
+    private fun linkLabel(cell: TerminalCell, uri: String): String {
+        val f = frame ?: return ""
+        val range = wordAt(cell) ?: return ""
+        return buildString {
+            for (row in range.start.row..range.end.row) {
+                val from = if (row == range.start.row) range.start.col else 0
+                val to = if (row == range.end.row) range.end.col else f.cols.toInt() - 1
+                for (run in f.lines[row + f.displayOffset.toInt()].runs) {
+                    if (run.uri == uri && run.col.toInt() in from..to) append(visibleText(run))
+                }
+            }
+        }
     }
 
     private fun wordAt(cell: TerminalCell): TerminalRange? {
         val f = frame ?: return null
-        val firstRun = runAt(cell)?.takeUnless { it.flags.toInt() and 32 != 0 } ?: return null
+        // A link may start with concealed cells; its range and label must still resolve from them.
+        val firstRun = runAt(cell)?.takeUnless { it.flags.toInt() and 32 != 0 && it.uri == null } ?: return null
         val url = firstRun.uri
         fun charAt(run: TermRun, col: Int): Char =
             if (run.text.all { it.code < 128 }) run.text[col - run.col.toInt()] else run.text[0]
@@ -736,15 +698,9 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         }
     }
 
-    private fun reportSelection(phase: String) {
-        val size = sink.selectionText().length
-        Diag.event("term.select", "phase" to phase, "chars" to Integer.highestOneBit(size))
-    }
-
     private fun finishSelectionDrag() {
         resetSelectionDrag()
         if (selection == null) return
-        reportSelection("end")
         refreshSelectionActions()
         invalidate()
     }
@@ -810,7 +766,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
 
     fun openSelectedLink() {
         if (!interactive() || draggingSelection) return
-        if (selectedLink()?.let(::openLink) == true) clearSelection()
+        if (selectedLink() != null && selection?.let { openLink(it.start) } == true) clearSelection()
     }
 
     // --- touch ---------------------------------------------------------------------
@@ -851,8 +807,8 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
                 clearSelection()
                 return true
             }
-            val uri = cellAt(e.x, e.y)?.let(::runAt)?.takeUnless { it.flags.toInt() and 32 != 0 }?.uri
-            if ((uri == null || !openLink(uri)) && !sink.requestComposer()) showKeyboard()
+            val cell = cellAt(e.x, e.y)?.takeUnless { (runAt(it)?.flags?.toInt() ?: 0) and 32 != 0 }
+            if ((cell == null || !openLink(cell)) && !sink.requestComposer()) showKeyboard()
             return true
         }
 
@@ -861,7 +817,6 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
             val range = cellAt(e.x, e.y)?.let(::wordAt) ?: return
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             applySelection(range)
-            reportSelection("start")
             beginSelectionDrag(e.getPointerId(0), e.x, e.y, range)
         }
 

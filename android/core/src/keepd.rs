@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::CoreError;
+use crate::lines::{MAX_LINE, read_line};
 
 pub const SCHEMA_VERSION: u32 = 3;
 
@@ -36,7 +37,8 @@ impl Keepd {
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let (r, mut w) = tokio::io::split(stream);
-        let mut lines = BufReader::new(r).lines();
+        let mut r = BufReader::new(r);
+        let mut line = Vec::new();
         let hello = json!({
             "type": "hello",
             "id": "hello-0",
@@ -53,16 +55,21 @@ impl Keepd {
             .map_err(CoreError::other)?;
         w.flush().await.map_err(CoreError::other)?;
         let welcome = loop {
-            let line = tokio::time::timeout(Duration::from_secs(15), lines.next_line())
-                .await
-                .map_err(|_| CoreError::Unavailable {
-                    detail: "herdr-keepd did not answer hello".into(),
-                })?
-                .map_err(CoreError::other)?
-                .ok_or_else(|| CoreError::Unavailable {
+            let more = tokio::time::timeout(
+                Duration::from_secs(15),
+                read_line(&mut r, &mut line, MAX_LINE),
+            )
+            .await
+            .map_err(|_| CoreError::Unavailable {
+                detail: "herdr-keepd did not answer hello".into(),
+            })?
+            .map_err(CoreError::other)?;
+            if !more {
+                return Err(CoreError::Unavailable {
                     detail: "herdr-keepd closed during hello".into(),
-                })?;
-            let v: Value = match serde_json::from_str(line.trim()) {
+                });
+            }
+            let v: Value = match serde_json::from_slice(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
@@ -99,9 +106,9 @@ impl Keepd {
         let reader = kd.clone();
         tokio::spawn(async move {
             let reason = loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => reader.on_line(&line, &on_event),
-                    Ok(None) => break "herdr-keepd closed the connection".to_string(),
+                match read_line(&mut r, &mut line, MAX_LINE).await {
+                    Ok(true) => reader.on_line(&line, &on_event),
+                    Ok(false) => break "herdr-keepd closed the connection".to_string(),
                     Err(e) => break e.to_string(),
                 }
             };
@@ -114,8 +121,8 @@ impl Keepd {
         Ok(kd)
     }
 
-    fn on_line(&self, line: &str, on_event: &EventSink) {
-        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+    fn on_line(&self, line: &[u8], on_event: &EventSink) {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return;
         };
         match v.get("type").and_then(Value::as_str) {

@@ -71,7 +71,12 @@
     <string name="st_archived">보관된 스레드</string>
     <string name="st_about">앱 정보</string>
     <string name="st_version">Android용 Keep %1$s</string>
-    <string name="st_fonts">포함된 글꼴: JetBrains Mono (OFL), Nerd Fonts 기호 (MIT/OFL), Noto Sans Symbols 2 (OFL).</string>
+    <string name="st_licenses">오픈소스 라이선스</string>
+    <string name="st_trademarks">에이전트 이름과 로고는 각 소유자의 상표입니다. 사용 중인 에이전트를 구분하기 위해 표시하며, 소유자의 보증을 뜻하지 않습니다.</string>
+    <string name="st_license_android">Android 라이브러리</string>
+    <string name="st_license_rust">Rust 라이브러리</string>
+    <string name="st_license_rust_std">Rust 표준 라이브러리</string>
+    <string name="st_license_jna">JNA 및 libffi</string>
     <string name="st_summary_pair">%1$s · %2$s</string>
     <string name="st_summary_custom">사용자 설정</string>
     <string name="st_summary_default_layout">기본 배치</string>

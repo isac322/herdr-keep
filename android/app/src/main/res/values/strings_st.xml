@@ -71,7 +71,16 @@
     <string name="st_archived">Archived threads</string>
     <string name="st_about">About</string>
     <string name="st_version">Keep for Android %1$s</string>
-    <string name="st_fonts">Bundled fonts: JetBrains Mono (OFL), Nerd Fonts symbols (MIT/OFL), Noto Sans Symbols 2 (OFL).</string>
+    <string name="st_licenses">Open-source licenses</string>
+    <string name="st_trademarks">Agent names and logos are trademarks of their owners. They identify the agents you run and do not imply endorsement.</string>
+    <string name="st_license_android">Android libraries</string>
+    <string name="st_license_rust">Rust libraries</string>
+    <string name="st_license_rust_std">Rust standard library</string>
+    <string name="st_license_jna">JNA and libffi</string>
+    <string name="st_license_jetbrains_mono" translatable="false">JetBrains Mono</string>
+    <string name="st_license_nerd_fonts" translatable="false">Nerd Fonts</string>
+    <string name="st_license_noto_symbols" translatable="false">Noto Sans Symbols 2</string>
+    <string name="st_license_lucide" translatable="false">Lucide</string>
     <string name="st_summary_pair">%1$s · %2$s</string>
     <string name="st_summary_custom">Custom</string>
     <string name="st_summary_default_layout">Default layout</string>

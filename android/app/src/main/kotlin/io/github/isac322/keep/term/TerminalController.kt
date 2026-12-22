@@ -13,9 +13,6 @@ import io.github.isac322.keep.core.TermKey
 import io.github.isac322.keep.core.TermTheme
 import io.github.isac322.keep.core.TerminalListener
 import io.github.isac322.keep.core.TerminalSession
-import io.github.isac322.keep.diag.Diag
-import io.github.isac322.keep.diag.TerminalAttachStage
-import io.github.isac322.keep.diag.TerminalAttachTrace
 import io.github.isac322.keep.data.FitMode
 import io.github.isac322.keep.data.MachineConn
 import io.github.isac322.keep.data.ConnStatus
@@ -60,26 +57,6 @@ private val expirePreviews = object : Runnable {
 }
 private fun nanosToDelay(nanos: Long) = (nanos + 999_999L) / 1_000_000L
 
-/** Hand off navigation timing once without sending the selected identity to diagnostics. */
-internal object TerminalSelectionTiming {
-    private var pending: Pair<String, Long>? = null
-
-    fun selected(key: String) {
-        pending = key to System.nanoTime()
-    }
-
-    internal fun consume(key: String): Long? {
-        val (candidate, at) = pending ?: return null
-        if (System.nanoTime() - at >= 10_000_000_000L) {
-            pending = null
-            return null
-        }
-        if (key != candidate) return null
-        pending = null
-        return at
-    }
-}
-
 /** The remote size claimed by this attachment, independent of the view's lifetime. */
 internal class TerminalGridReport {
     private var sentCols = 0
@@ -114,7 +91,6 @@ class TerminalController(
     val address: String,
     initialFit: FitMode,
     private val coreId: String,
-    private val startedAt: Long = System.nanoTime(),
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val peerAlias = address.substringBefore('/', missingDelimiterValue = "")
@@ -128,15 +104,12 @@ class TerminalController(
     private val _state = MutableStateFlow<AttachState>(AttachState.Connecting)
     val state: StateFlow<AttachState> = _state.asStateFlow()
 
-    private var trace: TerminalAttachTrace? = null
     private var machine: Machine? = null
     private var attempt: Attempt? = null
     private var retry: Job? = null
     private var closed = false
-    private var previewDrawn = false
     private var phoneCols = 0
     private var phoneRows = 0
-    private var gridReason = GridReason.Size
     private val gridReport = TerminalGridReport()
     private var canvas: WeakReference<TerminalCanvasView>? = null
     var fit: FitMode = initialFit
@@ -173,7 +146,7 @@ class TerminalController(
     private fun onlineMachine(): Machine? =
         if (conn.state.value.status is ConnStatus.Online) conn.machine else null
 
-    private inner class Attempt(val machine: Machine, val trace: TerminalAttachTrace) : TerminalListener {
+    private inner class Attempt(val machine: Machine) : TerminalListener {
         val generation = Any()
         var session: TerminalSession? = null
         var framePending = false
@@ -220,8 +193,6 @@ class TerminalController(
             if (!hasFirstFrame) {
                 hasFirstFrame = true
                 emptyFrameFallback?.cancel()
-                if (!framePending) trace.mark(TerminalAttachStage.InitialSnapshot)
-                trace.mark(TerminalAttachStage.FirstFrame)
             }
             framePending = false
         }
@@ -231,8 +202,7 @@ class TerminalController(
             if (!isCurrent() || s.isClosed()) return
             clearModifiers()
             _state.value = AttachState.Live
-            trace.mark(TerminalAttachStage.Usable)
-            if (fit == FitMode.Phone && sendPhoneGrid(s)) logGrid(phoneCols, phoneRows, gridReason, remote = true)
+            if (fit == FitMode.Phone) sendPhoneGrid(s)
             if (K.isLight != themeLight) applyTheme()
             if (fit == FitMode.Desktop) {
                 gridReport.reset()
@@ -242,7 +212,6 @@ class TerminalController(
     }
 
     fun start() {
-        beginTrace(startedAt)
         warmPreview?.expiresAt?.let { expiresAt ->
             scope.launch {
                 val remaining = expiresAt - SystemClock.elapsedRealtimeNanos()
@@ -273,13 +242,6 @@ class TerminalController(
         warmPreview?.let { SystemClock.elapsedRealtimeNanos() - it.expiresAt < 0 &&
             onlineMachine() === warmMachine && previewMatches(it.frame, mode) } == true
 
-    private fun beginTrace(startedAt: Long = System.nanoTime()) {
-        trace = Diag.terminalAttach(startedAt).also {
-            it.mark(TerminalAttachStage.Init)
-            if (phoneCols > 0) it.mark(TerminalAttachStage.Grid)
-        }
-    }
-
     private fun onMachine(online: Machine?) {
         if (online !== machine) {
             if (machine != null) {
@@ -292,10 +254,8 @@ class TerminalController(
                 }
                 _state.value = AttachState.Connecting
                 _frame.value = null
-                beginTrace()
             }
             machine = online
-            if (online != null) trace?.mark(TerminalAttachStage.MachineReady)
         }
         if (online !== warmMachine) clearPreview()
         maybeAttach()
@@ -305,7 +265,7 @@ class TerminalController(
         val m = machine ?: return
         if (closed || onlineMachine() !== m || phoneCols == 0 || attempt != null ||
             retry?.isActive == true || _state.value != AttachState.Connecting) return
-        val a = Attempt(m, checkNotNull(trace))
+        val a = Attempt(m)
         attempt = a
         scope.launch {
             val rec = conn.state.value.terminals[address]
@@ -314,7 +274,6 @@ class TerminalController(
             val rows = if (phone) phoneRows else rec?.rows ?: phoneRows
             a.themeLight = K.isLight
             val theme = currentTerminalTheme()
-            a.trace.mark(TerminalAttachStage.Request)
             try {
                 // Collect the result even if we leave while the RPC is in flight, so a late
                 // attachment is detached instead of remaining open on the remote machine.
@@ -329,13 +288,9 @@ class TerminalController(
                     s.detach()
                     return@launch
                 }
-                a.trace.mark(TerminalAttachStage.Reply)
                 a.session = s
                 // A phone attach claims its requested grid. A resumed desktop attach does not.
-                if (phone) {
-                    gridReport.reset(cols, rows)
-                    logGrid(cols, rows, GridReason.Size, remote = true)
-                } else gridReport.reset()
+                if (phone) gridReport.reset(cols, rows) else gridReport.reset()
                 a.publishFrame() // A listener notification may already have arrived.
                 if (!a.hasFirstFrame) a.emptyFrameFallback = scope.launch {
                     // A confirmed attach may be silent. The local engine's fresh snapshot, never
@@ -373,7 +328,6 @@ class TerminalController(
     }
 
     private fun fail(a: Attempt, message: String) {
-        a.trace.mark(TerminalAttachStage.Failed)
         disposeAttempt(a)
         clearPreview()
         _frame.value = null
@@ -392,8 +346,6 @@ class TerminalController(
             else -> {
                 _frame.value = null
                 _state.value = AttachState.Connecting
-                beginTrace()
-                if (onlineMachine() === a.machine) trace?.mark(TerminalAttachStage.MachineReady)
                 // Back off if an online machine drops the stream; a new connection can go immediately.
                 retry = scope.launch {
                     delay(500)
@@ -408,14 +360,7 @@ class TerminalController(
         if (_state.value != AttachState.Live) null else attempt?.takeIf { it.isCurrent() }?.session?.takeUnless { it.isClosed() }
 
     internal fun onFrameDrawn(display: TerminalDisplay): Boolean {
-        if (display.preview) {
-            if (_frame.value !== display) return false
-            if (!previewDrawn) {
-                previewDrawn = true
-                trace?.mark(TerminalAttachStage.Preview)
-            }
-            return true
-        }
+        if (display.preview) return _frame.value === display
         // A busy PTY can publish the next frame before Compose draws the previous one.
         val a = attempt ?: return false
         if (!a.isCurrent() || display.generation !== a.generation) return false
@@ -430,18 +375,14 @@ class TerminalController(
 
     internal fun retryAttach() {
         if (_state.value !is AttachState.Error || onlineMachine() == null) return
-        beginTrace()
-        trace?.mark(TerminalAttachStage.MachineReady)
         _state.value = AttachState.Connecting
         maybeAttach()
     }
 
     /** Report the first grid immediately; apply subsequent fit and geometry changes together. */
-    internal fun onGrid(size: GridSize, mode: FitMode, reason: GridReason) {
-        if (phoneCols == 0) trace?.mark(TerminalAttachStage.Grid)
+    internal fun onGrid(size: GridSize, mode: FitMode) {
         phoneCols = size.cols
         phoneRows = size.rows
-        gridReason = reason
         val fitChanged = mode != fit
         fit = mode
         val s = liveSession()
@@ -455,17 +396,13 @@ class TerminalController(
                 attempt?.let(::followDesktopSize)
             }
         }
-        val remote = s != null && mode == FitMode.Phone && sendPhoneGrid(s)
-        logGrid(size.cols, size.rows, reason, remote)
+        if (s != null && mode == FitMode.Phone) sendPhoneGrid(s)
         maybeAttach()
     }
 
-    private fun logGrid(cols: Int, rows: Int, reason: GridReason, remote: Boolean) {
-        Diag.event("term.grid", "cols" to cols, "rows" to rows, "reason" to reason.wire, "remote" to remote)
-    }
-
-    private fun sendPhoneGrid(s: TerminalSession): Boolean =
+    private fun sendPhoneGrid(s: TerminalSession) {
         gridReport.sendIfChanged(phoneCols, phoneRows) { cols, rows -> s.resize(cols.toUShort(), rows.toUShort()) }
+    }
 
     /** Repaint the live terminal without changing its grid or claiming the PTY size. */
     fun applyTheme() {

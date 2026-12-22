@@ -9,6 +9,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::hc::{Hc, StreamMsg};
 use crate::keepd::Keepd;
+use crate::lines::MAX_LINE;
 use crate::ssh::{self, SshHandle, Target};
 use crate::term::{AttachStream, TermTheme, TerminalListener, TerminalSession};
 use crate::{CoreError, KeySigner, runtime};
@@ -47,13 +48,6 @@ pub struct AttachRequest {
     pub observe: bool,
     /// Join passively: take the size only if nobody leads.
     pub resumed: bool,
-}
-
-#[derive(uniffi::Record)]
-pub struct ExecOutput {
-    pub code: Option<u32>,
-    pub stdout: String,
-    pub stderr: String,
 }
 
 #[uniffi::export(with_foreign)]
@@ -187,8 +181,8 @@ impl Machine {
         // server forbids stream-local forwarding.
         let stream = match ssh.channel_open_direct_streamlocal(sock.clone()).await {
             Ok(ch) => ch.into_stream(),
-            Err(e) => {
-                log::warn!("streamlocal refused ({e}); falling back to nc -U");
+            Err(_) => {
+                log::warn!("streamlocal refused; falling back to nc -U");
                 let ch = ssh.channel_open_session().await.map_err(CoreError::other)?;
                 ch.exec(true, format!("exec nc -U '{sock}'").as_str())
                     .await
@@ -216,6 +210,9 @@ impl Machine {
                     match msg {
                         StreamMsg::Data(bytes) => {
                             hc2.credit(ch, bytes.len());
+                            if buf.len() + bytes.len() > MAX_LINE {
+                                buf.clear(); // Not a line we could use; resume at the next one.
+                            }
                             buf.extend_from_slice(&bytes);
                             // One JSON message per frame, or newline-delimited.
                             if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
@@ -322,15 +319,16 @@ impl Machine {
         .await
     }
 
-    /// Replace the pre-upgrade key without interrupting the live session.
+    /// Replace the pre-upgrade key without interrupting the live session. Succeeds
+    /// only once the server no longer accepts the old key.
     pub async fn switch_key(
         self: Arc<Self>,
         signer: Arc<dyn KeySigner>,
-        legacy_public_key: String,
+        legacy_private_key: String,
     ) -> Result<(), CoreError> {
         on_rt(async move {
             let (_, _, live) = self.current().await?;
-            ssh::switch_key(&live, self.target(), signer, &legacy_public_key).await
+            ssh::switch_key(&live, self.target(), signer, &legacy_private_key).await
         })
         .await
     }
@@ -362,20 +360,6 @@ impl Machine {
             })?;
             let params: Value = serde_json::from_str(&params_json).map_err(CoreError::other)?;
             Ok(keepd.call(&method, params, RPC_TIMEOUT).await?.to_string())
-        })
-        .await
-    }
-
-    /// Run a command over SSH (no terminal).
-    pub async fn exec(self: Arc<Self>, command: String) -> Result<ExecOutput, CoreError> {
-        on_rt(async move {
-            let (_, _, ssh) = self.current().await?;
-            let out = ssh::exec(&ssh, &command, Duration::from_secs(60)).await?;
-            Ok(ExecOutput {
-                code: out.code,
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            })
         })
         .await
     }

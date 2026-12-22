@@ -164,7 +164,7 @@ fn main() {
         let mut ok = false;
         for _ in 0..50 {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if s.text(200).lines().any(|l| l.trim() == "keep-smoke 한글") {
+            if screen(&s.snapshot()).any(|l| l == "keep-smoke 한글") {
                 ok = true;
                 break;
             }
@@ -178,7 +178,9 @@ fn main() {
             f.cursor_row,
             f.cursor_col
         );
-        println!("--- screen ---\n{}\n---", s.text(30));
+        println!("--- screen ---");
+        screen(&f).for_each(|line| println!("{line}"));
+        println!("---");
         s.detach();
         m.clone()
             .hc_call(

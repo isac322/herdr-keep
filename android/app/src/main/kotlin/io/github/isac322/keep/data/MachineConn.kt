@@ -37,6 +37,7 @@ sealed interface ConnStatus {
 /** Everything one SSH connection knows. */
 data class ConnSnapshot(
     val status: ConnStatus = ConnStatus.Idle,
+    /** The machine may still accept the pre-upgrade key, even if this login used the device key. */
     val usesLegacyKey: Boolean = false,
     val localCoreId: String? = null,
     /** core id → keepd machine snapshot. */
@@ -77,7 +78,7 @@ class MachineConn(
     private val keyRetry = MutableStateFlow(0L)
 
     init {
-        scope.launch { for (f in inbox) runCatching(f).onFailure { Log.w(TAG, "event", it) } }
+        scope.launch { for (f in inbox) runCatching(f).onFailure { Log.w(TAG, "Cannot apply an event: ${it.javaClass.simpleName}") } }
     }
 
     fun start() {
@@ -130,11 +131,16 @@ class MachineConn(
         if (!_state.value.usesLegacyKey) return true
         val live = machine ?: return false
         store.deviceKey.probe()
-        val oldPublicKey = store.beginKeySwitch(entry) ?: return true
-        live.switchKey(store.deviceKey, oldPublicKey)
+        val oldKey = store.beginKeySwitch(entry) ?: return true
+        live.switchKey(store.deviceKey, oldKey)
+        finishKeySwitch()
+        return true
+    }
+
+    /** Also the user's word that they removed the old key themselves. */
+    internal fun finishKeySwitch() {
         store.finishKeySwitch(entry)
         _state.update { it.copy(usesLegacyKey = false) }
-        return true
     }
 
     fun acceptHostKey(fp: String) {
@@ -164,7 +170,7 @@ class MachineConn(
                 val info = m.connect(store.deviceKey, legacy)
                 val usesLegacy = withContext(Dispatchers.IO) {
                     runCatching { store.noteConnectionKey(entry, info.usedLegacyKey) }
-                        .onFailure { Log.w(TAG, "Cannot save SSH key migration progress", it) }
+                        .onFailure { Log.w(TAG, "Cannot save SSH key migration progress: ${it.javaClass.simpleName}") }
                         .getOrElse { info.usedLegacyKey || store.needsKeySwitch(entry.id) }
                 }
                 machine = m
@@ -174,8 +180,8 @@ class MachineConn(
                 }
                 if (info.keepdAvailable) refreshKeep()
                 refreshDoc(info.coreId, null)
-                val reason = disconnected.receive()
-                Log.i(TAG, "${entry.label} disconnected: $reason")
+                disconnected.receive()
+                Log.i(TAG, "Disconnected")
                 machine = null
                 m.disconnect()
                 _state.update { it.copy(status = ConnStatus.Connecting) }
@@ -200,7 +206,7 @@ class MachineConn(
                 machine = null
                 m.disconnect()
                 _state.update { it.copy(status = ConnStatus.Failed(friendly(e), System.currentTimeMillis() + backoff)) }
-                Log.w(TAG, "connect ${entry.label}: ${friendly(e)}")
+                Log.w(TAG, "Cannot connect: ${e.javaClass.simpleName}")
                 kotlinx.coroutines.withTimeoutOrNull(backoff) { wake.receive() }
                 backoff = (backoff * 2).coerceAtMost(30_000L)
             }
@@ -351,7 +357,7 @@ class MachineConn(
         val res = runCatching {
             json.parseToJsonElement(m.keepCall("state.snapshot", """{"machine":"all"}"""))
         }.getOrElse {
-            Log.w(TAG, "state.snapshot", it)
+            Log.w(TAG, "Cannot read state.snapshot: ${it.javaClass.simpleName}")
             return
         }
         val local = res["local_core_id"].str()

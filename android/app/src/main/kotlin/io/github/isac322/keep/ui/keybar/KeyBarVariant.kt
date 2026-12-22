@@ -10,7 +10,7 @@ import io.github.isac322.keep.R
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.term.TerminalController
 
-/** Key bar layouts under side-by-side trial. `id` is the persisted `Settings.keyBarStyle` value. */
+/** Selectable key bar layouts. `id` is the persisted `Settings.keyBarStyle` value. */
 internal enum class KeyBarStyle(val id: String, @StringRes val title: Int, @StringRes val usage: Int) {
     Current("current", R.string.kb_layout_current, R.string.kb_layout_current_desc),
     Grid("grid", R.string.kb_layout_grid, R.string.kb_layout_grid_desc),

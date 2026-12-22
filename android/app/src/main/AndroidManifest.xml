@@ -33,6 +33,12 @@
             </intent-filter>
         </activity>
 
+        <!-- Opens a thread from Keep's own notifications; other apps can't start it. -->
+        <activity-alias
+            android:name=".ThreadLink"
+            android:exported="false"
+            android:targetActivity=".MainActivity" />
+
         <service
             android:name=".notify.WatchService"
             android:exported="false"

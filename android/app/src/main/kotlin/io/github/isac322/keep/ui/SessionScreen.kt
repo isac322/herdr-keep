@@ -21,9 +21,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import io.github.isac322.keep.term.LiveEdit
 import kotlinx.coroutines.flow.drop
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.os.PersistableBundle
 import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -67,6 +69,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.SubdirectoryArrowRight
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -120,13 +123,13 @@ import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.data.get
 import io.github.isac322.keep.data.str
 import io.github.isac322.keep.term.AttachState
-import io.github.isac322.keep.term.GridReason
 import io.github.isac322.keep.term.GridSize
 import io.github.isac322.keep.term.TerminalCanvasView
 import io.github.isac322.keep.term.TerminalController
 import io.github.isac322.keep.term.TerminalDisplay
-import io.github.isac322.keep.term.TerminalSelectionTiming
 import io.github.isac322.keep.term.TerminalRange
+import io.github.isac322.keep.term.isPlainPath
+import io.github.isac322.keep.term.readUpTo
 import io.github.isac322.keep.ui.keybar.KeyBarContext
 import io.github.isac322.keep.ui.keybar.KeyBarLayoutSpec
 import io.github.isac322.keep.ui.keybar.KeyBarShared
@@ -207,7 +210,7 @@ internal fun SessionScreen(
             if (session.unread || session.lastTurn > session.seenTurn) hub.markSeen(session)
             if (session.attention == Attention.Woke) hub.dismissWoke(session)
         } catch (e: Exception) {
-            android.util.Log.w("KeepUi", "mark seen ${session.key}", e)
+            android.util.Log.w("KeepUi", "Cannot mark a thread as seen: ${e.javaClass.simpleName}")
         }
     }
     if (visible) {
@@ -228,8 +231,7 @@ internal fun SessionScreen(
 
     val controller = current?.takeUnless { session.unloaded }?.let { tab ->
         val c = remember(conn, session.coreId, tab.address) {
-            TerminalController(conn, tab.address, settings.fitMode, session.coreId,
-                TerminalSelectionTiming.consume(session.key) ?: System.nanoTime())
+            TerminalController(conn, tab.address, settings.fitMode, session.coreId)
         }
         DisposableEffect(c) {
             c.start()
@@ -248,8 +250,7 @@ internal fun SessionScreen(
         controls.copy = controller?.takeIf { ready }?.let { terminal ->
             {
                 terminal.copyScreen()?.let { text ->
-                    ctx.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText(resources.getString(R.string.ss_terminal), text))
+                    ctx.copyTerminalText(resources.getString(R.string.ss_terminal), text)
                     showToast(resources.getString(R.string.term_screen_copied))
                 }
             }
@@ -315,7 +316,6 @@ internal fun SessionScreen(
             header({
                 SessionTabs(tabs, activeIndex, tabScroll, Modifier.fillMaxWidth()) {
                     if (it != activeIndex) {
-                        TerminalSelectionTiming.selected(session.key)
                         selectedAddress = tabs[it].address
                     }
                 }
@@ -456,6 +456,21 @@ private fun TerminalHost(
     var selectionActive by remember { mutableStateOf(false) }
     BackHandler(enabled = visible && selectionActive) { c.dismissSelection() }
     LaunchedEffect(c, visible) { if (!visible) c.dismissSelection() }
+    var hiddenLink by remember(c) { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    hiddenLink?.let { (host, open) ->
+        AlertDialog(
+            onDismissRequest = { hiddenLink = null },
+            title = { Text(stringResource(R.string.term_link_title)) },
+            text = { Text(stringResource(R.string.term_link_host, host)) },
+            confirmButton = {
+                KButton(stringResource(R.string.term_open_link), { hiddenLink = null; open() },
+                    Modifier.heightIn(min = 48.dp), Tone.Primary)
+            },
+            dismissButton = {
+                KButton(stringResource(R.string.sb_cancel), { hiddenLink = null }, Modifier.heightIn(min = 48.dp), Tone.Quiet)
+            },
+        )
+    }
     val terminalLabel = stringResource(R.string.ss_terminal_address, c.address)
     val terminalBg = K.termBg
     Box(Modifier.fillMaxSize().background(K.canvas).padding(start = 4.dp, end = 2.dp)) {
@@ -463,7 +478,7 @@ private fun TerminalHost(
             modifier = Modifier.fillMaxSize().clipToBounds().semantics { contentDescription = terminalLabel },
             factory = { ctx ->
                 TerminalCanvasView(ctx, object : TerminalCanvasView.Sink {
-                    override fun onGrid(size: GridSize, fit: FitMode, reason: GridReason) = c.onGrid(size, fit, reason)
+                    override fun onGrid(size: GridSize, fit: FitMode) = c.onGrid(size, fit)
                     override fun text(text: String, ctrl: Boolean, alt: Boolean) { c.text(text, ctrl, alt) }
                     override fun key(key: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean) { c.key(key, ctrl, alt, shift) }
                     override fun scroll(lines: Int) { c.scroll(lines) }
@@ -479,6 +494,7 @@ private fun TerminalHost(
                         request()
                         return true
                     }
+                    override fun confirmLink(host: String, open: () -> Unit) { hiddenLink = host to open }
                     override fun onFrameDrawn(display: TerminalDisplay) = c.onFrameDrawn(display)
                     override fun zoom(factor: Float) = currentZoom(factor)
                     override fun takeModifiers() = c.takeModifiers()
@@ -726,8 +742,7 @@ private fun TerminalSelectionBar(c: TerminalController, hasLink: Boolean) {
         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         SelectionButton(stringResource(R.string.term_copy), Modifier.weight(1f)) {
             c.copySelection()?.let { text ->
-                ctx.getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText(terminalLabel, text))
+                ctx.copyTerminalText(terminalLabel, text)
             }
         }
         SelectionButton(stringResource(R.string.term_select_all), Modifier.weight(1f), c::selectAll)
@@ -742,6 +757,13 @@ private fun SelectionButton(label: String, modifier: Modifier, action: () -> Uni
         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
         Text(label, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
+}
+
+/** Terminals show secrets: keep the text out of the system's clipboard preview. */
+private fun Context.copyTerminalText(label: String, text: String) {
+    val clip = ClipData.newPlainText(label, text)
+    clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+    getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
 }
 
 /** Hardware keys the live field hands to the terminal instead of editing its own text. */
@@ -768,9 +790,9 @@ private suspend fun uploadImage(
     canSend: () -> Boolean,
 ): String? = runCatching {
     val bytes = withContext(Dispatchers.IO) {
-        ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error(ctx.getString(R.string.ss_image_unreadable))
+        val stream = ctx.contentResolver.openInputStream(uri) ?: error(ctx.getString(R.string.ss_image_unreadable))
+        stream.use { it.readUpTo(8 * 1024 * 1024) } ?: error(ctx.getString(R.string.ss_image_too_large))
     }
-    if (bytes.size > 8 * 1024 * 1024) error(ctx.getString(R.string.ss_image_too_large))
     val mime = ctx.contentResolver.getType(uri) ?: "image/png"
     val ext = mime.substringAfter('/').replace("jpeg", "jpg")
     if (!canSend()) return null
@@ -782,7 +804,7 @@ private suspend fun uploadImage(
             put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
         },
     )
-    res["path"].str() ?: error(ctx.getString(R.string.ss_image_no_path))
+    res["path"].str()?.takeIf(::isPlainPath) ?: error(ctx.getString(R.string.ss_image_no_path))
 }.onFailure {
     if (it is CancellationException) throw it
     toast(ctx.getString(R.string.ss_upload_error, it.message ?: it.toString()))

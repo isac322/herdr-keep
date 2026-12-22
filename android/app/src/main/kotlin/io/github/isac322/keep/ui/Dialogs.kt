@@ -190,9 +190,9 @@ fun SnoozeSheet(
     var invalidFor by remember { mutableStateOf<String?>(null) }
     val invalid = invalidFor == value
     val preview = remember(value, now) { customSnooze(value, now) }
-    ThreadSheet(onDismiss, stringResource(R.string.sb_snooze_until), menu = "snooze", form = true) {
-        val presetRows: @Composable (List<SnoozePreset>, Int) -> Unit = { options, firstIndex ->
-            options.forEachIndexed { index, option ->
+    ThreadSheet(onDismiss, stringResource(R.string.sb_snooze_until), form = true) {
+        val presetRows: @Composable (List<SnoozePreset>) -> Unit = { options ->
+            options.forEach { option ->
                 val target = Instant.ofEpochMilli(option.untilMs).atZone(now.zone)
                 val days = ChronoUnit.DAYS.between(now.toLocalDate(), target.toLocalDate())
                 val minutes = option.afterMinutes
@@ -217,7 +217,6 @@ fun SnoozeSheet(
                 val sub = snoozeTargetLabel(context, option.untilMs, timestampFormat, now, locale)
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
-                        threadSheetPick("snooze", if (minutes == null) "at" else "after", firstIndex + index)
                         val current = System.currentTimeMillis()
                         if (option.afterMinutes != null) onPick(current + option.afterMinutes * 60_000)
                         else if (option.untilMs > current) onPick(option.untilMs)
@@ -234,7 +233,7 @@ fun SnoozeSheet(
             }
         }
         ThreadSheetGroups(
-            ThreadSheetGroup(1) { index ->
+            ThreadSheetGroup(1) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     KField(field, stringResource(R.string.sb_snooze_custom),
@@ -248,16 +247,13 @@ fun SnoozeSheet(
                     KButton(stringResource(R.string.sb_snooze_set), {
                         val input = field.text.toString()
                         val until = customSnooze(input, ZonedDateTime.now())
-                        if (until != null) {
-                            threadSheetPick("snooze", "custom", index)
-                            onPick(until)
-                        } else invalidFor = input
+                        if (until != null) onPick(until) else invalidFor = input
                     }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), tone = Tone.Primary,
                         icon = Icons.Default.Alarm, enabled = value.isNotBlank())
                 }
             },
-            ThreadSheetGroup(after.size) { firstIndex -> presetRows(after, firstIndex) },
-            ThreadSheetGroup(at.size) { firstIndex -> presetRows(at, firstIndex) },
+            ThreadSheetGroup(after.size) { presetRows(after) },
+            ThreadSheetGroup(at.size) { presetRows(at) },
         )
     }
 }
@@ -290,7 +286,7 @@ fun RenameDialog(
 ) {
     val state = remember { TextFieldState(current, TextRange(0, current.length)) }
     val focus = remember { FocusRequester() }
-    ThreadSheet(onDismiss, title, menu = "rename", form = true) {
+    ThreadSheet(onDismiss, title, form = true) {
         LaunchedEffect(Unit) { focus.requestFocus() }
         BasicTextField(
             state = state,
@@ -301,13 +297,9 @@ fun RenameDialog(
                 .heightIn(min = 44.dp).padding(12.dp).focusRequester(focus).semantics { contentDescription = title },
         )
         ThreadSheetRow(stringResource(R.string.sb_save), Icons.Default.Check) {
-            threadSheetPick("rename", "save", 0)
             onSave(state.text.toString().trim().ifEmpty { null })
         }
-        ThreadSheetCancel {
-            threadSheetPick("rename", "cancel", 1)
-            onDismiss()
-        }
+        ThreadSheetCancel(onDismiss)
     }
 }
 
@@ -323,22 +315,13 @@ private fun ConfirmThreadSheet(
     danger: Boolean = true,
     onConfirm: () -> Unit,
 ) {
-    ThreadSheet(onDismiss, title, menu = "confirm") {
+    ThreadSheet(onDismiss, title) {
         Text(body, color = K.muted, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
         ThreadSheetDivider()
-        ThreadSheetRow(confirm, icon, destructive = danger) {
-            threadSheetPick("confirm", "confirm", 0)
-            onConfirm()
-        }
-        if (alt != null) ThreadSheetRow(alt, Icons.Default.HourglassTop) {
-            threadSheetPick("confirm", "alternate", 1)
-            onAlt()
-        }
+        ThreadSheetRow(confirm, icon, destructive = danger, action = onConfirm)
+        if (alt != null) ThreadSheetRow(alt, Icons.Default.HourglassTop, action = onAlt)
         ThreadSheetDivider()
-        ThreadSheetCancel {
-            threadSheetPick("confirm", "cancel", if (alt == null) 1 else 2)
-            onDismiss()
-        }
+        ThreadSheetCancel(onDismiss)
     }
 }
 
@@ -440,13 +423,11 @@ fun rememberThreadActions(
         val session = latest(request)
         val dismiss = { pending = null }
         when {
-            action == ThreadAction.Archive && !session.canArchive -> ThreadSheet(dismiss, stringResource(R.string.sb_archive_blocked),
-                menu = "archive_blocked") {
+            action == ThreadAction.Archive && !session.canArchive -> ThreadSheet(dismiss, stringResource(R.string.sb_archive_blocked)) {
                 Text(stringResource(if (session.archiveBlockedReason == "self_busy") R.string.sb_archive_blocked_working
                     else R.string.sb_archive_blocked_children), color = K.muted, modifier = Modifier.padding(horizontal = 16.dp))
                 ThreadSheetDivider()
                 ThreadSheetRow(stringResource(R.string.sb_ok), Icons.Default.Info) {
-                    threadSheetPick("archive_blocked", "ok", 0)
                     dismiss()
                 }
             }

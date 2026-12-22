@@ -62,10 +62,10 @@
     <string name="kb_cut_marker">In Current, keys below appear under ⋯ at %1$d dp.</string>
     <string name="kb_customize_current">Customize Current</string>
     <string name="kb_custom_current">Save to apply these changes to Current.</string>
-    <string name="kb_custom_trial">These settings only affect Current. The selected layout has its own keys.</string>
+    <string name="kb_custom_other">These settings only affect Current. The selected layout has its own keys.</string>
     <string name="kb_unsaved">Unsaved changes to Current</string>
     <string name="kb_discard_title">Discard changes to Current?</string>
-    <string name="kb_discard_description">Your selected trial layout stays active.</string>
+    <string name="kb_discard_description">Your selected layout stays active.</string>
     <string name="kb_discard">Discard changes</string>
     <string name="kb_rows">Rows</string>
     <string name="kb_one_row">1 row</string>
@@ -116,16 +116,16 @@
     <string name="kb_label_invalid">Use a label without line breaks or control characters.</string>
     <string name="kb_cancel">Cancel</string>
     <string name="kb_add">Add</string>
-    <string name="kb_layout">Key bar layout (trial)</string>
+    <string name="kb_layout">Key bar layout</string>
     <string name="kb_layout_immediate">Your selection takes effect immediately. Save Current only saves custom rows and keys.</string>
     <string name="kb_layout_current">Current</string>
     <string name="kb_layout_current_desc">Keys appear above the input while the keyboard is up. Tap ⋯ for more keys.</string>
-    <string name="kb_layout_grid">A · Swipe grid</string>
+    <string name="kb_layout_grid">Swipe grid</string>
     <string name="kb_layout_grid_desc">Swipe a key up and release for its alternate. Hold Ctrl or Alt to lock it, or hold an arrow to repeat. Swipe left on the grid for text input only. Tap the grid icon to bring the keys back.</string>
-    <string name="kb_layout_ring">B · Zen ring</string>
+    <string name="kb_layout_ring">Zen ring</string>
     <string name="kb_layout_ring_desc">Tap the handle to open the key ring. On the terminal, double-tap and hold, then slide to a key and release. For arrow keys, hold the handle and drag. Drag farther to repeat faster.</string>
-    <string name="kb_layout_pills">C · State pills</string>
+    <string name="kb_layout_pills">State pills</string>
     <string name="kb_layout_pills_desc">Keys change when the thread waits for approval. Tap the keyboard icon for text input. Hold Ctrl for shortcuts or double-tap it to lock. Open the direction pad and drag its handle to move it.</string>
-    <string name="kb_layout_rail">D · Rail / joystick</string>
+    <string name="kb_layout_rail">Rail / joystick</string>
     <string name="kb_layout_rail_desc">On wide screens, scroll the key rail or open More for shortcuts. On the cover screen, tap the joystick for Enter, push it for an arrow, or hold it for Ctrl (hold again to lock). Drag the grip to move it to another corner.</string>
 </resources>

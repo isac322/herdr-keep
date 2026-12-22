@@ -348,7 +348,7 @@ private fun CurrentEditorControls(
             modifier = Modifier.semantics { heading() },
         )
         Text(
-            stringResource(if (selected == KeyBarStyle.Current) R.string.kb_custom_current else R.string.kb_custom_trial),
+            stringResource(if (selected == KeyBarStyle.Current) R.string.kb_custom_current else R.string.kb_custom_other),
             color = K.muted, style = MaterialTheme.typography.bodySmall,
         )
         if (canSave) {

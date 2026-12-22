@@ -2,7 +2,6 @@ package io.github.isac322.keep.data
 
 import android.util.Log
 import io.github.isac322.keep.core.CoreException
-import io.github.isac322.keep.core.Machine
 import io.github.isac322.keep.ui.BiometricGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +18,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -28,6 +28,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.IOException
 
 data class MachineView(val entry: MachineEntry, val snap: ConnSnapshot)
 
@@ -69,7 +70,7 @@ data class ProjectFavicon(val coreId: String, val path: String)
 
 internal class HubMachineUnavailable : IllegalStateException()
 
-internal enum class KeySwitchIssue { Locked, Offline, Failed }
+internal enum class KeySwitchIssue { Locked, Offline, Unmanaged, Failed }
 
 internal data class KeySwitchState(
     val pending: Set<String> = emptySet(),
@@ -126,13 +127,6 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
 
     fun conn(id: String): MachineConn? = conns.value[id]
 
-    internal fun diagnosticMachine(): Machine? {
-        for (conn in conns.value.values) {
-            if (conn.state.value.status is ConnStatus.Online) conn.machine?.let { return it }
-        }
-        return null
-    }
-
     fun verifyAll() = conns.value.values.forEach { it.verify() }
 
     internal fun retryKeys() = conns.value.values.forEach { it.retryKey() }
@@ -164,9 +158,12 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
                             }
                             issues[id] = KeySwitchIssue.Locked
                             break
+                        } catch (_: CoreException.LegacyKeyUnmanaged) {
+                            issues[id] = KeySwitchIssue.Unmanaged
+                            break
                         } catch (e: Exception) {
                             if (e is CancellationException) throw e
-                            Log.w("KeepHub", "Cannot switch SSH key for ${conn.entry.label}", e)
+                            Log.w("KeepHub", "Cannot switch an SSH key: ${e.javaClass.simpleName}")
                             issues[id] = KeySwitchIssue.Failed
                             break
                         }
@@ -174,6 +171,21 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
                 }
             } finally {
                 _keySwitch.value = KeySwitchState(issues = previousIssues + issues)
+            }
+        }
+    }
+
+    /** The user removed the old key on the machine themselves. */
+    internal fun confirmOldKeyRemoved(id: String) {
+        val conn = conns.value[id] ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                conn.finishKeySwitch()
+                _keySwitch.update { it.copy(issues = it.issues - id) }
+            } catch (e: IOException) {
+                // Not saved, so the cleanup stays pending.
+                Log.w("KeepHub", "Cannot save the old key's removal: ${e.javaClass.simpleName}")
+                _keySwitch.update { it.copy(issues = it.issues + (id to KeySwitchIssue.Failed)) }
             }
         }
     }

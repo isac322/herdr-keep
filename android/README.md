@@ -1,115 +1,116 @@
 # Keep for Android
 
-A native Android client for herdr-keep. It shows your Keep threads from every machine, attaches to their live terminals, and alerts you when an agent needs you. The phone talks to your machines over SSH. Nothing runs between them, and nothing new is installed on the machines.
+A native Android client for herdr-keep. It lists your Keep threads from every machine, opens their live terminals, and alerts you when an agent needs an answer or finishes a turn. The phone connects to your machines directly over SSH, with no relay service in between.
 
-Requirements on each machine: `sshd`, herdr-core (`hc`), and herdr-keepd running. Without keepd, the machine still connects, but Keep features (threads, pin, snooze, new thread) are off.
+The app has its own version and releases, separate from desktop herdr-keep.
 
-## Architecture
+## Requirements
+
+- **Phone:** Android 10 or later, 64-bit ARM, with a screen lock.
+- **Each machine:** an SSH server you can reach from the phone (LAN, VPN or public address), [Herdr](https://herdr.dev)'s `hc`, and a running `herdr-keepd` that supports schema 3 (see [Install](../README.md#install-with-an-agent-recommended)). `herdr-keepd status --json` shows both its state and `schema_range`.
+
+Without `herdr-keepd` a machine still connects, but its Keep features (threads, pin, snooze, new thread) are off. Machines that a connected machine already syncs with through `herdr-keepd` appear in the app too, so you may only need to add one.
+
+## Install
+
+1. Open [Releases](https://github.com/isac322/herdr-keep/releases) and pick the newest one named **Keep for Android** (tag `android-vX.Y.Z`). The release marked "Latest" is always the desktop one.
+2. Download `keep-android-X.Y.Z.apk` and its `.sha256` file, and check them with `sha256sum -c keep-android-X.Y.Z.apk.sha256` (`shasum -a 256 -c` on macOS).
+3. Open the APK on the phone and allow installs from that app.
+
+To update, install a newer APK over the old one. Android accepts it only if it is signed with the same key. Uninstalling the app deletes its SSH key and settings.
+
+## Connect a machine
+
+1. On first launch the app asks you to set up a machine. Later, use **Settings → Machines**.
+2. Tap **Copy install command** and run the command on the machine, as the user the phone will log in as. It adds the phone's public key to `~/.ssh/authorized_keys`. **Show public key** lets you copy or share the key itself.
+3. Enter the host, user and port, then tap **Connect machine** and unlock the key with your fingerprint or screen lock.
+4. The app shows the machine's host key fingerprint. Compare it with the output of this command on the machine, then tap **Trust and connect**:
+
+   ```sh
+   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+   ```
+
+On Android 17 or later, allow **Nearby devices** to reach machines on your Wi-Fi. VPN and mobile data connections do not need it. On Android 13 or later, allow notifications to get alerts.
+
+## Security model
+
+- **The SSH key stays in Android Keystore.** It is an ECDSA P-256 key that cannot be exported. The app uses StrongBox when the phone has it, then other secure hardware, and the Machines screen says where the key is stored.
+- **Signing needs you.** A fingerprint or the screen lock unlocks the key for 5 minutes. In the background the app never prompts: open connections stay open, and if a reconnect needs the key you get an "Unlock Keep to reconnect" notification.
+- **Host keys are confirmed, not trusted silently.** The app does not log in to a new machine until you accept its fingerprint. If a pinned key changes, the app stops, shows the old and new fingerprints, and connects only if you accept the new one.
+- **The key gives a full login.** Whoever can unlock the phone can run commands as that user on your machines. If you lose the phone, delete its `keep-android@…` line from `~/.ssh/authorized_keys` on each machine.
+- **Removing the screen lock destroys the key.** The app then makes a new one, which you add to each machine again.
+- **Data stays between the phone and your machines.** App data is excluded from Android backup.
+
+## Use
+
+- **Layout:** from 600 dp wide, such as an unfolded foldable, a 56 dp sidebar sits beside the terminal. Swipe right to widen it over the terminal and left to collapse it. Narrower screens show one pane with a title bar.
+- **Terminal size:** *Fit to phone* resizes the program to the phone's grid. *Keep desktop size* never resizes it and scales the text instead. Opening the keyboard does not resize the program in either mode.
+- **Input:** text goes to the program as you type, and IME compositions such as Hangul are sent when committed. Attach an image to upload it to the machine and insert its path.
+- **Key bar:** choose a layout under **Settings → Key bar**, or edit the keys, sizes and rows of the Current layout.
+- **Alerts:** with **Stay connected in the background** on, a foreground service keeps the SSH connections open and shows an ongoing notification. There is no push server.
+
+The app does not have the desktop's diff, file and pull request panels.
+
+## How it works
 
 ```mermaid
 flowchart LR
   subgraph Phone
-    UI[Compose UI<br/>Inbox · Session · Machines]
-    VM[Hub / MachineConn<br/>Kotlin StateFlow]
-    TV[TerminalCanvasView<br/>IME · gestures · draw]
-    Core[Rust core .so<br/>UniFFI]
-    UI --> VM
-    UI --> TV
-    VM --> Core
-    TV --> Core
+    UI[Kotlin / Compose UI] --> Core[Rust core via UniFFI]
   end
   subgraph Machine
-    SSHD[sshd]
-    HC[hc connect<br/>herdr-core]
-    KD[herdr-keepd<br/>daemon.sock]
+    SSHD[sshd] --> HC["hc connect<br/>herdr-core"]
+    SSHD --> KD["herdr-keepd<br/>daemon.sock"]
   end
-  Core -- "one SSH connection" --> SSHD
-  SSHD -- "exec channel: framed JSON-RPC" --> HC
-  SSHD -- "direct-streamlocal: NDJSON v3" --> KD
+  Core -- one SSH connection --> SSHD
 ```
 
-One SSH connection per machine carries two channels:
+One SSH connection per machine carries two channels: `hc connect` for terminals, and the `herdr-keepd` socket (through `nc -U` if the server forbids socket forwarding) for threads, in [protocol](../docs/PROTOCOL.md) schema 3.
 
-| Channel | Protocol | Used for |
-|---|---|---|
-| `hc connect` (exec) | herdr-core JSON-RPC, framed mode | terminal list and events, `terminal.attach` streams, `terminal.run`, `terminal.put`, the `herdr-app` document |
-| keepd `daemon.sock` (direct-streamlocal, `nc -U` fallback) | herdr-keepd schema v3 NDJSON | `state.snapshot`, `session.*` actions, `workspace.prepare_thread`, push events |
-
-The phone connects as a keepd client of kind `mobile`, so keepd's local-UID trust applies over SSH just as it does for local CLI tools. Remote peers that a hub machine already reaches with `herdr-keepd connect` appear through `state.snapshot {"machine":"all"}`. Their terminals are attached through the hub's `hc` as `alias/t7`.
-
-### Layers
-
-| Layer | Path | Language | Owns |
-|---|---|---|---|
-| Core | `core/` | Rust (edition 2024) | SSH (`russh`, external ECDSA P-256 signer backed by Android Keystore, pinned host key), herdr-core framed client with flow-control credit, keepd client, terminal engine (`alacritty_terminal`), key and paste encoding, UniFFI surface |
-| Data | `app/src/main/kotlin/.../data` | Kotlin | Machine connections, reconnect with backoff, session model from keepd snapshots and events, actions, new-thread flow |
-| Terminal | `.../term` | Kotlin | Canvas renderer (cell grid, box drawing, wide glyphs, symbol fallback fonts), IME composition, gestures, vsync-batched frames |
-| UI | `.../ui` | Kotlin, Jetpack Compose | Inbox, session, machines, settings, sheets; Keep desktop tokens (0px corners, dark palette) |
-| Alerts | `.../notify` | Kotlin | Foreground service that keeps connections open and posts "needs you" and "turn finished" notifications |
-
-The core holds everything that is protocol- or terminal-shaped. An iOS client can reuse it unchanged through UniFFI's Swift bindings; only the UI and platform glue (Keychain, background modes, APNs) would be new.
-
-### Terminal input and display
-
-- Text from the keyboard is composed in place: Hangul and other IME compositions draw underlined at the cursor and reach the program only when the keyboard commits them.
-- Keys follow the program's modes (application cursor, kitty keyboard disambiguation, bracketed paste). Ctrl and Alt on the key bar latch for the next key.
-- The input field sends edits as you type, so interactive menus can open before you press Enter. Images go to the agent's machine with `terminal.put`, and the path is inserted into the message.
-- **Terminal size** (Settings): *Fit to phone* resizes the program to the phone's grid. *Keep desktop size* never resizes and scales text so the desktop width fits.
-- Scrolling moves through local history on the main screen. In full-screen programs, it sends wheel events (mouse mode) or arrow keys (alternate scroll), as a desktop terminal does.
-
-### New thread
-
-keepd has no single "create session" RPC. herdr-app normally creates the tab. The phone follows the same steps:
-
-1. `workspace.prepare_thread` prepares the worktree, scratch folder, or repo, and returns the folder and launch argv.
-2. `terminal.run` starts the agent with `keep: true`.
-3. A compare-and-swap `doc.set` adds the space and tab to the `herdr-app` document.
-4. `terminal.label` sets `herdr.space` and `herdr.tab`; keepd's reconciler picks the tab up as a session.
-
-## MVP scope
-
-| Area | In this build |
+| Path | Contents |
 |---|---|
-| Machines | Add by host, port, and user; host key pinned on first use; changed-key warning |
-| SSH key | One ECDSA P-256 key in Android Keystore (StrongBox first, then the secure chip), used for every machine. The private key never leaves Keystore. Signing needs a fingerprint or the screen lock, and one unlock lasts 5 minutes, so connecting several machines in a row asks once. In the background Keep never prompts; it keeps live sessions and posts "Unlock Keep to reconnect". Installs with the older Ed25519 key keep working and can switch each machine (or all) to the new key, which updates `authorized_keys` over SSH. If the screen lock is removed, Android destroys the key; Keep makes a new one and asks you to add it again. |
-| Layout | Wide screens (600 dp and up) show a 56 dp sidebar beside the terminal. It shows pinned and other unsettled threads with project, agent and status marks. Working threads sit at the bottom. The terminal header shows the title, status, helper tabs, pin, snooze and ⋯. Narrow screens show a compact bar with the title, ⋯ and thread count. When you have multiple machines, each has a colored label above the terminal and in the sidebar, plus a dot on the collapsed rail. Change the colors in Settings → Machines. |
-| Sidebar | The same sidebar widens under your finger: swipe right on the sidebar or anywhere beside it (terminal or the empty "Pick a thread" pane) to expand it, left to collapse it (back also collapses). Expanded, it looks like the desktop Keep sidebar: pinned and unsettled threads at the top, then Working, Snoozed, and Settled shelves at the bottom (each collapsed until you open it, and remembered). Only a clearly horizontal swipe counts (at least √3 times its vertical travel); a fast flick or crossing halfway decides. Expanded, the sidebar always covers the terminal, so the terminal never resizes. Hold the expanded sidebar's right edge to resize it (240–360 dp). The sidebar's state, width, and shelves are remembered. On narrow screens the count button or a right swipe opens the same sidebar over the terminal. |
-| Settings | Desktop client settings: thread list organization, helper tabs, appearance (system, dark, light) and language (system, English, Korean), and safety prompts. Phone settings: terminal size, font size, key bar. Daemon policies keep coming from keepd: snooze presets and auto-resume. Settings opens from the gear at the bottom of the expanded sidebar; Machines is inside Settings |
-| Key bar | In Settings → Key bar, choose a layout to preview and apply it. Customize Current to set key order, sizes and rows. A: swipe up for the second key or left for text input. B: tap the handle for a centered ring, hold and drag it for arrow keys, or double-tap and hold the terminal to slide to a key. C: use the keyboard button to type, or move the directional pad by its grip. D: use the right rail when unfolded or the floating joystick when folded. |
-| Session | Live terminal; tabs for each pane and helper agent; key bar while typing; compose bar with image attach; Dormant preview and Resume. When a machine cannot connect, a line names the reason and its fix (Unlock, Reconnect, or review the host key) |
-| Terminal | Opening the keyboard does not resize the program: the grid keeps its rows and the cursor row stays in view. Only width, font, or fit changes resize it, once, after the change settles. `http`/`https` URLs and OSC 8 links are underlined and open on tap. Long-press selects a word in place; drag to extend, move the handles, and copy from the floating toolbar. Copy screen text copies what is on screen |
-| Actions | Pin, snooze presets, wake, settle (keep or end helpers), unsettle, rename, unload, archive, end a helper, mark seen on open |
-| New thread | Project, worktree, repo, or scratch; agent picked from what keepd finds on the machine |
-| Alerts | Ongoing connection notification; "needs you" and "turn finished" alerts that open the thread; no alert for the thread on screen |
-| Connection | Reconnect with backoff; on a network change or return to the foreground, every connection must answer a ping within 4s or is redialed at once (about 3s back to a live terminal); a banner shows while reconnecting, and an unsent message stays in the compose bar |
-| Foldables | Two panes from 700dp wide (inbox and session side by side); one pane on the cover screen; folding keeps the open thread |
+| `core/` | Rust: SSH (`russh`), the herdr-core and herdr-keepd clients, terminal engine (`alacritty_terminal`), key encoding |
+| `app/src/main/kotlin/…/data` | Connections, reconnects, session model, Keystore key |
+| `…/term` | Canvas terminal renderer, IME, gestures |
+| `…/ui`, `…/notify` | Screens, sidebar, key bar; foreground service and alerts |
 
-Not in this build: diff, files, and PR panels; handoff between machines; settings sync; push notifications without a resident connection; iOS.
+The agent catalog (`../protocol`) and icons (`../src/icons`) are shared with the desktop mods and bundled as assets.
 
 ## Build
 
-Toolchain: JDK 21, Android SDK 37.2 with NDK 30, Rust with the `aarch64-linux-android` target, and `cargo-ndk`.
+You need JDK 21, stable Rust with the `aarch64-linux-android` target, `cargo-ndk` 4, `cargo-about` 0.9, and these Android SDK packages: `platforms;android-37.2`, `build-tools;37.0.0`, `ndk;30.0.16248370`.
 
 ```sh
+rustup target add aarch64-linux-android
+cargo install --locked cargo-ndk@4.1.2
+cargo install --locked cargo-about@0.9.3 --features cli
+export ANDROID_HOME=/path/to/sdk ANDROID_NDK_HOME=/path/to/sdk/ndk/30.0.16248370
 cd android
-./gradlew :app:assembleRelease      # runs scripts/build-core.sh first
+./gradlew :app:assembleDebug
 ```
 
-`scripts/build-core.sh` builds `libkeep_mobile_core.so` and generates the Kotlin bindings into `app/src/generated/kotlin`. Both outputs are gitignored. Release signing reads `keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`); without it, release builds use the debug key. Keep the release key: Android installs an update only when it is signed with the same key.
+Gradle runs `scripts/build-core.sh` first, which builds the Rust library and generates its Kotlin bindings and license notices. The outputs are gitignored. Add `-Pkeep.skipCore` to reuse them when only Kotlin changed.
 
-Install on a phone: copy the APK over, open it, and allow installs from that app. Then add `~/.ssh/authorized_keys` on each machine with the key shown on the Machines screen.
+Release signing reads `android/keystore.properties` (gitignored: `storeFile`, `storePassword`, `keyAlias`, `keyPassword`) or the environment variables `KEEP_KEYSTORE_FILE`, `KEEP_KEYSTORE_PASSWORD`, `KEEP_KEY_ALIAS` and `KEEP_KEY_PASSWORD`; the environment wins. Without either, `:app:assembleRelease` writes an unsigned APK. An APK you sign yourself cannot update an installed official one.
 
-## Tests
+## Test
 
-| Suite | Command | Covers |
-|---|---|---|
-| Core unit | `cargo test --manifest-path core/Cargo.toml` | frame layout, RPC errors, key, paste, and Hangul encoding, wide-glyph runs, history text, key generation |
-| Core end-to-end | `KEEP_SMOKE_HOST=… KEEP_SMOKE_PORT=… KEEP_SMOKE_KEY=… cargo run --example smoke` | real SSH, host-key pinning, hc and keepd handshakes, run, attach, Korean echo, kill |
-| App unit | `./gradlew :app:testDebugUnitTest` | sidebar buckets and stable order, swipe axis lock and settle (velocity and halfway), label reveal, sidebar width bounds, duplicate resize suppression, live input diffing, key bar layout and config validation, time format, snooze presets |
-| Instrumented | `./gradlew :app:connectedDebugAndroidTest` | IME composition, backspace during composition, Enter paths, latched Ctrl |
+Run these from `android/`:
 
-Manual QA ran on a Pixel 10 Pro Fold emulator (Android 17) against an isolated stack on the build machine: `sshd` on 127.0.0.1:2222 with its own host key and authorized_keys, plus `HC_SESSION=keepqa` for both herdr-core and herdr-keepd, so the real sessions stay untouched. The emulator reaches it at `10.0.2.2:2222`.
+| Suite | Command |
+|---|---|
+| Rust core | `cargo test --manifest-path core/Cargo.toml --locked` |
+| Kotlin unit tests | `./gradlew :app:testDebugUnitTest` |
+| Lint | `./gradlew :app:lintRelease` |
+| Core over real SSH | `cd core && KEEP_SMOKE_HOST=… KEEP_SMOKE_PORT=… KEEP_SMOKE_KEY=<P-256 key file> cargo run --example smoke` |
+| Instrumented (emulator) | `ANDROID_SERIAL=emulator-… ../.agents/skills/herdr-keep-android-qa/scripts/device.sh instrumented` |
 
-## Android 17 note
+Run the instrumented tests and the smoke test only against an emulator and an isolated machine. [The QA skill](../.agents/skills/herdr-keep-android-qa/SKILL.md) sets up both.
 
-On Android 17, open **Settings → Machines** and allow *Nearby devices* to reach private addresses on Wi-Fi. VPN and mobile data connections are exempt. On Android 13 or later, allow notifications under **Settings → Alerts** to receive background updates.
+## Release
+
+`versionName` and `versionCode` live only in `app/build.gradle.kts`. Pushing the tag `android-vX.Y.Z` builds, signs, verifies and publishes the APK. See [the release skill](../.agents/skills/herdr-keep-android-release/SKILL.md).
+
+## License
+
+[MIT](../LICENSE). Bundled fonts keep their own licenses, in `app/src/main/assets/licenses/`.

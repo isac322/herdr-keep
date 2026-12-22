@@ -5,7 +5,6 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import io.github.isac322.keep.core.CoreException
-import io.github.isac322.keep.core.legacyPublicKeyOf
 import java.io.File
 import java.io.IOException
 import java.security.KeyStore
@@ -68,14 +67,45 @@ data class Settings(
      * Kept raw so a bad key bar can never fail decoding the whole settings file.
      */
     val keyBar: kotlinx.serialization.json.JsonElement? = null,
-    /** Key bar layout under trial: current | grid | ring | pills | rail. */
+    /** Key bar layout: current | grid | ring | pills | rail. */
     val keyBarStyle: String = "current",
     /** Palette overrides keyed by herdr-core identity, independent of the SSH connection. */
     val machineColors: Map<String, Int> = emptyMap(),
 )
 
+/** Whether a machine may still accept the pre-upgrade key, whichever key the last login used. */
 @Serializable
-private enum class KeyUse { Legacy, Switching, Device }
+internal enum class KeyUse {
+    /** The old key may still be authorized. */
+    Legacy,
+    /** Replacing it was started; its removal isn't confirmed. */
+    Switching,
+    /**
+     * The device key works, which says nothing about the old one. Earlier builds recorded this
+     * while the old key could still be authorized.
+     */
+    Device,
+    /** The old key was verified gone, or the user says they removed it. */
+    Removed;
+
+    companion object {
+        /** Null means no login since the upgrade: nothing is known yet. */
+        fun needsCleanup(use: KeyUse?, legacyKeyExists: Boolean): Boolean = when (use) {
+            Legacy, Switching -> true
+            Device -> legacyKeyExists
+            Removed, null -> false
+        }
+
+        fun afterLogin(previous: KeyUse?, usedLegacy: Boolean, legacyKeyExists: Boolean): KeyUse = when {
+            previous == Switching -> Switching
+            usedLegacy -> Legacy
+            previous == Removed -> Removed
+            !legacyKeyExists -> Device
+            // The device key working doesn't prove that the old one stopped working.
+            else -> Legacy
+        }
+    }
+}
 
 @Serializable
 private data class Persisted(
@@ -129,17 +159,15 @@ class Store(context: Context) {
     @Synchronized
     fun updateSettings(f: (Settings) -> Settings) = save(state.value.copy(settings = f(state.value.settings)))
 
-    internal fun needsKeySwitch(id: String): Boolean = when (state.value.machineKeys[id]) {
-        KeyUse.Legacy, KeyUse.Switching -> true
-        else -> false
-    }
+    internal fun needsKeySwitch(id: String): Boolean =
+        KeyUse.needsCleanup(state.value.machineKeys[id], legacyKeyFile.exists())
 
     /** A restored or damaged legacy file must not stop an otherwise valid device-key login. */
     @Synchronized
     internal fun legacyPrivateKey(): String? {
         if (!legacyKeyFile.isFile) return null
         return runCatching { readLegacyPrivateKey() }.onFailure {
-            Log.w("KeepStore", "Cannot read the pre-upgrade SSH key", it)
+            Log.w("KeepStore", "Cannot read the pre-upgrade SSH key: ${it.javaClass.simpleName}")
         }.getOrNull()
     }
 
@@ -147,29 +175,24 @@ class Store(context: Context) {
     internal fun noteConnectionKey(entry: MachineEntry, usedLegacy: Boolean): Boolean {
         val current = state.value
         if (current.machines.none { sameSshAccount(it, entry) }) return usedLegacy
-        return when (current.machineKeys[entry.id]) {
-            KeyUse.Switching -> true // A verified login alone doesn't prove the old line was removed.
-            else -> {
-                rememberKeyUse(entry.id, if (usedLegacy) KeyUse.Legacy else KeyUse.Device)
-                if (!usedLegacy) retireUnusedLegacyKey()
-                usedLegacy
-            }
-        }
+        val use = KeyUse.afterLogin(current.machineKeys[entry.id], usedLegacy, legacyKeyFile.exists())
+        rememberKeyUse(entry.id, use)
+        return needsKeySwitch(entry.id)
     }
 
     @Synchronized
     internal fun beginKeySwitch(entry: MachineEntry): String? {
         if (!needsKeySwitch(entry.id) || state.value.machines.none { sameSshAccount(it, entry) }) return null
         val legacy = legacyPrivateKey() ?: throw CoreException.KeyUnavailable()
-        val publicLine = legacyPublicKeyOf(legacy)
         rememberKeyUse(entry.id, KeyUse.Switching)
-        return publicLine
+        return legacy
     }
 
+    /** The machine no longer accepts the old key: verified by the core, or confirmed by the user. */
     @Synchronized
     internal fun finishKeySwitch(entry: MachineEntry) {
         if (state.value.machines.none { sameSshAccount(it, entry) }) return
-        rememberKeyUse(entry.id, KeyUse.Device)
+        rememberKeyUse(entry.id, KeyUse.Removed)
         retireUnusedLegacyKey()
     }
 
@@ -182,7 +205,7 @@ class Store(context: Context) {
     internal fun retireUnusedLegacyKey(allowEmpty: Boolean = false) {
         val current = state.value
         if (!allowEmpty && current.machines.isEmpty()) return
-        if (!legacyKeyFile.exists() || current.machines.any { current.machineKeys[it.id] != KeyUse.Device }) return
+        if (!legacyKeyFile.exists() || current.machines.any { current.machineKeys[it.id] != KeyUse.Removed }) return
         if (!legacyKeyFile.delete()) {
             Log.w("KeepStore", "Cannot remove the unused pre-upgrade SSH key")
             return

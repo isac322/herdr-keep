@@ -3,7 +3,7 @@ use russh::keys::ssh_key::{
     Signature,
     public::{EcdsaPublicKey, KeyData},
 };
-use russh::keys::{Algorithm, EcdsaCurve, PublicKey, decode_secret_key};
+use russh::keys::{Algorithm, EcdsaCurve, PublicKey};
 
 use crate::CoreError;
 
@@ -28,13 +28,6 @@ pub fn encode_device_public_key(point: Vec<u8>, comment: String) -> Result<Strin
     PublicKey::new(KeyData::Ecdsa(key), comment)
         .to_openssh()
         .map_err(CoreError::other)
-}
-
-/// Read the public part of a pre-upgrade software key, for migration only.
-#[uniffi::export]
-pub fn legacy_public_key_of(private_openssh: String) -> Result<String, CoreError> {
-    let key = decode_secret_key(&private_openssh, None).map_err(CoreError::other)?;
-    key.public_key().to_openssh().map_err(CoreError::other)
 }
 
 /// Parse one canonical, positive P-256 DER INTEGER. Its content is also an SSH mpint.

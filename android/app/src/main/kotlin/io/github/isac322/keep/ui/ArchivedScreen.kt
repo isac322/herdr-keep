@@ -69,9 +69,9 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) 
             }
         }
         rows.firstOrNull { it.session.key == actionKey }?.let { row ->
-            ThreadSheet({ actionKey = null }, row.title, menu = "archive") {
+            ThreadSheet({ actionKey = null }, row.title) {
                 ThreadMetadata(row, settings)
-                ArchivedThreadActions("archive") { action ->
+                ArchivedThreadActions { action ->
                     actionKey = null
                     dispatch(row.session, action)
                 }

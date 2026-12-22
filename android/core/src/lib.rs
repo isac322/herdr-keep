@@ -10,6 +10,7 @@
 mod hc;
 mod keepd;
 mod keys;
+mod lines;
 mod machine;
 mod ssh;
 mod term;
@@ -46,6 +47,10 @@ pub enum CoreError {
     Rpc { kind: String, detail: String },
     #[error("not available: {detail}")]
     Unavailable { detail: String },
+    /// The old key isn't in the `~/.ssh/authorized_keys` file Keep can edit, or
+    /// the server still accepts it from somewhere else.
+    #[error("the old SSH key must be removed on the machine itself")]
+    LegacyKeyUnmanaged,
     #[error("connection closed")]
     Closed,
     #[error("{detail}")]
@@ -87,10 +92,16 @@ pub fn init_core() {
         android_logger::init_once(
             android_logger::Config::default()
                 .with_max_level(log::LevelFilter::Info)
+                // Dependencies may log endpoints or remote text.
+                .with_filter(
+                    android_logger::FilterBuilder::new()
+                        .filter_module(env!("CARGO_CRATE_NAME"), log::LevelFilter::Info)
+                        .build(),
+                )
                 .with_tag("KeepCore"),
         );
     }
     let _ = runtime();
 }
 
-pub use keys::{KeySigner, encode_device_public_key, legacy_public_key_of};
+pub use keys::{KeySigner, encode_device_public_key};

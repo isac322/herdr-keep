@@ -74,7 +74,6 @@ import io.github.isac322.keep.data.DeviceKeyInfo
 import io.github.isac322.keep.data.DeviceKeySecurity
 import io.github.isac322.keep.data.KeySwitchIssue
 import io.github.isac322.keep.data.MachineEntry
-import io.github.isac322.keep.diag.Diag
 import io.github.isac322.keep.notify.WatchService
 import io.github.isac322.keep.ui.sidebar.SidebarText
 import java.util.UUID
@@ -106,7 +105,6 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = fals
     fun setColor(coreId: String, index: Int) {
         if (settings.machineColors[coreId] == index) return
         app.store.updateSettings { it.copy(machineColors = it.machineColors + (coreId to index)) }
-        Diag.event("machine.color", "index" to index)
     }
 
     Column(Modifier.fillMaxSize().background(K.canvas)) {
@@ -384,21 +382,30 @@ private fun MachineCard(
         }
         if (snap?.usesLegacyKey == true) {
             Spacer(Modifier.height(8.dp))
-            Text(stringResource(R.string.bio_uses_old_key), color = K.blocked, fontSize = 13.sp)
+            val signedInWithNewKey = st is ConnStatus.Online && !st.info.usedLegacyKey
+            Text(stringResource(if (signedInWithNewKey) R.string.bio_old_key_remains else R.string.bio_uses_old_key),
+                color = K.blocked, fontSize = 13.sp)
             if (issue != null) {
                 val message = when (issue) {
                     KeySwitchIssue.Locked -> R.string.bio_switch_locked
                     KeySwitchIssue.Offline -> R.string.bio_switch_offline
+                    KeySwitchIssue.Unmanaged -> R.string.bio_switch_unmanaged
                     KeySwitchIssue.Failed -> R.string.bio_switch_failed
                 }
                 Text(stringResource(message), color = K.muted, fontSize = 13.sp)
             }
             KButton(
-                stringResource(if (switching) R.string.bio_switch_in_progress else R.string.bio_switch_key),
+                stringResource(when {
+                    switching -> R.string.bio_switch_in_progress
+                    signedInWithNewKey -> R.string.bio_remove_old_key
+                    else -> R.string.bio_switch_key
+                }),
                 onSwitch,
                 tone = Tone.Quiet,
                 enabled = canSwitch && st is ConnStatus.Online,
             )
+            if (signedInWithNewKey) KButton(stringResource(R.string.bio_old_key_removed),
+                { app.hub.confirmOldKeyRemoved(e.id) }, tone = Tone.Quiet, enabled = canSwitch)
         }
     }
 }

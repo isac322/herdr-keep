@@ -57,6 +57,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -336,7 +337,9 @@ private fun SettingsDetail(
             SettingsCategory.Confirmations -> ConfirmationSettings(settings, update)
             SettingsCategory.About -> SettingsCard {
                 Text(stringResource(R.string.st_version, version), color = K.fg, fontSize = 14.sp)
-                Text(stringResource(R.string.st_fonts), color = K.muted, fontSize = 12.sp)
+                var licenses by rememberSaveable { mutableStateOf(false) }
+                KButton(stringResource(R.string.st_licenses), { licenses = true }, Modifier.heightIn(min = 48.dp))
+                if (licenses) LicenseNotices { licenses = false }
             }
             SettingsCategory.KeyBar, SettingsCategory.Machines, SettingsCategory.Archived -> Unit
         }

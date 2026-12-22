@@ -51,7 +51,7 @@ internal fun ThreadActionsSheet(
         onAction(session, it)
     }
     if (helpers && hasHelpers) {
-        ThreadSheet({ helpers = false }, stringResource(R.string.j_helpers), menu = "helper") {
+        ThreadSheet({ helpers = false }, stringResource(R.string.j_helpers)) {
             session.children.forEachIndexed { index, child ->
                 if (index > 0) ThreadSheetDivider()
                 val name = child.name ?: child.agent ?: child.address
@@ -59,13 +59,11 @@ internal fun ThreadActionsSheet(
                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp).semantics { heading() })
                 ThreadSheetRow(stringResource(R.string.ss_helper_open), Icons.Default.SubdirectoryArrowRight,
                     spokenLabel = stringResource(R.string.ss_open_helper_named, name)) {
-                    threadSheetPick("helper", "open", index * 2)
                     onDismiss()
                     onOpenChild(session, child)
                 }
                 ThreadSheetRow(stringResource(R.string.ss_helper_end), Icons.Default.StopCircle, destructive = true,
                     spokenLabel = stringResource(R.string.j_end_helper_named, name)) {
-                    threadSheetPick("helper", "end", index * 2 + 1)
                     val resetTab = controls.endChildTab.takeIf { controls.key == session.key }
                     onDismiss()
                     resetTab?.invoke(child)
@@ -77,37 +75,33 @@ internal fun ThreadActionsSheet(
                 }
             }
         }
-    } else ThreadSheet(onDismiss, row.title, menu = "thread") {
+    } else ThreadSheet(onDismiss, row.title) {
         ThreadMetadata(row, settings, dividerAfter = true)
         if (session.shelf == Shelf.Archived) {
-            ArchivedThreadActions("thread", dispatch)
+            ArchivedThreadActions(dispatch)
         } else {
             val listActions = remember(session) { threadListActions(session) }
             val awaitAction = threadAwaitAction(session)
-            val unloadCount = if (session.unloaded) 0 else 1
-            val sessionCount = unloadCount + (if (awaitAction != null) 1 else 0) + (if (hasHelpers) 1 else 0)
+            val sessionCount = (if (session.unloaded) 0 else 1) + (if (awaitAction != null) 1 else 0) + (if (hasHelpers) 1 else 0)
             val screenCount = 2
             val splitScreen = splitThreadScreenActions(sessionCount, screenCount)
             val copy = controls.copy.takeIf { controls.key == session.key }
-            val screenActions: @Composable (Int) -> Unit = { firstIndex ->
+            val screenActions: @Composable () -> Unit = {
                 ThreadSheetRow(stringResource(R.string.ss_copy_screen), Icons.Default.ContentCopy, enabled = copy != null) {
-                    threadSheetPick("thread", "copy_screen", firstIndex)
                     onDismiss()
                     copy?.invoke()
                 }
                 val fitsPhone = settings.fitMode == FitMode.Phone
                 ThreadSheetRow(stringResource(if (fitsPhone) R.string.ss_fit_desktop else R.string.ss_fit_phone),
                     if (fitsPhone) Icons.Default.Fullscreen else Icons.Default.FitScreen) {
-                    threadSheetPick("thread", if (fitsPhone) "fit_desktop" else "fit_phone", firstIndex + 1)
                     onDismiss()
                     app.store.updateSettings { it.copy(fitMode = if (it.fitMode == FitMode.Phone) FitMode.Desktop else FitMode.Phone) }
                 }
             }
             ThreadSheetGroups(
-                ThreadSheetGroup(if (session.unloaded) 1 else 0) { index ->
+                ThreadSheetGroup(if (session.unloaded) 1 else 0) {
                     ThreadSheetRow(stringResource(R.string.ss_resume), Icons.Default.PlayArrow,
                         detail = stringResource(R.string.flow_resume_detail)) {
-                        threadSheetPick("thread", "resume", index)
                         onDismiss()
                         scope.launch {
                             try { app.hub.resume(session) }
@@ -116,25 +110,21 @@ internal fun ThreadActionsSheet(
                         }
                     }
                 },
-                ThreadSheetGroup(listActions.size) { firstIndex ->
-                    listActions.forEachIndexed { index, action -> ThreadActionRow("thread", action, firstIndex + index, dispatch) }
+                ThreadSheetGroup(listActions.size) {
+                    listActions.forEach { action -> ThreadActionRow(action, dispatch) }
                 },
-                ThreadSheetGroup(sessionCount + if (splitScreen) 0 else screenCount) { firstIndex ->
-                    if (!session.unloaded) ThreadActionRow("thread", ThreadAction.Unload, firstIndex, dispatch)
-                    if (awaitAction != null) ThreadActionRow("thread", awaitAction, firstIndex + unloadCount, dispatch)
-                    if (hasHelpers) {
-                        val index = firstIndex + sessionCount - 1
-                        ThreadSheetRow(stringResource(R.string.j_helpers), Icons.Default.AccountTree, closes = false) {
-                            threadSheetPick("thread", "helpers", index)
-                            helpers = true
-                        }
+                ThreadSheetGroup(sessionCount + if (splitScreen) 0 else screenCount) {
+                    if (!session.unloaded) ThreadActionRow(ThreadAction.Unload, dispatch)
+                    if (awaitAction != null) ThreadActionRow(awaitAction, dispatch)
+                    if (hasHelpers) ThreadSheetRow(stringResource(R.string.j_helpers), Icons.Default.AccountTree, closes = false) {
+                        helpers = true
                     }
-                    if (!splitScreen) screenActions(firstIndex + sessionCount)
+                    if (!splitScreen) screenActions()
                 },
                 ThreadSheetGroup(if (splitScreen) screenCount else 0, screenActions),
-                ThreadSheetGroup(2) { firstIndex ->
-                    ThreadActionRow("thread", ThreadAction.Archive, firstIndex, dispatch)
-                    ThreadActionRow("thread", ThreadAction.Delete, firstIndex + 1, dispatch)
+                ThreadSheetGroup(2) {
+                    ThreadActionRow(ThreadAction.Archive, dispatch)
+                    ThreadActionRow(ThreadAction.Delete, dispatch)
                 },
             )
         }
@@ -145,19 +135,18 @@ internal fun splitThreadScreenActions(sessionCount: Int, screenCount: Int): Bool
     sessionCount > 0 && screenCount > 0 && sessionCount + screenCount >= 4
 
 @Composable
-internal fun ThreadActionRow(menu: String, action: ThreadAction, index: Int, dispatch: (ThreadAction) -> Unit) {
+internal fun ThreadActionRow(action: ThreadAction, dispatch: (ThreadAction) -> Unit) {
     ThreadSheetRow(stringResource(action.label), action.icon, destructive = action == ThreadAction.Delete,
         detail = if (action == ThreadAction.Restore) stringResource(R.string.flow_restore_detail) else null) {
-        threadSheetPick(menu, action.name, index)
         dispatch(action)
     }
 }
 
 @Composable
-internal fun ArchivedThreadActions(menu: String, dispatch: (ThreadAction) -> Unit) {
-    ThreadActionRow(menu, ThreadAction.Restore, 0, dispatch)
+internal fun ArchivedThreadActions(dispatch: (ThreadAction) -> Unit) {
+    ThreadActionRow(ThreadAction.Restore, dispatch)
     ThreadSheetDivider()
-    ThreadActionRow(menu, ThreadAction.Delete, 1, dispatch)
+    ThreadActionRow(ThreadAction.Delete, dispatch)
 }
 
 @Composable

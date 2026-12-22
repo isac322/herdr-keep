@@ -3,16 +3,17 @@
 //! Frame: `[channel u32 LE][kind u8][len u32 LE][payload]`. Channel 0 carries
 //! JSON-RPC; other channels carry attach streams and event subscriptions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::CoreError;
+use crate::lines::read_line;
 
 pub const DATA: u8 = 0;
 pub const CREDIT: u8 = 1;
@@ -21,6 +22,11 @@ pub const RESIZE: u8 = 3;
 pub const AUTOMATIC_INPUT: u8 = 6;
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+const MAX_HELLO: usize = 1024 * 1024;
+/// Everything held for channels nobody has registered yet; a first paint is far smaller.
+const MAX_EARLY: usize = 16 * 1024 * 1024;
+/// Charged per held message so that empty frames count too.
+const EARLY_OVERHEAD: usize = 4096;
 
 #[derive(Debug)]
 pub enum StreamMsg {
@@ -45,7 +51,60 @@ struct Streams {
     live: HashMap<u32, mpsc::UnboundedSender<StreamMsg>>,
     /// Frames that arrived before the caller registered the channel (the
     /// attach reply and its first paint race on the reader task).
-    early: HashMap<u32, Vec<StreamMsg>>,
+    early: Early,
+}
+
+#[derive(Default)]
+struct Early {
+    /// Oldest channel first.
+    channels: VecDeque<EarlyChannel>,
+    cost: usize,
+}
+
+struct EarlyChannel {
+    id: u32,
+    msgs: Vec<StreamMsg>,
+    cost: usize,
+}
+
+impl Early {
+    /// Hold `msg`, dropping the oldest other channels (late frames of detached
+    /// terminals) when full. False if this channel alone is over the limit.
+    fn push(&mut self, id: u32, msg: StreamMsg) -> bool {
+        let cost = EARLY_OVERHEAD
+            + match &msg {
+                StreamMsg::Data(bytes) => bytes.len(),
+                StreamMsg::Close(reason) => reason.len(),
+                StreamMsg::Resize(..) => 0,
+            };
+        let mut channel = self.take(id).unwrap_or(EarlyChannel {
+            id,
+            msgs: Vec::new(),
+            cost: 0,
+        });
+        channel.cost += cost;
+        if channel.cost > MAX_EARLY {
+            return false;
+        }
+        channel.msgs.push(msg);
+        while self.cost + channel.cost > MAX_EARLY {
+            let Some(oldest) = self.channels.pop_front() else {
+                break;
+            };
+            self.cost -= oldest.cost;
+        }
+        self.cost += channel.cost;
+        self.channels.push_back(channel);
+        true
+    }
+
+    fn take(&mut self, id: u32) -> Option<EarlyChannel> {
+        // The newest channel is almost always the one asked for.
+        let at = self.channels.iter().rposition(|c| c.id == id)?;
+        let channel = self.channels.remove(at)?;
+        self.cost -= channel.cost;
+        Some(channel)
+    }
 }
 
 pub fn encode(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -76,22 +135,27 @@ impl Hc {
             .await
             .map_err(CoreError::other)?;
         w.flush().await.map_err(CoreError::other)?;
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(15), r.read_line(&mut line))
-            .await
-            .map_err(|_| CoreError::Unavailable {
-                detail: "herdr-core did not answer hello".into(),
-            })?
-            .map_err(CoreError::other)?;
-        if n == 0 {
+        let mut line = Vec::new();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(15),
+            read_line(&mut r, &mut line, MAX_HELLO),
+        )
+        .await
+        .map_err(|_| CoreError::Unavailable {
+            detail: "herdr-core did not answer hello".into(),
+        })?
+        .map_err(CoreError::other)?;
+        if !answered {
             return Err(CoreError::Unavailable {
                 detail: "herdr-core (hc) is not installed or did not start".into(),
             });
         }
-        let reply: Value =
-            serde_json::from_str(line.trim()).map_err(|e| CoreError::Unavailable {
-                detail: format!("unexpected hc output: {e}: {}", line.trim()),
-            })?;
+        let reply: Value = serde_json::from_slice(&line).map_err(|e| CoreError::Unavailable {
+            detail: format!(
+                "unexpected hc output: {e}: {}",
+                String::from_utf8_lossy(&line[..line.len().min(500)]).trim()
+            ),
+        })?;
         if let Some(err) = reply.get("error") {
             return Err(rpc_error(err));
         }
@@ -183,8 +247,8 @@ impl Hc {
                 if is_close {
                     s.live.remove(&channel);
                 }
-            } else {
-                s.early.entry(channel).or_default().push(msg);
+            } else if !s.early.push(channel, msg) {
+                return Err(CoreError::other("too much data for an unopened channel"));
             }
         }
     }
@@ -219,7 +283,7 @@ impl Hc {
                 json!({"reason":"disconnected","detail":reason}).to_string(),
             ));
         }
-        s.early.clear();
+        s.early = Early::default();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -267,7 +331,7 @@ impl Hc {
     pub fn register(&self, channel: u32, tx: mpsc::UnboundedSender<StreamMsg>) {
         let mut s = self.streams.lock().unwrap();
         let mut closed = false;
-        for msg in s.early.remove(&channel).unwrap_or_default() {
+        for msg in s.early.take(channel).map(|c| c.msgs).unwrap_or_default() {
             closed |= matches!(msg, StreamMsg::Close(_));
             let _ = tx.send(msg);
         }
@@ -279,7 +343,7 @@ impl Hc {
     pub fn unregister(&self, channel: u32) {
         let mut s = self.streams.lock().unwrap();
         s.live.remove(&channel);
-        s.early.remove(&channel);
+        s.early.take(channel);
     }
 
     pub fn has_feature(&self, f: &str) -> bool {
@@ -311,6 +375,23 @@ pub fn rpc_error(err: &Value) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_frames_are_bounded_and_the_newest_channel_wins() {
+        let mut early = Early::default();
+        let half = || StreamMsg::Data(vec![0; MAX_EARLY / 2]);
+        assert!(early.push(1, half()));
+        assert!(early.push(1, StreamMsg::Close(String::new())));
+        assert!(early.push(2, half()));
+        assert!(early.take(1).is_none());
+        assert!(!early.push(2, half()));
+
+        for id in 0..2 * (MAX_EARLY / EARLY_OVERHEAD) as u32 {
+            assert!(early.push(id, StreamMsg::Resize(80, 24)));
+        }
+        assert!(early.channels.len() <= MAX_EARLY / EARLY_OVERHEAD);
+        assert!(early.cost <= MAX_EARLY);
+    }
 
     #[test]
     fn frame_layout_matches_spec() {

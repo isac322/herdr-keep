@@ -55,7 +55,6 @@ import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.*
-import io.github.isac322.keep.diag.Diag
 import io.github.isac322.keep.ui.sidebar.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -151,7 +150,6 @@ internal fun InboxScreen(
         app.store.updateSettings { s ->
             s.copy(collapsedShelves = if (open) s.collapsedShelves - key else s.collapsedShelves + key)
         }
-        Diag.event("sidebar.shelf", "shelf" to key, "open" to open)
     }
     fun showProject(project: UnifiedProject, choosing: Boolean = false) {
         choosingBinding = choosing
@@ -321,7 +319,6 @@ internal fun InboxScreen(
                                         app.store.updateSettings { s ->
                                             s.copy(collapsedProjectKeys = if (open) s.collapsedProjectKeys + p.key else s.collapsedProjectKeys - p.key)
                                         }
-                                        Diag.event("sidebar.shelf", "shelf" to "project", "open" to !open)
                                     }, onMenu = { projectMenuKey = p.key }, onLaunch = { launchProject(p) })
                             }
                             val groupRows = byProjectRows[p.key].orEmpty()

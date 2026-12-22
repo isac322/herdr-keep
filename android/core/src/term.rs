@@ -18,6 +18,11 @@ use tokio::sync::mpsc;
 use crate::hc::{self, Hc, StreamMsg};
 
 const HISTORY: usize = 5000;
+/// Far beyond any real terminal; the grid is allocated from sizes the server sends.
+const MAX_COLS: u16 = 1000;
+const MAX_ROWS: u16 = 500;
+/// Each run carries its own copy of the URI.
+const MAX_URI: usize = 4096;
 
 #[derive(uniffi::Record, Clone)]
 pub struct TermTheme {
@@ -37,7 +42,8 @@ pub struct TermRun {
     pub text: String,
     pub fg: u32,
     pub bg: u32,
-    /// 1 bold, 2 italic, 4 underline, 8 strikethrough, 16 wide, 32 hidden.
+    /// 1 bold, 2 italic, 4 underline, 8 strikethrough, 16 wide, 32 hidden,
+    /// 64 `uri` was set by the program (OSC 8), so the text may not show it.
     pub flags: u8,
     pub uri: Option<String>,
 }
@@ -108,6 +114,15 @@ struct Size {
     rows: usize,
 }
 
+impl Size {
+    fn new(cols: u16, rows: u16) -> Self {
+        Size {
+            cols: cols.clamp(2, MAX_COLS).into(),
+            rows: rows.clamp(1, MAX_ROWS).into(),
+        }
+    }
+}
+
 impl Dimensions for Size {
     fn total_lines(&self) -> usize {
         self.rows
@@ -144,10 +159,7 @@ impl Engine {
             kitty_keyboard: true,
             ..Default::default()
         };
-        let size = Size {
-            cols: cols.max(2) as usize,
-            rows: rows.max(1) as usize,
-        };
+        let size = Size::new(cols, rows);
         Engine {
             term: Term::new(config, &size, events.clone()),
             parser: Processor::new(),
@@ -157,10 +169,7 @@ impl Engine {
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
-        self.term.resize(Size {
-            cols: cols.max(2) as usize,
-            rows: rows.max(1) as usize,
-        });
+        self.term.resize(Size::new(cols, rows));
     }
 
     fn rgb(c: Rgb) -> u32 {
@@ -321,11 +330,15 @@ impl Engine {
             while links.peek().is_some_and(|(span, _)| span.end <= *byte) {
                 links.next();
             }
-            let uri = osc.as_ref().map(|link| link.uri()).or_else(|| {
-                links
-                    .peek()
-                    .and_then(|(span, uri)| span.contains(byte).then_some(*uri))
-            });
+            let uri = osc
+                .as_ref()
+                .map(|link| link.uri())
+                .or_else(|| {
+                    links
+                        .peek()
+                        .and_then(|(span, uri)| span.contains(byte).then_some(*uri))
+                })
+                .filter(|uri| uri.len() <= MAX_URI);
             if links.peek().is_some() {
                 *byte += link_text_len(cell);
             }
@@ -361,6 +374,9 @@ impl Engine {
             }
             if hidden {
                 flags |= 32;
+            }
+            if osc.is_some() && uri.is_some() {
+                flags |= 64;
             }
             let c = if cell.c == '\0' { ' ' } else { cell.c };
             // OSC 8 and underline metadata also use CellExtra without adding a glyph.
@@ -1056,6 +1072,43 @@ mod tests {
                 ("y", None)
             ]
         );
+    }
+
+    #[test]
+    fn only_program_set_links_are_flagged_and_long_uris_are_dropped() {
+        let mut e = Engine::new(60, 2, theme());
+        let long = "a".repeat(MAX_URI);
+        let Engine { term, parser, .. } = &mut e;
+        parser.advance(
+            term,
+            format!(
+                "https://plain.test \x1b]8;;https://osc.test\x1b\\osc\x1b]8;;\x1b\\ \
+                 \x1b]8;;https://{long}\x1b\\long\x1b]8;;\x1b\\"
+            )
+            .as_bytes(),
+        );
+        let frame = e.frame();
+        let links: Vec<_> = frame.lines[0]
+            .runs
+            .iter()
+            .filter_map(|run| Some((run.uri.as_deref()?, run.flags & 64 != 0)))
+            .collect();
+        assert_eq!(
+            links,
+            [("https://plain.test", false), ("https://osc.test", true)]
+        );
+    }
+
+    #[test]
+    fn oversized_grids_are_clamped() {
+        let mut e = Engine::new(u16::MAX, u16::MAX, theme());
+        let frame = e.frame();
+        assert_eq!((frame.cols, frame.rows), (MAX_COLS, MAX_ROWS));
+        e.resize(300, 100);
+        let frame = e.frame();
+        assert_eq!((frame.cols, frame.rows), (300, 100));
+        e.resize(u16::MAX, 1);
+        assert_eq!(e.frame().cols, MAX_COLS);
     }
 
     #[test]

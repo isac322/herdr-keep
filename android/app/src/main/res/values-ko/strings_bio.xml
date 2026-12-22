@@ -10,6 +10,10 @@
     <string name="bio_key_loading">SSH 키를 불러오는 중…</string>
     <string name="bio_key_retry">다시 시도</string>
     <string name="bio_uses_old_key">이전 SSH 키 사용 중</string>
+    <string name="bio_old_key_remains">새 키로 연결했지만, 이 머신이 이전 키도 아직 허용할 수 있습니다</string>
+    <string name="bio_remove_old_key">이전 키 삭제</string>
+    <string name="bio_old_key_removed">이전 키를 직접 삭제했습니다</string>
+    <string name="bio_switch_unmanaged">Keep이 편집할 수 있는 ~/.ssh/authorized_keys 파일에 이전 키가 없어 교체할 수 없습니다. 머신에서 직접 또는 관리자에게 요청해 이 휴대전화의 새 키를 같은 제한 옵션으로 추가하고 이전 키를 삭제하세요. 그런 다음 다시 연결하세요.</string>
     <string name="bio_switch_key">지문 키로 전환</string>
     <string name="bio_switch_all">모두 지문 키로 전환</string>
     <string name="bio_switch_help">새 키로 연결을 확인한 다음 각 머신에서 이전 키를 삭제합니다.</string>

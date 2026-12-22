@@ -4,9 +4,10 @@ use std::time::Duration;
 use russh::client::{self, AuthResult, Handle};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{
-    Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, decode_secret_key,
+    Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+    decode_secret_key,
 };
-use russh::{ChannelMsg, Disconnect, Signer};
+use russh::{ChannelMsg, Disconnect, MethodKind, Signer};
 
 use crate::keys::{DEVICE_KEY_ALGORITHM, append_device_signature};
 use crate::{CoreError, KeySigner};
@@ -35,6 +36,7 @@ impl client::Handler for Client {
 
 pub type SshHandle = Handle<Client>;
 
+#[derive(Clone, Copy)]
 pub struct Target<'a> {
     pub host: &'a str,
     pub port: u16,
@@ -185,7 +187,10 @@ pub struct ExecResult {
     pub stderr: Vec<u8>,
 }
 
-/// Run one command and collect its output (bounded by `timeout`).
+/// The commands Keep runs print at most a few KiB.
+const MAX_EXEC_OUTPUT: usize = 4 * 1024 * 1024;
+
+/// Run one command and collect its output (bounded by `timeout` and `MAX_EXEC_OUTPUT`).
 pub async fn exec(
     handle: &SshHandle,
     cmd: &str,
@@ -203,11 +208,18 @@ pub async fn exec(
             stderr: Vec::new(),
         };
         while let Some(msg) = ch.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status } => out.code = Some(exit_status),
-                _ => {}
+            let (kept, data) = match msg {
+                ChannelMsg::Data { data } => (&mut out.stdout, data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => (&mut out.stderr, data),
+                ChannelMsg::ExitStatus { exit_status } => {
+                    out.code = Some(exit_status);
+                    continue;
+                }
+                _ => continue,
+            };
+            kept.extend_from_slice(&data);
+            if out.stdout.len() + out.stderr.len() > MAX_EXEC_OUTPUT {
+                return Err(CoreError::other("the command printed too much output"));
             }
         }
         Ok(out)
@@ -219,19 +231,23 @@ pub async fn exec(
         })?
 }
 
-/// Install the device key over the old connection, then remove the old key only
-/// over a second, freshly authenticated connection using the device key alone.
+/// Install the device key over the old connection, remove the old key only over a
+/// second, freshly authenticated connection using the device key alone, then
+/// check that the server really rejects the old key.
 pub async fn switch_key(
     live: &SshHandle,
     t: Target<'_>,
     signer: Arc<dyn KeySigner>,
-    legacy_public_key: &str,
+    legacy_private_key: &str,
 ) -> Result<(), CoreError> {
-    let legacy = PublicKey::from_openssh(legacy_public_key).map_err(CoreError::other)?;
-    if legacy.algorithm() != Algorithm::Ed25519 {
+    let legacy_key = decode_secret_key(legacy_private_key, None).map_err(CoreError::other)?;
+    if legacy_key.algorithm() != Algorithm::Ed25519 {
         return Err(CoreError::other("expected an Ed25519 legacy key"));
     }
-    let legacy = legacy.to_openssh().map_err(CoreError::other)?;
+    let legacy = legacy_key
+        .public_key()
+        .to_openssh()
+        .map_err(CoreError::other)?;
     let device = device_public_key(signer.as_ref())?
         .to_openssh()
         .map_err(CoreError::other)?;
@@ -247,7 +263,40 @@ pub async fn switch_key(
     let result =
         edit_authorized_keys(&verified, &format!("sh -c {script} keep-ssh remove {args}")).await;
     disconnect(&verified).await;
-    result
+    result?;
+    if accepts_key(&t, legacy_key).await? {
+        return Err(CoreError::LegacyKeyUnmanaged);
+    }
+    Ok(())
+}
+
+async fn accepts_key(t: &Target<'_>, key: PrivateKey) -> Result<bool, CoreError> {
+    let (mut handle, _) = dial(t).await?;
+    let auth = handle
+        .authenticate_publickey(t.user, PrivateKeyWithHashAlg::new(Arc::new(key), None))
+        .await;
+    disconnect(&handle).await;
+    key_verdict(&auth.map_err(CoreError::other)?).ok_or_else(|| CoreError::Connect {
+        detail: "the server did not say whether it still accepts the old key".into(),
+    })
+}
+
+/// Whether the server accepts the offered key; None if it never gave an answer about it.
+fn key_verdict(auth: &AuthResult) -> Option<bool> {
+    match auth {
+        AuthResult::Success
+        | AuthResult::Failure {
+            partial_success: true,
+            ..
+        } => Some(true),
+        // russh also reports a dropped connection as a failure, with no methods left.
+        // A rejection of this key still offers public-key authentication.
+        AuthResult::Failure {
+            remaining_methods, ..
+        } => remaining_methods
+            .contains(&MethodKind::PublicKey)
+            .then_some(false),
+    }
 }
 
 fn key_fields(key: &str) -> (&str, &str) {
@@ -256,36 +305,34 @@ fn key_fields(key: &str) -> (&str, &str) {
     (fields.next().unwrap(), fields.next().unwrap())
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 async fn edit_authorized_keys(handle: &SshHandle, cmd: &str) -> Result<(), CoreError> {
     let result = exec(handle, cmd, Duration::from_secs(20)).await?;
-    if result.code == Some(0) {
-        Ok(())
-    } else {
-        Err(CoreError::other(format!(
+    match result.code {
+        Some(0) => Ok(()),
+        Some(UNMANAGED) => Err(CoreError::LegacyKeyUnmanaged),
+        _ => Err(CoreError::other(format!(
             "could not update ~/.ssh/authorized_keys: {}",
             String::from_utf8_lossy(&result.stderr).trim()
-        )))
+        ))),
     }
 }
 
+/// The editor's exit code when it can't see the restrictions on the old key.
+const UNMANAGED: u32 = 3;
+
 // Compare key type and blob, not comments. Carry legacy restrictions onto the
 // new entry; don't mistake words in a comment or quoted option for a key.
+// Without a legacy entry to copy them from, never add an unrestricted key.
 const AUTHORIZED_KEYS_EDITOR: &str = r#"
 set -eu
 umask 077
 dir=${HOME:?}/.ssh
 file=$dir/authorized_keys
-mkdir -p "$dir"
-if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
-    echo 'authorized_keys is not a regular file' >&2
-    exit 1
-fi
-input=/dev/null
-if [ -f "$file" ]; then input=$file; fi
+if [ -L "$file" ] || [ ! -f "$file" ]; then exit 3; fi
 edit() {
     awk -v mode="$1" -v old_type="$2" -v old_blob="$3" \
         -v new_type="$4" -v new_blob="$5" -v new_line="$6" '
@@ -313,9 +360,9 @@ edit() {
                     print prefix new_line
                     count++
                 }
-                if (!count) print new_line
+                if (!count) exit 3
             }
-        }' "$input"
+        }' "$file"
 }
 if [ "$1" = add ]; then
     additions=$(edit "$@")
@@ -328,7 +375,7 @@ else
     tmp=$(mktemp "$dir/.keep-authorized-keys.XXXXXXXX")
     trap 'rm -f "$tmp"' 0
     edit "$@" > "$tmp"
-    if ! cmp -s "$input" "$tmp"; then mv "$tmp" "$file"; fi
+    if ! cmp -s "$file" "$tmp"; then mv "$tmp" "$file"; fi
 fi
 "#;
 
@@ -339,4 +386,127 @@ pub async fn disconnect(handle: &SshHandle) {
         handle.disconnect(Disconnect::ByApplication, "bye", "en"),
     )
     .await;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const OLD: &str = "ssh-ed25519 OLDBLOB";
+    const NEW: &str = "ecdsa-sha2-nistp256 NEWBLOB phone";
+
+    /// A throwaway home directory for the editor script.
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("keep-ssh-{}-{name}", std::process::id()));
+            fs::create_dir_all(dir.join(".ssh")).unwrap();
+            Home(dir)
+        }
+
+        fn keys(&self) -> PathBuf {
+            self.0.join(".ssh/authorized_keys")
+        }
+
+        fn edit(&self, mode: &str) -> Option<i32> {
+            Command::new("sh")
+                .args(["-c", AUTHORIZED_KEYS_EDITOR, "keep-ssh", mode])
+                .args(["ssh-ed25519", "OLDBLOB", "ecdsa-sha2-nistp256", "NEWBLOB"])
+                .arg(NEW)
+                .env("HOME", &self.0)
+                .status()
+                .unwrap()
+                .code()
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn migration_copies_restrictions_and_removes_only_the_old_entry() {
+        let home = Home::new("copy");
+        let options = r#"from="10.0.0.0/8",command="echo \"ssh-ed25519 OLDBLOB\"",no-pty "#;
+        let other = "ssh-ed25519 OTHER ssh-ed25519 OLDBLOB";
+        // No trailing newline: the new entry must still start on its own line.
+        fs::write(home.keys(), format!("# keys\n{other}\n{options}{OLD} me")).unwrap();
+
+        assert_eq!(home.edit("add"), Some(0));
+        assert_eq!(home.edit("add"), Some(0));
+        let added = fs::read_to_string(home.keys()).unwrap();
+        assert_eq!(added.matches("NEWBLOB").count(), 1);
+
+        assert_eq!(home.edit("remove"), Some(0));
+        assert_eq!(
+            fs::read_to_string(home.keys()).unwrap(),
+            format!("# keys\n{other}\n{options}{NEW}\n")
+        );
+    }
+
+    #[test]
+    fn migration_adds_nothing_without_the_old_entry() {
+        let unmanaged = Some(UNMANAGED as i32);
+        let home = Home::new("unmanaged");
+        assert_eq!(home.edit("add"), unmanaged);
+        assert!(!home.keys().exists());
+
+        let decoys = format!("# {OLD}\nssh-ed25519 OTHER {OLD}\n");
+        fs::write(home.keys(), &decoys).unwrap();
+        assert_eq!(home.edit("add"), unmanaged);
+        assert_eq!(fs::read_to_string(home.keys()).unwrap(), decoys);
+
+        let real = home.0.join("managed");
+        fs::rename(home.keys(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, home.keys()).unwrap();
+        fs::write(&real, OLD).unwrap();
+        assert_eq!(home.edit("add"), unmanaged);
+        assert_eq!(fs::read_to_string(&real).unwrap(), OLD);
+    }
+
+    #[test]
+    fn only_an_explicit_rejection_proves_the_old_key_is_gone() {
+        let failure = |methods: &[MethodKind], partial_success| AuthResult::Failure {
+            remaining_methods: methods.into(),
+            partial_success,
+        };
+        assert_eq!(key_verdict(&AuthResult::Success), Some(true));
+        assert_eq!(
+            key_verdict(&failure(&[MethodKind::Password], true)),
+            Some(true)
+        );
+        assert_eq!(
+            key_verdict(&failure(&[MethodKind::PublicKey], false)),
+            Some(false)
+        );
+        // What russh returns when the connection drops mid-request.
+        assert_eq!(key_verdict(&failure(&[], false)), None);
+        assert_eq!(key_verdict(&failure(&[MethodKind::Password], false)), None);
+    }
+
+    #[test]
+    fn a_device_key_installed_by_hand_is_left_alone() {
+        let home = Home::new("installed");
+        fs::write(home.keys(), format!("{NEW}\n")).unwrap();
+        assert_eq!(home.edit("add"), Some(0));
+        assert_eq!(home.edit("remove"), Some(0));
+        assert_eq!(fs::read_to_string(home.keys()).unwrap(), format!("{NEW}\n"));
+    }
+
+    #[test]
+    fn quoted_values_reach_the_shell_unchanged() {
+        for value in ["/run/o'brien/$(id).sock", "a b;`c` \\ \"d\"\n'"] {
+            let out = Command::new("sh")
+                .args(["-c", &format!("printf %s {}", shell_quote(value))])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), value);
+        }
+    }
 }

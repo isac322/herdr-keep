@@ -10,6 +10,10 @@
     <string name="bio_key_loading">Loading SSH key…</string>
     <string name="bio_key_retry">Try again</string>
     <string name="bio_uses_old_key">Uses an old SSH key</string>
+    <string name="bio_old_key_remains">Connected with the new key, but this machine may still accept the old one</string>
+    <string name="bio_remove_old_key">Remove old key</string>
+    <string name="bio_old_key_removed">I removed the old key myself</string>
+    <string name="bio_switch_unmanaged">Keep can\'t replace the old key because it isn\'t in an ~/.ssh/authorized_keys file Keep can edit. On the machine, or with its administrator, add this phone\'s new key with the same restrictions and remove the old one. Then reconnect.</string>
     <string name="bio_switch_key">Switch to fingerprint key</string>
     <string name="bio_switch_all">Switch all to fingerprint key</string>
     <string name="bio_switch_help">Keep removes the old key from each machine after it connects with the new one.</string>

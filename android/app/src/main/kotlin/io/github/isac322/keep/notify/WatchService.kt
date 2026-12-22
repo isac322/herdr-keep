@@ -154,7 +154,8 @@ class WatchService : Service() {
         }
 
         fun openIntent(ctx: Context, sessionKey: String?): PendingIntent {
-            val i = Intent(ctx, MainActivity::class.java)
+            val i = (if (sessionKey == null) Intent(ctx, MainActivity::class.java)
+                else Intent().setClassName(ctx, MainActivity.THREAD_LINK))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             if (sessionKey != null) i.putExtra(MainActivity.EXTRA_SESSION, sessionKey)
             return PendingIntent.getActivity(
@@ -210,7 +211,14 @@ class Alerts(private val ctx: Context) {
             }
             val status = strings.getString(if (becameNeedy) s.attention.labelRes else R.string.st_status_done)
             val title = strings.getString(R.string.nf_alert_title, status, s.title)
-            val n = NotificationCompat.Builder(ctx, if (becameNeedy) WatchService.CH_ALERT else WatchService.CH_DONE)
+            val channel = if (becameNeedy) WatchService.CH_ALERT else WatchService.CH_DONE
+            val lockScreen = NotificationCompat.Builder(ctx, channel)
+                .setSmallIcon(R.drawable.ic_stat_keep)
+                .setContentTitle(strings.getString(if (becameNeedy) R.string.nf_attention_desc else R.string.nf_done_desc))
+                .build()
+            val n = NotificationCompat.Builder(ctx, channel)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(lockScreen)
                 .setSmallIcon(R.drawable.ic_stat_keep)
                 .setContentTitle(title)
                 .setContentText(listOfNotNull(s.agent, s.machineName).joinToString(" · "))

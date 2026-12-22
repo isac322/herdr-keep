@@ -42,7 +42,6 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import io.github.isac322.keep.R
-import io.github.isac322.keep.diag.Diag
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -53,7 +52,6 @@ internal fun ThreadSheet(
     onDismiss: () -> Unit,
     title: String? = null,
     dismissible: Boolean = true,
-    menu: String? = null,
     form: Boolean = false,
     footer: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -123,10 +121,7 @@ internal fun ThreadSheet(
                 }
             }
         }
-        LaunchedEffect(Unit) {
-            entered = true
-            if (menu != null) Diag.event("menu.open", "menu" to menu)
-        }
+        LaunchedEffect(Unit) { entered = true }
     }
 }
 
@@ -135,7 +130,7 @@ internal fun ThreadSheetDivider() {
     Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(K.border))
 }
 
-internal class ThreadSheetGroup(val size: Int, val content: @Composable (firstIndex: Int) -> Unit)
+internal class ThreadSheetGroup(val size: Int, val content: @Composable () -> Unit)
 
 internal inline fun forEachThreadSheetGroup(groupCount: Int, sizeAt: (Int) -> Int, show: (group: Int, firstIndex: Int) -> Unit) {
     var firstIndex = 0
@@ -152,13 +147,9 @@ internal fun ThreadSheetGroups(vararg groups: ThreadSheetGroup) {
     forEachThreadSheetGroup(groups.size, { groups[it].size }) { group, firstIndex ->
         key(group) {
             if (firstIndex > 0) ThreadSheetDivider()
-            groups[group].content(firstIndex)
+            groups[group].content()
         }
     }
-}
-
-internal fun threadSheetPick(menu: String, action: String, index: Int) {
-    Diag.event("menu.pick", "menu" to menu, "action" to action, "index" to index)
 }
 
 @Composable

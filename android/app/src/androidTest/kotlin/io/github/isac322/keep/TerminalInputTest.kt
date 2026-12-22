@@ -9,7 +9,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.github.isac322.keep.core.TermFrame
 import io.github.isac322.keep.core.TermKey
 import io.github.isac322.keep.data.FitMode
-import io.github.isac322.keep.term.GridReason
 import io.github.isac322.keep.term.GridSize
 import io.github.isac322.keep.term.TerminalCanvasView
 import io.github.isac322.keep.term.TerminalDisplay
@@ -23,11 +22,11 @@ import org.junit.runner.RunWith
 class TerminalInputTest {
     private class Recorder : TerminalCanvasView.Sink {
         val out = mutableListOf<String>()
-        val grids = mutableListOf<GridReason>()
+        val grids = mutableListOf<GridSize>()
         var lease = Any()
         var ctrlLatched = false
         var altLatched = false
-        override fun onGrid(size: GridSize, fit: FitMode, reason: GridReason) { grids += reason }
+        override fun onGrid(size: GridSize, fit: FitMode) { grids += size }
         override fun text(text: String, ctrl: Boolean, alt: Boolean) {
             out += buildString {
                 if (ctrl) append("C-")
@@ -47,6 +46,7 @@ class TerminalInputTest {
         override fun inputLease() = lease
         override fun canDisplayPreview() = true
         override fun requestComposer() = false
+        override fun confirmLink(host: String, open: () -> Unit) {}
         val drawn = mutableListOf<Any?>()
         override fun onFrameDrawn(display: TerminalDisplay): Boolean {
             drawn.add(display.generation)
@@ -82,9 +82,10 @@ class TerminalInputTest {
     @Test
     fun firstLayoutReportsTheGridSynchronouslyButLaterWidthChangesSettle() = withView { v, rec ->
         v.layout(0, 0, 400, 220)
-        assertEquals(listOf(GridReason.Size), rec.grids)
+        val first = rec.grids.toList()
+        assertEquals(1, first.size)
         v.layout(0, 0, 500, 220)
-        assertEquals(listOf(GridReason.Size), rec.grids)
+        assertEquals(first, rec.grids)
     }
 
     @Test
