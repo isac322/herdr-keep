@@ -17,7 +17,10 @@ use tokio::sync::{Mutex, Notify};
 use crate::config::write_atomic_private;
 use crate::core_client::TerminalRunOpts;
 use crate::domain::doc_canonical::{rollback_detach_owned_tab, AttachOutcome};
-use crate::domain::session::{ActivityState, SessionAggregate, SessionEvent, TransitionCtx};
+use crate::domain::session::{
+    sanitize_preview_lines, ActivityState, SessionAggregate, SessionEvent, TransitionCtx,
+    DORMANT_PREVIEW_LINE_CAP,
+};
 use crate::domain::DomainError;
 use crate::hub::{Hub, RpcErr};
 use crate::protocol::domain::{
@@ -2316,17 +2319,20 @@ impl HandoffManager {
                     .and_then(|sn| sn.branch.clone())
             });
 
-        let mut scrollback_lines = Vec::new();
+        let mut raw_scroll = String::new();
         if let Some(addr) = lead_term.map(|t| t.address.as_str()) {
-            if let Ok(raw_scroll) = hub.core_client.read_terminal(addr, 240).await {
-                scrollback_lines = raw_scroll.lines().map(str::to_string).collect();
-            }
+            raw_scroll = hub
+                .core_client
+                .read_terminal(addr, 240)
+                .await
+                .unwrap_or_default();
         }
+        let scrollback_lines: Vec<String> = raw_scroll.lines().map(str::to_string).collect();
         let preview_lines = sess
             .as_ref()
             .and_then(|s| s.snapshot())
             .map(|sn| sn.preview_lines.clone())
-            .unwrap_or_else(|| scrollback_lines.iter().rev().take(12).cloned().collect());
+            .unwrap_or_else(|| sanitize_preview_lines(&raw_scroll, DORMANT_PREVIEW_LINE_CAP));
 
         let snapshot_for_dormant = SessionSnapshot {
             tab_id: tab_id.clone(),
@@ -5700,6 +5706,10 @@ mod tests {
                                         json!({ "version": 2 })
                                     }
                                     "terminal.run" => json!({ "address": "term-new-1" }),
+                                    // A finished screen: colored output, a gap, and blank rows down to the bottom.
+                                    "terminal.read" => {
+                                        json!({ "text": "$ make\n\u{1b}[32mok\u{1b}[0m\n\n\ndone\n\n" })
+                                    }
                                     "terminal.get" => {
                                         json!({ "record": { "address": "term-new-1", "term_state": "running" } })
                                     }
@@ -5824,6 +5834,12 @@ mod tests {
         assert_eq!(
             doc_during_fail["spaces"][0]["tabs"][0]["root"]["children"][0]["content"]["mod"],
             "keep-dormant"
+        );
+        // Without a stored snapshot the preview comes from the terminal, as it read.
+        let content = &doc_during_fail["spaces"][0]["tabs"][0]["root"]["children"][0]["content"];
+        assert_eq!(
+            content["props"]["snapshot"]["previewLines"],
+            json!(["$ make", "ok", "", "done"])
         );
         hub.handoff
             .handle_peer_rollback(&hub, "hoff_f3".into())

@@ -2843,13 +2843,19 @@ export type ThreadStatus =
   | { kind: "done"; unread: boolean; label: string }
   | { kind: "age"; label: string };
 
+/** How long ago a thread settled, or null when it is not settled or the time is unknown. */
+export function settledAge(item: ResolvedSession, fmt: string, now: number): string | null {
+  return item.settled && item.settledAt ? formatRelativeAge(item.settledAt, fmt, now) : null;
+}
+
 /**
  * The one state a thread's row shows, for every list of threads. In a list titled Snoozed or Settled
- * (`grouped`) the title says the shelf, so the row says whether the thread sleeps, and its time.
+ * (`grouped`) the title says the shelf, so the row says whether the thread sleeps, and its time: when
+ * it wakes or since when it is settled. `age` is that of its last activity.
  */
 export function resolveThreadStatus(
   item: ResolvedSession,
-  { now, age, grouped }: { now: number; age: string; grouped: boolean }
+  { now, age, grouped, fmt = "relative" }: { now: number; age: string; grouped: boolean; fmt?: string }
 ): ThreadStatus {
   const mark = (
     icon: string,
@@ -2864,9 +2870,15 @@ export function resolveThreadStatus(
       : null;
   const wakes = item.snoozedActive && item.snoozedUntil ? formatWakeIn(item.snoozedUntil - now) : null;
   if (grouped && shelf) {
-    return item.isUnloaded
-      ? mark(ACTION_ICON.sleep, "dim", wakes ?? age, t("badge.sleeping"))
-      : mark(shelf.icon, "dim", wakes ?? age, shelf.title);
+    const settled = wakes === null ? settledAge(item, fmt, now) : null;
+    const state = item.isUnloaded ? t("badge.sleeping") : shelf.title;
+    const active = settled !== null ? formatSinceAge(item.lastActivityAt, fmt, now) : "";
+    return mark(
+      item.isUnloaded ? ACTION_ICON.sleep : shelf.icon,
+      "dim",
+      wakes ?? settled ?? age,
+      active ? `${state} · ${t("sidebar.lastActivity", { age: active })}` : state
+    );
   }
   const badge = item.badge?.id;
   if (badge && Object.hasOwn(ATTENTION_PILL, badge)) {
@@ -3422,6 +3434,7 @@ function remoteMachineIsolatedDefaults(): Partial<KeepSettings> {
     ...pickKeys(DEFAULT_SETTINGS, MACHINE_SCOPED_KEYS),
     prPollSeconds: DEFAULT_SETTINGS.prPollSeconds,
     workingHysteresisMs: DEFAULT_SETTINGS.workingHysteresisMs,
+    snoozePresets: DEFAULT_SETTINGS.snoozePresets,
     worktreeCleanup: { ...DEFAULT_WORKTREE_CLEANUP },
     projectsBaseDir: "",
     worktreeBaseDir: "",

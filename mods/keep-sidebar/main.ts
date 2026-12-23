@@ -75,6 +75,7 @@ import {
   renderPinMark,
   renderThreadStatus,
   resolveThreadStatus,
+  settledAge,
   renderCompletion,
   workingLabel,
   toastMessage,
@@ -83,6 +84,7 @@ import {
   attentionPill,
   ATTENTION_PILL,
   formatRelativeAge,
+  formatSinceAge,
   formatStatusAge,
   formatWakeIn,
   buildShortcutMap,
@@ -2202,7 +2204,7 @@ export default class KeepSidebar extends View {
   ): Element {
     const { inAttn, inert, short, hideAge, iconOnly, bare = false, ageOnly = false, grouped = false } = opts;
     const id = innerId(`ra-status-${item.tabId}`);
-    const status = resolveThreadStatus(item, { now, age, grouped });
+    const status = resolveThreadStatus(item, { now, age, grouped, fmt: getSettings().timestampFormat });
     if (status.kind === "attention") {
       const look = ATTENTION_PILL[status.attention];
       const { waited } = status;
@@ -2521,13 +2523,20 @@ export default class KeepSidebar extends View {
     );
     const live = isLiveRow(item);
     const marked = matchedText(c, item.title, this._query, titleSize, titleColor);
+    // The hovered row has its action in place of the time, whose tooltip says this too.
+    const lastActive =
+      onShelf && mode === "settled" && item.settledAt && item.lastActivityAt
+        ? t("sidebar.lastActivity", { age: formatSinceAge(item.lastActivityAt, s.timestampFormat, now) })
+        : "";
     const title = flexTruncateText(item.title, {
       size: titleSize,
       weight: live ? "medium" : "normal",
       color: titleColor,
       childEl: (live ? marked?.font_medium() : marked) ?? null,
     }).tooltip(
-      [item.title, [showSub ? "" : subText, inGroup ? age : ""].filter(Boolean).join(" · ")].filter(Boolean).join("\n")
+      [item.title, [showSub ? "" : subText, inGroup ? age : "", lastActive].filter(Boolean).join(" · ")]
+        .filter(Boolean)
+        .join("\n")
     );
     const cornerDot = (color: Color) => div().absolute().left(-2).top(-2).w(6).h(6).rounded_full().bg(color);
     const attnTone = item.isWorkingNow ? null : resolveSessionAttentionTone(item, { includeUnread: false });
@@ -2577,7 +2586,7 @@ export default class KeepSidebar extends View {
         : mode === "snoozed" && item.snoozedUntil
           ? formatWakeIn(item.snoozedUntil - now)
           : onShelf
-            ? age
+            ? (settledAge(item, s.timestampFormat, now) ?? age)
             : t("shelf.titleSettled");
       const rightW = isHov
         ? (dormant ? 1 : 3) * UI.iconBtn + 4
@@ -3609,6 +3618,7 @@ export default class KeepSidebar extends View {
             const asking = pg.rows.filter(
               (r) => r.badge?.id === "pending_approval" || r.badge?.id === "awaiting_input"
             );
+            const approvals = asking.filter((r) => r.badge?.id === "pending_approval").length;
             const headBg = isMarked ? c.selected : menuOpen ? c.hover : c.chrome;
             const rowBase = h_flex()
               .id(`pg-row-${pg.key}`)
@@ -3680,8 +3690,14 @@ export default class KeepSidebar extends View {
                         zedPill(c, {
                           id: `pg-attn-${pg.key}`,
                           label: `${asking.length}`,
-                          icon: "alert-circle",
-                          tone: asking.some((r) => r.badge?.id === "pending_approval") ? "blocked" : "indigo",
+                          // Mixed waits take the arrow of the "Needs attention" pill, which counts them too.
+                          icon:
+                            approvals === asking.length
+                              ? ACTION_ICON.needsApproval
+                              : approvals === 0
+                                ? ACTION_ICON.needsInput
+                                : "arrow-down",
+                          tone: approvals > 0 ? "blocked" : "indigo",
                           size: "xs",
                           fontWeight: "semibold",
                           tooltip: t("sideHead.nextWaiting", { n: asking.length }),

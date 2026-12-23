@@ -521,18 +521,37 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           .map((id) => drv.collectText(drv.findById(tree, id).node).join(""));
       };
       assert.deepEqual(counts(), []);
-      core.mutateState((d) => {
-        for (const [id, ownActivity] of [
-          ["r1", "pending_approval"],
-          ["r2", "awaiting_input"],
-        ]) {
-          d.sessions[id] = drv.patchSessionView(d.sessions[id], {
-            ownActivity,
-            effectiveActivity: ownActivity,
-            isOwnBlocked: true,
+      const wait = (...kinds) =>
+        core.mutateState((d) => {
+          kinds.forEach((ownActivity, i) => {
+            const id = `r${i + 1}`;
+            d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+              ownActivity,
+              effectiveActivity: ownActivity,
+              isOwnBlocked: true,
+            });
           });
-        }
-      });
+        });
+      const badgeIcon = () => {
+        const tree = open("r0");
+        let src = "";
+        walkTree(
+          drv.findById(
+            tree,
+            drv.collectIds(tree).find((id) => id.startsWith("pg-attn-"))
+          ).node,
+          (n) => {
+            src ||= path.basename(nodeProps(n)?.src || "", ".svg");
+          }
+        );
+        return src;
+      };
+      wait("pending_approval", "pending_approval");
+      assert.equal(badgeIcon(), core.ACTION_ICON.needsApproval);
+      wait("awaiting_input", "awaiting_input");
+      assert.equal(badgeIcon(), core.ACTION_ICON.needsInput);
+      wait("pending_approval", "awaiting_input");
+      assert.equal(badgeIcon(), "arrow-down", "Mixed waits take the arrow of the Needs attention pill");
       assert.deepEqual(counts(), ["2"]);
       const chevron = drv.collectIds(view.render(cx)).find((id) => id.startsWith("pg-chevron-"));
       drv.clickElement(view.render(cx), chevron);
@@ -2887,6 +2906,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const read = (id) => {
         const marks = [];
         let dot = false;
+        let name = "";
         let title = null;
         walkTree(findById(view.render(cx), `th-item-${id}`).node, (n) => {
           const p = nodeProps(n);
@@ -2895,9 +2915,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           const text = nodeChildren(n).find((ch) => typeof ch === "string");
           if (icon) marks.push([icon, p.text_color]);
           else if (p?.text_size === core.UI.fsMeta && /\d/.test(text || "")) marks.push(["time", p.text_color]);
-          else if (p?.text_size === core.UI.fsSub && text) title = p.text_color;
+          else if (p?.text_size === core.UI.fsSub && text) [name, title] = [text, p.text_color];
         });
-        return { marks, dot, title };
+        return { marks, dot, name, title };
       };
       assert.ok(read("tb1").dot, "A compact inbox row marks its state on the icon");
       const working = read("tb2");
@@ -2922,6 +2942,16 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         read("tb3").marks.map(([kind]) => kind),
         ["tray-down", "time"],
         "A settled row awake says that it is settled"
+      );
+      const active = core.formatSinceAge(core.getState().sessions.tb3.lastActivityAt, "relative", now);
+      const tips = [];
+      walkTree(findById(view.render(cx), "th-item-tb3").node, (n) => {
+        if (!nodeProps(n)?.src && nodeTooltip(n)) tips.push(nodeTooltip(n));
+      });
+      assert.ok(
+        tips.some(
+          (tip) => tip.startsWith(read("tb3").name) && tip.includes(core.t("sidebar.lastActivity", { age: active }))
+        )
       );
       core.updateSettings({ uxCompactShelfRows: false });
       assert.deepEqual(read("tb4").marks, asleep.marks, "Full shelf cards use the same order and tones");
@@ -2950,6 +2980,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     assert.deepEqual(icon(snoozed, true), [snooze, wakes]);
     assert.deepEqual(icon({ ...snoozed, ...asleep }, true), [sleep, wakes]);
     assert.deepEqual(icon(asleep, false), [sleep, core.t("badge.sleeping")]);
+    const dated = { tabId: "tx", settled: true, settledAt: now - 7_200_000, lastActivityAt: now - 86_400_000 };
+    const row = core.resolveThreadStatus(dated, { now, age: "1d", grouped: true });
+    assert.equal(row.label, "2h", "The age counts from settling");
+    const active = core.t("sidebar.lastActivity", { age: core.formatSinceAge(dated.lastActivityAt, "relative", now) });
+    assert.equal(row.tooltip, `${core.t("shelf.titleSettled")} · ${active}`);
   });
 
   test("Search tells shelved threads, the open thread and the picked result apart and marks the match", () => {

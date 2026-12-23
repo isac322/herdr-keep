@@ -4210,7 +4210,9 @@ export default class KeepSettings extends View {
       { value: "inherit", label: pcInheritLabel },
       { value: "custom", label: pcCustomLabel },
     ];
-    // One header names the three columns; a row shows plain values and opens to its controls.
+    // While no project has an override, one column says so. The first one brings a column per setting, in
+    // which every project shows its values.
+    const pcAnyOwn = customProjCount > 0;
     const pcNarrow = settingsDialogW() < 700;
     const pcColW = pcNarrow ? [84, 84, 84] : [124, 124, 148];
     const pcColsW = pcColW[0] + pcColW[1] + pcColW[2];
@@ -4226,29 +4228,29 @@ export default class KeepSettings extends View {
       .items_center()
       .child(flexTruncateText(t("common.project"), { size: UI.fsSub, color: c.muted }))
       .children(
-        pcColumns.map((key, i) =>
+        (pcAnyOwn ? pcColumns : ["settings.pcOverrides"]).map((key, i) =>
           div()
             .flex_none()
-            .w(pcColW[i])
+            .w(pcAnyOwn ? pcColW[i] : pcColsW)
             .pl(8)
             .flex()
             .justify_end()
             .child(flexTruncateText(t(key), { size: UI.fsSub, color: c.muted, flex: false }))
         )
       );
-    // A project without overrides says so once. Beside an override, an inherited value stays muted.
+    // An inherited value stays muted, so an override stands out.
     const pcValues = (idx: number, cells: Array<{ value: string; own: boolean }>) => {
       const text = (value: string, own: boolean) =>
         flexTruncateText(value, { size: UI.fsControl, color: own ? c.fg : c.dim, flex: false });
-      if (!cells.some(({ own }) => own)) {
+      if (!pcAnyOwn) {
         return div()
-          .id(`pc-proj-${idx}-defaults`)
+          .id(`pc-proj-${idx}-none`)
           .flex_none()
           .w(pcColsW)
           .flex()
           .justify_end()
           .tooltip(cells.map(({ value }, i) => `${t(pcColumns[i])}: ${value}`).join("\n"))
-          .child(text(t("settings.pcUsesDefaults"), false));
+          .child(text(t("settings.pcNoOverrides"), false));
       }
       return h_flex()
         .flex_none()

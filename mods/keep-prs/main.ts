@@ -41,6 +41,7 @@ import {
   zedInertRegion,
   zedListRow,
   zedParentScope,
+  zedPill,
   isKeepLayoutActive,
   renderKeepLayoutRequiredDialog,
   getSettings,
@@ -345,6 +346,8 @@ export default class KeepPullRequests extends View {
                 h_flex()
                   .flex_1()
                   .min_w(0)
+                  // With the gap of the row, 12px before the project column.
+                  .pr(4)
                   .gap(8)
                   .items_center()
                   .child(
@@ -354,9 +357,7 @@ export default class KeepPullRequests extends View {
                       flex: false,
                     })
                   )
-                  .when(showState, (el) =>
-                    el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(vis.state))
-                  )
+                  .when(showState, (el) => el.child(zedPill(c, { label: vis.state, size: "xs" })))
               )
               .child(
                 div()

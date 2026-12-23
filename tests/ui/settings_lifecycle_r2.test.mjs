@@ -297,25 +297,58 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("a project says once that it uses defaults, and beside an override shows the inherited values", () => {
+  test("another machine starts from the default snooze times, and adding one keeps them", () => {
+    const { drv, view, cx, core } = mountLifecycle();
+    try {
+      const defaults = core.DEFAULT_SETTINGS.snoozePresets.length;
+      drv.host.shared.set("keep.remoteV2Peers", { "gpu-box": true });
+      view.selectTargetScope("gpu-box", cx);
+      const times = () => core.getScopeSettings("gpu-box").snoozePresets?.length;
+      assert.equal(times(), defaults);
+      assert.equal(collectIds(view.render(cx)).filter((id) => /^snz-del-\d+$/.test(id)).length, defaults);
+      drv.clickElement(view.render(cx), "snz-add-q-15m");
+      assert.equal(times(), defaults + 1);
+      core.updateFleetSettings({ snoozePresets: [{ id: "f1", kind: "after", minutes: 30 }] });
+      core.resetScopeSettings("gpu-box", "snoozePresets");
+      assert.equal(times(), 1, "without its own times it follows the shared ones");
+    } finally {
+      view.close?.();
+    }
+  });
+
+  test("the overrides table has one column until a project has an override, then shows every value", () => {
     const { drv, view, cx, core } = mountLifecycle({ tab: "storage" });
     try {
-      const cells = () => collectText(findById(view.render(cx), "pc-proj-0").node);
+      core.mutateState((d) => {
+        for (const name of ["one", "two"]) {
+          const key = `local::/r/${name}`;
+          d.projects[key] = { key, machine: null, name, folder: `/r/${name}` };
+        }
+      });
+      const card = () => findById(view.render(cx), "set-card-project-rules").node;
+      const count = (key) => collectText(card()).filter((text) => text === core.t(key)).length;
       const tooltip = (id) => collectTooltips(view.render(cx)).get(id);
+      const shown = (idx) =>
+        [0, 1, 2].flatMap((i) => collectText(findById(view.render(cx), `pc-proj-${idx}-value-${i}`).node));
       core.updateFleetSettings({ gitAutoFetchMinutes: 0 });
-      const defaults = core.t("settings.pcUsesDefaults");
-      assert.equal(cells().filter((text) => text === defaults).length, 1);
-      assert.ok(
-        tooltip("pc-proj-0-defaults")
-          .split("\n")
-          .includes(`${core.t("settings.gitAutoFetchTitle")}: ${core.t("settings.lcOff")}`)
-      );
+      const projects = collectIds(card()).filter((id) => /^pc-proj-\d+$/.test(id)).length;
+      assert.ok(projects >= 2);
+      assert.equal(count("settings.pcOverrides"), 1);
+      assert.equal(count("settings.pcCleanup"), 0);
+      assert.equal(count("settings.pcNoOverrides"), projects);
+      const off = `${core.t("settings.gitAutoFetchTitle")}: ${core.t("settings.lcOff")}`;
+      assert.ok(tooltip("pc-proj-0-none").split("\n").includes(off));
+
       drv.clickElement(view.render(cx), "pc-proj-0-toggle");
       drv.clickElement(view.render(cx), "pc-fetch-mode-0-custom");
-      assert.ok(!cells().includes(defaults));
-      const shown = (i) => collectText(findById(view.render(cx), `pc-proj-0-value-${i}`).node);
-      assert.deepEqual([shown(0), shown(1)].flat(), [core.t("settings.lcOn"), core.t("time.min", { n: 15 })]);
-      assert.equal(tooltip("pc-proj-0-value-0"), `${core.t("settings.pcInherit")}: ${core.t("settings.lcOn")}`);
+      drv.clickElement(view.render(cx), "pc-proj-0-toggle");
+      assert.equal(count("settings.pcOverrides"), 0);
+      assert.equal(count("settings.pcNoOverrides"), 0);
+      assert.equal(count("settings.pcCleanup"), 1);
+      const [on, auto] = [core.t("settings.lcOn"), core.t("settings.handoffModeAutoShort")];
+      assert.deepEqual(shown(0), [on, core.t("time.min", { n: 15 }), auto]);
+      assert.deepEqual(shown(1), [on, core.t("settings.lcOff"), auto], "a project without overrides too");
+      assert.equal(tooltip("pc-proj-0-value-0"), `${core.t("settings.pcInherit")}: ${on}`);
       assert.equal(tooltip("pc-proj-0-value-1"), undefined, "an override is not a default");
     } finally {
       view.close?.();
