@@ -109,6 +109,8 @@ This runs everything the Android CI job runs: Rust format, Clippy and tests, Kot
 | Core over real SSH | the smoke test in the QA skill |
 | Instrumented (emulator) | `device.sh instrumented` in the QA skill |
 
+To see the app without a device, run `.agents/skills/herdr-keep-android-qa/scripts/preview.sh`. It saves screenshots of the real UI over fake threads, and can tap, swipe and type first. It checks nothing by itself, and SSH, the daemon, notifications, the fingerprint and motion need the emulator. The QA skill compares the two.
+
 Run the last two only against an emulator and an isolated machine. [The QA skill](../.agents/skills/herdr-keep-android-qa/SKILL.md) sets up both, separately for each worktree, and says which changes need them.
 
 ## Release
