@@ -38,8 +38,8 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * Not a check: draws the app for preview.sh in the QA skill, which writes the request file.
- * The first line lists the variants; each other line is a step.
+ * Not a check: draws the app for preview.sh in the QA skill, which names a request file in
+ * KEEP_PREVIEW_REQUEST. Its first line lists the variants; each other line is a step.
  */
 @RunWith(ParameterizedRobolectricTestRunner::class)
 @Config(application = KeepApp::class, shadows = [ShadowCore::class])
@@ -62,7 +62,7 @@ class PreviewTest(private val variant: String?) {
 
         val dir = File("build/preview/$variant").apply { mkdirs() }
         save(dir, "00-start")
-        REQUEST.readLines().drop(1).forEachIndexed { index, step ->
+        checkNotNull(REQUEST).readLines().drop(1).forEachIndexed { index, step ->
             val action = step.substringBefore(' ')
             val argument = step.substringAfter(' ', "")
             syncClocks()
@@ -196,7 +196,7 @@ class PreviewTest(private val variant: String?) {
     }
 
     companion object {
-        private val REQUEST = File("build/preview/request")
+        private val REQUEST = System.getenv("KEEP_PREVIEW_REQUEST")?.let(::File)
 
         /** One thread for each state the sidebar shows. */
         private val threads = listOf(
@@ -218,6 +218,6 @@ class PreviewTest(private val variant: String?) {
         @JvmStatic
         @ParameterizedRobolectricTestRunner.Parameters(name = "{0}")
         fun variants(): List<Array<Any?>> =
-            if (REQUEST.exists()) REQUEST.useLines { it.first() }.split(' ').map { arrayOf(it) } else listOf(arrayOf(null))
+            REQUEST?.useLines { it.first() }?.split(' ')?.map { arrayOf(it) } ?: listOf(arrayOf(null))
     }
 }

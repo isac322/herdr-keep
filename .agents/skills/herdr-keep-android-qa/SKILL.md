@@ -85,7 +85,7 @@ $q/preview.sh --cover --dark --en 'swipe right' 'tap Explain the cache' 'type ls
 | Docs, comments | nothing on a device | |
 | `android/core` | Tier 1, plus the smoke test in section 3; Tier 2 if SSH, terminal or protocol behavior changed | I6, I11, C1 |
 | Kotlin logic with unit tests | Tier 1 | |
-| `protocol/agents.json`, `src/icons` | Tier 1, then look at the sidebar and the new-thread sheet in a preview | S8 |
+| `protocol/agents.json`, `src/icons` | Tier 1, then look at the sidebar and the new-thread sheet in a preview and in Tier 2 | S8 |
 | Only the wording of strings or color values | Tier 1 and a preview of every affected screen: wide and cover, light and dark, English and Korean, font scale 1.3. No emulator | L6, I10 |
 | Other UI: layout, sizes, icons, components, gestures, motion | Tier 1 and a preview of every affected screen: wide and cover, light and dark, English and Korean, font scale 1.3. Then Tier 2 on the affected flows | S1 to S10, L1 to L7, I7 to I10 |
 | Terminal size, keyboard, sidebar, key bar | Tier 2 with the resize counter | I4, I5, S5, T1, T2, T4 |

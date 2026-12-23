@@ -51,19 +51,20 @@ for posture in ${postures:-wide cover}; do
 done
 
 load_toolchain
+# As in check.sh: a target directory shared with another branch could mix up the native libraries.
+unset CARGO_TARGET_DIR
 out=$repo/android/app/build/preview
 mkdir -p "$repo/android/app/build"
 lock_fd "$repo/android/app/build/preview.lock"
 rm -rf "$out"
 mkdir "$out"
-# Without the request the test skips itself, as it must in a normal test run.
-trap 'rm -f "$out/request"' EXIT
-trap 'exit 1' HUP INT TERM
 {
   echo "${variants# }"
   [ $# -eq 0 ] || printf '%s\n' "$@"
 } > "$out/request"
 
+# Without this variable the test skips itself, as it must in a normal test run.
+export KEEP_PREVIEW_REQUEST="$out/request"
 cd "$repo/android"
 status=0
 ./gradlew --console=plain -q :app:testDebugUnitTest --rerun --tests '*.PreviewTest' > "$out/gradle.log" 2>&1 9>&- || status=$?
