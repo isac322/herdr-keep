@@ -2952,12 +2952,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(drv.collectTooltips(row("r1")).get("ra-status-r1"), core.t("badge.sleeping"));
       assert.equal(nodeProps(row("r0")).bg, c.hover);
       assert.equal(nodeProps(row("r0")).border_color, undefined);
-      assert.equal(nodeProps(row("r2")).bg, "#00000000");
-      assert.equal(
-        nodeProps(nodeChildren(row("r2"))[0]).bg,
-        "#00000000",
-        "No blue rail competes with the picked result"
-      );
+      assert.equal(nodeProps(row("r2")).bg, "#00000000", "The fill belongs to the picked result");
+      const rail = (id) => nodeProps(nodeChildren(row(id))[0]).bg;
+      assert.deepEqual(["r0", "r2"].map(rail), ["#00000000", c.selRail], "The open thread keeps its rail");
       const says = (id) => drv.collectText(row(id)).some((text) => text.includes(core.t("sidebar.openTag")));
       assert.deepEqual(["r0", "r1", "r2"].map(says), [false, false, true]);
       const hits = [];

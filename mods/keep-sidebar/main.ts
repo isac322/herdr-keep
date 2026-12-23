@@ -1144,11 +1144,11 @@ export default class KeepSidebar extends View {
     borderTopColor: Color | null;
     borderBottomColor: Color | null;
   } {
-    // In search results the fill belongs to the arrow keys; the open thread says "Open" instead.
+    // In search results the fill belongs to the arrow keys; the open thread keeps its rail.
     const isCursor = item.tabId === this._cursorTab;
     if (isCursor || (this._query && isSel)) {
       return {
-        railColor: "#00000000",
+        railColor: isSel ? c.selRail : "#00000000",
         bg: isCursor || hasMenu ? c.hover : "#00000000",
         hoverBg: c.hover,
         borderTopColor: null,
@@ -5169,7 +5169,7 @@ export default class KeepSidebar extends View {
                       )
                       .child(
                         footerBadgeBtn("sb-footer-prs", "git-pull-request", prsTip, openPrCount, () =>
-                          openPrsDialog({})
+                          openPrsDialog(openPrCount > 0 ? { filter: "yours" } : {})
                         )
                       )
                       .child(

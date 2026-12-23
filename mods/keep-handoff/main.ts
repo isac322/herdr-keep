@@ -29,6 +29,7 @@ import {
   machineTone,
   handoffPreflight,
   hostCodeFont,
+  shortFolder,
   handoffStart,
   markPopupOpened,
   markPopupClosed,
@@ -773,9 +774,8 @@ export default class KeepHandoff extends View {
           label: cand.label,
           tooltip: localHostTooltip(cand.key),
           icon: machineIcon(cand.key),
-          // Up and Down change the target itself, so the cursor is always on the checked machine.
-          cursor: active && !this.showHarnessMenu,
-          current: active,
+          // Up and Down change the target itself, so it needs no cursor of its own.
+          chosen: active,
           disabled,
           readOnly: cand.isCurrent,
           selectable: true,
@@ -1091,11 +1091,11 @@ export default class KeepHandoff extends View {
                                         div().text_size(UI.fsSub).text_color(c.muted).child(t("handoff.targetPath"))
                                       )
                                       .child(
-                                        flexTruncateText(pf!.targetCwdPreview || "—", {
+                                        flexTruncateText(shortFolder(pf!.targetCwdPreview, this.targetMachine) || "—", {
                                           size: UI.fsSub,
                                           color: c.fg,
                                           flex: false,
-                                        })
+                                        }).tooltip(pf!.targetCwdPreview || "")
                                       )
                                       .when(Boolean(pf!.reuseWorktree), (y) =>
                                         y.child(

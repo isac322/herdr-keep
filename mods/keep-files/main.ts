@@ -36,6 +36,7 @@ import {
   getMachineHealth,
   formatHostLabel,
   renderHostPill,
+  shortFolder,
   openSettingsDialog,
   isWindowsDriveRoot,
   isWindowVisible,
@@ -84,7 +85,7 @@ const REVEAL_MAX_PAGES = 10;
 const VListScroll = "VirtualListScrollHandle" in gpuiBase ? gpuiBase.VirtualListScrollHandle : null;
 
 /** Header crumb: the folder name, and the path leading to it relative to the workspace root when inside it. */
-function folderCrumb(cwd: string | null, root: string | null): { trail: string; name: string } {
+function folderCrumb(cwd: string | null, root: string | null, machine: string | null): { trail: string; name: string } {
   if (!cwd) return { trail: "", name: "" };
   if (cwd === "/" || isWindowsDriveRoot(cwd)) return { trail: "", name: cwd };
   const name = basenameOfPath(cwd) || cwd;
@@ -96,8 +97,9 @@ function folderCrumb(cwd: string | null, root: string | null): { trail: string; 
     return { trail: cut < 0 ? `${rootName}/` : `${rootName}/${rel.slice(0, cut)}/`, name };
   }
   if (base && cwd === root) return { trail: "", name };
-  const parent = parentDir(cwd);
-  return { trail: parent.endsWith("/") ? parent : `${parent}/`, name };
+  const short = shortFolder(cwd, machine);
+  const cut = short.lastIndexOf("/") + 1;
+  return { trail: short.slice(0, cut), name: short.slice(cut) };
 }
 
 // The daemon reports `/`-separated paths, so only `/` is a separator here; POSIX names may end in `\`.
@@ -632,7 +634,7 @@ export default class KeepFiles extends View {
       const displayEntries = !q && this.hasMore ? [...filteredEntries, "__LOAD_MORE__"] : filteredEntries;
       // The workspace root is where the focused thread works; the tree may have walked below it.
       const root = cwd && (on ?? null) === (this.machine ?? null) ? cwd : null;
-      const crumb = folderCrumb(this.cwd, root);
+      const crumb = folderCrumb(this.cwd, root, this.machine);
       const awayFromRoot = Boolean(root && this.cwd && this.cwd !== root);
       const busy = Boolean(this.loading || this.loadingMore);
       // A folder switch keeps the old rows on screen, dimmed only if it runs long, so quick loads never flicker.
@@ -775,7 +777,7 @@ export default class KeepFiles extends View {
               const afDir =
                 base && (afParent === base || afParent.startsWith(`${base}/`))
                   ? afParent.slice(base.length + 1)
-                  : afParent;
+                  : shortFolder(afParent, af.machine);
               return el.child(
                 h_flex()
                   .id("files-active")

@@ -126,6 +126,8 @@ import {
   hostZoom,
   measureHeight,
   measuredHeight,
+  formatStroke,
+  shortFolder,
   isMacPlatform,
   safeCloseOverlay,
   overlayProps,
@@ -1500,6 +1502,7 @@ export default class KeepSettings extends View {
       title,
       hint = "",
       rightEl = null,
+      note = null,
       bodyEl = null,
       banner = null,
       grouped = true,
@@ -1507,8 +1510,11 @@ export default class KeepSettings extends View {
     }: {
       id: string;
       title: string;
-      hint?: string;
+      hint?: string | Element;
+      /** Buttons at the end of the title. */
       rightEl?: Element | null;
+      /** Plain text in their place. */
+      note?: Element | null;
       /** A section that folds passes a function, so Tab skips its controls while it is closed. */
       bodyEl?: Element | (() => Element) | null;
       /** Notices about the machine it applies to, between the title and the card. */
@@ -1537,7 +1543,8 @@ export default class KeepSettings extends View {
       c,
       title,
       collapse && !open ? collapse.summary : hint,
-      collapse ? chevron() : rightEl
+      collapse ? chevron() : (rightEl ?? note),
+      rightEl !== null
     );
     return v_flex()
       .id(id)
@@ -2911,17 +2918,28 @@ export default class KeepSettings extends View {
   }
 
   /** A title on the page with its hint: one line height for both, so their text shares a baseline. */
-  sectionHead(c: ThemePalette, title: string, hint: string | Element, trailing: Element | null = null): Element {
-    return h_flex()
-      .w_full()
-      .min_h(UI.ctlH)
-      .mb(4)
-      .gap(10)
-      .items_center()
-      .line_height(`${UI.fsTitle + 5}px`)
-      .child(div().flex_none().text_size(UI.fsTitle).font_semibold().text_color(c.fg).whitespace_nowrap().child(title))
-      .child(typeof hint === "string" ? flexTruncateText(hint, { size: UI.fsSub, color: c.dim }) : hint)
-      .when(Boolean(trailing), (el) => el.child(trailing!));
+  sectionHead(
+    c: ThemePalette,
+    title: string,
+    hint: string | Element,
+    trailing: Element | null = null,
+    buttons = trailing !== null
+  ): Element {
+    return (
+      h_flex()
+        .w_full()
+        .min_h(UI.ctlH)
+        // Filled buttons need more room over the card than a line of text.
+        .mb(buttons ? 8 : 4)
+        .gap(10)
+        .items_center()
+        .line_height(`${UI.fsTitle + 5}px`)
+        .child(
+          div().flex_none().text_size(UI.fsTitle).font_semibold().text_color(c.fg).whitespace_nowrap().child(title)
+        )
+        .child(typeof hint === "string" ? flexTruncateText(hint, { size: UI.fsSub, color: c.dim }) : hint)
+        .when(Boolean(trailing), (el) => el.child(trailing!))
+    );
   }
 
   /** 92% of the window inside its 24px margins, at most UI.dialogH: one height on every tab. */
@@ -4229,7 +4247,7 @@ export default class KeepSettings extends View {
             .child(flexTruncateText(t(key), { size: UI.fsSub, color: c.muted, flex: false }))
         )
       );
-    // An inherited cell stays quiet and names the value in force on hover; an override of the project stands out.
+    // An inherited cell is a dash that names the value in force on hover, so an override stands out.
     const pcValues = (idx: number, cells: Array<{ value: string; own: boolean }>) =>
       h_flex()
         .flex_none()
@@ -4245,8 +4263,8 @@ export default class KeepSettings extends View {
               .justify_end()
               .when(!own, (el) => el.tooltip(`${t("settings.pcInherit")}: ${value}`))
               .child(
-                flexTruncateText(own ? value : t("settings.pcInherit"), {
-                  size: own ? UI.fsControl : UI.fsSub,
+                flexTruncateText(own ? value : "–", {
+                  size: UI.fsControl,
                   color: own ? c.fg : c.dim,
                   flex: false,
                 })
@@ -4266,7 +4284,7 @@ export default class KeepSettings extends View {
     const projCard = this.section(c, {
       id: "set-card-project-rules",
       title: t("settings.cardProjectRulesTitle"),
-      rightEl:
+      note:
         customProjCount > 0
           ? div()
               .flex_none()
@@ -4386,7 +4404,18 @@ export default class KeepSettings extends View {
                                         el.child(zedPill(c, { label: projWarnNeverLabel, tone: "error", size: "xs" }))
                                       )
                                   )
-                                  .child(flexTruncateText(proj.folder, { size: UI.fsSub, color: c.dim, flex: false }))
+                                  .child(
+                                    div()
+                                      .id(`pc-proj-${idx}-folder`)
+                                      .max_w_full()
+                                      .tooltip(proj.folder)
+                                      .child(
+                                        flexTruncateText(
+                                          shortFolder(proj.folder, proj.scope === LOCAL_SCOPE_ID ? null : proj.scope),
+                                          { size: UI.fsSub, color: c.dim, flex: false }
+                                        )
+                                      )
+                                  )
                               )
                               // Keeps the project text clear of the reset button.
                               .when(hasOwn, (el) => el.child(div().w(24).flex_none()))
@@ -5333,7 +5362,7 @@ export default class KeepSettings extends View {
                                 })
                               )
                           )
-                          .when(isPinned, (el) => el.child(zedKbd(c, `Ctrl+${entry.pinIndex + 1}`)))
+                          .when(isPinned, (el) => el.child(zedKbd(c, formatStroke(`secondary-${entry.pinIndex + 1}`))))
                       );
 
                     return zedTile(c, tileFace, {
@@ -5434,7 +5463,18 @@ export default class KeepSettings extends View {
     const agentsCard = this.section(c, {
       id: "set-card-agents",
       title: t("settings.cardAgentsTitle"),
-      hint: t("settings.cardAgentsSub"),
+      // Wraps instead of losing its keys when the row is short.
+      hint: div()
+        .flex_1()
+        .min_w(0)
+        .text_size(UI.fsSub)
+        .text_color(c.dim)
+        .child(
+          t("settings.cardAgentsSub", {
+            first: formatStroke("secondary-1"),
+            last: formatStroke(`secondary-${MAX_PINNED_AGENTS}`),
+          })
+        ),
       rightEl: h_flex()
         .gap(12)
         .items_center()

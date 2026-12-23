@@ -35,6 +35,7 @@ import {
   normalizeTabId,
   ACTION_ICON,
   hostZoom,
+  shortFolder,
   getMachineHealth,
   formatHostLabel,
   localHostTooltip,
@@ -1064,7 +1065,16 @@ export default class KeepDormant extends View {
                         .child(
                           renderSpecRow(
                             t("dormant.specPath"),
-                            flexTruncateText(cwd, { size: UI.fsControl, color: c.fg, flex: false })
+                            div()
+                              .id("dormant-spec-path")
+                              .tooltip(cwd)
+                              .child(
+                                flexTruncateText(shortFolder(snap.cwd, snap.machine) || "—", {
+                                  size: UI.fsControl,
+                                  color: c.fg,
+                                  flex: false,
+                                })
+                              )
                           )
                         )
                         .when(Boolean(snap.branch), (e2) =>

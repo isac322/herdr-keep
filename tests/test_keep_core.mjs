@@ -3113,6 +3113,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.equal(h1, "/home/remote");
       assert.equal(h2, "/home/remote");
       assert.equal(statCallsDevbox, 1, "Concurrent resolveMachineHome calls share one in-flight fs.stat RPC");
+      const localHome = core.getCachedMachineHome(null);
+      assert.equal(core.shortFolder(`${localHome}/app`), "~/app");
+      assert.equal(core.shortFolder(localHome), "~");
+      assert.equal(core.shortFolder(`${localHome}-other/app`), `${localHome}-other/app`);
+      assert.equal(
+        core.shortFolder("/home/remote/app", "devbox"),
+        "~/app",
+        "a remote path starts at that machine's home"
+      );
+      assert.equal(core.shortFolder("/home/remote/app"), "/home/remote/app", "another home stays whole");
+      assert.equal(core.shortFolder("/home/x/app", "offline-box"), "/home/x/app", "an unknown home is not guessed");
 
       assert.equal(
         await core.resolveMachineHome("offline-box"),

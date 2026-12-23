@@ -1859,7 +1859,7 @@ export default class KeepNewThread extends View {
                             const branch = isScratch ? null : curGi?.branch || null;
                             const place = isScratch
                               ? t("newThread.badgeScratch")
-                              : shortFolder(targetPath) || selectedItem?.name || "";
+                              : shortFolder(targetPath, this.machine) || selectedItem?.name || "";
                             // Uncommitted changes matter more than the path, which stays in the branch's tooltip.
                             const shares = Boolean(branch && curGi?.dirty);
                             return el
@@ -1890,7 +1890,7 @@ export default class KeepNewThread extends View {
                                     .min_w(0)
                                     .gap(6)
                                     .items_center()
-                                    .tooltip(`${branch} · ${place}`)
+                                    .tooltip(`${branch} · ${targetPath}`)
                                     .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
                                     .child(flexTruncateText(branch!, { size: UI.fsSub, color: c.muted, flex: false }))
                                 )

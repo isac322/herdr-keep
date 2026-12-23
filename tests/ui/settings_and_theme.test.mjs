@@ -26,7 +26,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
     try {
       await drv.flushAsync();
       const row = drv.findById(settings.view.render(settings.cx), "pc-proj-0").node;
-      assert.ok(drv.collectText(row).includes(folder), "the first row is the seeded project");
+      assert.ok(drv.collectText(row).includes(drv.core.shortFolder(folder)), "the first row is the seeded project");
       const [shown] = sigils(row);
       assert.ok(shown, "the project has a generated icon");
       assert.ok(sigils(sidebar.view.render(sidebar.cx)).has(shown), "the sidebar draws the same symbol");

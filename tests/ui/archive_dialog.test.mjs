@@ -492,7 +492,7 @@ describe("pull request list", () => {
     view.prs = [...list].reverse();
     assert.equal(rowNumbers()[0], 3, "the pull request of a thread leads, whatever its age");
     const heads = drv.collectText(view.render(drv.makeCx()));
-    assert.ok(heads.includes("From your threads") && heads.includes("Other pull requests"));
+    assert.ok(heads.includes("On your threads' branches") && heads.includes("Other pull requests"));
     view.loading = false;
     view.prs = [{ ...list[0], state: "OPEN", isDraft: true }];
     assert.ok(drv.collectText(view.render(drv.makeCx())).includes("Draft"), "a draft says so in its row");
@@ -510,10 +510,24 @@ describe("pull request list", () => {
     assert.equal(height("ALL") - height("OPEN"), 7 * drv.core.UI.listRowH);
     const openTexts = drv.collectText(view.render(drv.makeCx()));
     view.filter = "MERGED";
-    assert.ok(!drv.collectText(view.render(drv.makeCx())).includes("From your threads"), "no head without a thread");
-    assert.ok(openTexts.includes("From your threads"));
+    assert.ok(
+      !drv.collectText(view.render(drv.makeCx())).includes("On your threads' branches"),
+      "no head without a thread"
+    );
+    assert.ok(openTexts.includes("On your threads' branches"));
     assert.ok(height("OPEN") > 2 * drv.core.UI.listRowH);
     view.close();
+    const badge = drv.mountView("keep-prs", { filter: "yours" }).view;
+    badge.loading = false;
+    badge.prs = list;
+    const yours = badge.render(drv.makeCx());
+    assert.ok(drv.collectText(yours).includes("Yours 1"), "the first segment names the count of the badge");
+    assert.deepEqual(
+      Array.from(drv.collectIds(yours)).filter((id) => id.startsWith("pr-row-")),
+      ["pr-row-3"],
+      "only open pull requests with a thread"
+    );
+    badge.close();
   });
 });
 

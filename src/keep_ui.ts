@@ -3215,6 +3215,7 @@ export function zedMenuRow(
     trailing = null,
     cursor = false,
     current = false,
+    chosen = false,
     selectable = false,
     disabled = false,
     readOnly = false,
@@ -3238,6 +3239,8 @@ export function zedMenuRow(
     trailing?: string | number | Element | null;
     cursor?: boolean;
     current?: boolean;
+    /** The chosen item of a list that stays open: a fill and a rail instead of a check. */
+    chosen?: boolean;
     /** The menu has a current value: every row keeps the check's place, so trailing text shares one edge. */
     selectable?: boolean;
     disabled?: boolean;
@@ -3264,11 +3267,12 @@ export function zedMenuRow(
     .px(UI.inset)
     .gap(8)
     .items_center()
-    .bg(cursor && !inert ? c.hover : "#00000000")
+    .bg(chosen ? c.selected : cursor && !inert ? c.hover : "#00000000")
     .role("menu_item")
-    .aria_selected(current)
+    .aria_selected(current || chosen)
     .accessibility_label(fullLabel);
-  if (!inert) row = row.hover((sh) => sh.bg(c.hover));
+  if (!inert) row = row.hover((sh) => sh.bg(chosen ? c.selected : c.hover));
+  if (chosen) row = row.relative().child(div().absolute().left(0).top(0).bottom(0).w(3).bg(c.selRail));
   if (tooltip) row = row.tooltip(tooltip);
   if (typeof icon === "string") {
     const color = disabled ? c.disabled : iconColor || (danger ? c.error : c.muted);
@@ -3290,7 +3294,7 @@ export function zedMenuRow(
     role,
     label: fullLabel,
     enabled: !inert,
-    selected: current,
+    selected: current || chosen,
     confirmRequired,
     stopProp: true,
     meta,

@@ -292,14 +292,14 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("an inherited project cell reads Default and names the value in force on hover", () => {
+  test("an inherited project cell is a dash and names the value in force on hover", () => {
     const { drv, view, cx, core } = mountLifecycle({ tab: "storage" });
     try {
       const cells = () => collectText(findById(view.render(cx), "pc-proj-0").node);
       core.updateFleetSettings({ gitAutoFetchMinutes: 0 });
       const inherited = core.t("settings.pcInherit");
       const inForce = () => collectTooltips(view.render(cx)).get("pc-proj-0-value-1");
-      assert.equal(cells().filter((text) => text === inherited).length, 3, "nothing is overridden");
+      assert.equal(cells().filter((text) => text === "–").length, 3, "nothing is overridden");
       assert.equal(inForce(), `${inherited}: ${core.t("settings.lcOff")}`);
       drv.clickElement(view.render(cx), "pc-proj-0-toggle");
       drv.clickElement(view.render(cx), "pc-fetch-mode-0-custom");

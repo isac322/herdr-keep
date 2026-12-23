@@ -1890,9 +1890,14 @@ export function sharedChangesNote(c: ThemePalette, id: string): Element {
     .child(flexTruncateText(t("newThread.sharesChanges"), { size: UI.fsSub, color: c.dim, flex: false }));
 }
 
-/** A folder with the home directory written as `~`. */
-export function shortFolder(folder: string | null | undefined): string {
-  return String(folder || "").replace(/^\/(?:Users|home)\/[^/]+/, "~");
+/** A path to show: from `~` inside the home of its own `machine`, whole when that home is unknown.
+ *  Tooltips and copy take the path itself. */
+export function shortFolder(folder: string | null | undefined, machine: string | null = null): string {
+  const path = normalizeFolderPath(folder || "");
+  const base = getCachedMachineHome(machine);
+  if (!base || base === "/") return path;
+  if (path === base) return "~";
+  return path.startsWith(`${base}/`) ? `~${path.slice(base.length)}` : path;
 }
 
 /** Height of the window in layout pixels, 0 while unknown. */
@@ -11218,6 +11223,17 @@ interface PrRef {
   repoIdentity?: string | null;
 }
 
+/** Whether a thread opened this pull request itself, by its `trackedPrs`; one that only shares its branch was
+ *  opened elsewhere. Null when its daemon does not report which ones it opened. */
+export function threadOpenedPr(
+  trackedPrs: TrackedPr[] | null | undefined,
+  url: string | null | undefined
+): boolean | null {
+  if (!Array.isArray(trackedPrs)) return null;
+  const key = normalizePrUrlKey(url);
+  return Boolean(key) && trackedPrs.some((pr) => normalizePrUrlKey(pr.url) === key);
+}
+
 /**
  * Finds the thread behind a pull request: one that pushed it, or one on its branch in the same
  * repository. The open thread comes first, then those not settled, then the most recently active.
@@ -11244,7 +11260,7 @@ export function threadPrMatcher(st: KeepState, allSpaces: SpaceInfo[]): (pr: PrR
       const tabId = place?.tabId ?? m.id;
       // Only a sleeping thread has a snapshot; a live one is where its terminal is.
       const at = resolveSessionLocation(place?.space, m, panesByTab.get(tabId) || [], st);
-      return { m, tabId, at, pushed: new Set((m.trackedPrs || []).map((pr) => normalizePrUrlKey(pr.url))) };
+      return { m, tabId, at };
     })
     .sort(
       (a, b) =>
@@ -11253,10 +11269,9 @@ export function threadPrMatcher(st: KeepState, allSpaces: SpaceInfo[]): (pr: PrR
         (b.m.lastActivityAt || 0) - (a.m.lastActivityAt || 0)
     );
   return (pr) => {
-    const url = normalizePrUrlKey(pr.url);
     const repo = pr.repoIdentity || repoIdentityFromPrUrl(pr.url);
-    const hit = threads.find(({ at, pushed }) => {
-      if (url && pushed.has(url)) return true;
+    const hit = threads.find(({ m, at }) => {
+      if (threadOpenedPr(m.trackedPrs, pr.url)) return true;
       if (!pr.branch || at.branch !== pr.branch) return false;
       const own =
         at.gitInfo?.repoIdentity ||

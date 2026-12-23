@@ -1010,7 +1010,14 @@ export default class KeepProjectHome extends View {
           .flex_none()
           .gap(6)
           .items_center()
-          .child(flexTruncateText(shortFolder(bd.folder), { size: UI.fsMeta, color: c.dim, flex: false, maxW: 120 }))
+          .child(
+            flexTruncateText(shortFolder(bd.folder, bd.machine), {
+              size: UI.fsMeta,
+              color: c.dim,
+              flex: false,
+              maxW: 120,
+            })
+          )
           .when(!bd.online, (el) =>
             el.child(div().text_size(UI.fsMeta).text_color(c.blocked).child(t("projectHome.offline")))
           )
@@ -1233,7 +1240,7 @@ export default class KeepProjectHome extends View {
         id: `ph-wt-${wt.branch || idx}`,
         label,
         icon: wt.detached ? "folder-git" : "git-branch",
-        tooltip: `${label} - ${shortFolder(wt.path)}`,
+        tooltip: `${label} - ${wt.path}`,
         trailing: h_flex()
           .flex_none()
           .gap(6)
@@ -1764,7 +1771,7 @@ export default class KeepProjectHome extends View {
                         .text_size(UI.fsSub)
                         .text_color(c.muted)
                         .tooltip(binding.folder)
-                        .child(div().truncate().child(shortFolder(binding.folder))),
+                        .child(div().truncate().child(shortFolder(binding.folder, binding.machine))),
                       {
                         id: "ph-copy-path",
                         role: "button",

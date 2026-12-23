@@ -54,7 +54,8 @@ import {
   overlayProps,
 } from "../../src/keep_core.ts";
 
-type PrFilter = "OPEN" | "MERGED" | "CLOSED" | "ALL";
+/** `YOURS`: the open ones on the branches of your threads, which the sidebar badge counts. */
+type PrFilter = "YOURS" | "OPEN" | "MERGED" | "CLOSED" | "ALL";
 
 /** A pull request with a thread behind it has a second line that names the thread. */
 const LINKED_ROW_H = 44;
@@ -78,8 +79,9 @@ interface PrErrorItem {
   message: string;
 }
 
-const FILTERS: PrFilter[] = ["OPEN", "MERGED", "CLOSED", "ALL"];
+const FILTERS: PrFilter[] = ["YOURS", "OPEN", "MERGED", "CLOSED", "ALL"];
 const FILTER_LABEL_KEYS: Record<PrFilter, string> = {
+  YOURS: "prs.filterYours",
   OPEN: "prs.filterOpen",
   MERGED: "prs.filterMerged",
   CLOSED: "prs.filterClosed",
@@ -129,7 +131,7 @@ export default class KeepPullRequests extends View {
     this._keepLayoutRequired = false;
     this._loader = new AsyncLoader({ view: this });
     this.listScroll = ScrollHandle.new();
-    this.filter = "OPEN";
+    this.filter = p.filter === "yours" ? "YOURS" : "OPEN";
     this.loading = true;
     this.prs = [];
     this.prErrors = [];
@@ -193,16 +195,15 @@ export default class KeepPullRequests extends View {
     );
   }
 
-  /** The latest first, and those with a thread behind them apart from the rest. */
-  private groups(st: KeepState, allSpaces: SpaceInfo[]): { linked: LinkedPr[]; others: PullRequestItem[] } {
-    const match = threadPrMatcher(st, allSpaces);
+  /** The rows of the filter: those with a thread behind them apart from the rest. */
+  private groups(threads: Map<PullRequestItem, string | null>): { linked: LinkedPr[]; others: PullRequestItem[] } {
     const linked: LinkedPr[] = [];
     const others: PullRequestItem[] = [];
-    for (const pr of this.prs) {
-      if (this.filter !== "ALL" && pr.state !== this.filter) continue;
-      const threadId = match({ ...pr, branch: pr.headRefName, root: pr.repoRoot });
-      if (threadId == null) others.push(pr);
-      else linked.push({ pr, threadId });
+    const state = this.filter === "YOURS" ? "OPEN" : this.filter;
+    for (const [pr, threadId] of threads) {
+      if (state !== "ALL" && pr.state !== state) continue;
+      if (threadId != null) linked.push({ pr, threadId });
+      else if (this.filter !== "YOURS") others.push(pr);
     }
     return { linked, others };
   }
@@ -446,10 +447,17 @@ export default class KeepPullRequests extends View {
       setQaScopeMeta(this._scope, { busy: Boolean(this.loading) });
       const st = getState();
       const allSpaces = spaces();
-      const { linked, others } = this.groups(st, allSpaces);
+      const match = threadPrMatcher(st, allSpaces);
+      const threads = new Map(
+        this.prs.map((pr) => [pr, match({ ...pr, branch: pr.headRefName, root: pr.repoRoot })] as const)
+      );
+      const { linked, others } = this.groups(threads);
       const shown = [...linked.map(({ pr }) => pr), ...others];
-      const counts: Record<PrFilter, number> = { OPEN: 0, MERGED: 0, CLOSED: 0, ALL: this.prs.length };
-      for (const p of this.prs) if (p.state in counts) counts[p.state as PrFilter]++;
+      const counts: Record<PrFilter, number> = { YOURS: 0, OPEN: 0, MERGED: 0, CLOSED: 0, ALL: this.prs.length };
+      for (const [pr, threadId] of threads) {
+        if (pr.state in counts) counts[pr.state as PrFilter]++;
+        if (threadId != null && pr.state === "OPEN") counts.YOURS++;
+      }
       const failed = this.prErrors.length > 0 && this.prs.length === 0;
       const showErrors = !this.loading && this.prErrors.length > 0;
       const barH = UI.ctlH + 12 + 1;
@@ -473,7 +481,7 @@ export default class KeepPullRequests extends View {
         linked.length === 0
           ? rows
           : [
-              zedSectionHead(c, { label: t("prs.fromThreads"), count: linked.length }),
+              zedSectionHead(c, { label: t("prs.onBranches"), count: linked.length }),
               ...rows.slice(0, linked.length),
               ...(others.length
                 ? [zedSectionHead(c, { label: t("prs.others"), count: others.length, spaced: true })]
@@ -573,7 +581,15 @@ export default class KeepPullRequests extends View {
               failed && !this.loading
                 ? div().flex_1()
                 : zedEmpty(c, {
-                    title: t(this.loading ? "prs.loading" : this.prs.length > 0 ? "prs.emptyFilter" : "prs.empty"),
+                    title: t(
+                      this.loading
+                        ? "prs.loading"
+                        : this.prs.length === 0
+                          ? "prs.empty"
+                          : this.filter === "YOURS"
+                            ? "prs.emptyYours"
+                            : "prs.emptyFilter"
+                    ),
                   })
             )
           )

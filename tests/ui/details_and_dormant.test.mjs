@@ -177,7 +177,8 @@ describe("Banner, details & AgentInfo.since timing", () => {
   test("3-(6): keep-details section collapsibles & inline row actions", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
-    const { host, resetLayout, mountView, core, findById, collectIds, collectText, clickElement } = drv;
+    const { host, resetLayout, mountView, core, findById, collectTooltips, collectIds, collectText, clickElement } =
+      drv;
     drv.seedWorkspace();
     // --- (6) keep-details: section collapsibles & inline row actions (#09 Option A) ---
     {
@@ -279,6 +280,24 @@ describe("Banner, details & AgentInfo.since timing", () => {
       } finally {
         host.spaces = savedSpaces;
       }
+
+      // A branch PR this thread did not open says so; the workspace shows from home and keeps its path in the tooltip.
+      const prevHome = host.home;
+      const prevPrs = core.getState().sessions.tb1.trackedPrs;
+      const branchPrText = (trackedPrs) => {
+        core.mutateState((d) => {
+          d.sessions.tb1 = { ...d.sessions.tb1, trackedPrs };
+        });
+        return collectText(getTree());
+      };
+      host.home = "/tmp";
+      const elsewhere = `· ${core.t("details.openedElsewhere")}`;
+      const placed = branchPrText([]);
+      assert.ok(placed.includes(elsewhere) && placed.includes("~/alpha"), placed.join("|"));
+      assert.equal(collectTooltips(getTree()).get(`dt-row-${core.t("details.workspace")}`), "/tmp/alpha");
+      assert.ok(!branchPrText(null).includes(elsewhere), "an older daemon does not say who opened it");
+      branchPrText(prevPrs);
+      host.home = prevHome;
 
       // The PR number is a link, and the row's icon goes to the same page.
       host.openedUrls.length = 0;

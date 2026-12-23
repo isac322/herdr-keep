@@ -30,6 +30,8 @@ import {
   formatSinceAge,
   formatStatusAge,
   formatTimeClock,
+  shortFolder,
+  threadOpenedPr,
   threadStateSince,
   copyToClipboard,
   middleTruncate,
@@ -184,7 +186,7 @@ export default class KeepDetails extends View {
       color: link ? c.accentText : valColor || c.fg,
       flex: !link && tail.length === 0,
     });
-    const row = h_flex()
+    let row = h_flex()
       .id(id)
       .w_full()
       .h(UI.listRowH)
@@ -216,7 +218,7 @@ export default class KeepDetails extends View {
           flexTruncateText(text, { size: UI.fsControl, color, flex: i === tail.length - 1 }).pl(4)
         )
       );
-    if (tooltip) return row.tooltip(tooltip);
+    if (tooltip) row = row.tooltip(tooltip);
     if (action) return row.child(h_flex().flex_none().pl(8).items_center().child(action));
     if (!icons && !rest) return row;
     const hot = this._hoverRow === id;
@@ -463,7 +465,11 @@ export default class KeepDetails extends View {
           },
         });
       wsRows.push(() =>
-        this.kv(c, t("details.workspace"), this.fitValue(effCwd, effMachine ? 2 : 3), { icons: wsIcons, rest: wsCopy })
+        this.kv(c, t("details.workspace"), this.fitValue(shortFolder(effCwd, effMachine), effMachine ? 2 : 3), {
+          tooltip: effCwd,
+          icons: wsIcons,
+          rest: wsCopy,
+        })
       );
       const projKey = projectStorageKey(effMachine, effCwd);
       const uProj = findUnifiedProjectByKey(projKey, st, spaces());
@@ -538,16 +544,16 @@ export default class KeepDetails extends View {
       );
     });
     if (!trackedPrs.length && info.pr && !info.pr.none) {
-      // Without a tracked list (a daemon that predates it) ownership is unknown: keep the plain PR row.
-      const known = Array.isArray(info.trackedPrs);
+      // A daemon that does not say who opened it leaves the plain PR row.
+      const elsewhere = threadOpenedPr(info.trackedPrs, info.pr.url) === false;
       const vis = prVisual(c, info.pr);
       wsRows.push(() =>
-        this.kv(c, known ? t("details.branchPr") : t("details.pullRequest"), `#${info.pr.number}`, {
+        this.kv(c, elsewhere ? t("details.branchPr") : t("details.pullRequest"), `#${info.pr.number}`, {
           link: info.pr.url ? { id: "dt-pr-link", open: (cx) => openExternalUrl(info.pr.url, cx) } : null,
           // Another thread's pull request is a plain fact here; this thread's own shows its state color.
           tail: [
-            { text: `· ${vis.state}`, color: known ? c.fg : vis.color },
-            ...(known ? [{ text: `(${t("details.notOwned")})`, color: c.dim }] : []),
+            { text: `· ${vis.state}`, color: elsewhere ? c.fg : vis.color },
+            ...(elsewhere ? [{ text: `· ${t("details.openedElsewhere")}`, color: c.dim }] : []),
           ],
           rest: info.pr.url
             ? () =>

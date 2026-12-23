@@ -50,6 +50,7 @@ import {
   getMachineHealth,
   formatHostLabel,
   renderHostPill,
+  shortFolder,
   getFileViewerSoftWrap,
   setFileViewerSoftWrap,
   isWindowVisible,
@@ -1528,7 +1529,7 @@ export default class KeepFileViewer extends View {
       const relDisplayPath =
         spFolder && activeTab.path.startsWith(`${spFolder}/`)
           ? activeTab.path.slice(spFolder.length + 1)
-          : activeTab.path;
+          : shortFolder(activeTab.path, activeTab.machine);
       const nameAt = Math.max(relDisplayPath.lastIndexOf("/"), relDisplayPath.lastIndexOf("\\")) + 1;
 
       // 2. Second-row File Toolbar (path breadcrumb + find / md / wrap / compare / split-axis)
