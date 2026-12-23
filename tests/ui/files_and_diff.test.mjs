@@ -2267,17 +2267,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     }
     assert.equal(nodeProps(findById(dTree, "keep-diff-patch:/tmp/alpha/src/app.js").node).count, 3);
     assert.ok(collectIds(dTree).includes("diff-all-changes"), "focus offers a way back to all changes");
-    assert.equal(
-      nodeProps(findById(dTree, "diff-file-/tmp/alpha/src/app.js-rail").node).opacity,
-      1,
-      "the focused row's rail is on"
-    );
-    assert.ok(
-      nodeProps(findById(dTree, "diff-file-/tmp/alpha/src/app.js-rail").node).transitions?.some(
-        (t) => t[0] === "opacity"
-      ),
-      "the selection rail fades instead of popping"
-    );
+    assert.equal(nodeProps(findById(dTree, "diff-file-/tmp/alpha/src/app.js").node).bg, core.C().selected);
 
     clickElement(dTree, "diff-file-/tmp/alpha/src/my file.ts");
     dTxt = collectText(dm.view.render(dm.cx)).join("\n");
@@ -2312,7 +2302,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     assert.equal(fm.view.cwd, "/tmp/alpha/src", "Files opens the folder holding the file");
     assert.equal(fm.view.revealName, "app.js", "Files highlights the revealed entry");
     assert.equal(core.getThreadFileStage("tb1").files.length, 0, "Show in Files does not open the file");
-    assert.equal(nodeProps(findById(fTree, "files-row-:/tmp/alpha/src/app.js-rail").node).opacity, 1);
+    assert.equal(nodeProps(findById(fTree, "files-row-:/tmp/alpha/src/app.js").node).bg, core.C().selected);
     const fTxt = collectText(fTree).join("\n");
     assert.ok(fTxt.includes("alpha/") && fTxt.includes("src"), "crumb shows the path from the workspace root");
     assert.ok(collectIds(fTree).includes("files-root"), "below the root, Files offers a way back to it");

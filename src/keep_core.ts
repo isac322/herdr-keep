@@ -1819,7 +1819,7 @@ export function renderLaunchBar(
                 ],
                 mode,
                 onMode,
-                { enabled: modeEnabled }
+                { enabled: modeEnabled, plain: true }
               )
             )
         )
@@ -1831,7 +1831,7 @@ export function renderLaunchBar(
         .min_w(0)
         .h(UI.ctlH)
         .items_center()
-        // One track under all the agents, like the checkout choice above.
+        // No track, like the checkout choice above: the name field and Start lead here.
         .child(
           h_flex()
             .id(`${id}-agents`)
@@ -1839,7 +1839,6 @@ export function renderLaunchBar(
             .min_w(0)
             .h_full()
             .items_center()
-            .bg(c.segTrack)
             .when(chips.length > 0, (row) =>
               row.child(
                 h_flex()
@@ -3207,7 +3206,7 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   timestampFormat: "relative",
   uxGroupAttention: false,
   uxHighlightNeedsYou: false,
-  uxSelectionStyle: "rail",
+  uxSelectionStyle: "surface",
   uxCompactRows: false,
   uxCompactShelfRows: true,
   uxQuietChrome: false,

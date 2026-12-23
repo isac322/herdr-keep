@@ -1880,7 +1880,6 @@ export default class KeepProjectHome extends View {
               : zedInputField(c, activeInput, cx, {
                   id: "ph-active-input",
                   quiet: true,
-                  noFocusBorder: true,
                   enabled: false,
                   flex: true,
                   hFull: true,

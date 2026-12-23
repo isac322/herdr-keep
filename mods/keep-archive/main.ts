@@ -345,7 +345,8 @@ export default class KeepArchive extends View {
         .accessibility_label(row.title)
         .when(focused, (el) => el.aria_active_descendant())
         .relative()
-        .when(checked, (el) => el.bg(c.selected))
+        // The checkbox says it is picked; the full `selected` fill is the row the keyboard is on.
+        .when(checked, (el) => el.bg(c.accentSurface))
         .when(focused, (el) => activeRowLook(c, el))
         .when(!checked && !focused, (el) => el.hover((sh) => sh.bg(c.hover))),
       {

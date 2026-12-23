@@ -205,7 +205,7 @@ const MEDIUM_W = 1.025;
 const SEMIBOLD_W = 1.05;
 /** A title this much too long for its line is cut: a second line would make every card taller for a word's end. */
 const TITLE_SLACK = 16;
-/** The selection rail, and the side padding after it that puts row content on the sidebar's inset. */
+/** The "Bar" selection indicator, and the side padding after it that puts row content on the sidebar's inset. */
 const RAIL_W = 3;
 const ROW_PAD = UI.inset - RAIL_W;
 /** Bar padding beside an icon button, whose own padding completes the inset. */
@@ -1111,7 +1111,7 @@ export default class KeepSidebar extends View {
           onToggle: opts.onToggle ?? (() => this.toggleSection(key)),
         })
       )
-      .when(Boolean(opts.holdsActive), (el) =>
+      .when(Boolean(opts.holdsActive) && getSettings().uxSelectionStyle !== "surface", (el) =>
         el.child(div().absolute().left(0).top(0).bottom(0).w(RAIL_W).bg(c.selRail))
       );
   }
@@ -1147,50 +1147,36 @@ export default class KeepSidebar extends View {
     borderTopColor: Color | null;
     borderBottomColor: Color | null;
   } {
-    // In search results the fill and rail mark what Enter opens; the open thread says "Current" instead.
+    // In search results the fill marks what Enter opens; the open thread says "Current" instead.
     const isCursor = item.tabId === this._cursorTab;
     if (isCursor || (this._query && isSel)) {
       return {
-        railColor: isCursor ? c.selRail : "#00000000",
+        railColor: "#00000000",
         bg: isCursor ? c.selected : hasMenu ? c.hover : "#00000000",
         hoverBg: isCursor ? c.selected : c.hover,
         borderTopColor: null,
         borderBottomColor: null,
       };
     }
-    const highlight = Boolean(s.uxHighlightNeedsYou);
-    const style = s.uxSelectionStyle || "rail";
+    const style = s.uxSelectionStyle;
 
-    let attnRail: Color = "#00000000";
     let attnBg: Color = "#00000000";
-    if (highlight) {
+    if (s.uxHighlightNeedsYou) {
       const tone = resolveSessionAttentionTone(item);
-      if (tone === "indigo") {
-        attnRail = c.indigo;
-        attnBg = c.indigoSoft;
-      } else if (tone === "blocked") {
-        attnRail = c.blocked;
-        attnBg = c.blockedSurface;
-      } else if (tone === "error") {
-        attnRail = c.error;
-        attnBg = c.errorSurface;
-      } else if (tone === "violet") {
-        attnRail = c.violet;
-        attnBg = c.violetSurface;
-      } else if (tone === "done") {
-        attnRail = c.done;
-        attnBg = c.doneSurface;
-      }
+      if (tone === "indigo") attnBg = c.indigoSoft;
+      else if (tone === "blocked") attnBg = c.blockedSurface;
+      else if (tone === "error") attnBg = c.errorSurface;
+      else if (tone === "violet") attnBg = c.violetSurface;
+      else if (tone === "done") attnBg = c.doneSurface;
     }
 
-    let railColor: Color = attnRail;
+    let railColor: Color = "#00000000";
     const bg: Color = isSel ? c.selected : hasMenu ? c.hover : attnBg;
     let borderTopColor: Color | null = null;
     let borderBottomColor: Color | null = null;
 
     if (isSel) {
       if (style === "rail") railColor = c.selRail;
-      else if (style === "surface") railColor = "#00000000";
       else if (style === "ring") {
         railColor = c.focusBorder;
         borderTopColor = c.focusBorder;
@@ -3620,13 +3606,14 @@ export default class KeepSidebar extends View {
             );
             const approvals = asking.filter((r) => r.badge?.id === "pending_approval").length;
             const headBg = isMarked ? c.selected : menuOpen ? c.hover : c.chrome;
+            const headLine = isMarked && s.uxSelectionStyle !== "surface";
             const rowBase = h_flex()
               .id(`pg-row-${pg.key}`)
               .w_full()
               .h(PROJECT_HEAD_H)
               .pr(BAR_PAD)
-              .pl(isMarked ? 0 : RAIL_W)
-              .border_l(isMarked ? RAIL_W : 0)
+              .pl(headLine ? 0 : RAIL_W)
+              .border_l(headLine ? RAIL_W : 0)
               .border_color(c.selRail)
               .bg(headBg)
               .hover((sh) => sh.bg(isMarked ? c.selected : c.hover))
@@ -5286,7 +5273,6 @@ export default class KeepSidebar extends View {
                                 size: "sm",
                                 active: tab.value === mode,
                                 activeBg: c.segOn,
-                                activeUnderline: c.selRail,
                                 activeColor: c.fg,
                                 hoverBg: c.segHover,
                                 onClick: () => setMode(tab.value),

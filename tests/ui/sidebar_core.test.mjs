@@ -959,7 +959,19 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           false
         );
         assert.equal(settledVisuals.bg, "#00000000", "Settled completed row never gets attention background highlight");
-        assert.equal(settledVisuals.railColor, "#00000000", "Settled completed row never gets attention rail");
+        const openThreadLine = (uxSelectionStyle) => {
+          const v = view.rowSelectionVisuals(
+            core.C(),
+            { tabId: "open", primaryAttention: null },
+            { ...core.getSettings(), ...(uxSelectionStyle ? { uxSelectionStyle } : {}) },
+            true
+          );
+          assert.equal(v.bg, core.C().selected);
+          return [v.railColor, v.borderTopColor];
+        };
+        assert.deepEqual(openThreadLine(), ["#00000000", null], "By default the open thread is marked by fill only");
+        assert.deepEqual(openThreadLine("rail"), [core.C().selRail, null], "A stored Bar choice still draws the bar");
+        assert.deepEqual(openThreadLine("ring"), [core.C().focusBorder, core.C().focusBorder]);
 
         // SSOT Defect #1 regression: Read completed rows (active, pinned, child-done rollup) must NEVER enter
         // NEEDS ATTENTION or show ra-attn-stl-*, while failed and plan_ready DO enter NEEDS ATTENTION.
@@ -3013,8 +3025,6 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(nodeProps(row("r0")).bg, c.selected);
       assert.equal(nodeProps(row("r0")).border_color, undefined);
       assert.equal(nodeProps(row("r2")).bg, "#00000000", "The fill belongs to the picked result");
-      const rail = (id) => nodeProps(nodeChildren(row(id))[0]).bg;
-      assert.deepEqual(["r0", "r2"].map(rail), [c.selRail, "#00000000"], "The rail marks what Enter opens");
       const says = (id) => drv.collectText(row(id)).some((text) => text.includes(core.t("sidebar.openTag")));
       assert.deepEqual(["r0", "r1", "r2"].map(says), [false, false, true]);
       const hits = [];

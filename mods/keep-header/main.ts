@@ -1221,6 +1221,7 @@ export default class KeepHeader extends View {
             id: "hdr-rename-wrap",
             input: this._renameInput!,
             cx,
+            onChrome: true,
             flex: true,
             minW: Math.min(RENAME_W, Math.max(120, room)),
             maxW: MAX_TITLE_W,
@@ -1555,7 +1556,6 @@ export default class KeepHeader extends View {
                           active: Boolean(info.isAwaitingChildren),
                           activeBg: c.workingSurface,
                           activeColor: c.working,
-                          activeUnderline: c.working,
                           onClick: () => awaitChildrenThread(tab.id, !info.isAwaitingChildren),
                         })
                       )

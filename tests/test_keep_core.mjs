@@ -7537,7 +7537,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         ["muted", ["surface", "chrome", "popover", "raised", "selected"]],
         ["dim", ["surface", "chrome", "popover", "raised", "selected"]],
         ["accentText", ["surface", "chrome", "popover", "raised", "selected", "accentSurface"]],
-        ["fg", ["segOn"]],
+        ["fg", ["segOn", "chosen"]],
         ["muted", ["segTrack", "segHover"]],
         ["working", ["workingSurface", "popover", "chrome", "selected"]],
         ["blocked", ["blockedSurface", "popover", "chrome", "selected"]],
@@ -7630,7 +7630,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         blocked: "#c93c2c",
         done: "#2f6fe4",
       },
-      ["#e6eaf1", "#1d4ed8", "#dbeafe", "#d5e2f7", "#e0f2fe", "#fef3c7", "#dcfce7"],
+      ["#e6eaf1", "#1d4ed8", "#dbeafe", "#cbdcf7", "#e0f2fe", "#fef3c7", "#dcfce7"],
     ],
   ];
   for (const [themeLabel, isDark, tMock, forbiddenKeepHexes] of builtInThemes) {

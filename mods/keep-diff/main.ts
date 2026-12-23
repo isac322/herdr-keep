@@ -1288,18 +1288,6 @@ export default class KeepDiff extends View {
                                   .tooltip(f.dir ? t("diff.showInFiles") : t("diff.focusFile"))
                                   .child(
                                     div()
-                                      .id(`${rowId}-rail`)
-                                      .absolute()
-                                      .left(0)
-                                      .top(0)
-                                      .w(3)
-                                      .h_full()
-                                      .bg(c.selRail)
-                                      .opacity(on ? 1 : 0)
-                                      .transition("opacity", { duration: 150, easing: "ease-out" })
-                                  )
-                                  .child(
-                                    div()
                                       .w(UI.icon)
                                       .flex_none()
                                       .whitespace_nowrap()

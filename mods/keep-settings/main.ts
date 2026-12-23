@@ -237,7 +237,7 @@ const SIDEBAR_PRESETS = [
       uxCompactRows: false,
       uxCompactShelfRows: true,
       uxQuietChrome: false,
-      uxSelectionStyle: "rail",
+      uxSelectionStyle: "surface",
     },
   },
   {
@@ -269,7 +269,7 @@ const SIDEBAR_PRESETS = [
       uxCompactRows: true,
       uxCompactShelfRows: true,
       uxQuietChrome: true,
-      uxSelectionStyle: "rail",
+      uxSelectionStyle: "surface",
     },
   },
 ] as const;
@@ -1990,16 +1990,15 @@ export default class KeepSettings extends View {
     // A card is three lines tall, a row of By project two and a compact row one, as in the sidebar.
     const row = (
       w: number,
-      { sel = false, rail = true, attn = false, fill = false, card = false, two = false, indent = 0 } = {}
+      { sel = false, attn = false, fill = false, card = false, two = false, indent = 0 } = {}
     ) => {
       const surface = sel ? c.selected : fill ? c.blockedSurface : c.chrome;
       return v_flex()
         .ml(indent)
-        .px(4)
+        .pl(6)
+        .pr(4)
         .py(card ? 3 : 2)
         .gap(2)
-        .border_l(2)
-        .border_color(sel && rail ? c.accent : fill ? c.blocked : "#00000000")
         .bg(surface)
         .when(card, (el) => el.child(bar(detail(surface), 14, 2)))
         .child(
@@ -2043,7 +2042,7 @@ export default class KeepSettings extends View {
         attention(),
         waits({ two: true, fill: true }),
         group(28),
-        open({ two: true, rail: false, indent: 12 }),
+        open({ two: true, indent: 12 }),
         group(34),
         third({ two: true, indent: 12 }),
       ],
@@ -2428,13 +2427,13 @@ export default class KeepSettings extends View {
                   { value: "surface", label: t("settings.selSurface") },
                   { value: "ring", label: t("settings.selRing") },
                 ],
-                s.uxSelectionStyle || "rail",
+                s.uxSelectionStyle || "surface",
                 (v) => updateSettings({ uxSelectionStyle: v })
               ),
               {
                 highlightNeeds: hl,
                 resetAction:
-                  (s.uxSelectionStyle || "rail") !== DEFAULT_SETTINGS.uxSelectionStyle
+                  (s.uxSelectionStyle || "surface") !== DEFAULT_SETTINGS.uxSelectionStyle
                     ? () => resetSettingKey("uxSelectionStyle")
                     : null,
               }

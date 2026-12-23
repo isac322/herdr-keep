@@ -1952,7 +1952,7 @@ export function C(): ThemePalette {
   const popover = resolveColor(tTok.popover, surface, isDark ? "#141821" : "#ffffff");
   const raised = resolveColor(tTok.raised, surface, isDark ? "#1f2634" : "#e6eaf1");
   const hover = resolveColor(tTok.hover, surface, isDark ? "#252d3c" : "#dde3ed");
-  const selected = resolveColor(tTok.selected, surface, isDark ? "#223355" : "#d5e2f7");
+  const selected = resolveColor(tTok.selected, surface, isDark ? "#223355" : "#cbdcf7");
   const rawBorder: Color =
     typeof tTok.border === "string" && tTok.border.startsWith("#")
       ? (tTok.border as Color)
@@ -1969,9 +1969,11 @@ export function C(): ThemePalette {
   const disabled = resolveColor(tTok.disabled, popover, mixHex(popover, dim, isDark ? 0.58 : 0.7));
 
   const accent = resolveColor(tTok.accent, surface, isDark ? "#2563eb" : "#1d4ed8");
-  // The track shows as well as a button does, and the chosen segment stands a step apart from it.
+  // The track shows as well as a button does. The chosen fill is the same grey with more ink, and no hue:
+  // with no line to mark it, it must stand apart from the track, `chrome` and `popover` on its own.
   const segTrack = isDark ? raised : mixHex(raised, fg, 0.02);
-  const segOn = mixHex(selected, accent, isDark ? 0.1 : 0.14);
+  const segOn = mixHex(raised, fg, isDark ? 0.12 : 0.16);
+  const chosen = mixHex(raised, fg, 0.08);
   const accentTextFallback = isDark ? (tTok.accent ? accent : "#60a5fa") : accent;
   const accentText = pickContrastColor(
     [tTok.accent_text, accentTextFallback, isDark ? mixHex(accent, "#ffffff", 0.45) : mixHex(accent, "#000000", 0.25)],
@@ -1984,7 +1986,7 @@ export function C(): ThemePalette {
   const solid = resolveColor(tTok.solid, surface, isDark ? "#f3f4f6" : "#111827");
   const solidFg = resolveColor(tTok.solid_foreground, solid, isDark ? "#08090b" : "#ffffff");
 
-  const working = pickContrastColor([tTok.working], [surface, popover, chrome], isDark ? "#38bdf8" : "#0369a1");
+  const working = pickContrastColor([tTok.working], [surface, popover, chrome], isDark ? "#38bdf8" : "#075e8f");
   const blocked = pickContrastColor([tTok.blocked], [surface, popover, chrome], isDark ? "#f59e0b" : "#92400e");
   const done = pickContrastColor([tTok.done], [surface, popover, chrome], isDark ? "#34d399" : "#065f46");
   const error = pickContrastColor([tTok.error], [surface, popover, chrome], isDark ? "#f87171" : "#b91c1c");
@@ -2009,6 +2011,7 @@ export function C(): ThemePalette {
     selected,
     segTrack,
     segOn,
+    chosen,
     segHover: isDark ? hover : mixHex(segTrack, fg, 0.07),
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
@@ -2024,9 +2027,10 @@ export function C(): ThemePalette {
       popover,
       isDark ? mixHex(popover, fg, 0.08) : mixHex(popover, borderOpaque, 0.75)
     ),
-    fieldLine: mixHex(borderOpaque, fg, 0.38),
     focusBorder: ring,
     input: inputBg,
+    // Dark chrome is almost black, so a field on it is lighter than the bar, not darker.
+    inputOnChrome: isDark ? mixHex(chrome, fg, 0.06) : canvas,
     fg,
     muted,
     dim,
@@ -2399,16 +2403,24 @@ export function zedInteractive(el: Element, spec: ZedInteractiveSpec): Element {
   return out;
 }
 
-/** A 2px line over one edge of its parent: it marks focus or selection without moving the content. */
-function edgeLine(edge: "top" | "bottom", color: Color, width = 2): Element {
-  const line = div().absolute().left_0().right_0().border_color(color);
-  return edge === "top" ? line.top_0().border_t(width) : line.bottom_0().border_b(width);
+/**
+ * The 2px bottom line of the text field that has the keyboard, laid over it so the text does not move.
+ * Nothing else draws an accent line, so at most one shows at a time.
+ */
+function focusLine(c: ThemePalette, invalid: boolean): Element {
+  return div()
+    .absolute()
+    .left_0()
+    .right_0()
+    .bottom_0()
+    .border_b(2)
+    .border_color(invalid ? c.error : c.focusBorder);
 }
 
-/** A field's bottom line: 1px at rest, 2px for focus or an error. An unfocused quiet field has none. */
-function fieldLine(c: ThemePalette, focused: boolean, invalid: boolean, quiet: boolean): Element | null {
-  if (invalid || focused) return edgeLine("bottom", invalid ? c.error : c.focusBorder);
-  return quiet ? null : edgeLine("bottom", c.fieldLine, 1);
+function fieldFill(c: ThemePalette, focused: boolean, invalid: boolean, quiet: boolean, onChrome: boolean): Color {
+  if (invalid) return c.errorSurface;
+  if (quiet && !focused) return "#00000000";
+  return onChrome ? c.inputOnChrome : c.inputBg;
 }
 
 /** Stands between the tab of a thread and those of its sub-agents. */
@@ -2423,9 +2435,9 @@ export function branchMark(c: ThemePalette, id: string): Element {
 }
 
 /**
- * One tab. `variant` draws the selected look: "document" (2px top line, canvas fill) for threads,
- * files and sub-agents, "section" (2px bottom line, no fill) for the parts of one view. Children
- * that set no text color of their own follow the tab's.
+ * One tab. `variant` draws the selected look: "document" (the `canvas` fill of the page below it) for
+ * threads, files and sub-agents, "section" (the fill of a chosen chip) for the parts of one view.
+ * Children that set no text color of their own follow the tab's.
  */
 export function zedTab(
   el: Element,
@@ -2437,9 +2449,8 @@ export function zedTab(
   if (variant) {
     const c = C();
     themed = themed.text_color(on ? c.fg : c.muted);
-    if (variant === "document") themed = themed.bg(on ? c.canvas : "#00000000");
-    if (on) themed = themed.child(edgeLine(variant === "document" ? "top" : "bottom", c.accent));
-    else if (spec.enabled !== false) {
+    themed = themed.bg(on ? (variant === "document" ? c.canvas : c.chosen) : "#00000000");
+    if (!on && spec.enabled !== false) {
       themed = themed.hover((sh) => (variant === "document" ? sh.bg(c.hover).text_color(c.fg) : sh.text_color(c.fg)));
     }
   }
@@ -2447,7 +2458,7 @@ export function zedTab(
 }
 
 /**
- * The tabs of a panel or a dialog, in a bar over its content: the line under the current tab starts at the
+ * The tabs of a panel or a dialog, in a bar over its content: the fill of the current tab starts at the
  * content margin, and an icon has the color of its label.
  */
 export function zedTabStrip(
@@ -2858,7 +2869,6 @@ export function zedIconBtn(
     hoverBg = null,
     color = null,
     activeBg = null,
-    activeUnderline = null,
     onClick,
     onMouseDown = null,
     activeColor = null,
@@ -2883,7 +2893,6 @@ export function zedIconBtn(
     hoverBg?: Color | null;
     color?: Color | null;
     activeBg?: Color | null;
-    activeUnderline?: Color | null;
     onClick?: (ev: ClickEvent, cx: Context) => void;
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     activeColor?: Color | null;
@@ -2927,7 +2936,6 @@ export function zedIconBtn(
     .flex_none()
     .rounded(0)
     .bg(idleBg)
-    .when(active && Boolean(activeUnderline), (x) => x.child(edgeLine("bottom", activeUnderline!)))
     .opacity(quiet && !active && !pressed && !open && !disabled ? 0.72 : 1)
     .flex()
     .items_center()
@@ -3221,9 +3229,9 @@ export function zedRailRow(
   return withFocusStop(row, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }));
 }
 
-/** The active row of a picker or a result list: the one Enter acts on. `el` must be `relative()`. */
+/** The active row of a picker or a result list: the one Enter acts on. */
 export function activeRowLook(c: ThemePalette, el: Element): Element {
-  return el.bg(c.selected).child(div().absolute().left(0).top(0).bottom(0).w(3).bg(c.selRail));
+  return el.bg(c.selected);
 }
 
 /**
@@ -3264,7 +3272,7 @@ export function zedMenuRow(
     iconColor?: Color | null;
     /** Shortcut, count or note at 11px, or a ready element. */
     trailing?: string | number | Element | null;
-    /** The row Enter acts on: a fill and a rail. The pointer leaves only a grey fill. */
+    /** The row Enter acts on: a blue fill. The pointer leaves a grey one. */
     cursor?: boolean;
     /** The menu holds actions, not choices: its cursor is the grey fill too. */
     command?: boolean;
@@ -3303,7 +3311,7 @@ export function zedMenuRow(
     .aria_selected(current || chosen)
     .accessibility_label(fullLabel);
   if (!inert) row = row.hover((sh) => sh.bg(active ? c.selected : c.hover));
-  if (active) row = activeRowLook(c, row.relative());
+  if (active) row = activeRowLook(c, row);
   if (tooltip) row = row.tooltip(tooltip);
   if (typeof icon === "string") {
     const color = disabled ? c.disabled : iconColor || (danger ? c.error : c.muted);
@@ -3374,7 +3382,6 @@ export function zedInputField(
     invalid = false,
     focused = null,
     enabled = true,
-    noFocusBorder = false,
     textSize = UI.fsControl,
     textColor = null,
     fontFamily = null,
@@ -3393,7 +3400,6 @@ export function zedInputField(
     invalid?: boolean;
     focused?: boolean | null;
     enabled?: boolean;
-    noFocusBorder?: boolean;
     textSize?: number;
     textColor?: Color | null;
     fontFamily?: string | null;
@@ -3405,16 +3411,18 @@ export function zedInputField(
   } = {}
 ): Element {
   const isFocused = focused ?? isInputFocused(input, cx);
-  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : onChrome ? c.canvas : c.inputBg;
   let text = Input.new(input)
     .size_full()
     .text_size(textSize)
     .text_color(textColor || c.fg);
   if (fontFamily) text = text.font_family(fontFamily);
   if (px != null) text = text.px(px);
-  const line = noFocusBorder ? null : fieldLine(c, isFocused, invalid, quiet);
-  let el = div().relative().rounded(0).bg(bg).child(text);
-  if (line) el = el.child(line);
+  let el = div()
+    .relative()
+    .rounded(0)
+    .bg(fieldFill(c, isFocused, invalid, quiet, onChrome))
+    .child(text);
+  if (isFocused && enabled) el = el.child(focusLine(c, invalid));
   if (id) el = el.id(id);
   if (flex) el = el.flex_1().min_w(0);
   if (w != null) el = el.w(w);
@@ -3486,7 +3494,7 @@ export function zedInputBar(
   const isFocused = focused ?? isInputFocused(input, cx);
   const padX = px ?? (flush ? 0 : 8);
   const itemGap = gap ?? (flush ? 0 : 6);
-  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : onChrome ? c.canvas : c.inputBg;
+  const bg = fieldFill(c, isFocused, invalid, quiet, onChrome);
   let wrap = h_flex()
     .when(flex, (x) => x.flex_1().min_w(0))
     .when(!flex, (x) => x.flex_none().w_full())
@@ -3539,9 +3547,7 @@ export function zedInputBar(
   for (const item of trailList) {
     if (item) wrap = wrap.child(item);
   }
-  const line = fieldLine(c, isFocused, invalid, quiet);
-  if (line) wrap = wrap.child(line);
-  return wrap;
+  return isFocused ? wrap.child(focusLine(c, invalid)) : wrap;
 }
 
 /**
@@ -4731,11 +4737,12 @@ export function zedSwitch(
   });
 }
 
-/** One of a few stored choices, chosen: a segment, an agent chip, a view. `el` must be `relative()`. */
-export function chosenLook(c: ThemePalette, el: Element, enabled = true): Element {
-  return el
-    .bg(enabled ? c.segOn : mixHex(c.raised, c.fg, 0.08))
-    .child(edgeLine("bottom", enabled ? c.selRail : c.disabled));
+/**
+ * One of a few stored choices, chosen: an agent chip, or a segment when it stands on a `track`. Its label
+ * is `fg`, the others `muted`.
+ */
+export function chosenLook(c: ThemePalette, el: Element, enabled = true, track = false): Element {
+  return el.bg(track ? (enabled ? c.segOn : c.chosen) : enabled ? c.chosen : c.raised);
 }
 
 export function zedSeg<T extends string = string>(
@@ -4746,12 +4753,25 @@ export function zedSeg<T extends string = string>(
   onSelect: (value: T, cx: Context) => void,
   {
     flush = false,
+    plain = false,
     h = UI.ctlH,
     enabled = true,
     allow,
-  }: { flush?: boolean; h?: number; enabled?: boolean; allow?: UiAllowFn<any> } = {}
+  }: {
+    flush?: boolean;
+    /** No track: only the chosen segment has a fill. For a form where another control leads. */
+    plain?: boolean;
+    h?: number;
+    enabled?: boolean;
+    allow?: UiAllowFn<any>;
+  } = {}
 ): Element {
-  let box = h_flex().flex_none().rounded(0).bg(c.segTrack).overflow_hidden().items_stretch();
+  let box = h_flex()
+    .flex_none()
+    .rounded(0)
+    .bg(plain ? "#00000000" : c.segTrack)
+    .overflow_hidden()
+    .items_stretch();
   if (idPrefix) box = box.id(idPrefix);
   box = flush ? box.h_full() : box.h(h);
   const selPrim = mountPrimitive(idPrefix, createSelection, {
@@ -4790,7 +4810,7 @@ export function zedSeg<T extends string = string>(
           .justify_center()
           .text_size(UI.fsControl)
           .text_color(enabled ? (on ? c.fg : c.muted) : on ? c.dim : mixHex(c.disabled, c.dim, 0.4));
-        if (on) cell = chosenLook(c, cell, enabled);
+        if (on) cell = chosenLook(c, cell, enabled, !plain);
         if (enabled) {
           cell = cell
             .cursor_pointer()

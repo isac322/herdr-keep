@@ -941,19 +941,6 @@ export default class KeepFiles extends View {
                               .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
                               .hover((sh) => sh.bg(isSelected ? c.selected : c.hover))
                               .child(
-                                // The rail stays mounted and fades, so moving the selection never pops.
-                                div()
-                                  .id(`${rowId}-rail`)
-                                  .absolute()
-                                  .left(0)
-                                  .top(0)
-                                  .w(3)
-                                  .h_full()
-                                  .bg(isSelected ? c.selRail : c.borderStrong)
-                                  .opacity(isSelected || isOpenInStage ? 1 : 0)
-                                  .transition("opacity", { duration: 150, easing: "ease-out" })
-                              )
-                              .child(
                                 svg(I(isDir ? "folder" : "file"))
                                   .size(UI.icon)
                                   .flex_none()

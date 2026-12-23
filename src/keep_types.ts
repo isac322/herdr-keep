@@ -110,11 +110,13 @@ export interface ThemePalette {
   popover: Color;
   raised: Color;
   hover: Color;
-  /** A stored choice, with `accentText` label and icon, or the current item of a list, with the `selRail` line. */
+  /** A stored choice, with `accentText` label and icon, or the current item of a list. */
   selected: Color;
-  /** The track of a segmented control, and the fill of its chosen segment and of a chosen chip, with an `fg` label. */
+  /** The track of a segmented control, and the fill of its chosen segment, with an `fg` label. */
   segTrack: Color;
   segOn: Color;
+  /** The fill of a chosen chip, tab or segment that stands on the page itself: quieter, as there is no track to beat. */
+  chosen: Color;
   /** An unchosen segment under the pointer. */
   segHover: Color;
   active: Color;
@@ -128,10 +130,10 @@ export interface ThemePalette {
   borderStrong: Color;
   /** Dividers and card outlines drawn on `popover`; `borderSubtle` is for canvas and chrome. */
   ruleOnPopover: Color;
-  /** The bottom line of a text field at rest, about 3:1 on every surface. */
-  fieldLine: Color;
   focusBorder: Color;
   input: Color;
+  /** The fill of a text field that sits on `chrome`, where `inputBg` would not show. */
+  inputOnChrome: Color;
   fg: Color;
   muted: Color;
   dim: Color;
@@ -144,6 +146,7 @@ export interface ThemePalette {
   accentBorder: Color;
   solid: Color;
   solidFg: Color;
+  /** The line of the open thread when the user picked the "Bar" selection indicator. */
   selRail: Color;
   working: Color;
   workingSurface: Color;

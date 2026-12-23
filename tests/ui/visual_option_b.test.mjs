@@ -223,14 +223,8 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         });
         assert.equal(nodeProps(barUnfocused).rounded, 0, "zedInputBar uses 0px square corners");
         assert.equal(nodeProps(barUnfocused).bg, c.inputBg, "zedInputBar is a tonal field");
-        const focusLine = (bar) => nodeChildren(bar).find((n) => nodeProps(n)?.border_b === 2);
-        assert.equal(focusLine(barUnfocused), undefined, "unfocused zedInputBar has no focus line");
-        assert.ok(
-          nodeChildren(barUnfocused).some(
-            (n) => nodeProps(n).border_b === 1 && nodeProps(n).border_color === c.fieldLine
-          ),
-          "a field at rest keeps a 1px bottom line, which a button never has"
-        );
+        const focusLine = (bar) => nodeChildren(bar).find((n) => nodeProps(n)?.border_b);
+        assert.equal(focusLine(barUnfocused), undefined, "a field at rest has no line");
         assert.ok(findById(barUnfocused, "optb-lead"), "zedInputBar renders leading slot");
         assert.ok(findById(barUnfocused, "optb-trail"), "zedInputBar renders truthy trailing items");
 
@@ -238,7 +232,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         const searchBar = () =>
           core.zedInputBar(c, { id: "optb-search", input: barInput, cx: barCx, placeholderIcon: "search" });
         const [emptyIcon, ...emptyRest] = nodeChildren(searchBar());
-        assert.equal(emptyRest.length, 2, "an empty search bar holds the icon, the input and the bottom line");
+        assert.equal(emptyRest.length, 1, "an empty search bar holds the icon and the input");
         let focusCalls = 0;
         let stopped = 0;
         const realFocus = barInput.focus;
@@ -248,7 +242,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal(focusCalls, 1, "pressing the search icon focuses the input");
         assert.equal(stopped, 1, "the press does not reach an ancestor that would take the focus");
         barInput.set_value("x");
-        assert.equal(nodeChildren(searchBar()).length, 3, "a search bar with text keeps its icon");
+        assert.equal(nodeChildren(searchBar()).length, 2, "a search bar with text keeps its icon");
         barInput.set_value("");
 
         let notifyCount = 0;
@@ -270,18 +264,11 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         barInput.emit("blur", {}, focusCx);
         assert.equal(core.isInputFocused(barInput), false, "newTextInput flips focused false on blur");
         assert.equal(notifyCount, 2, "newTextInput notifies by default on blur");
-        const barInvalid = core.zedInputBar(c, {
-          id: "optb-bar-err",
-          input: barInput,
-          cx: barCx,
-          invalid: true,
-        });
-        assert.equal(nodeProps(barInvalid).bg, c.errorSurface, "invalid zedInputBar uses errorSurface bg");
-        assert.equal(
-          nodeProps(focusLine(barInvalid)).border_color,
-          c.error,
-          "invalid zedInputBar draws the line in c.error"
-        );
+        const invalidBar = (focused) =>
+          core.zedInputBar(c, { id: "optb-bar-err", input: barInput, cx: barCx, invalid: true, focused });
+        assert.equal(nodeProps(invalidBar(false)).bg, c.errorSurface, "invalid zedInputBar uses errorSurface bg");
+        assert.equal(focusLine(invalidBar(false)), undefined, "an invalid field without the keyboard has no line");
+        assert.equal(nodeProps(focusLine(invalidBar(true))).border_color, c.error);
         barInput.release();
 
         const silentInput = core.newTextInput({ placeholder: "p" }, { notify: false });
