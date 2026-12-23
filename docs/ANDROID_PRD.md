@@ -120,6 +120,6 @@ Do not settle these in code; the owner decides.
 
 ## 7. Out of scope for now
 
-- iOS. Keep `android/core` free of Android-only assumptions, so that it can be shared later.
+- An iOS app. Logic it would share must already live in `android/core`; see "Shared core" in [android-invariants.md](../.agents/rules/android-invariants.md).
 - Diff, file and pull request panels.
 - A push server or any other relay (I12).

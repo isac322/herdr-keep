@@ -30,6 +30,25 @@ Read [docs/ANDROID_PRD.md](../../docs/ANDROID_PRD.md) before you plan any change
 | 11 | The private key never leaves the device's secure hardware. (Phones without it: PRD C5.) One key serves all machines, and one authentication is reused for a while. A changed host key is never trusted automatically. | The key opens a shell on every machine. |
 | 12 | No third party between the phone and the user's machines: no relay, and no usage collection without consent. | Terminals show source code and secrets. |
 
+## Shared core
+
+**Logic that would be the same on another platform MUST live in the Rust core (`android/core`). No exceptions for size, speed of delivery, or "Android is the only client today".** The app is a thin shell: it draws what the core decides and gives the core what only the platform has.
+
+| MUST be in `android/core` | Stays in `android/app` |
+|---|---|
+| Protocols, JSON parsing, and the state built from daemon and core events | Compose screens, gestures, motion, theme |
+| Merging machines, choosing routes, grouping projects | Localized text: the core holds no UI copy; the app passes in the words it needs |
+| Order, shelves, marks, search, titles, numbering | Keystore, biometrics, storage of settings |
+| Session commands and multi-step flows such as starting a thread | Network callbacks, services, showing notifications |
+| Whether to alert, retry delays, and other policy | IME, key bar, terminal drawing |
+
+- `scripts/check_parity.py` fails when a Kotlin file outside its short list handles JSON. It catches only the obvious cases; the rule covers all shared logic.
+- Before you write Kotlin, ask: "Would an iOS app need this same rule?" If yes, write it in Rust, test it in Rust, and expose it through UniFFI.
+- Never parse a daemon or herdr-core message in Kotlin, and never repeat a core rule there, not even for a preview or a test.
+- When you touch shared logic that is still in Kotlin, move it to the core in the same change.
+- Keep the core free of Android: no Android types, paths or wording in its API. Pass platform facts in as plain values.
+- In review, shared logic in Kotlin blocks the merge. Only the owner can grant an exception, and it is recorded in the PRD.
+
 ## Enforcement
 
 `(D)` runs only on a device or emulator, so CI does not run it. Everything else runs in the pull request checks.
@@ -38,7 +57,7 @@ Read [docs/ANDROID_PRD.md](../../docs/ANDROID_PRD.md) before you plan any change
 |---|---|---|
 | 1 | `AppInvariantTest` | Review: does new UI take attention from the terminal? |
 | 2 | `AppInvariantTest`, `AlertsTest` | |
-| 3 | `protocol/session_list.golden.json`, checked by `SharedSessionListTest` and by `tests/ui/session_list_golden.test.mjs` against the real desktop sidebar; `AppInvariantTest` | Review: names and meaning of states |
+| 3 | `protocol/session_list.golden.json`, checked by `shelves_match_desktop`, `search_matches_desktop` and `projects_match_desktop` in `android/core/src/list.rs` and by `tests/ui/session_list_golden.test.mjs` against the real desktop sidebar; `AppInvariantTest` | Review: names and meaning of states |
 | 4 | `TerminalInputTest`, `AppInvariantTest`, `LiveEditTest` | A real Korean keyboard |
 | 5 | `AppInvariantTest`, `ConnectionHandoverTest`, `TerminalGridPolicyTest`, `TerminalGridReportTest` | Resize counter in the QA skill |
 | 6 | `TerminalInputTest`, `TerminalPreviewCacheTest` | Live-input check in the QA skill |
@@ -51,7 +70,8 @@ Read [docs/ANDROID_PRD.md](../../docs/ANDROID_PRD.md) before you plan any change
 
 ## Working with the tests
 
-- `AppInvariantTest` runs the real app on the JVM with Robolectric, at both widths, over a fake UniFFI machine (`KeepAppHarness`). `ProductDecisionTest` does the same for the PRD. Extend them instead of adding an emulator test.
+- Test the core's rules in `android/core`. Kotlin tests run the real core, built for the computer they run on, so they never repeat its rules.
+- `AppInvariantTest` runs the real app on the JVM with Robolectric, at both widths, over a fake connection (`KeepAppHarness`). `ProductDecisionTest` does the same for the PRD. Extend them instead of adding an emulator test.
 - While you change UI, look at it with `preview.sh` instead of an emulator. It asserts nothing and its daemon is fake, so it never replaces a test, and replaces device QA only for changes to wording or color values alone. Section 1 of the QA skill has the exact limits.
 - To change grouping or order, change desktop first, then the shared case file, then Android. Where a decision in the PRD differs from desktop, the decision wins.
 - Put `// Guards: S3, I5` directly above every test that guards a decision or an invariant. `scripts/check_parity.py` fails when a guard has no tagged test left.
