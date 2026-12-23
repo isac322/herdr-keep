@@ -3188,6 +3188,20 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           ),
           "The current checkout says its uncommitted changes are shared"
         );
+        const threadsAfter = (edit) => {
+          core.mutateState((d) => {
+            edit(d.sessions["tb-g-active"]);
+          });
+          const rows = phU2View.projectThreadBuckets(phU2Proj).all;
+          return Array.from(rows.filter((r) => !r.settled && r.urgency === 0).map((r) => r.tabId));
+        };
+        const later = (s) => Object.assign(s, { lastActivityAt: 9000, unread: true });
+        assert.deepEqual(threadsAfter(later), ["tb-g-working", "tb-g-active"], "Working comes before a newer result");
+        const pin = (s) => Object.assign(s, { shelf: "pinned", pinnedAt: 1 });
+        assert.deepEqual(threadsAfter(pin), ["tb-g-active", "tb-g-working"], "Pinned comes first");
+        const pinIds = collectIds(phU2View.render(phU2Cx)).filter((id) => id.startsWith("ph-th-pin-"));
+        assert.deepEqual(pinIds, ["ph-th-pin-tb-g-active"], "Only the pinned row has the mark");
+        threadsAfter((s) => Object.assign(s, { shelf: "active", pinnedAt: null, unread: false, lastActivityAt: 1000 }));
         core.setRememberedWorktreeMode(null, "/Users/tester/app", "worktree");
         assert.ok(!collectIds(phU2View.render(phU2Cx)).includes("ph-shares-changes"), "A worktree shares nothing");
         core.setRememberedWorktreeMode(null, "/Users/tester/app", "local");

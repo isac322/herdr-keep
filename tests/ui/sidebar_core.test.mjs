@@ -365,8 +365,31 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       drv.clickElement(held, "sb-more-settled");
       const opened = open("r2");
       assert.deepEqual([shelfRows(opened).length, bodyH(opened)], [2, 84]);
+      const chevron = (tree) => {
+        const srcs = [];
+        walkTree(drv.findById(tree, "sec-hdr-settled").node, (n) => {
+          if (/chevron/.test(nodeProps(n)?.src || "")) srcs.push(path.basename(nodeProps(n).src));
+        });
+        return srcs.join();
+      };
+      assert.deepEqual([shut, held, opened].map(chevron), [
+        "chevron-right.svg",
+        "chevron-down.svg",
+        "chevron-down.svg",
+      ]);
+      const bg = (tree) => nodeProps(drv.findById(tree, "sec-hdr-settled").node).bg;
       drv.clickElement(opened, "sec-hdr-settled");
-      assert.deepEqual(shelfRows(open("r2")), ["th-item-r2"]);
+      const folded = open("r2");
+      assert.deepEqual([shelfRows(folded), chevron(folded)], [[], "chevron-right.svg"], "An open chevron folds all");
+      assert.equal(bg(folded), drv.core.C().selected, "The head stands in for the open thread's row");
+      drv.clickElement(folded, "sec-hdr-settled");
+      assert.equal(shelfRows(open("r2")).length, 2);
+      drv.clickElement(open("r2"), "sec-hdr-settled");
+      open("r0");
+      const again = open("r2");
+      assert.deepEqual(shelfRows(again), ["th-item-r2"], "Opening the thread again shows its row");
+      drv.clickElement(again, "sec-hdr-settled");
+      assert.deepEqual(shelfRows(open("r2")), [], "The held row folds too");
       open("r0");
       assert.equal(bodyH(open("r0")), 0);
     } finally {
@@ -2877,7 +2900,13 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const done = { badge: { id: "completed" }, title: "Fix it", lastActivityAt: Date.now() - 5_400_000 };
       const age = core.formatRelativeAge(done.lastActivityAt);
       assert.deepEqual(drv.collectText(row({ ...done, unread: true })), ["Fix it", age]);
-      assert.ok(!drv.collectText(row({ ...done, unread: false })).includes(age), "A read result shows its check alone");
+      assert.ok(
+        drv.collectText(row({ ...done, unread: false })).includes(age),
+        "A short title leaves room for the age"
+      );
+      const wide = { ...done, unread: false, title: "Track down the flaky checkout test in the" };
+      assert.deepEqual(drv.collectText(row(wide)), [wide.title], "A long title comes before the age of a read result");
+      assert.ok(tipsOf(wide).includes(age));
       assert.ok(tipsOf({ ...done, unread: false }).includes(age));
     } finally {
       view.close();

@@ -3874,6 +3874,7 @@ export function zedSectionHead(
     trailing = null,
     strong = false,
     expanded = true,
+    chevronX = null,
     onToggle = null,
     bg = c.raised,
     tooltip = null,
@@ -3887,6 +3888,8 @@ export function zedSectionHead(
     /** Heads a group of labels and values, which would outweigh a quiet head. */
     strong?: boolean;
     expanded?: boolean;
+    /** The chevron's left edge, where it lines up with other chevrons. The label keeps its place. */
+    chevronX?: number | null;
     onToggle?: ((cx: Context) => void) | null;
     bg?: Color | null;
     tooltip?: string | null;
@@ -3902,6 +3905,7 @@ export function zedSectionHead(
     .px(UI.inset)
     .gap(folds ? 8 : 6)
     .items_center();
+  if (folds && chevronX != null) el = el.pl(chevronX);
   if (bg) el = el.bg(bg);
   if (tooltip && id) el = el.tooltip(tooltip);
   if (folds) {
@@ -3910,9 +3914,9 @@ export function zedSectionHead(
       .child(
         // As wide as a row's icon, so the label starts where the row names do.
         h_flex()
-          .w(UI.icon)
+          .w(UI.icon + (chevronX == null ? 0 : UI.inset - chevronX))
           .flex_none()
-          .justify_center()
+          .when(chevronX == null, (x) => x.justify_center())
           .child(
             svg(I(expanded ? "chevron-down" : "chevron-right"))
               .size(UI.iconSm)

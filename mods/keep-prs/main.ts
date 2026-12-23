@@ -309,7 +309,7 @@ export default class KeepPullRequests extends View {
       );
   }
 
-  /** State, number, title, repository and branch, thread, age, link: each column keeps its place on every row. */
+  /** State, number, title, repository and branch, age, actions (thread, link): each column keeps its place on every row. */
   private renderRows(c: ThemePalette, shown: PullRequestItem[], st: KeepState, allSpaces: SpaceInfo[]): Element[] {
     const numberCounts = new Map<number, number>();
     let digits = 0;
@@ -394,13 +394,6 @@ export default class KeepPullRequests extends View {
               .flex_none()
               .child(flexTruncateText(place, { size: UI.fsMeta, color: c.dim, flex: false }))
           )
-          .when(hasThreads, (el) =>
-            el.child(
-              threadId != null
-                ? this.threadBtn(c, `pr-thread-${idSuffix}`, threadId, st)
-                : div().size(UI.btnSmH).flex_none()
-            )
-          )
           .child(
             h_flex()
               .relative()
@@ -444,13 +437,25 @@ export default class KeepPullRequests extends View {
               )
           )
           .child(
-            zedIconBtn(c, {
-              id: `pr-open-${idSuffix}`,
-              icon: "external-link",
-              tip: t("common.open"),
-              size: "sm",
-              onClick: (_e, c2) => openExternalUrl(pr.url, c2),
-            })
+            h_flex()
+              .flex_none()
+              .items_center()
+              .when(hasThreads, (el) =>
+                el.child(
+                  threadId != null
+                    ? this.threadBtn(c, `pr-thread-${idSuffix}`, threadId, st)
+                    : div().size(UI.btnSmH).flex_none()
+                )
+              )
+              .child(
+                zedIconBtn(c, {
+                  id: `pr-open-${idSuffix}`,
+                  icon: "external-link",
+                  tip: t("common.open"),
+                  size: "sm",
+                  onClick: (_e, c2) => openExternalUrl(pr.url, c2),
+                })
+              )
           )
       );
     });

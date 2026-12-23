@@ -507,7 +507,6 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
 
         clickElement(b1View.render(b1Cx), "set-nav-automation");
         const auto1HostIds = collectIds(b1View.render(b1Cx));
-        assert.equal(auto1HostIds.includes("set-scope-bar"), false, "24: single host hides scope chip bar");
         assert.equal(auto1HostIds.includes("set-scope-dd-btn"), false, "24: single host hides scope dropdown");
         clickElement(b1View.render(b1Cx), "set-preset-policy-lean");
         assert.equal(
@@ -524,7 +523,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         b1OvView._lcSel = "sleep";
         const t1Ov = b1OvView.render(b1OvCx);
         assert.ok(
-          collectIds(t1Ov).includes("set-scope-bar"),
+          collectIds(t1Ov).includes("set-scope-dd-btn"),
           "24 (R1-1): 1-host with local override exposes scope switcher"
         );
         assert.ok(
@@ -540,7 +539,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(core.countScopeOverrides(core.LOCAL_SCOPE_ID), 0, "24 (R1-1): Clear all removes local overrides");
         assert.equal(b1OvView._targetScope, null, "24 (R1-1): clearing last 1-host override returns to unified scope");
         assert.equal(
-          collectIds(t1Cleared).includes("set-scope-bar"),
+          collectIds(t1Cleared).includes("set-scope-dd-btn"),
           false,
           "24 (R1-1): scope switcher hides once overrides cleared"
         );
@@ -559,7 +558,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         await flushAsync();
         b1SnzView._lcSel = "snztimes";
         assert.ok(
-          collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"),
+          collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-dd-btn"),
           "24 (R3-1): persisted snoozePresets override alone exposes scope switcher"
         );
         assert.ok(
@@ -575,7 +574,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         clickElement(b1SnzView.render(b1SnzCx), "set-scope-reset");
         assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "machine");
         assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), false);
-        assert.equal(collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"), false);
+        assert.equal(collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-dd-btn"), false);
         b1SnzView.close?.();
 
         // 1e. snoozeWakePolicy control inside Snooze card (Fleet edit + machine override + Overrides only)

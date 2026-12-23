@@ -132,6 +132,18 @@ describe("Settings thread lifecycle (round 2)", () => {
             const right = b.left - (chip.left + chip.w);
             assert.ok(Math.min(left, right) >= 16 && Math.abs(left - right) <= 2, `${at}: ${edge} ${left}/${right}`);
           }
+          const edges = (id) => {
+            const b = nodeBox(tree, `set-lc-${id}`);
+            return [b.left, b.left + b.w];
+          };
+          const [left, right] = edges("node-act");
+          assert.deepEqual(edges("node-snz"), [left, right], `${at}: Snoozed is as wide as Active`);
+          assert.deepEqual([edges("slot-snztimes")[0], edges("slot-wake")[1]], [left, right], `${at}: Snooze and Wake`);
+          assert.deepEqual(
+            edges("node-any"),
+            [edges("node-set")[0], edges("node-arc")[1]],
+            `${at}: Any thread runs from Settled to the right edge`
+          );
           for (const [slot, k] of IN_BOX) {
             const [chip, n] = [`slot-${slot}`, `node-${k}`].map((id) => nodeBox(tree, `set-lc-${id}`));
             assert.ok(
@@ -426,7 +438,6 @@ describe("Settings thread lifecycle (round 2)", () => {
     const { drv, view, cx } = mountLifecycle();
     try {
       drv.host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
-      const tabHeight = nodeProps(findById(view.render(cx), "set-nav-display").node).h;
       for (const [height, expected] of [
         [1400, 640],
         [820, 640],
@@ -437,9 +448,6 @@ describe("Settings thread lifecycle (round 2)", () => {
           drv.clickElement(view.render(cx), `set-nav-${tab}`);
           const tree = view.render(cx);
           assert.equal(nodeProps(findById(tree, "keep-settings-card").node).h, expected, `${tab} at ${height}px`);
-          if (tab === "storage" || tab === "automation") {
-            assert.equal(nodeProps(findById(tree, "set-scope-bar").node).h, tabHeight, "scope bar fits the tab strip");
-          }
         }
         view.searchInput.set_value("git");
         assert.equal(nodeProps(findById(view.render(cx), "keep-settings-card").node).h, expected, "search results");
@@ -447,6 +455,26 @@ describe("Settings thread lifecycle (round 2)", () => {
       }
     } finally {
       drv.host.gpuiWindow = undefined;
+      view.close?.();
+    }
+  });
+
+  test("the machine choice ends the title of the section it governs, under one label", () => {
+    const { drv, view, cx, core } = mountLifecycle();
+    try {
+      drv.host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
+      for (const [tab, section] of [
+        ["automation", "set-lc-top"],
+        ["storage", "set-card-paths-git"],
+        ["system", "set-card-handoff"],
+      ]) {
+        drv.clickElement(view.render(cx), `set-nav-${tab}`);
+        const tree = view.render(cx);
+        const { node, path } = findById(tree, "set-scope-dd-btn");
+        assert.ok(collectText(node).includes(`${core.t("settings.appliesTo")}:`), tab);
+        assert.ok(path.includes(findById(tree, section).node), `${tab}: inside ${section}`);
+      }
+    } finally {
       view.close?.();
     }
   });

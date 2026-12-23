@@ -2486,6 +2486,63 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     three.view.close();
   });
 
+  test("keep-diff: every listed language colors its own keywords and leaves member names plain", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, core, findById, collectText, flushAsync } = drv;
+    drv.seedWorkspace();
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    const cases = {
+      "a.ts": [
+        "export async function run() { return [...new Set(await load.new())]; }",
+        "export async function return new await",
+      ],
+      "a.java": ["final var x = new Foo().record;", "final var new"],
+      "a.kt": ["suspend fun go() = when (x) {", "suspend fun when"],
+      "a.swift": ["guard let x = try await load() else { return }", "guard let try await else return"],
+      "a.dart": ["await new Foo();", "await new"],
+      "a.cpp": ["constexpr auto p = new Foo();", "constexpr auto new"],
+      "a.cs": ["foreach (var x in await Load()) new Foo();", "foreach var in await new"],
+      "a.php": ["foreach ($xs as $x) { echo new Foo; }", "foreach as echo new"],
+      "a.scala": ["given x = new Foo", "given new"],
+      "a.rs": ["pub async fn go() { dyn_call().await; Foo::new() }", "pub async fn await"],
+      "a.go": ["for i := range match { defer end() }", "for range defer"],
+      "a.py": ["async with end as module: await then", "async with as await"],
+      "a.rb": ["rescue unless async then end", "rescue unless then end"],
+      "a.sh": ["while true; do continue; done", "while do continue done"],
+    };
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) =>
+      method === "fs.diff"
+        ? {
+            cwd: params.cwd,
+            repoRoot: "/tmp/alpha",
+            repoPrefix: "",
+            statusLines: [" M a.ts"],
+            diffLines: Object.entries(cases).flatMap(([name, [code]]) =>
+              [`diff --git a/${name} b/${name}`, "@@ -0,0 +1 @@", `+${code}`].map((text) => ({ kind: " ", text }))
+            ),
+            truncated: false,
+          }
+        : {};
+    core.setFileViewerSoftWrap(false);
+    resetLayout({ panelTab: "diff" });
+    const { view, cx } = mountView("keep-diff");
+    view.render(cx);
+    await flushAsync();
+    const keyword = core.editorSyntaxColors([core.C().canvas, core.C().doneSurface, core.C().errorSurface]).keyword;
+    for (const [name, [, expected]] of Object.entries(cases)) {
+      view.setFocus(`/tmp/alpha/${name}`, cx);
+      const row = nodeChildren(findById(view.render(cx), `keep-diff-patch:/tmp/alpha/${name}`).node)[1];
+      const words = nodeChildren(nodeChildren(row)[2])
+        .filter((p) => nodeProps(p).text_color === keyword)
+        .map((p) => collectText(p)[0]);
+      assert.equal(words.join(" "), expected, name);
+    }
+    view.close();
+  });
+
   test("keep-diff: file heads, notes and line numbers for every kind of change, and shared wrapping", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

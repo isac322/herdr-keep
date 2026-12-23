@@ -60,7 +60,8 @@ function snapshotFont(): { family: string | null; size: number; lineH: number } 
 
 /** The last stored lines that fit, from the first one that begins a step rather than inside one. */
 function snapshotLines(stored: string[], fit: number): string[] {
-  const last = stored.slice(-fit);
+  let last = stored.slice(-fit);
+  if (last[0]?.trim() === "") last = last.slice(1);
   const start = last.findIndex((line) => /^\S/.test(line));
   return start > 0 && start * 2 <= last.length ? last.slice(start) : last;
 }
@@ -180,7 +181,7 @@ export default class KeepDormant extends View {
     if (checking()) return key;
     this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
       let failed = false;
-      const res = await fetchSessionPreview(id, machine, 14).catch(() => {
+      const res = await fetchSessionPreview(id, machine).catch(() => {
         failed = true;
         return null;
       });

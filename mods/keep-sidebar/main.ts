@@ -540,6 +540,8 @@ export default class KeepSidebar extends View {
   private _workingCapped: boolean | null = null;
   /** The user asked for every row of a capped Working shelf. */
   private _workingAll = false;
+  /** The open thread, when the user folded its shelf over it: the shelf's head is marked in place of its row. */
+  private _foldedOver: string | null = null;
   /** A change of `_workingCapped` waits until the pointer leaves the lists. */
   private _capPending = false;
   /** The search of this frame, and the result the arrow keys are on while the field has focus. */
@@ -1026,6 +1028,7 @@ export default class KeepSidebar extends View {
       trailing?: Element;
       bg: Color;
       holdsActive?: boolean;
+      onToggle?: () => void;
     }
   ): Element {
     return div()
@@ -1042,7 +1045,9 @@ export default class KeepSidebar extends View {
           trailing: opts.trailing,
           expanded: opts.expanded,
           bg: opts.holdsActive ? c.selected : opts.bg,
-          onToggle: () => this.toggleSection(key),
+          // By project all chevrons share the column of the project heads' arrows.
+          chevronX: getSettings().boringSidebarEnabled ? RAIL_W + (UI.iconXs - UI.iconSm) / 2 : null,
+          onToggle: opts.onToggle ?? (() => this.toggleSection(key)),
         })
       )
       .when(Boolean(opts.holdsActive), (el) =>
@@ -2352,10 +2357,12 @@ export default class KeepSidebar extends View {
     const waitAge = attention ? formatStatusAge(item.statusSince, now) : "";
     // The wait time gives way to a whole title. The word stays until the title would get too short.
     const pillW = attention ? estimateTextW(t(attention.short)) * SEMIBOLD_W + 10 : 0;
-    // By project the age of a read result is in the tooltip, too.
+    // By project the age of a read result gives way too; the tooltip has it.
     const hideAge =
       isHov ||
-      (attention !== null ? spare < pillW + (waitAge ? estimateTextW(` · ${waitAge}`) : 0) : inGroup && !item.unread);
+      (attention !== null
+        ? spare < pillW + (waitAge ? estimateTextW(` · ${waitAge}`) : 0)
+        : inGroup && !item.unread && spare < UI.iconXs + 4 + estimateTextW(age));
     const iconOnly =
       attention !== null
         ? !hostLine && room - pillW < Math.min(titleW, isHov ? MIN_HOVER_TITLE_W : MIN_TITLE_W)
@@ -3283,6 +3290,7 @@ export default class KeepSidebar extends View {
       // and deterministic .spring("top") canvas only for Inbox mode.
       const useFlowTop = q.length > 0 || Boolean(s.boringSidebarEnabled);
       const isActiveRow = (item: ResolvedSession) => item.tabId === activeTabId;
+      if (activeTabId && this._foldedOver !== activeTabId) this._foldedOver = null;
 
       // Every card has the same height: two title lines while a listed title needs them, else one.
       const listCards = !s.uxCompactRows && !s.boringSidebarEnabled;
@@ -3755,18 +3763,18 @@ export default class KeepSidebar extends View {
       }
 
       const bottomShelves: BottomShelf[] = [];
-      // The open thread keeps its row whatever its shelf hides: a shut shelf holds that row alone.
+      // The open thread keeps its row in a shut shelf, until the user folds that away as well.
       const layoutShelf = (items: ResolvedSession[], shown: (item: ResolvedSession) => boolean) => {
         let contentH = 0;
         const rows = items.map((item): ShelfRow => {
-          const drawn = shown(item) || isActiveRow(item);
+          const drawn = shown(item) || (isActiveRow(item) && this._foldedOver === null);
           const y = drawn ? contentH : 0;
           if (drawn) contentH += shelfRowH;
           return { item, y, h: shelfRowH, drawn };
         });
         return { rows, contentH };
       };
-      // The arrow folds the shelf; a button of its own shows the rows that a shut or capped shelf hides.
+      // The arrow points down while a row shows, and a click then folds every row; a button shows the hidden ones.
       const shelfHead = (
         key: "working" | "snoozed" | "settled",
         label: string,
@@ -3777,6 +3785,7 @@ export default class KeepSidebar extends View {
       ) => {
         const drawn = rows.filter((r) => r.drawn).length;
         const hidden = rows.length - drawn;
+        const holdsActive = rows.some((r) => isActiveRow(r.item));
         const pinned = key === "working" ? pinnedRows.filter((i) => i.isWorkingNow).length : 0;
         const count = pinned > 0 ? `${rows.length + pinned} · ${t("sidebar.pinnedAbove", { n: pinned })}` : rows.length;
         const trailing =
@@ -3793,7 +3802,20 @@ export default class KeepSidebar extends View {
             : note
               ? zedKbd(c, note)
               : undefined;
-        return this.sectionHead(c, key, { label, count, expanded: !folded, trailing, bg: c.chrome });
+        return this.sectionHead(c, key, {
+          label,
+          count,
+          expanded: drawn > 0,
+          trailing,
+          bg: c.chrome,
+          holdsActive: holdsActive && drawn === 0,
+          onToggle: () => {
+            this._foldedOver = holdsActive && drawn > 0 ? activeTabId : null;
+            // A shut shelf that shows the open thread's row has only that row left to fold.
+            if (folded && drawn > 0) this._scope?.notify();
+            else this.toggleSection(key);
+          },
+        });
       };
       if (q.length === 0) {
         if (!s.boringSidebarEnabled && workingRows.length > 0) {

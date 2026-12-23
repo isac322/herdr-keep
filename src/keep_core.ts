@@ -2189,7 +2189,8 @@ export function isManagedWorktreePath(
   return matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome) !== null;
 }
 
-export const DORMANT_PREVIEW_LINES = 14;
+/** Same value as `DORMANT_PREVIEW_LINE_CAP` in the daemon. An older one sends at most 14. */
+export const DORMANT_PREVIEW_LINES = 20;
 
 export function codePointSlice(str: unknown, start = 0, end: number | undefined = undefined): string {
   const chars = Array.from(String(str ?? ""));
@@ -8386,7 +8387,7 @@ export function readStateRev(): number {
 export async function fetchSessionPreview(
   tabId: string | null | undefined,
   machine: string | null = null,
-  tail = 14
+  tail = DORMANT_PREVIEW_LINES
 ): Promise<{ lines: string[]; capturedAt: number | null } | null> {
   const id = String(tabId || "").trim();
   if (!id) return { lines: [], capturedAt: null };

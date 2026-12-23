@@ -388,15 +388,37 @@ const STRING = String.raw`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|` + "`(?:\\\\.|[^`
 const STRING_CHAR = String.raw`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|` + "`[^`]*(?:`|$)";
 const REST = String.raw`(?<word>[A-Za-z_$][\w$]*)|(?<number>\b\d[\w.]*)`;
 
-const LITERALS = "true false null undefined nil None True False";
-// `async`, `await` and `new` stay plain, as the host editor leaves them in the file viewer.
+const LITERALS = "true false null undefined nil nullptr None True False";
+/** Keywords by language. A word that is as often a plain name (`get`, `set`, `is`, `data`) is left out. */
 const JS_WORDS =
-  "as break case catch class const continue default delete do else enum export extends finally for from function if implements import in instanceof interface let of readonly return satisfies static super switch this throw try type typeof var void while with yield";
+  "abstract as async await break case catch class const continue debugger declare default delete do else enum export extends finally for from function if implements import in infer instanceof interface keyof let namespace new of override private protected public readonly return satisfies static super switch this throw try type typeof var void while with yield";
+const JAVA_WORDS =
+  "abstract assert break case catch class const continue default do else enum extends final finally for if implements import instanceof interface native new package permits private protected public record return sealed static super switch synchronized this throw throws transient try var void volatile while yield";
+const KOTLIN_WORDS =
+  "abstract as break by catch class companion const constructor continue crossinline do else enum final finally for fun if import in init inline inner interface internal is lateinit noinline object open operator out override package private protected public reified return sealed super suspend tailrec this throw try typealias val var vararg when where while";
+const SWIFT_WORDS =
+  "actor as associatedtype async await break case catch class continue convenience default defer deinit do else enum extension fallthrough fileprivate final for func guard if import in indirect init inout internal is lazy let mutating nonisolated nonmutating open operator override private protocol public repeat required rethrows return self Self static struct subscript super switch throw throws try typealias unowned var weak where while";
+const DART_WORDS =
+  "abstract as assert async await base break case catch class const continue covariant default deferred do else enum export extends extension external factory final finally for if implements import in interface is late library mixin new on operator part required rethrow return sealed static super switch sync this throw try typedef var void when while with yield";
 const C_WORDS =
-  "abstract as auto break case catch class const continue default defer do else enum export extends extern final finally fn for func go if impl implements import in interface let loop match mod move mut namespace new override package private protected pub public ref return select self sizeof static struct super switch this throw throws trait try type typedef union unsafe use using var virtual void volatile where while";
+  "alignas alignof auto break case catch class co_await co_return co_yield concept const const_cast consteval constexpr constinit continue decltype default define delete do dynamic_cast else endif enum explicit export extern final for friend goto if ifdef ifndef include inline mutable namespace new noexcept operator override pragma private protected public register reinterpret_cast requires restrict return sizeof static static_assert static_cast struct switch template this thread_local throw try typedef typeid typename undef union using virtual void volatile while";
+const CSHARP_WORDS =
+  "abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach goto if implicit in init interface internal is lock namespace new operator out override params partial private protected public readonly record ref required return sealed sizeof stackalloc static struct switch this throw try typeof unchecked unsafe using var virtual void volatile when where while with yield";
+const PHP_WORDS =
+  "abstract and as break callable case catch class clone const continue declare default do echo else elseif endfor endforeach endif endswitch endwhile enum extends final finally fn for foreach from function global goto if implements include include_once instanceof insteadof interface match namespace new or parent print private protected public readonly require require_once return self static switch throw trait try unset use var void while xor yield";
+const SCALA_WORDS =
+  "abstract case catch class def derives do else enum export extends extension final finally for given if implicit import inline lazy match new object opaque open override package private protected return sealed super then this throw trait try type using val var while with yield";
+const RUST_WORDS =
+  "as async await break const continue crate dyn else enum extern fn for if impl in let loop macro_rules match mod move mut pub ref return self Self static struct super trait type union unsafe use where while yield";
+const GO_WORDS =
+  "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var";
 const PY_WORDS =
-  "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return self try while with yield begin end module require then unless until";
-const SH_WORDS = "case do done elif else esac exit export fi for function if in local return set then until while";
+  "and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return self try while with yield";
+const RB_WORDS =
+  "alias and begin break case class def do else elsif end ensure extend for if in include module next not or prepend private protected public raise redo require require_relative rescue retry return self super then undef unless until when while yield";
+const SH_WORDS =
+  "break case continue declare do done elif else esac eval exec exit export fi for function if in local readonly return select set shift source then trap unset until while";
+const TF_WORDS = "for if in";
 
 interface Grammar {
   re: RegExp;
@@ -407,12 +429,22 @@ interface Grammar {
 const GRAMMARS = new Map<string, Grammar>();
 for (const [exts, comment, string, words] of [
   ["ts tsx mts cts js jsx mjs cjs", COMMENT_SLASH, STRING, JS_WORDS],
-  ["java kt swift dart c h cc cpp hpp cs php scala", COMMENT_SLASH, STRING, C_WORDS],
-  ["rs go", COMMENT_SLASH, STRING_CHAR, C_WORDS],
+  ["java", COMMENT_SLASH, STRING, JAVA_WORDS],
+  ["kt kts", COMMENT_SLASH, STRING, KOTLIN_WORDS],
+  ["swift", COMMENT_SLASH, STRING, SWIFT_WORDS],
+  ["dart", COMMENT_SLASH, STRING, DART_WORDS],
+  ["c h cc cpp hpp", COMMENT_SLASH, STRING, C_WORDS],
+  ["cs", COMMENT_SLASH, STRING, CSHARP_WORDS],
+  ["php", COMMENT_SLASH, STRING, PHP_WORDS],
+  ["scala", COMMENT_SLASH, STRING, SCALA_WORDS],
+  ["rs", COMMENT_SLASH, STRING_CHAR, RUST_WORDS],
+  ["go", COMMENT_SLASH, STRING_CHAR, GO_WORDS],
   ["json jsonc", COMMENT_SLASH, STRING, ""],
-  ["py rb", COMMENT_HASH, STRING, PY_WORDS],
+  ["py", COMMENT_HASH, STRING, PY_WORDS],
+  ["rb", COMMENT_HASH, STRING, RB_WORDS],
   ["sh bash zsh", COMMENT_HASH, STRING, SH_WORDS],
-  ["yml yaml toml tf", COMMENT_HASH, STRING, ""],
+  ["tf", COMMENT_HASH, STRING, TF_WORDS],
+  ["yml yaml toml", COMMENT_HASH, STRING, ""],
 ]) {
   const grammar = {
     re: new RegExp(`(?<comment>${comment})|(?<string>${string})|${REST}`, "g"),
@@ -421,7 +453,7 @@ for (const [exts, comment, string, words] of [
   for (const ext of exts.split(" ")) GRAMMARS.set(ext, grammar);
 }
 const LITERAL_WORDS = new Set(LITERALS.split(" "));
-const DECLARES_FUNCTION = /\b(?:function\*?|fn|func|def)\s+$/;
+const DECLARES_FUNCTION = /\b(?:function\*?|fn|func|fun|def)\s+$/;
 
 /** The colored pieces of one line. Each line stands alone: a hunk may start inside a comment or string. */
 function tokenize(text: string, grammar: Grammar): Token[] {
@@ -431,8 +463,11 @@ function tokenize(text: string, grammar: Grammar): Token[] {
     const start = m.index;
     let kind: string | null = g.comment ? "comment" : g.string ? "string" : g.number ? "number" : null;
     if (g.word) {
+      // A name after a single dot is a member, as in `cache.delete`; after a spread or range it is not.
+      const member = text[start - 1] === "." && text[start - 2] !== ".";
       if (LITERAL_WORDS.has(g.word)) kind = "boolean";
-      else if (grammar.words.has(g.word) && text[start - 1] !== ".") kind = "keyword";
+      // Rust writes `call().await`.
+      else if (grammar.words.has(g.word) && (g.word === "await" || !member)) kind = "keyword";
       else if (DECLARES_FUNCTION.test(text.slice(0, start))) kind = "function";
     }
     if (kind) out.push({ start, end: start + m[0].length, kind });

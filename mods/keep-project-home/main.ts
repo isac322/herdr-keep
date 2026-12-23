@@ -716,9 +716,13 @@ export default class KeepProjectHome extends View {
           settled: Boolean(cls.settled),
           snoozed: Boolean(cls.snoozedActive),
           updatedAt: Number(cls.lastActivityAt || cls.updatedAt || sess?.lastActivityAt || sess?.updatedAt || 0),
-          // The sidebar's shelves: the last settled first, the next to wake first.
+          // The sidebar's shelves: the last settled or pinned first, the next to wake first.
           sortAt: Number(
-            cls.settled ? cls.settledAt || 0 : cls.snoozedActive ? -(cls.snoozedUntil || 0) : cls[sortBy] || 0
+            cls.settled
+              ? cls.settledAt || 0
+              : cls.snoozedActive
+                ? -(cls.snoozedUntil || 0)
+                : (cls.pinned && urgency === 0 ? cls.pinnedAt : cls[sortBy]) || 0
           ),
           urgency,
           attentionKind: urgency > 0 ? cls.primaryAttention!.kind : null,
@@ -729,8 +733,14 @@ export default class KeepProjectHome extends View {
       }
     }
 
-    const dormant = (r: ThreadRow) => Number(r.settled || r.snoozed);
-    rows.sort((a, b) => b.urgency - a.urgency || dormant(a) - dormant(b) || b.sortAt - a.sortAt);
+    // Under what waits for the user: pinned, working, unread, read, then the dormant ones.
+    const rank = ({ view, status }: ThreadRow): number => {
+      if (view.settled || view.snoozedActive) return 4;
+      if (view.pinned) return 0;
+      if (status === "working") return 1;
+      return view.unread ? 2 : 3;
+    };
+    rows.sort((a, b) => b.urgency - a.urgency || rank(a) - rank(b) || b.sortAt - a.sortAt);
     return { all: rows, hasMultiHostThreads: hostSet.size > 1 };
   }
 
@@ -1366,11 +1376,29 @@ export default class KeepProjectHome extends View {
       .items_center()
       .child(renderAgentIcon(def, UI.icon, { c, opacity: dormant ? 0.65 : 1 }))
       .child(
-        flexTruncateText(row.title, {
-          size: UI.fsControl,
-          weight: live ? "medium" : "normal",
-          color: unnamed ? c.muted : live ? c.fg : c.dim,
-        })
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(6)
+          .items_center()
+          .child(
+            flexTruncateText(row.title, {
+              size: UI.fsControl,
+              weight: live ? "medium" : "normal",
+              color: unnamed ? c.muted : live ? c.fg : c.dim,
+              flex: false,
+            })
+          )
+          .when(Boolean(row.view.pinned), (el) =>
+            el.child(
+              svg(I("pin"))
+                .id(`ph-th-pin-${row.tabId}`)
+                .size(UI.iconXs)
+                .flex_none()
+                .text_color(c.muted)
+                .tooltip(t("sidebar.pinned"))
+            )
+          )
       )
       .child(this.threadStatus(c, row));
     let lines = v_flex().w_full().min_w(0).child(titleLine);

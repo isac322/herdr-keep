@@ -640,6 +640,11 @@ function lcWorktreeLine(v: LcVals): string {
 // The worktree "settled for" steppers can show "0 days (now)", wider than the default value well.
 const WC_DAYS_STEPPER_W = 96;
 
+/** Every value of a preset in words, for a tooltip. */
+function lcAllValues(v: LcVals): string {
+  return [...lcPresetParts(v).map((p) => p.tooltip), lcWorktreeLine(v)].join(" · ");
+}
+
 /**
  * Graph geometry (px). The layout never depends on setting values: a box is as wide as its longest title
  * and its widest chips, and a gap leaves room for the widest chip on its lines. Only the locale, the host
@@ -654,16 +659,16 @@ const LC_CHIP_STEP = 26;
 const LC_LINE_END = 16;
 /** Between chips side by side. */
 const LC_CHIP_GAP = 8;
-/** Active: a title and the sub-agent chip under it. Settled has two chips. */
-const LC_ACTIVE_H = LC_NODE_H + LC_CHIP_H + 10;
-const LC_SETTLED_H = LC_NODE_H + LC_CHIP_STEP + LC_CHIP_H + 10;
+/** Active and Snoozed: a title and one line of chips under it. Settled has two lines. */
+const LC_BOX_H = LC_NODE_H + LC_CHIP_H + 8;
+const LC_SETTLED_H = LC_NODE_H + LC_CHIP_STEP + LC_CHIP_H + 8;
 /** From one result of the cleanup to the next, stacked at the right edge. */
 const LC_RESULT_STEP = LC_NODE_H + 4;
 /** From the cleanup fork to its results. */
 const LC_FORK_W = 10;
-/** The second row: Snoozed, and the rule for any thread. Their chips stand beside the title. */
-const LC_ROW2_TOP = 2 * LC_RESULT_STEP + LC_NODE_H + 10;
-const LC_GRAPH_H = LC_ROW2_TOP + LC_NODE_H;
+/** The second row: Snoozed under Active, and the rule for any thread from Settled to the right edge. */
+const LC_ROW2_TOP = 2 * LC_RESULT_STEP + LC_NODE_H + 8;
+const LC_GRAPH_H = LC_ROW2_TOP + LC_BOX_H;
 /** Padding, icon and gap around a node's text (12 + 14 + 8 on the left, 12 on the right). */
 const LC_NODE_PAD = 46;
 /** Boxes whose titles are measured together: the three results share one width. */
@@ -713,6 +718,8 @@ const LC_IN_BOX: Partial<Record<LcSlotId, true>> = {
   resume: true,
   worktree: true,
 };
+/** Chips that fill their slot, so their edges stand on the edges of the boxes above and below. */
+const LC_FILL: Partial<Record<LcSlotId, true>> = { snztimes: true, wake: true };
 const lcSlotEdge = (slot: LcSlotId): LcEdgeId => (slot === "snzresume" ? "resume" : slot);
 
 /** Text widths the layout needs, measured by hidden probes beside the graph. */
@@ -745,26 +752,28 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
   const even = (w: number) => 2 * Math.ceil(w / 2);
   const chipW = (id: LcSlotId) => even(m.chip[lcSlotEdge(id)]);
   const box = m.box.map((w) => even(w) + LC_NODE_PAD);
-  // Active holds the sub-agent chip and stands over the Snooze and Wake chips. When room is short it ends
-  // a little after the Wake line.
-  const xSnooze = chipW("snztimes") / 2;
-  const xWake = chipW("snztimes") + LC_CHIP_GAP + chipW("wake") / 2;
+  // Active and Snoozed are one column. The Snooze and Wake chips between them halve its width.
+  const half = Math.max(chipW("snztimes"), chipW("wake"));
   const wSet = Math.max(box[3], Math.max(chipW("sleep"), chipW("resume")) + 2 * UI.inset);
   const gapSet = chipW("settle") + 2 * LC_LINE_END;
   const gapOut = chipW("cleanup") + 2 * (LC_LINE_END + LC_FORK_W);
   const room = avail - (gapSet + wSet + gapOut + box[4]);
-  const minAct = Math.max(box[2], chipW("child") + 2 * UI.inset, xWake + 8);
-  if (room < minAct) return null;
-  const wAct = Math.min(room, Math.max(minAct, xWake + chipW("wake") / 2));
-  const wSnz = box[0] + chipW("snzsleep") + LC_CHIP_GAP + chipW("snzresume") + UI.inset;
-  const wAny = box[1] + chipW("worktree") + UI.inset;
-  if (wSnz + UI.inset + wAny > avail) return null;
+  const wAct = Math.max(
+    box[2],
+    2 * half + LC_CHIP_GAP,
+    chipW("child") + 2 * UI.inset,
+    box[0] + chipW("snzsleep") + UI.inset,
+    chipW("snzresume") + 2 * UI.inset
+  );
+  if (room < wAct) return null;
   const xSet = wAct + gapSet + 2 * Math.floor((room - wAct) / 4);
   const xOut = avail - box[4];
-  const xAny = avail - wAny;
+  const wAny = avail - xSet;
+  if (wAny < box[1] + chipW("worktree") + UI.inset) return null;
+  const halfW = (wAct - LC_CHIP_GAP) / 2;
   const axis = LC_NODE_H / 2;
   const row2 = LC_ROW2_TOP + axis;
-  const lane = (LC_ACTIVE_H + LC_ROW2_TOP) / 2;
+  const lane = (LC_BOX_H + LC_ROW2_TOP) / 2;
   const node = (x: number, y: number, w: number, h = LC_NODE_H) => ({ x, y, w, h });
   const chip = (id: LcSlotId, x: number, y: number) => ({ x, y, w: chipW(id) });
   const chipAt = (id: LcSlotId, left: number, y: number) => chip(id, left + chipW(id) / 2, y);
@@ -772,25 +781,25 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
   return {
     W: avail,
     nodes: {
-      act: node(0, 0, wAct, LC_ACTIVE_H),
+      act: node(0, 0, wAct, LC_BOX_H),
       set: node(xSet, 0, wSet, LC_SETTLED_H),
       arc: node(xOut, 0, box[4]),
       del: node(xOut, LC_RESULT_STEP, box[4]),
       wt: node(xOut, 2 * LC_RESULT_STEP, box[4]),
-      snz: node(0, LC_ROW2_TOP, wSnz),
-      any: node(xAny, LC_ROW2_TOP, wAny),
+      snz: node(0, LC_ROW2_TOP, wAct, LC_BOX_H),
+      any: node(xSet, LC_ROW2_TOP, wAny),
     },
     chips: {
       child: chipAt("child", UI.inset, stacked(0)),
-      snztimes: chip("snztimes", xSnooze, lane),
-      wake: chip("wake", xWake, lane),
+      snztimes: { x: halfW / 2, y: lane, w: halfW },
+      wake: { x: wAct - halfW / 2, y: lane, w: halfW },
       settle: chip("settle", Math.round((wAct + xSet) / 2), axis),
       sleep: chipAt("sleep", xSet + UI.inset, stacked(0)),
       resume: chipAt("resume", xSet + UI.inset, stacked(1)),
       cleanup: chip("cleanup", Math.round((xSet + wSet + xOut) / 2), axis),
       snzsleep: chipAt("snzsleep", box[0], row2),
-      snzresume: chipAt("snzresume", box[0] + chipW("snzsleep") + LC_CHIP_GAP, row2),
-      worktree: chipAt("worktree", xAny + box[1], row2),
+      snzresume: chipAt("snzresume", UI.inset, LC_ROW2_TOP + stacked(0)),
+      worktree: chipAt("worktree", xSet + box[1], row2),
     },
     forkX: xOut - LC_FORK_W,
   };
@@ -1841,6 +1850,7 @@ export default class KeepSettings extends View {
       hint = "",
       rightEl = null,
       bodyEl = null,
+      banner = null,
       grouped = true,
       collapse = null,
     }: {
@@ -1850,6 +1860,8 @@ export default class KeepSettings extends View {
       rightEl?: Element | null;
       /** A section that folds passes a function, so Tab skips its controls while it is closed. */
       bodyEl?: Element | (() => Element) | null;
+      /** Notices about the machine it applies to, between the title and the card. */
+      banner?: Element | null;
       /** False when the body is a set of cards itself. */
       grouped?: boolean;
       /**
@@ -1892,6 +1904,7 @@ export default class KeepSettings extends View {
             })
           : head
       )
+      .when(Boolean(banner), (el) => el.child(banner!))
       .when(Boolean(bodyEl), (el) =>
         el.child(
           collapse
@@ -2191,6 +2204,23 @@ export default class KeepSettings extends View {
           })
         )
     );
+  }
+
+  /** The machine whose settings a section edits, for the end of that section's title. */
+  renderScopeControl(c: ThemePalette): Element | null {
+    if (!this.hasScopeSwitchUi()) return null;
+    return this.renderScopeMenu(c, {
+      id: "set-scope",
+      label: t("settings.appliesTo"),
+      current: this._targetScope,
+      all: true,
+      onPick: (scope, c2) => this.selectTargetScope(scope, c2),
+    });
+  }
+
+  /** The same for a tab it governs from the top: Tab reaches it before the rows built ahead of the title. */
+  renderTabScope(c: ThemePalette): Element | null {
+    return zedFocusOrder(-1, () => this.renderScopeControl(c));
   }
 
   machineDot(c: ThemePalette, m: MachineListEntry): Element {
@@ -3075,20 +3105,18 @@ export default class KeepSettings extends View {
     return lcVals(ms, presets.length);
   }
 
-  /** Lifecycle presets: three cards, each a sentence and two values, and a line under them while no preset applies. */
+  /** Lifecycle presets: three cards, each a sentence and two values. */
   renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
     const active = this.getActivePolicyPreset(ms);
     const cur = this.lcScopeVals(ms);
     const line = (text: string) =>
       div().w_full().text_size(UI.fsMeta).line_height("16px").text_color(c.muted).child(text);
-    const allValues = (values: LcVals) =>
-      [...lcPresetParts(values).map((p) => p.tooltip), lcWorktreeLine(values)].join(" · ");
     const lines = (id: string, sentence: string, values: LcVals) => {
       const [settle, sleep, gone] = lcPresetParts(values);
       return v_flex()
         .id(`set-preset-${id}-values`)
         .w_full()
-        .tooltip(allValues(values))
+        .tooltip(lcAllValues(values))
         .child(line(sentence))
         .child(line([settle, lcCleanupOn(values) ? gone : sleep].map((p) => p.label).join(" · ")));
     };
@@ -3134,43 +3162,40 @@ export default class KeepSettings extends View {
         }
       );
     });
-    const base = active === null ? POLICY_PRESETS.find((p) => p.id === this.lcNearestPreset(ms))! : null;
     // Allow for the padding of the card and a line of about 36 letters.
     const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 20) / 3 < 18 + 18 * UI.fsMeta;
-    return (
-      v_flex()
-        .w_full()
-        .child((narrow ? v_flex() : h_flex().items_stretch()).id("set-preset-cards").w_full().gap(10).children(cards))
-        // Always there, so a value changed below does not move its own control.
+    return (narrow ? v_flex() : h_flex().items_stretch()).id("set-preset-cards").w_full().mb(8).gap(10).children(cards);
+  }
+
+  /** The first title of the tab: the machine it applies to, and the nearest preset while none applies. */
+  renderLcHead(c: ThemePalette, ms: Record<string, any>): Element {
+    const base =
+      this.getActivePolicyPreset(ms) === null ? POLICY_PRESETS.find((p) => p.id === this.lcNearestPreset(ms))! : null;
+    const custom =
+      base &&
+      h_flex()
+        .flex_1()
+        .min_w(0)
+        .gap(8)
+        .items_center()
         .child(
-          h_flex()
-            .w_full()
-            .h(30)
-            .pt(6)
-            .gap(8)
-            .items_center()
-            .when(Boolean(base), (el) =>
-              el
-                .child(
-                  div()
-                    .id("set-preset-custom")
-                    .text_size(UI.fsSub)
-                    .text_color(c.muted)
-                    .tooltip(allValues(cur))
-                    .child(t("settings.lcCustomNear", { name: t(base!.titleKey) }))
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "set-preset-policy-revert",
-                    label: t("settings.lcRevert"),
-                    icon: "rotate-ccw",
-                    size: "xs",
-                    onClick: (_e, c2) => this.applyLcPreset(base!.id, ms, c2),
-                  })
-                )
-            )
+          div()
+            .id("set-preset-custom")
+            .text_size(UI.fsSub)
+            .text_color(c.muted)
+            .tooltip(lcAllValues(this.lcScopeVals(ms)))
+            .child(t("settings.lcCustomNear", { name: t(base.titleKey) }))
         )
-    );
+        .child(
+          zedBtn(c, {
+            id: "set-preset-policy-revert",
+            label: t("settings.lcRevert"),
+            icon: "rotate-ccw",
+            size: "xs",
+            onClick: (_e, c2) => this.applyLcPreset(base.id, ms, c2),
+          })
+        );
+    return this.sectionHead(c, t("settings.lcPresetsTitle"), custom || "", this.renderTabScope(c));
   }
 
   /** The preset whose values are closest to `ms` (what ‘되돌리기’ goes back to). */
@@ -3355,24 +3380,23 @@ export default class KeepSettings extends View {
       chip: Object.fromEntries(
         LC_EDGES.map((id) => [
           id,
-          // Padding, gaps and the chevron take 27px beside the text.
-          tw[id] ?? Math.max(...this.lcWidestLabels(id, v).map(([n, val]) => est(`${n}:${val}`, UI.fsSub, 0.45) + 27)),
+          // Padding and a gap take 16px beside the text.
+          tw[id] ?? Math.max(...this.lcWidestLabels(id, v).map(([n, val]) => est(`${n}:${val}`, UI.fsSub, 0.45) + 16)),
         ])
       ) as Record<LcEdgeId, number>,
     };
   }
 
-  /** One rule's text: its name and value, and in the graph the chevron of a button that opens something. */
+  /** One rule's text: its name and value. */
   lcChipBody(
     name: string | null,
     value: string,
-    look: { bg: Color; name: Color; value: Color; chevron: Color | null },
+    look: { bg: Color; name: Color; value: Color },
     maxW: number | null
   ): Element {
     let el = h_flex()
       .h(LC_CHIP_H)
-      .pl(6)
-      .pr(look.chevron === null ? 6 : 4)
+      .px(6)
       .gap(4)
       .items_center()
       .flex_none()
@@ -3390,9 +3414,6 @@ export default class KeepSettings extends View {
           maxW != null
             ? div().min_w(0).overflow_hidden().text_ellipsis().font_medium().child(value)
             : div().flex_none().font_medium().child(value)
-        )
-        .when(look.chevron !== null, (chip) =>
-          chip.child(svg(I("chevron-down")).size(UI.iconXs).flex_none().ml(-2).text_color(look.chevron!))
         )
     );
   }
@@ -3424,7 +3445,7 @@ export default class KeepSettings extends View {
           if (m.sub) out.push(div().text_size(UI.fsMeta).whitespace_nowrap().child(t(m.sub)));
           return out;
         });
-    const look = { bg: c.popover, name: c.muted, value: c.fg, chevron: c.muted };
+    const look = { bg: c.popover, name: c.muted, value: c.fg };
     return div()
       .id("set-lc-probes")
       .absolute()
@@ -3467,13 +3488,13 @@ export default class KeepSettings extends View {
         bg,
         name: c.muted,
         value: sel ? c.accentText : kind === "on" || peek || hot ? c.fg : c.muted,
-        chevron: maxW == null ? null : sel ? c.accentText : c.muted,
       },
       maxW
     );
     const el =
       maxW != null
-        ? body.on_size_change((sz, cx) => {
+        ? // A chip between Active and Snoozed fills its half of their width.
+          (LC_FILL[slot] ? body.w(maxW).justify_center() : body).on_size_change((sz, cx) => {
             const w = sz.width / hostZoom();
             if (this._closed || Math.abs(w - (this._lcChipW[id] ?? -1)) < 0.5) return;
             this._lcChipW[id] = w;
@@ -3626,13 +3647,11 @@ export default class KeepSettings extends View {
 
     for (const id of LC_SLOTS) {
       const chip = g.chips[id];
-      // The slot before it is as wide as its longest value; this chip follows the value on screen.
-      const unused = id === "snzresume" ? g.chips.snzsleep.w - (this._lcChipW.snzsleep ?? g.chips.snzsleep.w) : 0;
       root.child(
         div()
           .id(`set-lc-slot-${id}`)
           .absolute()
-          .left(chip.x - chip.w / 2 - unused)
+          .left(chip.x - chip.w / 2)
           .top(chip.y - LC_CHIP_H / 2)
           .w(chip.w)
           .h(LC_CHIP_H)
@@ -3695,7 +3714,7 @@ export default class KeepSettings extends View {
   }
 
   /** A title on the page with its hint: one line height for both, so their text shares a baseline. */
-  sectionHead(c: ThemePalette, title: string, hint: string, trailing: Element | null = null): Element {
+  sectionHead(c: ThemePalette, title: string, hint: string | Element, trailing: Element | null = null): Element {
     return h_flex()
       .w_full()
       .min_h(UI.ctlH)
@@ -3704,7 +3723,7 @@ export default class KeepSettings extends View {
       .items_center()
       .line_height(`${UI.fsTitle + 5}px`)
       .child(div().flex_none().text_size(UI.fsTitle).font_semibold().text_color(c.fg).whitespace_nowrap().child(title))
-      .child(flexTruncateText(hint, { size: UI.fsSub, color: c.dim }))
+      .child(typeof hint === "string" ? flexTruncateText(hint, { size: UI.fsSub, color: c.dim }) : hint)
       .when(Boolean(trailing), (el) => el.child(trailing!));
   }
 
@@ -3754,7 +3773,7 @@ export default class KeepSettings extends View {
           el.child(
             v_flex()
               .w_full()
-              .mb(12)
+              .mb(8)
               .p(UI.inset)
               .bg(c.popover)
               .child(this.renderLcGraph(c, v, peekVals, g!))
@@ -4718,14 +4737,9 @@ export default class KeepSettings extends View {
       );
   }
 
-  /** Scope banners above the lifecycle tab, and the empty state when a machine has no lifecycle overrides. */
-  renderLcBanners(c: ThemePalette): { banners: Element[]; empty: Element | null } {
-    const scopeBanner = this.renderScopeBanner(c, AUTOMATION_OVERRIDE_KEYS);
-    const offlineBanner = this.renderOfflineBanner(c);
-    const banners = [scopeBanner, offlineBanner].filter(Boolean) as Element[];
-    const tabOvCount = this._targetScope ? countScopeOverrides(this._targetScope, AUTOMATION_OVERRIDE_KEYS) : 0;
-    if (!(this._targetScope && this.scopeOnlyOverrides && tabOvCount === 0)) return { banners, empty: null };
-    const empty = h_flex()
+  /** In place of a tab's settings: this machine has none of its own, and a way back to all of them. */
+  renderScopeEmpty(c: ThemePalette, text: string): Element {
+    return h_flex()
       .w_full()
       .px(12)
       .py(12)
@@ -4733,7 +4747,7 @@ export default class KeepSettings extends View {
       .items_center()
       .justify_between()
       .gap(10)
-      .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("settings.scopeEmptyAutomation")))
+      .child(div().text_size(UI.fsControl).text_color(c.muted).child(text))
       .child(
         zedBtn(c, {
           id: "set-scope-empty-show-all",
@@ -4745,7 +4759,16 @@ export default class KeepSettings extends View {
           },
         })
       );
-    return { banners, empty };
+  }
+
+  /** Scope banners above the lifecycle tab, and the empty state when a machine has no lifecycle overrides. */
+  renderLcBanners(c: ThemePalette): { banners: Element[]; empty: Element | null } {
+    const scopeBanner = this.renderScopeBanner(c, AUTOMATION_OVERRIDE_KEYS);
+    const offlineBanner = this.renderOfflineBanner(c);
+    const banners = [scopeBanner, offlineBanner].filter(Boolean) as Element[];
+    const tabOvCount = this._targetScope ? countScopeOverrides(this._targetScope, AUTOMATION_OVERRIDE_KEYS) : 0;
+    if (!(this._targetScope && this.scopeOnlyOverrides && tabOvCount === 0)) return { banners, empty: null };
+    return { banners, empty: this.renderScopeEmpty(c, t("settings.scopeEmptyAutomation")) };
   }
 
   renderStorageTab(c: ThemePalette, s: KeepSettingsData, cx: Context): Element {
@@ -4918,14 +4941,16 @@ export default class KeepSettings extends View {
       );
     }
 
-    const pathsCard =
-      pathsRows.length > 0
-        ? this.section(c, {
-            id: "set-card-paths-git",
-            title: t("settings.cardPathsGitTitle"),
-            bodyEl: v_flex().w_full().gap(0).children(pathsRows),
-          })
-        : null;
+    // Without its own values a machine shows a note here while only overrides are listed.
+    const pathsCard = this.section(c, {
+      id: "set-card-paths-git",
+      title: t("settings.cardPathsGitTitle"),
+      rightEl: this.renderTabScope(c),
+      banner: this.bannerReveal("set-st-banners", [scopeBanner, offlineBanner].filter(Boolean) as Element[]),
+      bodyEl: pathsRows.length
+        ? v_flex().w_full().gap(0).children(pathsRows)
+        : this.renderScopeEmpty(c, t("settings.scopeEmptyStorage")),
+    });
 
     // Unified Project Exceptions Card (Cleanup + Fetch)
     const projScope =
@@ -5507,42 +5532,8 @@ export default class KeepSettings extends View {
               ),
     });
 
-    const storageBanners = [scopeBanner, offlineBanner].filter(Boolean) as Element[];
-    const sections: TabSection[] = [];
-
-    if (!pathsCard && this._targetScope && this.scopeOnlyOverrides) {
-      sections.push([
-        "set-card-paths-git",
-        h_flex()
-          .w_full()
-          .px(12)
-          .py(12)
-          .bg(c.popover)
-          .items_center()
-          .justify_between()
-          .gap(10)
-          .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("settings.scopeEmptyStorage")))
-          .child(
-            zedBtn(c, {
-              id: "set-scope-empty-show-all",
-              label: t("settings.scopeShowAll"),
-              size: "xs",
-              onClick: (_e, c2) => {
-                this.scopeOnlyOverrides = false;
-                c2.notify();
-              },
-            })
-          ),
-      ]);
-    } else if (pathsCard) {
-      sections.push(["set-card-paths-git", pathsCard]);
-    }
-
+    const sections: TabSection[] = [["set-card-paths-git", pathsCard]];
     if (!this._targetScope || !this.scopeOnlyOverrides) sections.push(["set-card-project-rules", projCard]);
-    // The banners slide in inside the first block, so no column gap opens above them while empty.
-    const banners = this.bannerReveal("set-st-banners", storageBanners);
-    if (sections.length) sections[0] = [sections[0][0], v_flex().w_full().child(banners).child(sections[0][1])];
-    else sections.push(["set-st-banners", banners]);
     return sections;
   }
 
@@ -6269,7 +6260,7 @@ export default class KeepSettings extends View {
           el.child(
             this.renderScopeMenu(c, {
               id: "set-ag-host",
-              label: t("settings.agentsOn"),
+              label: t("settings.appliesTo"),
               current: activeInspect,
               all: false,
               onPick: (scope, c2) => selectAgentHost(scope ?? LOCAL_SCOPE_ID, c2),
@@ -6438,15 +6429,7 @@ export default class KeepSettings extends View {
     return this.section(c, {
       id: "set-card-handoff",
       title: t("settings.cardHandoffTitle"),
-      rightEl: this.hasScopeSwitchUi()
-        ? this.renderScopeMenu(c, {
-            id: "set-scope",
-            label: t("settings.appliesTo"),
-            current: hoScope,
-            all: true,
-            onPick: (scope, c2) => this.selectTargetScope(scope, c2),
-          })
-        : null,
+      rightEl: this.renderScopeControl(c),
       bodyEl: v_flex()
         .w_full()
         .gap(0)
@@ -6842,6 +6825,7 @@ export default class KeepSettings extends View {
             .id("set-lc-top")
             .w_full()
             .flex_none()
+            .child(this.renderLcHead(c, ms))
             .child(bannerEl)
             .child(empty || this.renderLcTop(c, ms, g));
           const pane = () =>
@@ -6903,26 +6887,6 @@ export default class KeepSettings extends View {
         }
         const toastEl = this._tab === "automation" ? this.renderLcToast(c) : null;
 
-        const showScopeSwitcher = !query && (this._tab === "automation" || this._tab === "storage");
-        // Tab order: search and tabs, the machine choice, then the body, which is built first.
-        const scopeEl =
-          showScopeSwitcher && this.hasScopeSwitchUi()
-            ? zedFocusOrder(-1, () =>
-                h_flex()
-                  .id("set-scope-bar")
-                  .flex_none()
-                  .h(SETTINGS_TAB_H)
-                  .child(
-                    this.renderScopeMenu(c, {
-                      id: "set-scope",
-                      label: t("settings.appliesTo"),
-                      current: this._targetScope,
-                      all: true,
-                      onPick: (scope, c2) => this.selectTargetScope(scope, c2),
-                    })
-                  )
-              )
-            : null;
         const anyMachineBusy = Object.values(this.machineBusy || {}).some(Boolean);
         setQaScopeMeta(this._scope, {
           busy: Boolean(anyMachineBusy || this._agentProbeInFlight || this._rc?.state?.cleanupRunning),
@@ -7069,7 +7033,6 @@ export default class KeepSettings extends View {
                             })
                           )
                       )
-                      .when(Boolean(scopeEl), (el) => el.child(scopeEl!))
                   )
               )
             )
