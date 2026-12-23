@@ -1878,7 +1878,25 @@ export function renderLaunchBar(
     );
 }
 
-/** Beside the checkout choice of a launch bar while the current checkout has uncommitted changes. */
+/** The branch of the current checkout, right after the checkout choice of a launch bar. */
+export function checkoutBranchMark(
+  c: ThemePalette,
+  { id, branch, tooltip, maxW }: { id: string; branch: string; tooltip: string; maxW: number }
+): Element {
+  return h_flex()
+    .id(id)
+    .flex_initial()
+    .min_w(0)
+    .max_w(maxW)
+    .pl(8)
+    .gap(6)
+    .items_center()
+    .tooltip(tooltip)
+    .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
+    .child(flexTruncateText(branch, { size: UI.fsSub, color: c.muted, flex: false }));
+}
+
+/** After the branch in a launch bar while the current checkout has uncommitted changes. */
 export function sharedChangesNote(c: ThemePalette, id: string): Element {
   // 8 more than the row's gap: a remark about the choice, not a third option.
   return h_flex()

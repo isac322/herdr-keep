@@ -989,7 +989,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     await flushAsync();
     const click = () => nodeHandler(findById(view.render(cx), "keep-files-list").node, "item_click")("a.txt", cx);
     click();
-    assert.equal(findById(view.render(cx), "files-active").node, null, "the list does not move between the clicks");
+    assert.equal(findById(view.render(cx), "files-active").node, null, "nothing covers the list between the clicks");
     click();
     assert.equal(core.getThreadFileStage("tb1").files[0].preview, false, "the second click pins the file");
     await flushAsync();
@@ -2354,6 +2354,8 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       core.t("files.openTag"),
       "the strip says why first"
     );
+    const order = collectIds(fTree);
+    assert.ok(order.indexOf("files-active") > order.indexOf("files-list-wrap"), "the strip stands under the tree");
     clickElement(fTree, "files-reveal-active");
     await flushAsync();
     assert.equal(fm.view.cwd, "/tmp/alpha/src", "Show current file walks the tree to it");

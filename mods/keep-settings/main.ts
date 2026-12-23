@@ -2739,17 +2739,24 @@ export default class KeepSettings extends View {
   /** Lifecycle presets: three cards, each a sentence and the same three values. */
   renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
     const active = this.getActivePolicyPreset(ms);
-    const line = (text: string) =>
-      div().w_full().text_size(UI.fsSub).line_height("18px").text_color(c.muted).child(text);
+    const line = () => h_flex().w_full().text_size(UI.fsSub).line_height("18px");
     const lines = (id: string, sentence: string, values: LcVals) =>
       v_flex()
         .id(`set-preset-${id}-values`)
         .w_full()
         .flex_1()
         .justify_between()
+        .gap(8)
         .tooltip(lcAllValues(values))
-        .child(line(sentence))
-        .child(line(lcPresetLine(values)));
+        .child(
+          // The host breaks Korean between any two letters, so the words wrap as boxes.
+          line()
+            .flex_wrap()
+            .gap_x(3)
+            .text_color(c.muted)
+            .children(sentence.split(" ").map((word) => div().flex_none().child(word)))
+        )
+        .child(line().text_color(c.fg).child(lcPresetLine(values)));
     const cards = POLICY_PRESETS.map((p) => {
       const on = active === p.id;
       const pv = lcVals(lcWithPatch(ms, p.patch));
@@ -4207,6 +4214,7 @@ export default class KeepSettings extends View {
     const pcNarrow = settingsDialogW() < 700;
     const pcColW = pcNarrow ? [84, 84, 84] : [124, 124, 148];
     const pcColsW = pcColW[0] + pcColW[1] + pcColW[2];
+    const pcColumns = ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"];
     const pcHead = h_flex()
       .w_full()
       .h(UI.sectionHeadH)
@@ -4218,7 +4226,7 @@ export default class KeepSettings extends View {
       .items_center()
       .child(flexTruncateText(t("common.project"), { size: UI.fsSub, color: c.muted }))
       .children(
-        ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"].map((key, i) =>
+        pcColumns.map((key, i) =>
           div()
             .flex_none()
             .w(pcColW[i])
@@ -4228,9 +4236,21 @@ export default class KeepSettings extends View {
             .child(flexTruncateText(t(key), { size: UI.fsSub, color: c.muted, flex: false }))
         )
       );
-    // An inherited cell is a dash that names the value in force on hover, so an override stands out.
-    const pcValues = (idx: number, cells: Array<{ value: string; own: boolean }>) =>
-      h_flex()
+    // A project without overrides says so once. Beside an override, an inherited value stays muted.
+    const pcValues = (idx: number, cells: Array<{ value: string; own: boolean }>) => {
+      const text = (value: string, own: boolean) =>
+        flexTruncateText(value, { size: UI.fsControl, color: own ? c.fg : c.dim, flex: false });
+      if (!cells.some(({ own }) => own)) {
+        return div()
+          .id(`pc-proj-${idx}-defaults`)
+          .flex_none()
+          .w(pcColsW)
+          .flex()
+          .justify_end()
+          .tooltip(cells.map(({ value }, i) => `${t(pcColumns[i])}: ${value}`).join("\n"))
+          .child(text(t("settings.pcUsesDefaults"), false));
+      }
+      return h_flex()
         .flex_none()
         .items_center()
         .children(
@@ -4243,15 +4263,10 @@ export default class KeepSettings extends View {
               .flex()
               .justify_end()
               .when(!own, (el) => el.tooltip(`${t("settings.pcInherit")}: ${value}`))
-              .child(
-                flexTruncateText(own ? value : "–", {
-                  size: UI.fsControl,
-                  color: own ? c.fg : c.dim,
-                  flex: false,
-                })
-              )
+              .child(text(value, own))
           )
         );
+    };
     const hoModeLabel: Record<string, string> = {
       auto: t("settings.handoffModeAutoShort"),
       native_only: t("settings.handoffModeNativeShort"),

@@ -66,6 +66,7 @@ import {
   formatStroke,
   shortFolder,
   sharedChangesNote,
+  checkoutBranchMark,
   splitLaunchAgents,
   renderLaunchBar,
   LAUNCH_BAR_H,
@@ -107,6 +108,9 @@ import {
 } from "../../src/keep_core.ts";
 
 type PopoverKind = "machine" | "agent" | "base" | "worktrees" | null;
+
+/** `ref` also names the row, for a base stored under its other name. `note` stands at its right end. */
+type BaseRow = { id: string; value: string; label: string; ref: string; note: string };
 
 type ThreadBuckets = { all: ThreadRow[]; hasMultiHostThreads: boolean };
 
@@ -743,12 +747,8 @@ export default class KeepProjectHome extends View {
     binding: UnifiedBinding,
     currentBaseDisplay: string
   ): {
-    groups: Array<{
-      id: string;
-      label: string;
-      rows: Array<{ id: string; value: string; label: string; age: string }>;
-    }>;
-    flatRows: Array<{ id: string; value: string; label: string; age: string }>;
+    groups: Array<{ id: string; label: string; rows: BaseRow[] }>;
+    flatRows: BaseRow[];
     moreOtherCount: number;
     activeVal: string;
   } {
@@ -758,19 +758,19 @@ export default class KeepProjectHome extends View {
     const upstreamDefRef = cached?.upstreamDefaultRef || null;
     const activeVal = this.resolvedBaseValue(binding) || upstreamDefRef || upstreamDef || "HEAD";
 
-    type BaseRow = { id: string; value: string; label: string; age: string };
     const nameCounts = new Map<string, number>();
     for (const br of branches) {
       const n = String(br.name || "");
       if (n) nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
     }
-    const formatRow = (br: Record<string, any>, fallbackName: string, age: string): BaseRow => {
+    const commitAge = (br: Record<string, any>): string => formatRelativeAge(Number(br.committerDate) * 1000 || 0);
+    const formatRow = (br: Record<string, any>, fallbackName: string): BaseRow => {
       const name = String(br.name || fallbackName);
       const refVal = String(br.ref || name);
       const collides = (nameCounts.get(name) || 0) > 1;
       const label = collides ? `${name} (${br.kind === "local" ? "local" : "remote"})` : name;
       const id = collides ? `${br.kind === "local" ? "local:" : "remote:"}${name}` : name;
-      return { id, value: refVal, label, age };
+      return { id, value: refVal, label, ref: label, note: commitAge(br) };
     };
 
     const upstreamRows: BaseRow[] = [];
@@ -782,7 +782,8 @@ export default class KeepProjectHome extends View {
         id: upstreamDef,
         value: upstreamDefRef || matchedDef?.ref || `refs/remotes/${upstreamDef}`,
         label: upstreamDef,
-        age: "",
+        ref: upstreamDef,
+        note: "",
       });
     }
     for (const br of branches) {
@@ -793,17 +794,23 @@ export default class KeepProjectHome extends View {
         br.name !== upstreamDef &&
         !upstreamRows.some((r) => r.label === br.name)
       ) {
-        const ts = Number(br.committerDate) ? Number(br.committerDate) * 1000 : 0;
-        upstreamRows.push(formatRow(br, String(br.name || ""), ts ? formatRelativeAge(ts) : ""));
+        upstreamRows.push(formatRow(br, String(br.name || "")));
       }
     }
 
-    const headRows: BaseRow[] = [{ id: "HEAD", value: "HEAD", label: "HEAD", age: t("time.now") }];
+    const head = branches.find((b) => b.isCurrent);
+    const headRow: BaseRow = {
+      id: "HEAD",
+      value: "HEAD",
+      label: String(head?.name || "HEAD"),
+      ref: String(head?.ref || "HEAD"),
+      note: head ? ["HEAD", commitAge(head)].filter(Boolean).join(" · ") : "",
+    };
     const typedQ = this.branchInput.value().trim().toLowerCase();
     const otherAll: BaseRow[] = [];
     for (const br of branches) {
       const name = String(br.name || "");
-      if (!name) continue;
+      if (!name || br.isCurrent) continue;
       if (upstreamRows.some((u) => u.value === br.ref || (u.label === name && br.kind === "remote"))) continue;
       if (br.kind === "local" || br.kind === "remote") {
         if (
@@ -815,19 +822,24 @@ export default class KeepProjectHome extends View {
         ) {
           continue;
         }
-        const ts = Number(br.committerDate) ? Number(br.committerDate) * 1000 : 0;
-        otherAll.push(formatRow(br, name, ts ? formatRelativeAge(ts) : ""));
+        otherAll.push(formatRow(br, name));
       }
     }
     if (upstreamRows.length === 0 && !branches.length && currentBaseDisplay && currentBaseDisplay !== "HEAD") {
-      upstreamRows.push({ id: currentBaseDisplay, value: currentBaseDisplay, label: currentBaseDisplay, age: "" });
+      upstreamRows.push({
+        id: currentBaseDisplay,
+        value: currentBaseDisplay,
+        label: currentBaseDisplay,
+        ref: currentBaseDisplay,
+        note: "",
+      });
     }
 
     const shownOther = otherAll.slice(0, 24);
     const moreOtherCount = Math.max(0, otherAll.length - shownOther.length);
     const groups = [
       { id: "up", label: t("projectHome.grpUpstream"), rows: upstreamRows },
-      { id: "head", label: t("projectHome.grpHead"), rows: headRows },
+      { id: "head", label: t("projectHome.grpHead"), rows: [headRow] },
       { id: "other", label: t("projectHome.grpOther"), rows: shownOther },
     ].filter((g) => g.rows.length > 0);
     const flatRows = groups.flatMap((g) => g.rows);
@@ -864,7 +876,7 @@ export default class KeepProjectHome extends View {
     }
     if (kind === "base") {
       const { flatRows, activeVal } = this.buildBaseGroups(binding, this.resolvedBase(binding));
-      return flatRows.findIndex((r) => r.value === activeVal || r.label === activeVal);
+      return flatRows.findIndex((r) => r.value === activeVal || r.ref === activeVal);
     }
     return -1;
   }
@@ -1140,10 +1152,10 @@ export default class KeepProjectHome extends View {
             label: row.label,
             icon: "git-branch",
             tooltip: row.label,
-            trailing: row.age,
+            trailing: row.note,
             cursor: this.popIdx === rowIdx,
             selectable: true,
-            current: activeVal === row.value || activeVal === row.label,
+            current: activeVal === row.value || activeVal === row.ref,
             onHover: (hov, c2) => this.hoverRow(rowIdx, hov, c2),
             onClick: (_e, c2) => {
               this.baseByBinding[binding.bindingKey] = row.value;
@@ -1472,7 +1484,7 @@ export default class KeepProjectHome extends View {
       const wtPopOpen = effIsGit && worktreeList.length > 0 && this.popover === "worktrees";
 
       const currentBranch = binding.currentBranch || cachedInfo?.current || "HEAD";
-      // What a worktree starts from. Without one the checkout is named above.
+      // What a worktree starts from.
       const slotBaseEl = (): Element => {
         if (!baseSelectable) {
           const [icon, text] = existingWt
@@ -1736,10 +1748,11 @@ export default class KeepProjectHome extends View {
                       }
                     )
                   )
-                  .when(effIsGit, (el) =>
+                  // Without a worktree the launch bar names the branch.
+                  .when(isWt, (el) =>
                     el.child(
                       h_flex()
-                        .id("ph-checkout-branch")
+                        .id("ph-page-branch")
                         .flex_initial()
                         .min_w(0)
                         .overflow_hidden()
@@ -1917,7 +1930,16 @@ export default class KeepProjectHome extends View {
               modeHint: effIsGit ? t("newThread.modeTip", { key: formatStroke("alt-w") }) : t("newThread.notGitHint"),
               onMode: setMode,
               where: [
-                isWt ? slotBaseEl() : effIsGit && binding.dirty ? sharedChangesNote(c, "ph-shares-changes") : null,
+                isWt ? slotBaseEl() : null,
+                effIsGit && !isWt
+                  ? checkoutBranchMark(c, {
+                      id: "ph-checkout-branch",
+                      branch: currentBranch,
+                      tooltip: currentBranch,
+                      maxW: 200,
+                    })
+                  : null,
+                effIsGit && !isWt && binding.dirty ? sharedChangesNote(c, "ph-shares-changes") : null,
               ],
               chips,
               complete,

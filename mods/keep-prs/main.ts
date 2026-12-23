@@ -247,7 +247,7 @@ export default class KeepPullRequests extends View {
   }
 
   /**
-   * State, number, title, repository and branch, age, link: each column keeps its place on every row.
+   * State, number, title, repository and branch, age or actions: each column keeps its place on every row.
    * The first rows have a thread, which a press opens; the others open the pull request.
    */
   private renderRows(
@@ -287,7 +287,6 @@ export default class KeepPullRequests extends View {
       const agent = agentId ? agentMeta(agentId, c) : null;
       const canSettle = threadId != null && thread?.shelf !== "settled";
       const inUse = this.hovered === rowId || idx === this.at;
-      const showSettle = canSettle && inUse;
       const place = places.get(pr) ?? "";
       const draft = pr.state === "OPEN" && Boolean(pr.isDraft);
       // The other filters already name the state of their rows.
@@ -368,30 +367,32 @@ export default class KeepPullRequests extends View {
               .child(
                 h_flex()
                   .relative()
-                  .w(32)
+                  .w(UI.btnSmH * 2)
                   .h_full()
                   .flex_none()
                   .items_center()
                   .justify_end()
+                  // The row ends short of the content edge for its buttons; the age ends on it.
+                  .pr(UI.inset - 4)
                   .text_size(UI.fsMeta)
                   .text_color(c.dim)
                   .child(
                     div()
-                      .when(showSettle, (el) => el.invisible())
+                      .when(inUse, (el) => el.invisible())
                       .child(age)
                   )
-                  // Under the pointer or the cursor, Settle takes the place of the age.
-                  .when(canSettle, (el) =>
-                    el.child(
-                      zedInertRegion(!showSettle, () =>
-                        h_flex()
-                          .absolute()
-                          .top(0)
-                          .bottom(0)
-                          .right(0)
-                          .items_center()
-                          .when(!showSettle, (x) => x.invisible())
-                          .child(
+                  // Under the pointer or the cursor, the actions take the place of the age.
+                  .child(
+                    zedInertRegion(!inUse, () =>
+                      h_flex()
+                        .absolute()
+                        .top(0)
+                        .bottom(0)
+                        .right(0)
+                        .items_center()
+                        .when(!inUse, (x) => x.invisible())
+                        .when(canSettle, (x) =>
+                          x.child(
                             zedIconBtn(c, {
                               id: `pr-stl-${idSuffix}`,
                               icon: ACTION_ICON.settle,
@@ -403,21 +404,18 @@ export default class KeepPullRequests extends View {
                               },
                             })
                           )
-                      )
+                        )
+                        .child(
+                          zedIconBtn(c, {
+                            id: `pr-open-${idSuffix}`,
+                            icon: "external-link",
+                            tip: t("prs.openPr"),
+                            size: "sm",
+                            onClick: (_e, c2) => openExternalUrl(pr.url, c2),
+                          })
+                        )
                     )
                   )
-              )
-              // Its slot stays, so the ages keep one edge.
-              .child(
-                zedInertRegion(!inUse, () =>
-                  zedIconBtn(c, {
-                    id: `pr-open-${idSuffix}`,
-                    icon: "external-link",
-                    tip: t("prs.openPr"),
-                    size: "sm",
-                    onClick: (_e, c2) => openExternalUrl(pr.url, c2),
-                  }).when(!inUse, (el) => el.invisible())
-                )
               )
           )
           .when(threadId != null, (el) =>

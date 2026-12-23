@@ -297,19 +297,26 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("an inherited project cell is a dash and names the value in force on hover", () => {
+  test("a project says once that it uses defaults, and beside an override shows the inherited values", () => {
     const { drv, view, cx, core } = mountLifecycle({ tab: "storage" });
     try {
       const cells = () => collectText(findById(view.render(cx), "pc-proj-0").node);
+      const tooltip = (id) => collectTooltips(view.render(cx)).get(id);
       core.updateFleetSettings({ gitAutoFetchMinutes: 0 });
-      const inherited = core.t("settings.pcInherit");
-      const inForce = () => collectTooltips(view.render(cx)).get("pc-proj-0-value-1");
-      assert.equal(cells().filter((text) => text === "–").length, 3, "nothing is overridden");
-      assert.equal(inForce(), `${inherited}: ${core.t("settings.lcOff")}`);
+      const defaults = core.t("settings.pcUsesDefaults");
+      assert.equal(cells().filter((text) => text === defaults).length, 1);
+      assert.ok(
+        tooltip("pc-proj-0-defaults")
+          .split("\n")
+          .includes(`${core.t("settings.gitAutoFetchTitle")}: ${core.t("settings.lcOff")}`)
+      );
       drv.clickElement(view.render(cx), "pc-proj-0-toggle");
       drv.clickElement(view.render(cx), "pc-fetch-mode-0-custom");
-      assert.ok(cells().includes(core.t("time.min", { n: 15 })), "an override shows its value");
-      assert.equal(inForce(), undefined);
+      assert.ok(!cells().includes(defaults));
+      const shown = (i) => collectText(findById(view.render(cx), `pc-proj-0-value-${i}`).node);
+      assert.deepEqual([shown(0), shown(1)].flat(), [core.t("settings.lcOn"), core.t("time.min", { n: 15 })]);
+      assert.equal(tooltip("pc-proj-0-value-0"), `${core.t("settings.pcInherit")}: ${core.t("settings.lcOn")}`);
+      assert.equal(tooltip("pc-proj-0-value-1"), undefined, "an override is not a default");
     } finally {
       view.close?.();
     }

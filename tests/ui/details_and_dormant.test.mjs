@@ -291,7 +291,7 @@ describe("Banner, details & AgentInfo.since timing", () => {
         return collectText(getTree());
       };
       host.home = "/tmp";
-      const elsewhere = `· ${core.t("details.openedElsewhere")}`;
+      const elsewhere = `· ${core.t("details.notOpenedHere")}`;
       const placed = branchPrText([]);
       assert.ok(placed.includes(elsewhere) && placed.includes("~/alpha"), placed.join("|"));
       assert.equal(collectTooltips(getTree()).get(`dt-row-${core.t("details.workspace")}`), "/tmp/alpha");

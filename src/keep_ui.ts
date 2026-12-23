@@ -2020,7 +2020,6 @@ export function C(): ThemePalette {
       popover,
       isDark ? mixHex(popover, fg, 0.08) : mixHex(popover, borderOpaque, 0.75)
     ),
-    tabGroup: mixHex(chrome, fg, 0.05),
     fieldLine: mixHex(borderOpaque, fg, 0.38),
     focusBorder: ring,
     input: inputBg,
@@ -2408,7 +2407,7 @@ function fieldLine(c: ThemePalette, focused: boolean, invalid: boolean, quiet: b
   return quiet ? null : edgeLine("bottom", c.fieldLine, 1);
 }
 
-/** Stands between the tab of a thread and the group of its sub-agents, on neither fill. */
+/** Stands between the tab of a thread and those of its sub-agents. */
 export function branchMark(c: ThemePalette, id: string): Element {
   return h_flex()
     .id(id)

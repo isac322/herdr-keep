@@ -553,7 +553,7 @@ export default class KeepDetails extends View {
           // Another thread's pull request is a plain fact here; this thread's own shows its state color.
           tail: [
             { text: `· ${vis.state}`, color: elsewhere ? c.fg : vis.color },
-            ...(elsewhere ? [{ text: `· ${t("details.openedElsewhere")}`, color: c.dim }] : []),
+            ...(elsewhere ? [{ text: `· ${t("details.notOpenedHere")}`, color: c.dim }] : []),
           ],
           rest: info.pr.url
             ? () =>

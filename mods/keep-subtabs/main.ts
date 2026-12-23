@@ -825,7 +825,8 @@ export default class KeepSubtabs extends View {
                     .id(`subtab-slot-${tab.id}::${child.address}`)
                     .flex_none()
                     .h_full()
-                    .bg(c.tabGroup)
+                    .border_r_1()
+                    .border_color(c.border)
                     .on_size_change((sz, c2) => {
                       if (!sz || sz.width <= 0) return;
                       const zoom = hostZoom();

@@ -392,8 +392,25 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         ),
         "openProjectHome selects project-home inside work-content"
       );
-      core.closeProjectHome();
-      assert.equal(core.isProjectHomeOpen(), false, "closeProjectHome restores active-tab");
+      // Project home keeps the tabs: the project's is current, and each other one leads back to its content.
+      const selectedTabs = () =>
+        ["hdr-project-crumb", "hdr-thread-title-btn", "hdr-filetab-0"].filter(
+          (id) => nodeProps(findById(getTree(), id).node ?? {})?.aria_selected
+        );
+      core.openFileInStage("tb1", { path: "/tmp/alpha/notes.md", name: "notes.md", machine: null, preview: false });
+      const homeKey = core.getUnifiedProjects().find((p) => !p.isScratch).projectId;
+      core.openProjectHome(homeKey);
+      assert.deepEqual(selectedTabs(), ["hdr-project-crumb"], "only the project tab is current on Project home");
+      assert.ok(!collectIds(getTree()).includes("hdr-settle"), "the thread's buttons are gone while it is covered");
+      clickElement(getTree(), "hdr-filetab-0");
+      assert.equal(core.isProjectHomeOpen(), false, "a file tab leaves Project home");
+      assert.deepEqual(selectedTabs(), ["hdr-filetab-0"], "and shows its file");
+      clickElement(getTree(), "hdr-project-crumb");
+      assert.equal(core.isProjectHomeOpen(), true);
+      clickElement(getTree(), "hdr-thread-title-btn");
+      assert.equal(core.isProjectHomeOpen(), false, "the thread tab leaves Project home");
+      assert.deepEqual(selectedTabs(), ["hdr-thread-title-btn"], "and shows its terminal");
+      core.closeFileTab("tb1", "/tmp/alpha/notes.md", null);
 
       core.updateSettings({ uxGroupAttention: true });
       clickElement(getTree(), "hdr-primary-act");

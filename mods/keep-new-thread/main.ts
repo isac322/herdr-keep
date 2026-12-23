@@ -48,6 +48,7 @@ import {
   splitLaunchAgents,
   renderLaunchBar,
   sharedChangesNote,
+  checkoutBranchMark,
   LAUNCH_BAR_H,
   renderAgentMenu,
   launchDialogHeight,
@@ -1008,34 +1009,47 @@ export default class KeepNewThread extends View {
     return this.baseRef || this.baseDefaultRef() || this.defaultBranch || "HEAD";
   }
 
-  getBaseOptions(): Array<{ id: string; value: string; label: string }> {
+  /** `ref` also names the row, for a base stored under its other name. `tag` stands beside the label. */
+  getBaseOptions(): Array<{ id: string; value: string; label: string; ref: string; tag: string | null }> {
     const nameCounts = new Map<string, number>();
     for (const b of this.branches) {
       const n = String(b?.name || "");
       if (n) nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
     }
     const defRef = this.baseDefaultRef();
+    const head = this.branches.find((b) => b?.isCurrent);
     const all = [
-      ...(this.defaultBranch && defRef ? [{ id: this.defaultBranch, value: defRef, label: this.defaultBranch }] : []),
-      { id: "HEAD", value: "HEAD", label: "HEAD" },
+      ...(this.defaultBranch && defRef
+        ? [{ id: this.defaultBranch, value: defRef, label: this.defaultBranch, ref: this.defaultBranch, tag: null }]
+        : []),
+      {
+        id: "HEAD",
+        value: "HEAD",
+        label: String(head?.name || "HEAD"),
+        ref: String(head?.ref || "HEAD"),
+        tag: head ? "HEAD" : null,
+      },
       ...this.branches
         .filter((b) => {
           const n = String(b?.name || "");
-          if (!n || n === "HEAD") return false;
+          if (!n || n === "HEAD" || b.isCurrent) return false;
           return !(this.defaultBranch && n === this.defaultBranch && b.kind === "remote");
         })
         .map((b) => {
           const n = String(b?.name || "");
           const collides = (nameCounts.get(n) || 0) > 1;
+          const label = collides ? `${n} (${b.kind === "local" ? "local" : "remote"})` : n;
           return {
             id: collides ? `${b.kind === "local" ? "local:" : "remote:"}${n}` : n,
             value: String(b?.ref || n),
-            label: collides ? `${n} (${b.kind === "local" ? "local" : "remote"})` : n,
+            label,
+            ref: label,
+            tag: null,
           };
         }),
     ];
     const q = (this.baseInput?.value() || "").trim().toLowerCase();
-    return q ? all.filter((o) => o.label.toLowerCase().includes(q)) : all;
+    return q ? all.filter((o) => `${o.label} ${o.tag ?? ""}`.toLowerCase().includes(q)) : all;
   }
 
   private openBasePicker(cx: Context): void {
@@ -1045,7 +1059,7 @@ export default class KeepNewThread extends View {
     this.baseInput.set_value("");
     const active = this.activeBaseValue();
     const opts = this.getBaseOptions();
-    const current = opts.findIndex((o) => o.value === active || o.label === active);
+    const current = opts.findIndex((o) => o.value === active || o.ref === active);
     this.baseCursor = current >= 0 && current < BRANCH_RESULTS ? current : 0;
     this.basePopScroll?.scroll_to_item(this.baseCursor);
     setInputFocusTracked(this.searchInput, false);
@@ -1796,7 +1810,8 @@ export default class KeepNewThread extends View {
                                           label: optR.label,
                                           cursor: rIdx === cursor,
                                           selectable: true,
-                                          current: activeVal === optR.value || activeVal === optR.label,
+                                          trailing: optR.tag,
+                                          current: activeVal === optR.value || activeVal === optR.ref,
                                           onClick: (_ev, c2) => this.pickBase(rIdx, c2),
                                         })
                                       );
@@ -1863,36 +1878,32 @@ export default class KeepNewThread extends View {
                             // Uncommitted changes matter more than the path, which stays in the branch's tooltip.
                             const shares = Boolean(branch && curGi?.dirty);
                             return el
-                              .child(
-                                h_flex()
-                                  .flex_1()
-                                  .min_w(0)
-                                  .gap(6)
-                                  .items_center()
-                                  .when(shares, (x) => x.child(sharedChangesNote(c, "nt-shares-changes")))
-                                  .when(!shares, (x) =>
-                                    x
-                                      .child(
-                                        svg(I(isScratch ? "message-square-dashed" : "folder"))
-                                          .size(UI.iconSm)
-                                          .flex_none()
-                                          .text_color(c.dim)
-                                      )
-                                      .child(flexTruncateText(place, { size: UI.fsSub, color: c.muted }))
-                                  )
-                              )
                               .when(branch !== null, (row) =>
                                 row.child(
+                                  checkoutBranchMark(c, {
+                                    id: "nt-checkout-branch",
+                                    branch: branch!,
+                                    tooltip: `${branch} · ${targetPath}`,
+                                    maxW: hasHosts ? 120 : 200,
+                                  })
+                                )
+                              )
+                              .when(shares, (row) => row.child(sharedChangesNote(c, "nt-shares-changes")))
+                              .when(!shares, (row) =>
+                                row.child(
                                   h_flex()
-                                    .id("nt-checkout-branch")
-                                    .flex_none()
-                                    .max_w(hasHosts ? 120 : 200)
+                                    .flex_initial()
                                     .min_w(0)
+                                    .pl(8)
                                     .gap(6)
                                     .items_center()
-                                    .tooltip(`${branch} · ${targetPath}`)
-                                    .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
-                                    .child(flexTruncateText(branch!, { size: UI.fsSub, color: c.muted, flex: false }))
+                                    .child(
+                                      svg(I(isScratch ? "message-square-dashed" : "folder"))
+                                        .size(UI.iconSm)
+                                        .flex_none()
+                                        .text_color(c.dim)
+                                    )
+                                    .child(flexTruncateText(place, { size: UI.fsSub, color: c.muted, flex: false }))
                                 )
                               );
                           }),

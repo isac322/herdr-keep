@@ -2992,7 +2992,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
-  test("By Project gives a title its room before the wait time, the status word and the sub-thread count", () => {
+  test("By Project shows waits as icon and age, and gives a title its room before the sub-thread count", () => {
     const drv = createUiDriver({ virtualClock: true });
     activeDrv = drv;
     drv.seedWorkspace();
@@ -3022,16 +3022,19 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         );
       const waiting = { badge: { id: "pending_approval" }, statusSince: Date.now() - 720_000 };
       const texts = (title) => drv.collectText(row({ ...waiting, title })).filter((text) => text !== title);
-      const word = core.t("badge.shortApprove");
-      assert.deepEqual(texts("Fix it"), [`${word} · 12m`]);
-      assert.deepEqual(texts("Add rate limits to the public API"), [word]);
-      assert.deepEqual(texts("Move Terraform state to the shared bucket in us-east-1"), [word]);
-      const tips = () => drv.collectTooltips(row({ ...waiting, title: "Add rate limits to the public API" }));
+      for (const title of ["Fix it", "Move Terraform state to the shared bucket in us-east-1"]) {
+        assert.deepEqual(texts(title), ["12m"], "A waiting row shows its wait, not the word");
+      }
+      const pill = (over) => drv.findById(row({ ...waiting, title: "Fix it", ...over }), "ra-status-tx").node;
       const said = `${core.t("badge.pendingApproval")} · 12m`;
-      assert.equal(tips().get("ra-status-tx"), said, "The tooltip keeps the wait time");
-      view.viewW = 200;
+      assert.equal(nodeTooltip(pill()), said);
+      assert.equal(nodeProps(pill()).accessibility_label, said);
+      const undated = pill({ statusSince: null });
+      assert.deepEqual(drv.collectText(undated), [], "Without a start time the icon stands alone");
+      assert.equal(nodeProps(undated).accessibility_label, core.t("badge.pendingApproval"));
+      view.viewW = 160;
       assert.deepEqual(texts("Add rate limits to the public API"), [], "A narrow row falls back to the icon");
-      assert.equal(tips().get("ra-status-tx"), said);
+      assert.equal(nodeTooltip(pill({ title: "Add rate limits to the public API" })), said);
       view.viewW = 312;
       const subs = { badge: { id: "idle" }, children: { total: 2 } };
       const count = core.t("sidebar.subCount", { n: 2 });

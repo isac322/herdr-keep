@@ -1,5 +1,5 @@
 import { View, div, svg } from "gpui-kit";
-import type { AsyncContext, Context, Element } from "gpui-kit";
+import type { Color, AsyncContext, Context, Element } from "gpui-kit";
 import { h_flex, type InputState, ScrollHandle } from "gpui-base";
 import { run, nextCommand, window as hostWindow, checking, setShared, openOverlay, closeOverlay } from "herdr";
 import {
@@ -129,8 +129,15 @@ const MAX_TITLE_W = 360;
 const RENAME_W = 240;
 /** The attention button in its short form, with a count of up to two digits. */
 const WAITING_PILL_W = 54;
-/** The project button with its icon alone. */
+/** The project tab with its icon alone, inside the header's own 12px. */
 const CRUMB_ICON_W = 28;
+
+interface ProjectTabState {
+  selected: boolean;
+  compactXs: boolean;
+  compactSm: boolean;
+  sideHidden: boolean;
+}
 const MIN_TERMINAL_W = 360;
 /** The right panel's own and least width in layouts/keep.json. */
 const PANEL_W = 436;
@@ -473,6 +480,80 @@ export default class KeepHeader extends View {
       );
   }
 
+  /** The first tab: it opens Project home and is the current tab there. */
+  projectTab(
+    c: ThemePalette,
+    {
+      name,
+      nameMaxW,
+      project,
+      isScratch = false,
+      selected,
+      compactXs,
+      compactSm,
+      sideHidden,
+      onOpen = null,
+    }: ProjectTabState & {
+      name: string;
+      /** 0 leaves the icon alone; the name moves to the tooltip. */
+      nameMaxW: number;
+      project: {
+        color?: string | null;
+        faviconPath?: string | null;
+        faviconMachine?: string | null;
+        icon?: string | null;
+        repoIdentity?: string | null;
+        projectId?: string | null;
+        persistedKey?: string | null;
+        key?: string | null;
+      };
+      isScratch?: boolean;
+      onOpen?: (() => void) | null;
+    }
+  ): Element {
+    return zedTab(
+      h_flex()
+        .relative()
+        .h_full()
+        .when(!compactSm, (el) => el.flex_none())
+        .when(compactSm, (el) => el.flex_initial().min_w(16 + 2 * (compactXs ? 10 : 12)))
+        .overflow_hidden()
+        .px(compactXs ? 10 : 12)
+        .gap(compactXs ? 4 : 6)
+        .items_center()
+        .when(sideHidden, (el) => el.border_l_1().border_color(c.border))
+        .when(!selected || nameMaxW <= 0, (el) =>
+          el.tooltip(nameMaxW <= 0 ? name : t(isScratch ? "header.newThreadScratchTip" : "projectHome.openTip"))
+        )
+        .child(
+          renderProjectIcon(name, {
+            isScratch,
+            size: 16,
+            c,
+            showFavicons: getSettings().showRepoFavicons !== false,
+            color: project.color as Color | null | undefined,
+            faviconPath: project.faviconPath,
+            faviconMachine: project.faviconMachine,
+            icon: project.icon,
+            seed: project.repoIdentity || project.projectId || project.persistedKey || project.key || name,
+          })
+        )
+        .when(nameMaxW > 0, (el) =>
+          el.child(flexTruncateText(name, { size: UI.fsSub, weight: "medium", flex: false, maxW: nameMaxW }))
+        ),
+      {
+        id: "hdr-project-crumb",
+        variant: "document",
+        label: name,
+        selected,
+        stopProp: true,
+        onClick: () => {
+          if (!selected) onOpen?.();
+        },
+      }
+    );
+  }
+
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
       const c = C();
@@ -684,66 +765,15 @@ export default class KeepHeader extends View {
       const compactSm = this.headerBucket === "sm" || compactXs;
       const tight = compactXs && this._hdrW > 0 && this._hdrW < 420;
 
-      if (isProjectHomeOpen(st)) {
-        const prevTabId = st.ui.projectHomePrevTabId || null;
-        const prevMeta = prevTabId ? lookupSessionView(st.sessions, prevTabId) : null;
-        const prevTabObj = prevTabId ? allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.id === prevTabId) : null;
-        const prevTitle = prevMeta?.title || prevTabObj?.name;
-        const backLabel = prevTitle ? t("projectHome.backToThread", { title: prevTitle }) : t("projectHome.back");
-        const hasBackTarget = Boolean(prevTabId && prevTabObj);
-        return h_flex()
-          .id("keep-header-root")
-          .size_full()
-          .pl(padL)
-          .pr(12)
-          .items_center()
-          .justify_between()
-          .gap(10)
-          .overflow_hidden()
-          .on_size_change(onHdrSize)
-          .bg(c.canvas)
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .flex_1()
-              .min_w(0)
-              .overflow_hidden()
-              .when(sideHidden, (el) =>
-                el.child(
-                  zedIconBtn(c, {
-                    id: "hdr-show-sidebar",
-                    icon: "sidebar",
-                    tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
-                    quiet,
-                    onClick: (_e, cx) => toggleLeftSidebar(cx),
-                  })
-                )
-              )
-              .when(Boolean(waitingPill), (el) => el.child(waitingPill!))
-              .when(hasBackTarget, (el) =>
-                el.child(
-                  zedBtn(c, {
-                    id: "ph-back-btn",
-                    label: backLabel,
-                    tooltip: backLabel,
-                    icon: "chevron-left",
-                    variant: "ghost",
-                    size: "xs",
-                    maxW: compactXs ? 180 : compactSm ? 260 : 360,
-                    onClick: () => closeProjectHome(),
-                  })
-                )
-              )
-          )
-          .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!));
-      }
+      const homeOpen = isProjectHomeOpen(st);
+      const homeProj = homeOpen ? findUnifiedProjectByKey(st.ui.projectHomeKey, st, allSpaces) : null;
+      const tabState: ProjectTabState = { selected: homeOpen, compactXs, compactSm, sideHidden };
 
       if (!sp || !tab) {
         return h_flex()
           .id("keep-header-root")
           .size_full()
-          .pl(padL)
+          .pl(sideHidden ? padL : 0)
           .pr(12)
           .items_center()
           .justify_between()
@@ -752,6 +782,7 @@ export default class KeepHeader extends View {
           .bg(c.chrome)
           .child(
             h_flex()
+              .h_full()
               .gap(8)
               .items_center()
               .when(sideHidden, (el) =>
@@ -766,6 +797,9 @@ export default class KeepHeader extends View {
                 )
               )
               .when(Boolean(waitingPill), (el) => el.child(waitingPill!))
+              .when(homeProj !== null, (el) =>
+                el.child(this.projectTab(c, { ...tabState, name: homeProj!.name, nameMaxW: 240, project: homeProj! }))
+              )
           )
           .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!));
       }
@@ -786,10 +820,16 @@ export default class KeepHeader extends View {
       const proj =
         getAllProjects(st, allSpaces).find((p) => p.key === baseProj.key || p.spaceIds?.includes(sp.id)) || baseProj;
 
-      const crumbProj = !proj.isScratch ? findUnifiedProjectByKey(proj.persistedKey || proj.key, st, allSpaces) : null;
-      const crumbName = proj.isScratch
-        ? t("common.noProject")
-        : crumbProj?.name || proj.name || sp.name || t("common.project");
+      // Project home can show another project than the thread's; its tab names the one on screen.
+      const crumbProj =
+        homeProj ?? (!proj.isScratch ? findUnifiedProjectByKey(proj.persistedKey || proj.key, st, allSpaces) : null);
+      const crumbName =
+        homeProj?.name ||
+        (proj.isScratch ? t("common.noProject") : crumbProj?.name || proj.name || sp.name || t("common.project"));
+      /** A tab pressed on Project home brings the thread's area back first. */
+      const leaveHome = (): void => {
+        if (homeOpen) closeProjectHome({ restorePrev: false });
+      };
       const crumbMaxW = compactXs ? 56 : compactSm ? 96 : 136;
 
       const handoff = getActiveHandoffForTab(tab.id, st);
@@ -805,7 +845,8 @@ export default class KeepHeader extends View {
       const actionsW = isRenamingCur
         ? 0
         : stateBtns * 31 + 13 + (compactXs ? 2 : 3) * 33 + (canAwait ? 41 : 0) + (activeHo ? 185 : 0);
-      const sideW = (sideHidden ? 34 : 0) + (waitingPill ? WAITING_PILL_W : 0);
+      // Beside a hidden sidebar the project tab stands inside the window's padding instead of on it.
+      const sideW = (sideHidden ? 46 : 0) + (waitingPill ? WAITING_PILL_W : 0);
       let room = hdrW - padL - 12 - 14 - sideW - (w?.buttons ? 101 : 0) - actionsW;
 
       let primaryBtn: Element | null = null;
@@ -883,7 +924,7 @@ export default class KeepHeader extends View {
       const subOvSig = wantSubOverlay
         ? `${tab.id}:${extraTabsCount}:${Math.round(hb?.x || 312)}:${Math.round(hb?.width || hdrW)}:${z}`
         : "";
-      if (!checking() && subOvSig !== this._lastSubtabsOverlaySig) {
+      if (!checking() && !homeOpen && subOvSig !== this._lastSubtabsOverlaySig) {
         this._lastSubtabsOverlaySig = subOvSig;
         if (this._subtabsOverlayId) {
           closeOverlay(this._subtabsOverlayId);
@@ -906,7 +947,7 @@ export default class KeepHeader extends View {
 
       // Beside other tabs the main tab keeps its width; only the others scroll.
       const pinMain = resolvedPlacement === "header" && extraTabsCount > 0;
-      const mainTabActive = !shownAddr && fileStage.mode !== "file_full";
+      const mainTabActive = !homeOpen && !shownAddr && fileStage.mode !== "file_full";
 
       const onHeaderFileWindowMove = (ev: any, c2: Context) => {
         if (!this._fileDragCandidate && !this._fileDragActive) return;
@@ -969,13 +1010,15 @@ export default class KeepHeader extends View {
       const renderFileTabEl = (ft: OpenFileTab, idx: number, isSplitRail: boolean): Element => {
         const ext = fileExtensionOf(ft.name).toUpperCase();
         const ec = fileExtensionColor(c, ext.toLowerCase());
-        const isActiveFile = isSplitRail
-          ? fileStage.mode === "split" &&
-            fileStage.activeSplitPath === ft.path &&
-            (fileStage.activeSplitMachine ?? null) === (ft.machine ?? null)
-          : fileStage.mode === "file_full" &&
-            fileStage.activePath === ft.path &&
-            (fileStage.activeMachine ?? null) === (ft.machine ?? null);
+        const isActiveFile = homeOpen
+          ? false
+          : isSplitRail
+            ? fileStage.mode === "split" &&
+              fileStage.activeSplitPath === ft.path &&
+              (fileStage.activeSplitMachine ?? null) === (ft.machine ?? null)
+            : fileStage.mode === "file_full" &&
+              fileStage.activePath === ft.path &&
+              (fileStage.activeMachine ?? null) === (ft.machine ?? null);
         const tabIdStr = isSplitRail ? `hdr-split-filetab-${idx}` : `hdr-filetab-${idx}`;
         return zedTab(
           h_flex()
@@ -1016,6 +1059,7 @@ export default class KeepHeader extends View {
             selected: isActiveFile,
             onMouseDownLeft: (ev, c2) => {
               c2?.stop_propagation?.();
+              if (homeOpen) return;
               this._fileDragCandidate = {
                 path: ft.path,
                 machine: ft.machine ?? null,
@@ -1025,6 +1069,7 @@ export default class KeepHeader extends View {
               };
             },
             onClick: (ev, c2) => {
+              leaveHome();
               activateFileTab(tab.id, ft.path, ft.machine);
               if ((ev?.click_count ?? 0) >= 2 && ft.preview) {
                 pinFileTab(tab.id, ft.path, ft.machine);
@@ -1223,8 +1268,8 @@ export default class KeepHeader extends View {
               .border_color(c.border)
               .tooltip(
                 [
-                  showPill ? null : badge?.label,
-                  showPill ? null : sinceTip,
+                  showPill && !homeOpen ? null : badge?.label,
+                  showPill && !homeOpen ? null : sinceTip,
                   tipWithKey(t("header.renameThread"), "keep-header.rename_thread"),
                 ]
                   .filter(Boolean)
@@ -1250,8 +1295,11 @@ export default class KeepHeader extends View {
               selected: mainTabActive,
               stopProp: true,
               onClick: (_ev, c2) => {
+                leaveHome();
                 if (fileStage.mode === "file_full") setFileStageMode(tab.id, "terminal_full");
                 if (shownAddr) showSubAgent(tab.id, null);
+                // An opened file takes the keyboard by itself; the terminal has to be given it.
+                if (homeOpen) focusThreadContent(tab.id);
                 c2?.notify?.();
               },
               onDoubleClick: (_ev, c2) => this.startRename(tab.id, c2),
@@ -1262,7 +1310,7 @@ export default class KeepHeader extends View {
         h_flex()
           .id("keep-header-root")
           .size_full()
-          .pl(padL)
+          .pl(sideHidden ? padL : 0)
           .pr(12)
           .items_center()
           .justify_between()
@@ -1293,223 +1341,186 @@ export default class KeepHeader extends View {
                 )
                 .when(Boolean(waitingPill), (el) => el.child(waitingPill!))
                 .child(
-                  (() => {
-                    const onCrumbClick = () => {
-                      if (proj.isScratch) {
-                        openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
-                      } else {
-                        openProjectHome(crumbProj?.projectId || proj.persistedKey || proj.key, {
-                          bindingKey: bindingPrefKey(sp.machine ?? null, proj.root || proj.folder),
-                          prevTabId: tab.id,
-                        });
-                      }
-                    };
-                    return zedInteractive(
-                      h_flex()
-                        .when(!compactSm, (el) => el.flex_none())
-                        .when(compactSm, (el) => el.flex_initial().min_w(CRUMB_ICON_W))
-                        .overflow_hidden()
-                        .h(32)
-                        .gap(compactXs ? 4 : 6)
-                        .items_center()
-                        .px(compactXs ? 4 : 6)
-                        .hover((sh) => sh.bg(c.hover))
-                        .tooltip(
-                          !showCrumbName
-                            ? crumbName
-                            : proj.isScratch
-                              ? t("header.newThreadScratchTip")
-                              : t("projectHome.openTip")
-                        )
-                        .child(
-                          renderProjectIcon(crumbName, {
-                            isScratch: Boolean(proj.isScratch),
-                            size: 16,
-                            c,
-                            showFavicons: s.showRepoFavicons !== false,
-                            color: crumbProj?.color || proj.color,
-                            faviconPath: crumbProj?.faviconPath || proj.faviconPath,
-                            faviconMachine: crumbProj?.faviconMachine ?? proj.machine ?? null,
-                            icon: crumbProj?.icon || proj.icon || null,
-                            seed:
-                              crumbProj?.repoIdentity ||
-                              crumbProj?.projectId ||
-                              proj.persistedKey ||
-                              proj.key ||
-                              crumbName,
-                          })
-                        )
-                        .when(showCrumbName, (el) =>
-                          el.child(
-                            flexTruncateText(crumbName, {
-                              size: UI.fsSub,
-                              color: c.muted,
-                              flex: false,
-                              maxW: crumbMaxW,
-                            })
-                          )
-                        ),
-                      {
-                        id: "hdr-project-crumb",
-                        role: "button",
-                        label: crumbName,
-                        stopProp: true,
-                        onClick: () => onCrumbClick(),
-                      }
-                    );
-                  })()
-                )
-                .child(
+                  // The project's tab stands directly beside the thread's.
                   h_flex()
-                    .id("hdr-tabs-rails")
                     .flex_1()
                     .min_w(0)
                     .h_full()
-                    .items_center()
-                    .justify_between()
                     .overflow_hidden()
                     .child(
+                      this.projectTab(c, {
+                        ...tabState,
+                        name: crumbName,
+                        nameMaxW: showCrumbName ? crumbMaxW : 0,
+                        project: crumbProj ?? { ...proj, faviconMachine: proj.machine ?? null },
+                        isScratch: !homeProj && Boolean(proj.isScratch),
+                        onOpen: () => {
+                          if (proj.isScratch) openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
+                          else {
+                            openProjectHome(crumbProj?.projectId || proj.persistedKey || proj.key, {
+                              bindingKey: bindingPrefKey(sp.machine ?? null, proj.root || proj.folder),
+                              prevTabId: tab.id,
+                            });
+                          }
+                        },
+                      })
+                    )
+                    .child(
                       h_flex()
-                        .id("hdr-left-rail")
+                        .id("hdr-tabs-rails")
                         .flex_1()
                         .min_w(0)
                         .h_full()
                         .items_center()
+                        .justify_between()
                         .overflow_hidden()
-                        .child(mainTabEl)
-                        .when(resolvedPlacement === "header" && stripKeys.length > 0, (rail) =>
-                          rail.child(
-                            tabStrip([
-                              ...subChildren.map((ch, idx) => {
-                                const active = shownAddr === ch.address && fileStage.mode !== "file_full";
-                                const running = isSubAgentRunning(ch);
-                                const hovered = this._hoveredSubtab === ch.address;
-                                const subTab = zedTab(
-                                  h_flex()
-                                    .relative()
-                                    .h_full()
-                                    .px(10)
-                                    .gap(6)
-                                    .flex_none()
-                                    .items_center()
-                                    .border_r_1()
-                                    .border_color(c.border)
-                                    .child(
-                                      agentAndStatus(
-                                        ch.agent
-                                          ? renderAgentIcon(agentMeta(ch.agent, c), TAB_ICON, { c })
-                                          : renderAgentIcon(info.agent, TAB_ICON, { c, colorOverride: c.muted }),
-                                        activityGlyph(c, ch.status)
-                                      )
-                                    )
-                                    .child(
-                                      flexTruncateText(ch.name || ch.address, {
-                                        size: UI.fsSub,
-                                        weight: "medium",
-                                        flex: false,
-                                        maxW: subTextW,
-                                      })
-                                    )
-                                    .child(
-                                      // Over the end of the name, so that the name has the whole tab at rest.
-                                      h_flex()
-                                        .absolute()
-                                        .top(0)
-                                        .bottom(0)
-                                        .right(0)
-                                        .px(4)
-                                        .items_center()
-                                        .bg(active ? c.canvas : c.hover)
-                                        .opacity(hovered ? 1 : 0)
-                                        .child(
-                                          zedHoverGroup(`hdr-subtab-${idx}`, () =>
-                                            zedIconBtn(c, {
-                                              id: `hdr-subtab-${idx}-kill`,
-                                              icon: running ? "circle-stop" : "x",
-                                              tip: t(running ? "subtabs.killTip" : "subtabs.closeTip"),
-                                              size: "sm",
-                                              confirmRequired: true,
-                                              onClick: (_e, c2) => {
-                                                stopSubAgent(tab.id, ch);
-                                                c2?.notify?.();
-                                              },
-                                            })
-                                          )
-                                        )
-                                    ),
-                                  {
-                                    id: `hdr-subtab-${idx}`,
-                                    variant: "document",
-                                    label: ch.name || ch.address,
-                                    selected: active,
-                                    onHover: (over, c2) => {
-                                      const next = over ? ch.address : null;
-                                      if (this._hoveredSubtab === next || (!over && this._hoveredSubtab !== ch.address))
-                                        return;
-                                      this._hoveredSubtab = next;
-                                      c2?.notify?.();
-                                    },
-                                    onClick: (_e, c2) => {
-                                      if (fileStage.mode === "file_full") setFileStageMode(tab.id, "terminal_full");
-                                      showSubAgent(tab.id, ch.address);
-                                      c2?.notify?.();
-                                    },
-                                  }
-                                );
-                                // One tone under the sub-agents, after a branch from their parent's tab.
-                                const cell = h_flex().h_full().flex_none().bg(c.tabGroup).child(subTab);
-                                return idx > 0
-                                  ? cell
-                                  : h_flex()
-                                      .h_full()
-                                      .flex_none()
-                                      .child(branchMark(c, "hdr-subtabs-branch"))
-                                      .child(cell);
-                              }),
-                              ...leftFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, false)),
-                            ])
-                          )
-                        )
-                        .when(showPill, (el) => {
-                          const pill = {
-                            id: "hdr-status-pill",
-                            label: badge.label,
-                            tone: PILL_TONE[badge.id],
-                            tooltip: sinceTip,
-                          };
-                          return el.child(
-                            div()
-                              .flex_none()
-                              .ml(8)
-                              .child(
-                                badge.id === "awaiting_children"
-                                  ? zedPill(c, { ...pill, icon: "spinner", spin: true })
-                                  : zedPill(c, {
-                                      ...pill,
-                                      dot: true,
-                                      pulseDot: badge.id === "pending_approval" || badge.id === "awaiting_input",
-                                    })
-                              )
-                          );
-                        })
-                    )
-                    .when(resolvedPlacement === "header" && splitFileTabs.length > 0, (rails) =>
-                      rails.child(
-                        zedScrollRegion(
+                        .child(
                           h_flex()
-                            .flex_none()
-                            .max_w(splitRailMaxW)
-                            .overflow_x_scroll()
+                            .id("hdr-left-rail")
+                            .flex_1()
+                            .min_w(0)
                             .h_full()
                             .items_center()
-                            .border_l_1()
-                            .border_color(c.borderStrong)
-                            .children(splitFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, true))),
-                          "hdr-split-rail",
-                          this._splitScroll,
-                          { trackScroll: true }
+                            .overflow_hidden()
+                            .child(mainTabEl)
+                            .when(resolvedPlacement === "header" && stripKeys.length > 0, (rail) =>
+                              rail.child(
+                                tabStrip([
+                                  ...subChildren.map((ch, idx) => {
+                                    const active =
+                                      !homeOpen && shownAddr === ch.address && fileStage.mode !== "file_full";
+                                    const running = isSubAgentRunning(ch);
+                                    const hovered = this._hoveredSubtab === ch.address;
+                                    const subTab = zedTab(
+                                      h_flex()
+                                        .relative()
+                                        .h_full()
+                                        .px(10)
+                                        .gap(6)
+                                        .flex_none()
+                                        .items_center()
+                                        .border_r_1()
+                                        .border_color(c.border)
+                                        .child(
+                                          agentAndStatus(
+                                            ch.agent
+                                              ? renderAgentIcon(agentMeta(ch.agent, c), TAB_ICON, { c })
+                                              : renderAgentIcon(info.agent, TAB_ICON, { c, colorOverride: c.muted }),
+                                            activityGlyph(c, ch.status)
+                                          )
+                                        )
+                                        .child(
+                                          flexTruncateText(ch.name || ch.address, {
+                                            size: UI.fsSub,
+                                            weight: "medium",
+                                            flex: false,
+                                            maxW: subTextW,
+                                          })
+                                        )
+                                        .child(
+                                          // Over the end of the name, so that the name has the whole tab at rest.
+                                          h_flex()
+                                            .absolute()
+                                            .top(0)
+                                            .bottom(0)
+                                            .right(0)
+                                            .px(4)
+                                            .items_center()
+                                            .bg(active ? c.canvas : c.hover)
+                                            .opacity(hovered ? 1 : 0)
+                                            .child(
+                                              zedHoverGroup(`hdr-subtab-${idx}`, () =>
+                                                zedIconBtn(c, {
+                                                  id: `hdr-subtab-${idx}-kill`,
+                                                  icon: running ? "circle-stop" : "x",
+                                                  tip: t(running ? "subtabs.killTip" : "subtabs.closeTip"),
+                                                  size: "sm",
+                                                  confirmRequired: true,
+                                                  onClick: (_e, c2) => {
+                                                    stopSubAgent(tab.id, ch);
+                                                    c2?.notify?.();
+                                                  },
+                                                })
+                                              )
+                                            )
+                                        ),
+                                      {
+                                        id: `hdr-subtab-${idx}`,
+                                        variant: "document",
+                                        label: ch.name || ch.address,
+                                        selected: active,
+                                        onHover: (over, c2) => {
+                                          const next = over ? ch.address : null;
+                                          if (
+                                            this._hoveredSubtab === next ||
+                                            (!over && this._hoveredSubtab !== ch.address)
+                                          )
+                                            return;
+                                          this._hoveredSubtab = next;
+                                          c2?.notify?.();
+                                        },
+                                        onClick: (_e, c2) => {
+                                          leaveHome();
+                                          if (fileStage.mode === "file_full") setFileStageMode(tab.id, "terminal_full");
+                                          if (homeOpen) focusThreadContent(tab.id);
+                                          showSubAgent(tab.id, ch.address);
+                                          c2?.notify?.();
+                                        },
+                                      }
+                                    );
+                                    return idx > 0
+                                      ? subTab
+                                      : h_flex()
+                                          .h_full()
+                                          .flex_none()
+                                          .child(branchMark(c, "hdr-subtabs-branch"))
+                                          .child(subTab);
+                                  }),
+                                  ...leftFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, false)),
+                                ])
+                              )
+                            )
+                            .when(showPill && !homeOpen, (el) => {
+                              const pill = {
+                                id: "hdr-status-pill",
+                                label: badge.label,
+                                tone: PILL_TONE[badge.id],
+                                tooltip: sinceTip,
+                              };
+                              return el.child(
+                                div()
+                                  .flex_none()
+                                  .ml(8)
+                                  .child(
+                                    badge.id === "awaiting_children"
+                                      ? zedPill(c, { ...pill, icon: "spinner", spin: true })
+                                      : zedPill(c, {
+                                          ...pill,
+                                          dot: true,
+                                          pulseDot: badge.id === "pending_approval" || badge.id === "awaiting_input",
+                                        })
+                                  )
+                              );
+                            })
                         )
-                      )
+                        .when(resolvedPlacement === "header" && splitFileTabs.length > 0, (rails) =>
+                          rails.child(
+                            zedScrollRegion(
+                              h_flex()
+                                .flex_none()
+                                .max_w(splitRailMaxW)
+                                .overflow_x_scroll()
+                                .h_full()
+                                .items_center()
+                                .border_l_1()
+                                .border_color(c.borderStrong)
+                                .children(splitFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, true))),
+                              "hdr-split-rail",
+                              this._splitScroll,
+                              { trackScroll: true }
+                            )
+                          )
+                        )
                     )
                 ),
               {
@@ -1523,8 +1534,8 @@ export default class KeepHeader extends View {
               }
             )
           )
-          // Right: Handoff chip + Zero-shift 28x28 icon toolbar
-          .when(!isRenamingCur, (root) =>
+          // Right: Handoff chip + Zero-shift 28x28 icon toolbar. They act on the thread, which Project home covers.
+          .when(!isRenamingCur && !homeOpen, (root) =>
             root.child(
               h_flex()
                 .flex_none()

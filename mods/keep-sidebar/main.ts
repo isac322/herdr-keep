@@ -2194,11 +2194,13 @@ export default class KeepSidebar extends View {
       iconOnly: boolean;
       /** Attention pills without their icon, for one-line rows. */
       bare?: boolean;
+      /** Attention pills as icon and wait time; the tooltip has the word. For By Project rows. */
+      ageOnly?: boolean;
       /** The row stands in the Snoozed or Settled shelf. */
       grouped?: boolean;
     }
   ): Element {
-    const { inAttn, inert, short, hideAge, iconOnly, bare = false, grouped = false } = opts;
+    const { inAttn, inert, short, hideAge, iconOnly, bare = false, ageOnly = false, grouped = false } = opts;
     const id = innerId(`ra-status-${item.tabId}`);
     const status = resolveThreadStatus(item, { now, age, grouped });
     if (status.kind === "attention") {
@@ -2206,7 +2208,7 @@ export default class KeepSidebar extends View {
       const { waited } = status;
       if (!inert && waited) this._waitingRows.push(item);
       const tooltip = waited ? `${t(look.label)} · ${waited}` : t(look.label);
-      if (iconOnly) {
+      if (iconOnly || (ageOnly && !waited)) {
         return h_flex()
           .id(id)
           .size(18)
@@ -2215,8 +2217,23 @@ export default class KeepSidebar extends View {
           .justify_center()
           .rounded(2)
           .bg(c[`${look.tone}Surface`])
+          .role("label")
+          .accessibility_label(tooltip)
           .tooltip(tooltip)
           .child(svg(I(look.icon)).size(UI.iconXs).flex_none().text_color(c[look.tone]));
+      }
+      if (ageOnly) {
+        return zedPill(c, {
+          id,
+          label: waited,
+          icon: look.icon,
+          tone: look.tone,
+          size: "xs",
+          fontWeight: "semibold",
+          tooltip,
+        })
+          .role("label")
+          .accessibility_label(tooltip);
       }
       const suffix = hideAge ? null : waited;
       if (!bare) return attentionPill(c, status.attention, { short, suffix });
@@ -2395,7 +2412,11 @@ export default class KeepSidebar extends View {
         : null;
     const waitAge = attention ? formatStatusAge(item.statusSince, now) : "";
     // The wait time gives way to a whole title. The word stays until the title would get too short.
-    const pillW = attention ? estimateTextW(t(attention.short)) * SEMIBOLD_W + 10 : 0;
+    const pillW = !attention
+      ? 0
+      : inGroup
+        ? UI.iconXs + 3 + estimateTextW(waitAge) * SEMIBOLD_W + 10
+        : estimateTextW(t(attention.short)) * SEMIBOLD_W + 10;
     // By project a read row has its age in the tooltip alone, so its column shows only what is running or new.
     const hideAge =
       isHov ||
@@ -2415,6 +2436,7 @@ export default class KeepSidebar extends View {
         hideAge: hideAge && !grouped,
         iconOnly: iconOnly && !grouped,
         bare: !hostLine,
+        ageOnly: inGroup,
         grouped,
       });
       if (isHov && !grouped) {

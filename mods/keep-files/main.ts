@@ -160,7 +160,7 @@ export default class KeepFiles extends View {
   filterQuery!: string;
   _lastClickEntry!: string | null;
   _lastClickAt!: number;
-  /** Holds back the open-file row, which would push the list down between the clicks of a double-click. */
+  /** Holds back the open-file row, which would cover the last rows between the clicks of a double-click. */
   _holdActiveRow!: boolean;
   _cancelHoldActiveRow!: (() => void) | null;
   /** Entry Show-in-tree landed on; highlighted until the folder changes or another row is clicked. */
@@ -774,77 +774,6 @@ export default class KeepFiles extends View {
                     )
                 )
             )
-            .when(Boolean(activeFile) && !this._holdActiveRow, (el) => {
-              const af = activeFile as { path: string; machine: string | null };
-              const afName = basenameOfPath(af.path) || af.path;
-              // As Changes shows it: relative to the workspace, which the crumb above names.
-              const afParent = parentDir(af.path);
-              const base = root ? root.replace(/\/+$/, "") : "";
-              const afDir =
-                base && (afParent === base || afParent.startsWith(`${base}/`))
-                  ? afParent.slice(base.length + 1)
-                  : shortFolder(afParent, af.machine);
-              return el.child(
-                h_flex()
-                  .id("files-active")
-                  .flex_none()
-                  .w_full()
-                  .min_w(0)
-                  .h(UI.listRowH)
-                  .px(UI.inset)
-                  .mb(8)
-                  .gap(8)
-                  .items_center()
-                  .bg(c.raised)
-                  .tooltip(af.path)
-                  // Its own band, led by its label: the file the main view shows, not a row of the tree.
-                  .child(
-                    div()
-                      .flex_none()
-                      .whitespace_nowrap()
-                      .text_size(UI.fsMeta)
-                      .text_color(c.dim)
-                      .child(t("files.openTag"))
-                  )
-                  .child(
-                    h_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .gap(8)
-                      .items_center()
-                      .child(flexTruncateText(afName, { size: UI.fsControl, color: c.fg, flex: false }))
-                      .child(flexTruncateText(afDir, { size: UI.fsMeta, color: c.dim, flex: true }))
-                  )
-                  .child(
-                    h_flex()
-                      .flex_none()
-                      .gap(4)
-                      .child(
-                        zedIconBtn(c, {
-                          id: "files-reveal-active",
-                          icon: "locate",
-                          tip: t("files.revealActive"),
-                          size: "tray",
-                          onClick: (_e, c2) => {
-                            c2.spawn(async (c3) => {
-                              await this.revealPath(af.path, af.machine, c3);
-                              c3.notify();
-                            });
-                          },
-                        })
-                      )
-                      .child(
-                        zedIconBtn(c, {
-                          id: "files-view-diff",
-                          icon: "plus-minus",
-                          tip: t("files.viewDiff"),
-                          size: "tray",
-                          onClick: (_e, c2) => this.showDiffFor(af.path, af.machine, c2),
-                        })
-                      )
-                  )
-              );
-            })
             .child(
               h_flex()
                 .flex_none()
@@ -1070,6 +999,78 @@ export default class KeepFiles extends View {
                   )
               )
             )
+            .when(Boolean(activeFile) && !this._holdActiveRow, (el) => {
+              const af = activeFile as { path: string; machine: string | null };
+              const afName = basenameOfPath(af.path) || af.path;
+              // As Changes shows it: relative to the workspace, which the crumb above names.
+              const afParent = parentDir(af.path);
+              const base = root ? root.replace(/\/+$/, "") : "";
+              const afDir =
+                base && (afParent === base || afParent.startsWith(`${base}/`))
+                  ? afParent.slice(base.length + 1)
+                  : shortFolder(afParent, af.machine);
+              return el.child(
+                h_flex()
+                  .id("files-active")
+                  .flex_none()
+                  .w_full()
+                  .min_w(0)
+                  .h(UI.listRowH)
+                  .px(UI.inset)
+                  .gap(8)
+                  .items_center()
+                  .bg(c.raised)
+                  .border_t(1)
+                  .border_color(c.border)
+                  .tooltip(af.path)
+                  // Under the tree, which stays in place as files open and close. The label leads, so it is no row of it.
+                  .child(
+                    div()
+                      .flex_none()
+                      .whitespace_nowrap()
+                      .text_size(UI.fsMeta)
+                      .text_color(c.dim)
+                      .child(t("files.openTag"))
+                  )
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(8)
+                      .items_center()
+                      .child(flexTruncateText(afName, { size: UI.fsControl, color: c.fg, flex: false }))
+                      .child(flexTruncateText(afDir, { size: UI.fsMeta, color: c.dim, flex: true }))
+                  )
+                  .child(
+                    h_flex()
+                      .flex_none()
+                      .gap(4)
+                      .child(
+                        zedIconBtn(c, {
+                          id: "files-reveal-active",
+                          icon: "locate",
+                          tip: t("files.revealActive"),
+                          size: "tray",
+                          onClick: (_e, c2) => {
+                            c2.spawn(async (c3) => {
+                              await this.revealPath(af.path, af.machine, c3);
+                              c3.notify();
+                            });
+                          },
+                        })
+                      )
+                      .child(
+                        zedIconBtn(c, {
+                          id: "files-view-diff",
+                          icon: "plus-minus",
+                          tip: t("files.viewDiff"),
+                          size: "tray",
+                          onClick: (_e, c2) => this.showDiffFor(af.path, af.machine, c2),
+                        })
+                      )
+                  )
+              );
+            })
         );
     }, this._scope);
   }

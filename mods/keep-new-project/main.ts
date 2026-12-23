@@ -35,9 +35,8 @@ import {
   cloneGitRepository,
   discoverMachineRepos,
   registerProject,
-  zedIconBtn,
   zedBtn,
-  zedInputBar,
+  zedSearchBar,
   zedCheckbox,
   zedEmpty,
   machineTone,
@@ -812,6 +811,7 @@ export default class KeepNewProject extends View {
           .overflow_hidden()
           .child(
             zedDlgHead(c, {
+              icon: "folder-plus",
               title: t("newProject.title"),
               closeId: "np-close",
               onClose: () => safeCloseOverlay(this.liveProps().overlay),
@@ -851,31 +851,13 @@ export default class KeepNewProject extends View {
               .border_b(1)
               .border_color(c.ruleOnPopover)
               .child(
-                zedInputBar(c, {
+                zedSearchBar(c, {
                   id: "np-query-bar",
                   input: this.queryInput,
                   cx,
-                  h: UI.ctlH,
-                  flush: true,
                   flex: true,
-                  placeholderIcon: "search",
-                  trailing: [
-                    this.query
-                      ? h_flex()
-                          .flex_none()
-                          .pr(8)
-                          .child(
-                            zedIconBtn(c, {
-                              id: "np-query-bar-clear",
-                              icon: "x",
-                              size: "xs",
-                              tip: t("common.clearSearch"),
-                              onClick: (_e, c2) => this.clearQuery(c2),
-                            })
-                          )
-                      : null,
-                  ],
-                })
+                  onClear: (c2) => this.clearQuery(c2),
+                }).h(UI.ctlH)
               )
               .child(
                 zedBtn(c, {

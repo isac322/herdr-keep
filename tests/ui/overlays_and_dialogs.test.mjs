@@ -1694,6 +1694,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.equal(view.showBasePicker, true);
       assert.ok(collectIds(tree).includes("nt-base-filter"), "Base picker opens with a filter field");
       assert.ok(collectIds(tree).includes("nt-br-main"), "Default branch is listed first");
+      const branchesBefore = view.branches;
+      view.branches = [...branchesBefore, { name: "wip", kind: "local", ref: "refs/heads/wip", isCurrent: true }];
+      const baseRows = Array.from(view.getBaseOptions(), (o) => `${o.id}:${o.label}:${o.tag ?? ""}`);
+      assert.ok(baseRows.includes("HEAD:wip:HEAD"), "The HEAD row names its branch");
+      assert.ok(!baseRows.some((r) => r.startsWith("wip:")), "The current branch is listed once");
+      view.branches = branchesBefore;
 
       view.baseInput.set_value("feat");
       view.baseInput.emit("change", {}, cx);
@@ -2154,6 +2160,24 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           phRpcCalls.some((c) => c.method === "git.fetch"),
           "(22): ph-base-fetch invokes git.fetch RPC"
         );
+
+        const { binding: phBinding } = phView.resolveContext();
+        const baseCache = phView.branchCache[phBinding.bindingKey];
+        const minutesAgo = (n) => Math.floor(Date.now() / 1000) - n * 60 - 5;
+        const local = (name, more) => ({ name, shortName: name, kind: "local", ref: `refs/heads/${name}`, ...more });
+        const headGroups = (more) => {
+          phView.branchCache[phBinding.bindingKey] = {
+            ...baseCache,
+            branches: [local("wip", { isCurrent: true, ...more }), local("old", { committerDate: minutesAgo(9) })],
+          };
+          const { groups } = phView.buildBaseGroups(phBinding, "HEAD");
+          return Object.fromEntries(groups.map((g) => [g.id, g.rows.map((r) => `${r.label}|${r.note}`).join()]));
+        };
+        const dated = headGroups({ committerDate: minutesAgo(5) });
+        assert.equal(dated.head, "wip|HEAD · 5m", "HEAD names its branch and the age of its commit");
+        assert.equal(dated.other, "old|9m", "The current branch is not repeated");
+        assert.equal(headGroups({}).head, "wip|HEAD", "An unknown age is left out");
+        phView.branchCache[phBinding.bindingKey] = baseCache;
 
         clickElement(phView.render(phCx), "ph-base-origin/main");
         phView.branchInput.set_value("feat/ph-launch");
