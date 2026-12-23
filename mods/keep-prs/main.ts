@@ -266,7 +266,7 @@ export default class KeepPullRequests extends View {
     const agent = m?.liveAgent || m?.lastKnownAgent || m?.snapshot?.agent;
     return zedIconBtn(c, {
       id,
-      icon: "terminal",
+      icon: "arrow-right",
       tip: [t("prs.openThread"), m?.title, agent && agentMeta(agent, c).name].filter(Boolean).join(" · "),
       size: "sm",
       onClick: (_e, c2) => {

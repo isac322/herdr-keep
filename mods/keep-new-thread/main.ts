@@ -1874,7 +1874,7 @@ export default class KeepNewThread extends View {
                                   .when(!shares, (x) =>
                                     x
                                       .child(
-                                        svg(I(isScratch ? "terminal" : "folder"))
+                                        svg(I(isScratch ? "message-square-dashed" : "folder"))
                                           .size(UI.iconSm)
                                           .flex_none()
                                           .text_color(c.dim)

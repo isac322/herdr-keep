@@ -3506,19 +3506,18 @@ export default class KeepSettings extends View {
     const hot = this._lcHot === id && !sel;
     const peek =
       Boolean(peekVals) && lcChipLabel(id, v, true).join("|") + lcEdgeKind(id, v) !== `${name}|${fullValue}${kind}`;
-    // In the graph the value is the control, half as strong while its rule is off; in the list the whole row is.
-    const quiet = kind === "off" && !sel && !peek && !hot;
-    const rest =
-      maxW == null ? c.popover : quiet ? mixHex(c.raised, slot in LC_IN_BOX ? c.well : c.popover, 0.5) : c.raised;
-    const bg = sel || peek ? c.selected : hot ? c.hover : rest;
+    // In the graph the value is the control, so it stands out from its box; in the list the whole row is.
+    const fill = (step: number) => (maxW == null ? c.popover : mixHex(c.raised, c.fg, step));
+    const [rest, over] = c.isDark ? [0.02, 0.08] : [0.06, 0.12];
+    const bg = sel || peek ? c.selected : hot ? (maxW == null ? c.hover : fill(over)) : fill(rest);
     const body = this.lcChipBody(
       // The list row already carries the rule's title.
       maxW == null && name === title ? null : name,
       value,
       {
         bg,
-        name: quiet ? c.dim : c.muted,
-        value: sel ? c.accentText : quiet ? c.dim : c.fg,
+        name: c.muted,
+        value: sel ? c.accentText : kind === "on" || peek || hot ? c.fg : c.dim,
       },
       maxW
     );

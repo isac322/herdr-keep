@@ -41,6 +41,9 @@ import type { ViewScope } from "../../src/keep_types.ts";
 
 type AnchorBounds = { x: number; y: number; width: number; height: number };
 
+/** Right inset that centers the check of All projects over the menu buttons below it. */
+const CHECK_INSET = UI.inset + Math.round((UI.btnSmH - UI.iconSm) / 2);
+
 export default class KeepProjectFilter extends View {
   _scope!: ViewScope | null;
   _props!: Record<string, any>;
@@ -171,7 +174,7 @@ export default class KeepProjectFilter extends View {
                     cursor: this.at === 0,
                     current: !active,
                     onClick: () => selectFilter(null),
-                  }),
+                  }).pr(CHECK_INSET),
                   ...projects.map((up, i) => {
                     const pid = projIdOf(up);
                     const defB = up.bindings?.[0] || null;

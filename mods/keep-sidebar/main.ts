@@ -889,19 +889,30 @@ export default class KeepSidebar extends View {
     }
   }
 
-  /** Scrolls a list to its child `index`, which sits at `y`, and keeps the rows there drawn meanwhile. */
-  private scrollList(container: string, index: number, y: number, h: number): void {
+  /**
+   * Scrolls a list to its child `index`, which sits at `y`, and keeps the rows there drawn meanwhile.
+   * A child that `fills` the view follows its height while a shelf opens or closes: shorter than the
+   * view, it would come to rest away from the top edge.
+   */
+  private scrollList(container: string, index: number, y: number, h: number, fills = false): void {
     const handle = container === "top" ? this.topScroll : this.shelfScrolls?.[container];
     if (!handle) return;
     handle.scroll_to_item?.(index);
     const target = { container, y, h };
     this._reveal = target;
-    this._scope?.after(SCROLL_SETTLE_MS, () => {
+    const settle = () => {
       if (this._reveal !== target) return;
-      this._reveal = null;
+      if (fills && Date.now() < this._shelfBatchUntil + SCROLL_SETTLE_MS) {
+        target.h = Number(handle.viewport_size?.()?.height) || target.h;
+        handle.scroll_to_item?.(index);
+        this._scope?.after(SCROLL_SETTLE_MS, settle);
+      } else {
+        this._reveal = null;
+      }
       // Also takes the mark out of the list, whose length the scrollbar shows.
       this._scope?.notify?.();
-    });
+    };
+    this._scope?.after(SCROLL_SETTLE_MS, settle);
   }
 
   /** Whether a list scrolled to `at` shows no pinned card below the row that stands for them. */
@@ -938,7 +949,7 @@ export default class KeepSidebar extends View {
     if (target === null) return row.y >= at + over && row.y + row.h <= at + viewH;
     this._revealEnd[container] = target + viewH;
     // As tall as the view: scrolling it into view puts its top at the top edge from either side.
-    this.scrollList(container, 1, target, Number(handle.viewport_size?.()?.height) || viewH);
+    this.scrollList(container, 1, target, Number(handle.viewport_size?.()?.height) || viewH, true);
     return true;
   }
 
@@ -968,6 +979,7 @@ export default class KeepSidebar extends View {
   private onListWheel(ev: ScrollWheelEvent, cx: Context): void {
     this._revealOwed = false;
     this._openRow = null;
+    this._reveal = null;
     if (this.rowWindowMoved(Math.abs(Number(ev?.delta?.y) || 0) / hostZoom())) cx.notify();
     this.scheduleScrollEdgeSync(cx);
   }
@@ -3837,7 +3849,7 @@ export default class KeepSidebar extends View {
           else this._scope?.notify();
         };
         const trailing =
-          hidden > 0 && (drawn === 1 || (drawn === 0 && !folded))
+          drawn === 1 && hidden > 0
             ? zedBtn(c, {
                 id: `sb-more-${key}`,
                 label: t("sidebar.showMore", { n: hidden }),
@@ -4120,6 +4132,7 @@ export default class KeepSidebar extends View {
         this._reveal?.container === "top" ? this._reveal.y : Number(this.topScroll?.offset?.()?.y) || 0
       );
       if (!this._pinnedAway) this._pinnedRowHovered = false;
+      // It has the columns of the cards below it: tile, title, status.
       const pinnedRow = this._pinnedAway
         ? zedInteractive(
             h_flex()
@@ -4128,22 +4141,29 @@ export default class KeepSidebar extends View {
               .left(0)
               .right(0)
               .h(PINNED_ROW_H)
-              .pl(HEAD_ARROW_X)
+              .px(UI.inset)
+              .gap(9)
               .items_center()
               .bg(c.chrome)
               .border_b(1)
               .border_color(c.borderStrong)
               .hover((sh) => sh.bg(c.hover))
               .tooltip(t("sidebar.pinnedRowTip"))
-              .child(svg(I("chevron-up")).size(UI.iconXs).flex_none().text_color(c.dim))
-              .child(svg(I(ACTION_ICON.pin)).size(GROUP_ICON).flex_none().ml(PROJECT_ARROW_GAP).text_color(c.dim))
+              .child(
+                h_flex()
+                  .w(22)
+                  .flex_none()
+                  .justify_center()
+                  .child(svg(I(ACTION_ICON.pin)).size(UI.icon).text_color(c.dim))
+              )
               .child(
                 div()
-                  .ml(GROUP_ICON_GAP)
+                  .flex_1()
                   .text_size(UI.fsSub)
                   .text_color(c.muted)
                   .child(t("sidebar.pinnedRow", { n: pinnedCards.length }))
-              ),
+              )
+              .child(svg(I("arrow-up")).size(UI.icon).flex_none().text_color(c.muted)),
             {
               id: "sb-pinned-row",
               role: "button",
@@ -4157,7 +4177,7 @@ export default class KeepSidebar extends View {
               onClick: (_ev, c2) => {
                 this._revealOwed = false;
                 this._openRow = null;
-                this.scrollList("top", 1, Math.min(...pinnedCards.map((r) => r.y)), topViewportH);
+                this.scrollList("top", 1, Math.min(...pinnedCards.map((r) => r.y)), topViewportH, true);
                 c2.notify();
               },
             }

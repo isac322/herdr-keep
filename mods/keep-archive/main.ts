@@ -642,7 +642,7 @@ export default class KeepArchive extends View {
   private renderFrame(c: ThemePalette, child: Element, onKey?: (key: string, cx: Context) => void): Element {
     return zedDialogFrame(c, {
       id: "keep-archive-card",
-      width: this.confirming ? 420 : 720,
+      width: this.confirming ? 420 : 660,
       captureEscape: Boolean(this.confirming || this.search.value()),
       height: this.confirming ? null : Math.min(UI.dialogH, this.fitH),
       centered: Boolean(this.confirming),

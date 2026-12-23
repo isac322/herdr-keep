@@ -222,8 +222,6 @@ export default class KeepDetails extends View {
           h_flex()
             .flex_none()
             .pl(8)
-            // The last glyph ends at the inset, like the text above it.
-            .mr(-6)
             .items_center()
             .when(Boolean(icons), (el) =>
               el.child(

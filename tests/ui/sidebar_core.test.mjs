@@ -342,6 +342,37 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
+  test("A reveal follows the list's height while a shelf closes", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, open } = mountList(drv, 9, 600);
+    try {
+      core.mutateState((d) => {
+        if (!d.ui) d.ui = {};
+        d.ui.collapsedSections = { settled: true };
+        d.sessions.r8 = drv.patchSessionView(d.sessions.r8, { shelf: "settled", settled: true, settledAt: drv.now() });
+      });
+      view.topScroll._mockViewportSize = { width: 312, height: 380 };
+      open("r8");
+      await drv.clock.advance(600);
+      const mark = (tree) => nodeProps(findById(tree, "sb-reveal-mark").node);
+      const first = mark(open("r7"));
+      assert.equal(first.h, 380);
+      view.topScroll._mockViewportSize = { width: 312, height: 410 };
+      const calls = view.topScroll.scrollToCalls.length;
+      await drv.clock.advance(60);
+      const next = mark(open("r7"));
+      assert.deepEqual([next.top, next.h], [first.top, 410]);
+      assert.ok(view.topScroll.scrollToCalls.length > calls);
+      view.topScroll._mockOffset = { x: 0, y: first.top };
+      await drv.clock.advance(600);
+      assert.equal(mark(open("r7")).top, undefined, "It ends with the shelf's motion");
+    } finally {
+      view.close();
+    }
+  });
+
   test("Pinned cards scrolled away leave a row that brings them back", async () => {
     const drv = createUiDriver({ virtualClock: true });
     activeDrv = drv;
@@ -3038,7 +3069,16 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(body(560).h, 0, "A pinned card that scrolls away leaves a row, which takes the shelf's last one");
       const shown = () => drv.collectIds(view.render(cx)).filter((id) => ["th-item-r6", "th-item-r7"].includes(id));
       const more = (n) => headText().includes(core.t("sidebar.showMore", { n }));
-      assert.ok(more(2));
+      assert.ok(
+        !drv.collectIds(view.render(cx)).includes("sb-more-working"),
+        "With no row drawn, the arrow opens the shelf"
+      );
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(shown().length, 2);
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(shown().length, 0);
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(body(900).h, 84);
       core.mutateState((d) => {
         d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
           shelf: "active",
