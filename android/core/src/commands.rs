@@ -266,7 +266,7 @@ pub fn default_agents() -> Vec<String> {
 impl Machine {
     /// One herdr-core step over the machine's current connection.
     async fn step(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, CoreError> {
-        let (machine, _open) = self.latest().await;
+        let (machine, _open) = self.latest().await?;
         machine.hc(method, params).await
     }
 
@@ -289,7 +289,7 @@ impl Machine {
             params["branch_name"] = json!(new.branch.trim());
         }
         let prep = {
-            let (machine, _open) = self.latest().await;
+            let (machine, _open) = self.latest().await?;
             machine.keep("workspace.prepare_thread", params).await?
         };
         if prep.flag("ok") != Some(true) {
@@ -347,8 +347,9 @@ impl Machine {
         });
         let label = json!({"terminal": local, "labels": labels});
         self.step("terminal.label", on(alias, label)).await?;
-        let (machine, _open) = self.latest().await;
-        machine.read_doc(&new.core_id, alias).await;
+        if let Ok((machine, _open)) = self.latest().await {
+            machine.read_doc(&new.core_id, alias).await;
+        }
         Ok(tab_id)
     }
 }

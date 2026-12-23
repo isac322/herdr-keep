@@ -169,17 +169,15 @@ impl Keepd {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
         let msg = json!({"type":"req","id":id,"method":method,"params":params});
+        let _waiting = crate::hc::Waiting(&self.pending, id);
         let _ = self.out.send(format!("{msg}\n"));
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(CoreError::Closed),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(CoreError::Rpc {
-                    kind: "timeout".into(),
-                    detail: format!("{method} timed out"),
-                })
-            }
+            Err(_) => Err(CoreError::Rpc {
+                kind: "timeout".into(),
+                detail: format!("{method} timed out"),
+            }),
         }
     }
 }

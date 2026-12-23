@@ -609,16 +609,21 @@ impl Machine {
 
     /// The connection that serves this machine now: this one, or the one that took over. It stays
     /// open for the guard's life, even if the phone moves on: see `finish`.
-    pub(crate) async fn latest(self: &Arc<Self>) -> (Arc<Machine>, OwnedRwLockReadGuard<()>) {
+    pub(crate) async fn latest(
+        self: &Arc<Self>,
+    ) -> Result<(Arc<Machine>, OwnedRwLockReadGuard<()>), CoreError> {
         let latest = || {
             let active = self.state.active.lock().unwrap().upgrade();
-            active.unwrap_or_else(|| self.clone())
+            let retired = self.feed.retired.load(Ordering::SeqCst);
+            active
+                .or_else(|| (!retired).then(|| self.clone()))
+                .ok_or(CoreError::Closed)
         };
         loop {
-            let machine = latest();
+            let machine = latest()?;
             let step = machine.steps.clone().read_owned().await;
-            if Arc::ptr_eq(&machine, &latest()) {
-                return (machine, step);
+            if Arc::ptr_eq(&machine, &latest()?) {
+                return Ok((machine, step));
             }
         }
     }
@@ -988,7 +993,7 @@ mod tests {
         let state = crate::state::tests::state();
         let (first, second, third) = (offline(&state), offline(&state), offline(&state));
         *state.active.lock().unwrap() = Arc::downgrade(&second);
-        let (machine, step) = first.latest().await;
+        let (machine, step) = first.latest().await.unwrap();
         assert!(Arc::ptr_eq(&machine, &second));
 
         // The phone moves on once more while the step waits for its answer.
@@ -996,10 +1001,15 @@ mod tests {
         let finish = tokio::spawn(second.clone().finish());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!*second.closed.borrow());
-        assert!(Arc::ptr_eq(&first.latest().await.0, &third));
+        assert!(Arc::ptr_eq(&first.latest().await.unwrap().0, &third));
         drop(step);
         finish.await.unwrap();
         assert!(*second.closed.borrow());
+
+        // The one that took over is gone: the first is not used again.
+        first.retire();
+        drop(third);
+        assert!(matches!(first.latest().await, Err(CoreError::Closed)));
     }
 
     #[tokio::test]

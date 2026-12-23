@@ -230,7 +230,9 @@ class MachineConn(
     }
 
     private fun close(link: Link) {
-        if (synchronized(links) { links.remove(link) }) scope.launch { link.machine.disconnect() }
+        if (!synchronized(links) { links.remove(link) }) return
+        link.machine.retire() // At once: the next connection must be the only one that reports.
+        scope.launch { link.machine.disconnect() }
     }
 
     /** Connect and stay online until the connection is lost, moving to a new one when the phone changes networks. */
