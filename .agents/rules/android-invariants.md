@@ -52,7 +52,7 @@ Read [docs/ANDROID_PRD.md](../../docs/ANDROID_PRD.md) before you plan any change
 ## Working with the tests
 
 - `AppInvariantTest` runs the real app on the JVM with Robolectric, at both widths, over a fake UniFFI machine (`KeepAppHarness`). `ProductDecisionTest` does the same for the PRD. Extend them instead of adding an emulator test.
-- While you change UI, look at it with `preview.sh` instead of an emulator. It asserts nothing and its daemon is fake, so it replaces neither a test nor device QA; section 1 of the QA skill lists what each can show.
+- While you change UI, look at it with `preview.sh` instead of an emulator. It asserts nothing and its daemon is fake, so it never replaces a test, and replaces device QA only for changes to wording or color values alone. Section 1 of the QA skill has the exact limits.
 - To change grouping or order, change desktop first, then the shared case file, then Android. Where a decision in the PRD differs from desktop, the decision wins.
 - Put `// Guards: S3, I5` directly above every test that guards a decision or an invariant. `scripts/check_parity.py` fails when a guard has no tagged test left.
 - Break the behavior once and see the new test fail before you rely on it.

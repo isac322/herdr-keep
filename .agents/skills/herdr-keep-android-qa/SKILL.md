@@ -15,7 +15,7 @@ description: >-
 | What does CI check? | "Lint, Test & Assemble (Android)" runs `scripts/check.sh`: Rust format, Clippy and tests, Kotlin unit and Robolectric tests (invariants I1 to I12, PRD decisions), Android lint, and the R8 release build. The Linux job runs `scripts/check_parity.py`, which checks that every guard in the PRD has its test. **No CI job uses a device.** |
 | How do I see the app while I work? | `scripts/preview.sh`. Do not start an emulator for that; section 1 says what only an emulator can show. |
 | What do I run before a pull request? | `scripts/check.sh`, and `python3 scripts/check_parity.py` from the repository root. For a one-time setup, run `scripts/setup.sh` first. |
-| When do I need device QA? | When the table in section 1 says so. In short: anything a person sees or touches, SSH, keys, and terminal size. |
+| When do I need device QA? | When the table in section 1 says so. In short: anything a person sees or touches, except changes to wording or color values alone, and SSH, keys, and terminal size. |
 | What goes in the pull request? | The PRD and invariant IDs the change touches (such as S5, T2, I5), and how each was checked. For UI: wide and cover screenshots. For device QA: the report in section 7. Name what you did not test. |
 
 Read [docs/ANDROID_PRD.md](../../../docs/ANDROID_PRD.md) and [android-invariants.md](../../rules/android-invariants.md) before you change anything. A decision there changes only with the owner's approval.
@@ -86,12 +86,15 @@ $q/preview.sh --cover --dark --en 'swipe right' 'tap Explain the cache' 'type ls
 | `android/core` | Tier 1, plus the smoke test in section 3; Tier 2 if SSH, terminal or protocol behavior changed | I6, I11, C1 |
 | Kotlin logic with unit tests | Tier 1 | |
 | `protocol/agents.json`, `src/icons` | Tier 1, then look at the sidebar and the new-thread sheet in a preview | S8 |
-| UI, strings, themes | Tier 1 and a preview of every affected screen: wide and cover, light and dark, English and Korean, font scale 1.3. Then Tier 2 on the affected flows | S1 to S10, L1 to L7, I7 to I10 |
+| Only the wording of strings or color values | Tier 1 and a preview of every affected screen: wide and cover, light and dark, English and Korean, font scale 1.3. No emulator | L6, I10 |
+| Other UI: layout, sizes, icons, components, gestures, motion | Tier 1 and a preview of every affected screen: wide and cover, light and dark, English and Korean, font scale 1.3. Then Tier 2 on the affected flows | S1 to S10, L1 to L7, I7 to I10 |
 | Terminal size, keyboard, sidebar, key bar | Tier 2 with the resize counter | I4, I5, S5, T1, T2, T4 |
 | Attach, reconnect, caching | Tier 2 with switch timing and the live-input check | I6, T6 |
 | Alerts, background connection | Tier 2: the notification, lock screen and expired key flows in section 5 | C3 |
 | Key, biometrics, host keys, permissions, manifest | Tier 2 from a clean install, plus the PIN-locked boot check | I11, I12, C2 |
 | R8 rules, dependencies, AGP, release | All tiers on the signed release APK, installed over the previous release | C4, I12 |
+
+The wording and color exception ends where the preview cannot show the result: notification text, system bar colors, permission and fingerprint prompts, and colors of real terminal output need Tier 2. So does a change that also touches anything else in this table.
 
 - **Tier 1 (no device):** `check.sh`. It includes Robolectric tests of the whole app at both widths; [android-invariants.md](../../rules/android-invariants.md) lists what each one covers and what still needs a device.
 - **Tier 2 (emulator):** sections 2 to 5, on the flows the change touches and their neighbors.
