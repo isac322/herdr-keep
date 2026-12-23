@@ -1,9 +1,11 @@
 ---
 name: herdr-keep-android-qa
 description: >-
-  Test Herdr Keep for Android (android/) on a foldable emulator against an isolated sshd, herdr-core and
-  herdr-keepd: setup, onboarding, fingerprint, resize counting, thread-switch timing, screenshots,
-  traps, test tiers, and teardown. Use before merging or releasing Android changes.
+  See, drive and test Herdr Keep for Android (android/). preview.sh draws and operates the real UI in
+  seconds without an emulator; the foldable emulator runs it against an isolated sshd, herdr-core and
+  herdr-keepd. Covers which of the two a change needs, the limits of each, onboarding, fingerprint, resize
+  counting, thread-switch timing, screenshots, traps, test tiers, and teardown. Use whenever you change or
+  look at the Android UI, and before merging or releasing Android changes.
 ---
 
 # Herdr Keep for Android QA
@@ -11,6 +13,7 @@ description: >-
 | Question | Answer |
 |---|---|
 | What does CI check? | "Lint, Test & Assemble (Android)" runs `scripts/check.sh`: Rust format, Clippy and tests, Kotlin unit and Robolectric tests (invariants I1 to I12, PRD decisions), Android lint, and the R8 release build. The Linux job runs `scripts/check_parity.py`, which checks that every guard in the PRD has its test. **No CI job uses a device.** |
+| How do I see the app while I work? | `scripts/preview.sh`. Do not start an emulator for that; section 1 says what only an emulator can show. |
 | What do I run before a pull request? | `scripts/check.sh`, and `python3 scripts/check_parity.py` from the repository root. For a one-time setup, run `scripts/setup.sh` first. |
 | When do I need device QA? | When the table in section 1 says so. In short: anything a person sees or touches, SSH, keys, and terminal size. |
 | What goes in the pull request? | The PRD and invariant IDs the change touches (such as S5, T2, I5), and how each was checked. For UI: wide and cover screenshots. For device QA: the report in section 7. Name what you did not test. |
@@ -25,17 +28,65 @@ Read [docs/ANDROID_PRD.md](../../../docs/ANDROID_PRD.md) and [android-invariants
 
 Never test against your real sessions. The app can type into terminals, end threads and edit `~/.ssh/authorized_keys`. Use the emulator and the isolated stack below, not a personal phone or your own `sshd`.
 
-For readability, layout and accessibility reviews, use [mobile-hci-audit](../mobile-hci-audit/SKILL.md) on top of this setup.
+For readability, layout and accessibility reviews, use [mobile-hci-audit](../mobile-hci-audit/SKILL.md) on top of this setup. Survey the screens with `preview.sh`; judge TalkBack, latency and motion on the emulator.
 
-## 1. Pick the tier
+## 1. Pick the tool and the tier
+
+### Preview or emulator
+
+Start with `preview.sh`. Go to the emulator when the question is in its column, and to a real phone when the emulator cannot answer either.
+
+| | `preview.sh` | Emulator (Tier 2) | Real phone |
+|---|---|---|---|
+| Runs | The real Kotlin UI on the JVM (Robolectric, Android 16) over a fake machine | The APK on Android 17, over real SSH to an isolated stack | The APK |
+| Cost | About 10 seconds a run, no device | About 5 GB of memory, minutes to boot | Owner's hardware |
+| Layout, themes, languages, font scale, both postures | Yes | Yes | Yes |
+| Taps, long presses, swipes, typing, back, menus, sheets, settings | Yes | Yes | Yes |
+| App UI does not resize the terminal | Yes, `resizes` in the `.txt` | Yes, with the resize counter | Yes |
+| System bars, cutout, the keyboard itself | No: no bars, and only the space a keyboard takes | Yes | Yes |
+| Result of a daemon action (pin, snooze, archive, new thread) | **No**, see below | Yes | Yes |
+| Real agent output, scrollback, attach, reconnect | No | Yes | Yes |
+| Rust core, SSH, host keys, onboarding | No, the core is not loaded | Yes | Yes |
+| Fingerprint, notifications, background, process death | No | Yes | Yes |
+| Motion and speed | No, only settled frames | Partly: software rendering | Yes |
+| R8 and the release APK | No | Yes | Yes |
+| Samsung keyboard and Hangul composition, StrongBox | No | No | Yes |
+
+Only the owner decides to test on a real phone. List what needs one as not tested.
+
+A preview is not a check:
+
+- **It asserts nothing.** It fails only when a step cannot run, so look at every image. When you fix a behavior, add a test to `AppInvariantTest` or `ProductDecisionTest`.
+- **The fake daemon accepts everything.** The app shows "Pinned" or "Thread archived", but the row does not move. That is neither proof that the action works nor a bug.
+- **The terminal is filler text** and never scrolls. The `.txt` lists what the terminal `received`; that proves what the UI sent, not that a program got it.
+- **Report it as a preview.** Never call it device QA or a Tier 2 result.
+
+### See and drive the app without a device
+
+`preview.sh` performs each step as a touch, and saves a screenshot (`.png`) and the labels on the screen (`.txt`) after each one. Look at the images, change the code, and run it again.
+
+```bash
+q=.agents/skills/herdr-keep-android-qa/scripts
+$q/setup.sh     # once per machine
+$q/preview.sh   # the first screen: wide and cover, light and dark, English and Korean
+$q/preview.sh --cover --dark --en 'swipe right' 'tap Explain the cache' 'type ls' 'tap @ss_thread_actions'
+```
+
+- The header of the script lists all options and steps. A failed step prints the labels that are on the screen.
+- Every run starts from a fresh app and replays all steps. Each run also replaces the images of the last one in this worktree; copy them first for a before and after.
+- To see another state, such as an empty list or another kind of thread, change the fake threads in `PreviewTest`.
+- Only the front window takes steps: close a sheet or menu with `back` before you use what it covers.
+- Text on the terminal canvas has no label; read it in the image. `@name` does not work for a string with a placeholder, such as `ss_terminal_address`.
+
+### Tiers by change
 
 | Change | Run | IDs |
 |---|---|---|
 | Docs, comments | nothing on a device | |
 | `android/core` | Tier 1, plus the smoke test in section 3; Tier 2 if SSH, terminal or protocol behavior changed | I6, I11, C1 |
 | Kotlin logic with unit tests | Tier 1 | |
-| `protocol/agents.json`, `src/icons` | Tier 1, then look at the sidebar and the new-thread sheet | S8 |
-| UI, strings, themes | Tier 1 and 2: wide and cover, light and dark, English and Korean, font scale 1.3 | S1 to S10, L1 to L7, I7 to I10 |
+| `protocol/agents.json`, `src/icons` | Tier 1, then look at the sidebar and the new-thread sheet in a preview | S8 |
+| UI, strings, themes | Tier 1 and a preview of every affected screen: wide and cover, light and dark, English and Korean, font scale 1.3. Then Tier 2 on the affected flows | S1 to S10, L1 to L7, I7 to I10 |
 | Terminal size, keyboard, sidebar, key bar | Tier 2 with the resize counter | I4, I5, S5, T1, T2, T4 |
 | Attach, reconnect, caching | Tier 2 with switch timing and the live-input check | I6, T6 |
 | Alerts, background connection | Tier 2: the notification, lock screen and expired key flows in section 5 | C3 |
@@ -45,18 +96,6 @@ For readability, layout and accessibility reviews, use [mobile-hci-audit](../mob
 - **Tier 1 (no device):** `check.sh`. It includes Robolectric tests of the whole app at both widths; [android-invariants.md](../../rules/android-invariants.md) lists what each one covers and what still needs a device.
 - **Tier 2 (emulator):** sections 2 to 5, on the flows the change touches and their neighbors.
 - **Tier 3 (instrumented):** `device.sh instrumented`, never Gradle directly. It refuses an emulator that has Herdr Keep installed, because Gradle uninstalls the app afterwards and that deletes its SSH key and settings. Use a second `KEEP_QA_DIR` with its own emulator. `DeviceKeyTest` needs a screen lock and must run more than 5 minutes after the last unlock.
-
-### See and drive the app without a device
-
-`preview.sh` runs the real UI on the JVM, performs each step as a touch, and saves a screenshot (`.png`) and the labels on the screen (`.txt`) after each one. Use it while you work on UI: look at the images, change the code, and run it again.
-
-```bash
-q=.agents/skills/herdr-keep-android-qa/scripts
-$q/preview.sh   # the first screen: wide and cover, light and dark, English and Korean
-$q/preview.sh --cover --dark --en 'swipe right' 'tap Explain the cache' 'type ls' 'tap @ss_thread_actions'
-```
-
-The header of the script lists all options and steps. Every run starts from a fresh app with the fake threads in `PreviewTest`; add a thread there to see another state. The terminal shows filler text, and actions that need a daemon have no effect. Motion, SSH, fingerprint, notifications and real keyboards still need Tier 2.
 
 ## 2. Toolchain and emulator
 

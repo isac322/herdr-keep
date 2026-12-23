@@ -19,7 +19,9 @@
 #
 # Needs setup.sh. Writes android/app/build/preview/<variant>/NN-<step>.png and a .txt with the
 # labels on the screen and what the terminal received; each run replaces the last. The threads
-# and terminals are fake: no SSH, daemon, agent, fingerprint or real keyboard is involved.
+# and terminals are fake: no SSH, daemon, agent, fingerprint or real keyboard is involved, and
+# "Pinned" or "Archived" only means that the fake daemon said yes. SKILL.md section 1 says what
+# needs the emulator instead.
 set -eu
 . "$(dirname "$0")/lib.sh"
 

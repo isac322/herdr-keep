@@ -13,7 +13,7 @@ Read [RECIPE.md](RECIPE.md) for install/layout, [docs/PROTOCOL.md](docs/PROTOCOL
   - **Tier 1 (fast, headless JS/GPUI mock + bridge parity)**: `bun run build && bun test tests/ui`
   - **Tier 2 (local running daemon + UI Bridge CLI)**: `herdr-keepd serve --ui-bridge` (`--features ui-bridge` / debug build) + `herdr-keepd ui {instances,snapshot,query,act,wait,events}`
   - **Tier 3 (full Linux Xvfb real GPUI + visual PNG + xdotool QA)**: follow `.agents/skills/herdr-keep-real-gui-qa/SKILL.md`
-- Skills: `.agents/skills/herdr-keep-real-gui-qa/SKILL.md` (Linux Xvfb GUI + UI Bridge QA), `.agents/skills/herdr-keep-release/SKILL.md` (6-file release gate), `.agents/skills/herdr-keep-android-qa/SKILL.md` (emulator + isolated stack), `.agents/skills/herdr-keep-android-release/SKILL.md` (`android-v*` releases).
+- Skills: `.agents/skills/herdr-keep-real-gui-qa/SKILL.md` (Linux Xvfb GUI + UI Bridge QA), `.agents/skills/herdr-keep-release/SKILL.md` (6-file release gate), `.agents/skills/herdr-keep-android-qa/SKILL.md` (preview without a device, emulator + isolated stack), `.agents/skills/herdr-keep-android-release/SKILL.md` (`android-v*` releases).
 
 ## Locked Behavior & Parity Contracts
 - **Active list sort**: Only `pending_approval`, `awaiting_input`, `woke`, `failed`, and `plan_ready` elevate above active sort (never `unread`/`completed`).
@@ -32,3 +32,5 @@ Always re-run checks after your final edit (fix Biome formatting errors with `bu
   - UI & Core suites: `bun test tests/ui`, `HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs`
   - Rust daemon: `cargo test --manifest-path server/Cargo.toml --locked`, `cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings`
 - Android: run `.agents/skills/herdr-keep-android-qa/scripts/setup.sh` once, then `.agents/skills/herdr-keep-android-qa/scripts/check.sh` for every check of the CI job. Pinned versions are in `android/toolchain.env`.
+  - **See and drive the UI with `.agents/skills/herdr-keep-android-qa/scripts/preview.sh` first** (screenshots in seconds, no emulator), and look at the images after every UI change.
+  - It asserts nothing and its daemon and terminal are fake ("Pinned" there proves nothing). SSH, daemon results, notifications, fingerprint, system bars, motion and the release APK need the emulator. Section 1 of the QA skill decides which one a change needs.
