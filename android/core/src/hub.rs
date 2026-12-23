@@ -580,7 +580,7 @@ impl AlertTracker {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::state::tests::state;
+    use crate::state::tests::{end, state};
     use serde_json::json;
 
     /// A machine that has core `x` as itself (`alias` None) or as a peer.
@@ -610,10 +610,13 @@ pub(crate) mod tests {
             }));
         }
         if m.known {
-            state.finish_snapshot(Some(json!({
-                "local_core_id": m.conn,
-                "machines": [{"core_id": "x", "machine": m.alias, "sessions": {"t": {"id": "t"}}}],
-            })));
+            end(
+                &state,
+                Some(json!({
+                    "local_core_id": m.conn,
+                    "machines": [{"core_id": "x", "machine": m.alias, "sessions": {"t": {"id": "t"}}}],
+                })),
+            );
         }
         MachineInput {
             conn_id: m.conn.into(),

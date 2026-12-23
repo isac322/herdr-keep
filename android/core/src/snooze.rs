@@ -47,7 +47,24 @@ fn at(ms: i64, zone: &str) -> Zoned {
         .to_zoned(zone)
 }
 
+static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d\z").unwrap());
+
+/// `٠٩` as `09`: the digits of every script come in runs of ten.
+fn ascii_digits(text: &str) -> String {
+    let is_digit =
+        |c: u32| char::from_u32(c).is_some_and(|c| DIGIT.is_match(c.encode_utf8(&mut [0; 4])));
+    let ascii = |c: char| match u32::from(c) {
+        n if c.is_ascii() || !is_digit(n) => c,
+        n => {
+            let before = (1..=n).take_while(|back| is_digit(n - back)).count() as u32;
+            char::from_digit(before % 10, 10).unwrap_or(c)
+        }
+    };
+    text.chars().map(ascii).collect()
+}
+
 fn parse_clock(text: &str) -> Option<Time> {
+    let text = ascii_digits(text);
     let (hours, minutes) = text.split_once(':')?;
     Time::new(hours.parse().ok()?, minutes.parse().ok()?, 0, 0).ok()
 }
@@ -65,7 +82,7 @@ fn local_ms(date: Date, time: Time, zone: &TimeZone, pick: Disambiguation) -> Op
 }
 
 fn weekday(day: &str) -> Weekday {
-    let number = day.parse::<i32>().ok();
+    let number = ascii_digits(day).parse::<i32>().ok();
     match (day, number) {
         ("sunday", _) | (_, Some(0)) => Weekday::Sunday,
         ("tuesday", _) | (_, Some(2)) => Weekday::Tuesday,
@@ -275,5 +292,6 @@ mod tests {
             Some(ms("2026-10-25T01:30:00Z"))
         );
         assert_eq!(snooze("soon", spring), None);
+        assert_eq!(snooze("٠١:٣٠", spring), snooze("01:30", spring));
     }
 }

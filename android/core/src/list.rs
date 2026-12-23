@@ -70,7 +70,7 @@ fn recency(t: &Thread, by_created: bool) -> Reverse<i64> {
 }
 
 /// Most urgent first, then most recent. Ties keep the workspace order.
-fn urgency(t: &Thread, by_created: bool) -> (Reverse<i64>, Reverse<i64>) {
+fn urgency(t: &Thread, by_created: bool) -> (Reverse<i32>, Reverse<i64>) {
     (Reverse(t.urgency), recency(t, by_created))
 }
 

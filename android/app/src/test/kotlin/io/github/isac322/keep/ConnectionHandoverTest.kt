@@ -70,6 +70,7 @@ private class SlowMachine : Machine(NoHandle) {
     }
 
     override suspend fun disconnect() { disconnected = true }
+    override suspend fun finish() = disconnect()
     override fun activate() = Unit
     override fun retire() = Unit
 }

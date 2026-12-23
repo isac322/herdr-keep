@@ -1059,6 +1059,7 @@ dependencies = [
  "log",
  "regex",
  "russh",
+ "rustix",
  "serde_json",
  "thiserror",
  "tokio",

@@ -255,6 +255,11 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
         (conn(connId) ?: throw HubMachineUnavailable()).use { it.newThread(thread) }
 
     /** The agents a new thread can run on this core. */
-    suspend fun probeAgents(connId: String, coreId: String): List<String> =
-        conn(connId)?.takeIf { it.machine != null }?.use { it.probeAgents(coreId) } ?: defaultAgents()
+    suspend fun probeAgents(connId: String, coreId: String): List<String> = try {
+        conn(connId)?.use { it.probeAgents(coreId) }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: IllegalStateException) {
+        null // It went offline.
+    } ?: defaultAgents()
 }

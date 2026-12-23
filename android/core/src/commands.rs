@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::CoreError;
 use crate::hub::HubView;
-use crate::machine::{Machine, on_rt};
+use crate::machine::{Machine, on_rt, on_rt_while_wanted};
 use crate::model::{Json, Session, truth};
 use crate::projects::folder_leaf;
 
@@ -264,6 +264,12 @@ pub fn default_agents() -> Vec<String> {
 }
 
 impl Machine {
+    /// One herdr-core step over the machine's current connection.
+    async fn step(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, CoreError> {
+        let (machine, _open) = self.latest().await;
+        machine.hc(method, params).await
+    }
+
     /// Each step uses the machine's current connection: the phone may change networks on the way.
     async fn create_thread(self: &Arc<Self>, new: NewThread) -> Result<String, CoreError> {
         let step = |step| CoreError::NewThread { step };
@@ -282,10 +288,10 @@ impl Machine {
         if !new.branch.trim().is_empty() {
             params["branch_name"] = json!(new.branch.trim());
         }
-        let prep = self
-            .latest()
-            .keep("workspace.prepare_thread", params)
-            .await?;
+        let prep = {
+            let (machine, _open) = self.latest().await;
+            machine.keep("workspace.prepare_thread", params).await?
+        };
         if prep.flag("ok") != Some(true) {
             return Err(prep
                 .text("error")
@@ -296,7 +302,7 @@ impl Machine {
         if !prep.list("argv").is_empty() {
             run["argv"] = prep.at("argv").clone();
         }
-        let run = self.latest().hc("terminal.run", on(alias, run)).await?;
+        let run = self.step("terminal.run", on(alias, run)).await?;
         let address = run
             .text("address")
             .or_else(|| run.at("terminal").text("address"))
@@ -323,14 +329,13 @@ impl Machine {
         let mut attempt = 0;
         let space_id = loop {
             let got = self
-                .latest()
-                .hc("doc.get", on(alias, json!({"name": "herdr-app"})))
+                .step("doc.get", on(alias, json!({"name": "herdr-app"})))
                 .await?;
             let mut doc = got.at("value").clone();
             let space_id = add_tab(&mut doc, &tab);
             let version = got.int("version").unwrap_or(0);
             let save = json!({"name": "herdr-app", "value": doc, "version": version});
-            match self.latest().hc("doc.set", on(alias, save)).await {
+            match self.step("doc.set", on(alias, save)).await {
                 Ok(_) => break space_id,
                 Err(e) if attempt == 5 => return Err(e),
                 Err(_) => attempt += 1,
@@ -341,8 +346,9 @@ impl Machine {
             "where": format!("space:{space_id}"),
         });
         let label = json!({"terminal": local, "labels": labels});
-        self.latest().hc("terminal.label", on(alias, label)).await?;
-        self.latest().read_doc(&new.core_id, alias).await;
+        self.step("terminal.label", on(alias, label)).await?;
+        let (machine, _open) = self.latest().await;
+        machine.read_doc(&new.core_id, alias).await;
         Ok(tab_id)
     }
 }
@@ -452,7 +458,7 @@ impl Machine {
     /// then this client runs the terminal and adds its tab to the `herdr-app` document, where
     /// the daemon picks it up. Returns the new tab's id.
     pub async fn new_thread(self: Arc<Self>, new: NewThread) -> Result<String, CoreError> {
-        on_rt(async move { self.create_thread(new).await }).await
+        on_rt_while_wanted(async move { self.create_thread(new).await }).await
     }
 
     /// Save a file next to a terminal's machine and return its path there.

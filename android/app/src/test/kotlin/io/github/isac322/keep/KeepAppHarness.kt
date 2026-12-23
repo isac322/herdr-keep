@@ -12,6 +12,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ApplicationProvider
 import io.github.isac322.keep.core.AttachRequest
 import io.github.isac322.keep.core.ConnectInfo
+import io.github.isac322.keep.core.FolderPage
 import io.github.isac322.keep.core.HubView
 import io.github.isac322.keep.core.KeepdInfo
 import io.github.isac322.keep.core.Machine
@@ -26,6 +27,7 @@ import io.github.isac322.keep.core.TermRun
 import io.github.isac322.keep.core.TermTheme
 import io.github.isac322.keep.core.TerminalListener
 import io.github.isac322.keep.core.TerminalSession
+import io.github.isac322.keep.core.defaultAgents
 import io.github.isac322.keep.data.ConnSnapshot
 import io.github.isac322.keep.data.ConnStatus
 import io.github.isac322.keep.data.Hub
@@ -110,12 +112,15 @@ class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
     override fun refresh() = Unit
     override fun checkKeepd() = Unit
     override suspend fun disconnect() = Unit
+    override suspend fun finish() = Unit
     override suspend fun ping(timeoutMs: UInt) = true
     override fun isConnected() = true
     override suspend fun runSession(view: HubView, session: Session, command: SessionCommand) = Unit
     override suspend fun preview(coreId: String, tabId: String) = emptyList<String>()
     override suspend fun readFavicon(coreId: String, path: String): ByteArray? = null
-    override suspend fun probeAgents(coreId: String) = listOf("shell")
+    override suspend fun probeAgents(coreId: String) = defaultAgents()
+    override suspend fun listFolders(coreId: String, path: String, query: String, offset: Int) =
+        FolderPage(path, emptyList(), false)
 }
 
 /** Reports the threads [sessions] of machine [core] to this state, each with the terminal `<id>-term`. */

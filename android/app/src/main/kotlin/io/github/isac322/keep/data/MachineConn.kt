@@ -226,15 +226,11 @@ class MachineConn(
 
     private fun release(link: Link) {
         // One step, so that hold() cannot pick up a link that is about to close.
-        if (synchronized(links) { --link.holders == 0 && links.remove(link) }) disconnect(link)
+        if (synchronized(links) { --link.holders == 0 && links.remove(link) }) scope.launch { link.machine.finish() }
     }
 
     private fun close(link: Link) {
-        if (synchronized(links) { links.remove(link) }) disconnect(link)
-    }
-
-    private fun disconnect(link: Link) {
-        scope.launch { link.machine.disconnect() }
+        if (synchronized(links) { links.remove(link) }) scope.launch { link.machine.disconnect() }
     }
 
     /** Connect and stay online until the connection is lost, moving to a new one when the phone changes networks. */

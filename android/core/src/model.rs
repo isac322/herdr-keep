@@ -255,9 +255,9 @@ pub(crate) struct Thread {
     pub updated_at: i64,
     pub pinned_at: Option<i64>,
     /// Zero unless the daemon says that this thread goes before others.
-    pub urgency: i64,
+    pub urgency: i32,
     /// The rank of any attention, also in places it does not lift.
-    pub attention_rank: i64,
+    pub attention_rank: i32,
     pub cwd: Option<String>,
     pub space_id: Option<String>,
     pub space_name: Option<String>,
@@ -332,7 +332,7 @@ pub(crate) fn parse_thread(v: &Value, route: &Route) -> Option<(Thread, TitleSou
     let attention_rank = attention_view
         .int("urgencyRank")
         .filter(|_| attention_view.at("kind").is_string())
-        .unwrap_or(0);
+        .unwrap_or(0) as i32;
     let awaiting = v.int("awaitingChildrenSince");
     let count = |key: &str| rollup.int(key).unwrap_or(0) as i32;
     let (children_working, children_attention) = (count("working"), count("attention"));

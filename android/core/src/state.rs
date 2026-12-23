@@ -4,7 +4,7 @@
 //! lock, and events that arrive while a snapshot is on its way are replayed over it.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
@@ -93,10 +93,10 @@ struct Inner {
     snap: Arc<Snapshot>,
     /// core id → the last sequenced change applied.
     seq: HashMap<Option<String>, i64>,
-    /// The snapshot on its way and the events since it was requested.
-    held: Option<(u64, Vec<Value>)>,
-    /// Counts the snapshots requested.
-    reads: u64,
+    /// Events since a snapshot was requested; None when none is on its way.
+    held: Option<Vec<Value>>,
+    /// Which connection reads the snapshots; each new one has the next number.
+    follower: u64,
 }
 
 /// A herdr-app document that changed: read it again.
@@ -244,48 +244,59 @@ impl MachineState {
 
     // --- herdr-keepd ---
 
-    /// A restarted daemon may count from the start again.
-    pub(crate) fn forget_sequence(&self) {
-        self.inner.lock().unwrap().seq.clear();
+    /// Become the one connection that reads snapshots, and return its number; None when it is
+    /// already `retired`. What the last one held back still counts in its own sequence, but a
+    /// restarted daemon may count from the start again.
+    pub(crate) fn follow(&self, retired: &AtomicBool) -> Option<u64> {
+        self.update_keep(|s| {
+            if retired.load(Ordering::SeqCst) {
+                return (None, false);
+            }
+            let refresh = s.held.is_some() && self.finish(s, None);
+            s.seq.clear();
+            s.follower += 1;
+            (Some(s.follower), refresh)
+        })
     }
 
-    /// Hold events back until `end_snapshot` with the number returned.
-    pub(crate) fn begin_snapshot(&self) -> u64 {
-        if self.inner.lock().unwrap().held.is_some() {
-            self.finish_snapshot(None); // Another connection gave its snapshot up.
-        }
+    /// Hold events back until `end_snapshot`.
+    pub(crate) fn begin_snapshot(&self, follower: u64) {
         let mut s = self.inner.lock().unwrap();
-        s.reads += 1;
-        s.held = Some((s.reads, Vec::new()));
-        s.reads
-    }
-
-    /// Like `finish_snapshot`, unless that snapshot was already finished or replaced.
-    pub(crate) fn end_snapshot(&self, read: u64, snapshot: Option<Value>) {
-        let current = self.inner.lock().unwrap().held.as_ref().map(|(id, _)| *id);
-        if current == Some(read) {
-            self.finish_snapshot(snapshot);
+        if s.follower == follower {
+            s.held = Some(Vec::new());
         }
     }
 
-    /// Replace the state, then apply what happened while the snapshot was on its way.
-    /// None when it could not be read.
-    pub(crate) fn finish_snapshot(&self, snapshot: Option<Value>) {
-        let refresh = self.update(|s| {
-            let held = s.held.take().map(|(_, events)| events).unwrap_or_default();
-            let replaced = snapshot.is_some();
-            if let Some(v) = snapshot {
-                self.install(s, v);
-            }
-            let mut refresh = false;
-            for event in held {
-                refresh |= apply_keep_event(s, event, replaced);
-            }
-            refresh
+    /// Replace the state, then apply what happened while the snapshot was on its way. None when
+    /// it could not be read. Ignored when it already ended or another connection follows now.
+    pub(crate) fn end_snapshot(&self, follower: u64, snapshot: Option<Value>) {
+        self.update_keep(|s| {
+            let current = s.follower == follower && s.held.is_some();
+            ((), current && self.finish(s, snapshot))
         });
+    }
+
+    /// Like `update`, and asks for a new snapshot if the change says so.
+    fn update_keep<R>(&self, change: impl FnOnce(&mut Inner) -> (R, bool)) -> R {
+        let (result, refresh) = self.update(change);
         if refresh {
             self.refresh.notify_one();
         }
+        result
+    }
+
+    /// True when only a new snapshot can tell what the state is.
+    fn finish(&self, s: &mut Inner, snapshot: Option<Value>) -> bool {
+        let held = s.held.take().unwrap_or_default();
+        let replaced = snapshot.is_some();
+        if let Some(v) = snapshot {
+            self.install(s, v);
+        }
+        let mut refresh = false;
+        for event in held {
+            refresh |= apply_keep_event(s, event, replaced);
+        }
+        refresh
     }
 
     fn install(&self, s: &mut Inner, mut v: Value) {
@@ -324,6 +335,7 @@ impl MachineState {
                     *alias = name.clone();
                 }
             }
+            snap.broken_peers.retain(|id| *id != core);
             if is_broken(peer) {
                 snap.broken_peers.push(core.clone());
             }
@@ -340,7 +352,7 @@ impl MachineState {
     pub(crate) fn on_keep_event(&self, event: Value) {
         let refresh = {
             let mut s = self.inner.lock().unwrap();
-            if let Some((_, held)) = &mut s.held {
+            if let Some(held) = &mut s.held {
                 held.push(event);
                 return;
             }
@@ -470,7 +482,7 @@ impl MachineState {
         for (core, doc) in docs {
             self.set_doc(&core, &parse(&doc));
         }
-        self.finish_snapshot(Some(keep));
+        self.update_keep(|s| ((), self.finish(s, Some(keep))));
     }
 }
 
@@ -509,6 +521,15 @@ pub(crate) mod tests {
         MachineState::new("Mine".into(), Arc::new(Quiet))
     }
 
+    pub(crate) fn begin(s: &MachineState) {
+        let follower = s.inner.lock().unwrap().follower;
+        s.begin_snapshot(follower);
+    }
+    /// An answer of the daemon, whether or not it was asked for.
+    pub(crate) fn end(s: &MachineState, snapshot: Option<Value>) {
+        s.update_keep(|inner| ((), s.finish(inner, snapshot)));
+    }
+
     fn session(id: &str, title: &str, revision: i64) -> Value {
         json!({"id": id, "title": title, "revision": revision})
     }
@@ -518,10 +539,13 @@ pub(crate) mod tests {
             .iter()
             .map(|v| (v.text("id").unwrap(), v.clone()))
             .collect();
-        s.finish_snapshot(Some(json!({
-            "local_core_id": "core", "peers": [],
-            "machines": {"core": {"core_id": "core", "head_seq": head, "sessions": views}},
-        })));
+        end(
+            s,
+            Some(json!({
+                "local_core_id": "core", "peers": [],
+                "machines": {"core": {"core_id": "core", "head_seq": head, "sessions": views}},
+            })),
+        );
     }
 
     fn event(s: &MachineState, name: &str, mut data: Value, seq: Option<i64>) {
@@ -561,7 +585,7 @@ pub(crate) mod tests {
 
     fn connected() -> Arc<MachineState> {
         let s = state();
-        s.begin_snapshot();
+        begin(&s);
         answer(&s, 10, &[session("a", "A", 5)]);
         s
     }
@@ -570,7 +594,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn changes_during_a_snapshot_survive_it() {
         let s = connected();
-        s.begin_snapshot();
+        begin(&s);
         upserted(&s, session("b", "B", 1), Some(11));
         upserted(&s, session("a", "A live", 6), None);
         removed(&s, "c", Some(12));
@@ -607,8 +631,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_restarted_daemon_may_count_from_the_start() {
         let s = connected();
-        s.forget_sequence();
-        s.begin_snapshot();
+        s.follow(&AtomicBool::new(false));
+        begin(&s);
         upserted(&s, session("b", "B", 1), Some(3));
         answer(&s, 2, &[session("a", "A", 1)]);
         expect(&s, &[("a", "A"), ("b", "B")]);
@@ -617,7 +641,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_live_removal_older_than_the_snapshot_asks_again() {
         let s = connected();
-        s.begin_snapshot();
+        begin(&s);
         removed(&s, "a", None);
         answer(&s, 11, &[session("a", "A again", 1)]);
         expect(&s, &[("a", "A again")]);
@@ -628,13 +652,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_live_update_older_than_the_snapshot_does_not_undo_it() {
         let s = connected();
-        s.begin_snapshot();
+        begin(&s);
         upserted(&s, session("a", "A old", 5), None);
         upserted(&s, session("gone", "Gone", 1), None);
         answer(&s, 12, &[session("a", "A new", 5)]);
         expect(&s, &[("a", "A new")]);
         assert!(asked(&s).await);
-        s.begin_snapshot();
+        begin(&s);
         answer(&s, 12, &[session("a", "A new", 5)]);
         assert!(!asked(&s).await);
     }
@@ -642,24 +666,34 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn events_are_not_lost_when_a_snapshot_fails() {
         let s = connected();
-        s.begin_snapshot();
+        begin(&s);
         upserted(&s, session("b", "B", 1), Some(11));
-        s.finish_snapshot(None);
+        end(&s, None);
         expect(&s, &[("a", "A"), ("b", "B")]);
     }
 
     #[tokio::test]
     async fn events_are_not_lost_when_a_connection_gives_its_snapshot_up() {
         let s = connected();
-        let given_up = s.begin_snapshot();
+        let on = AtomicBool::new(false);
+        let old = s.follow(&on).unwrap();
+        s.begin_snapshot(old);
+        answer(&s, 10, &[session("a", "A", 5)]);
+        s.begin_snapshot(old);
         upserted(&s, session("b", "B", 1), Some(11));
-        let next = s.begin_snapshot();
+        // Another connection takes over before the old one could let go.
+        let new = s.follow(&on).unwrap();
         expect(&s, &[("a", "A"), ("b", "B")]);
-        upserted(&s, session("c", "C", 1), Some(12));
-        s.end_snapshot(given_up, None); // Too late: these events belong to the next one.
+        s.begin_snapshot(new);
+        upserted(&s, session("c", "C", 1), Some(3));
+        s.begin_snapshot(old);
+        s.end_snapshot(old, Some(json!({"machines": []})));
+        assert_eq!(s.follow(&AtomicBool::new(true)), None);
         expect(&s, &[("a", "A"), ("b", "B")]);
-        s.end_snapshot(next, None);
-        expect(&s, &[("a", "A"), ("b", "B"), ("c", "C")]);
+        let machine =
+            json!({"core_id": "core", "head_seq": 2, "sessions": {"a": session("a", "A", 5)}});
+        s.end_snapshot(new, Some(json!({"machines": [machine]})));
+        expect(&s, &[("a", "A"), ("c", "C")]);
     }
 
     #[tokio::test]
@@ -699,9 +733,12 @@ pub(crate) mod tests {
     #[test]
     fn a_changed_document_names_the_machine_it_is_on() {
         let s = state();
-        s.finish_snapshot(Some(json!({
-            "local_core_id": "hub", "machines": [{"core_id": "hub"}, {"core_id": "p", "machine": "box"}],
-        })));
+        end(
+            &s,
+            Some(json!({
+                "local_core_id": "hub", "machines": [{"core_id": "hub"}, {"core_id": "p", "machine": "box"}],
+            })),
+        );
         let doc = |machine: Value, name: &str| {
             s.apply_hc_event(&json!({"method": "event", "params": {"type": "doc", "machine": machine, "data": {"name": name}}}))
         };

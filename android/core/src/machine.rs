@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, RwLock, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::hc::{Hc, StreamMsg};
@@ -115,6 +115,17 @@ fn keepd_retry_delay(attempt: u32, seen: bool, missing: bool) -> Duration {
     Duration::from_secs(1 << attempt.min(10)).min(max)
 }
 
+/// Time since the device started. Unlike `Instant`, it goes on while the phone sleeps.
+fn awake_or_asleep() -> Duration {
+    use rustix::time::{ClockId, clock_gettime};
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let clock = ClockId::Boottime;
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let clock = ClockId::Monotonic;
+    let now = clock_gettime(clock);
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
 #[uniffi::export(with_foreign)]
 pub trait MachineListener: Send + Sync {
     /// herdr-keepd went away or came back; the SSH connection and its terminals live on.
@@ -162,12 +173,12 @@ impl Feed {
 /// Lets events through again if the task that reads a snapshot is stopped.
 struct SnapshotRead<'a> {
     state: &'a MachineState,
-    id: u64,
+    follower: u64,
 }
 
 impl Drop for SnapshotRead<'_> {
     fn drop(&mut self) {
-        self.state.end_snapshot(self.id, None);
+        self.state.end_snapshot(self.follower, None);
     }
 }
 
@@ -194,6 +205,8 @@ pub struct Machine {
     /// The tasks `activate` started. They hold this machine, so `disconnect` ends them.
     tasks: StdMutex<Vec<AbortHandle>>,
     keepd_wake: Notify,
+    /// Read by each step of a longer operation while it uses this connection.
+    steps: Arc<RwLock<()>>,
 }
 
 /// Run a future on the core runtime (UniFFI polls it from the foreign side).
@@ -203,6 +216,18 @@ where
     F::Output: Send + 'static,
 {
     runtime().spawn(f).await.expect("core task panicked")
+}
+
+/// Like `on_rt`, but stops the future when the caller gives up.
+pub(crate) async fn on_rt_while_wanted<F>(f: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut tasks = JoinSet::new(); // Dropping it aborts its tasks.
+    tasks.spawn_on(f, runtime().handle());
+    let done = tasks.join_next().await.expect("just spawned");
+    done.expect("core task panicked")
 }
 
 /// Command variants tried in order: a plain PATH lookup, then a login shell
@@ -488,7 +513,10 @@ impl Machine {
     /// Read a snapshot now and after each request for one.
     async fn follow_snapshots(&self) -> Infallible {
         let refresh = &self.state.refresh;
-        self.state.forget_sequence();
+        let Some(follower) = self.state.follow(&self.feed.retired) else {
+            // `retire` ends this task.
+            match std::future::pending::<Infallible>().await {}
+        };
         loop {
             // This snapshot answers a request that is already waiting.
             tokio::select! {
@@ -496,9 +524,10 @@ impl Machine {
                 _ = refresh.notified() => {}
                 _ = std::future::ready(()) => {}
             }
+            self.state.begin_snapshot(follower);
             let read = SnapshotRead {
                 state: &self.state,
-                id: self.state.begin_snapshot(),
+                follower,
             };
             let answer = self.keep("state.snapshot", json!({"machine": "all"})).await;
             if answer.is_err() {
@@ -506,7 +535,7 @@ impl Machine {
             }
             let answer = answer.ok();
             let ok = answer.is_some();
-            self.state.end_snapshot(read.id, answer);
+            self.state.end_snapshot(follower, answer);
             drop(read);
             if ok {
                 for target in unread_docs(&self.state.snapshot()) {
@@ -529,8 +558,7 @@ impl Machine {
         loop {
             if let Some(mut closed) = closed.take() {
                 self.state.keepd_seen.store(true, Ordering::SeqCst);
-                // Unlike `Instant`, this counts the time the phone sleeps.
-                let since = SystemTime::now();
+                let since = awake_or_asleep();
                 let reason = tokio::select! {
                     reason = closed.recv() => reason,
                     never = self.follow_snapshots() => match never {},
@@ -543,7 +571,7 @@ impl Machine {
                     missing,
                 });
                 // One that keeps dying right after it starts must not reset the backoff.
-                if since.elapsed().is_ok_and(|up| up >= KEEPD_RETRY_MAX) {
+                if awake_or_asleep() - since >= KEEPD_RETRY_MAX {
                     attempt = 0;
                 }
             }
@@ -579,10 +607,20 @@ impl Machine {
         Ok((opened.version, opened.closed))
     }
 
-    /// The connection that serves this machine now: this one, or the one that took over.
-    pub(crate) fn latest(self: &Arc<Self>) -> Arc<Machine> {
-        let active = self.state.active.lock().unwrap().upgrade();
-        active.unwrap_or_else(|| self.clone())
+    /// The connection that serves this machine now: this one, or the one that took over. It stays
+    /// open for the guard's life, even if the phone moves on: see `finish`.
+    pub(crate) async fn latest(self: &Arc<Self>) -> (Arc<Machine>, OwnedRwLockReadGuard<()>) {
+        let latest = || {
+            let active = self.state.active.lock().unwrap().upgrade();
+            active.unwrap_or_else(|| self.clone())
+        };
+        loop {
+            let machine = latest();
+            let step = machine.steps.clone().read_owned().await;
+            if Arc::ptr_eq(&machine, &latest()) {
+                return (machine, step);
+            }
+        }
     }
 
     fn stop_tasks(&self) {
@@ -628,6 +666,7 @@ impl Machine {
             pending: StdMutex::new(None),
             tasks: StdMutex::default(),
             keepd_wake: Notify::new(),
+            steps: Arc::default(),
         })
     }
 
@@ -813,6 +852,12 @@ impl Machine {
             && self.conn.try_lock().map(|g| g.is_some()).unwrap_or(true)
     }
 
+    /// `disconnect` once the steps that run on this connection are done.
+    pub async fn finish(self: Arc<Self>) {
+        let _done = self.steps.write().await;
+        self.clone().disconnect().await;
+    }
+
     /// Close the connection, or give up on a `connect` in progress. Final: dial again with a
     /// new `Machine`.
     pub async fn disconnect(self: Arc<Self>) {
@@ -925,6 +970,52 @@ mod tests {
         assert!((0..200).all(|n| keepd_retry_delay(n, false, true) == KEEPD_IDLE_RETRY));
         assert_eq!(keepd_retry_delay(200, false, false), KEEPD_IDLE_RETRY);
         assert_eq!(keepd_retry_delay(200, true, true), KEEPD_IDLE_RETRY);
+    }
+
+    fn offline(state: &Arc<MachineState>) -> Arc<Machine> {
+        let config = MachineConfig {
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            pinned_host_key: None,
+            client_version: String::new(),
+        };
+        Machine::new(config, state.clone(), Arc::new(Ignore))
+    }
+
+    #[tokio::test]
+    async fn a_step_keeps_the_connection_that_took_over_open() {
+        let state = crate::state::tests::state();
+        let (first, second, third) = (offline(&state), offline(&state), offline(&state));
+        *state.active.lock().unwrap() = Arc::downgrade(&second);
+        let (machine, step) = first.latest().await;
+        assert!(Arc::ptr_eq(&machine, &second));
+
+        // The phone moves on once more while the step waits for its answer.
+        *state.active.lock().unwrap() = Arc::downgrade(&third);
+        let finish = tokio::spawn(second.clone().finish());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!*second.closed.borrow());
+        assert!(Arc::ptr_eq(&first.latest().await.0, &third));
+        drop(step);
+        finish.await.unwrap();
+        assert!(*second.closed.borrow());
+    }
+
+    #[tokio::test]
+    async fn work_stops_when_the_caller_gives_up() {
+        let (alive, mut ended) = mpsc::unbounded_channel::<()>();
+        let work = on_rt_while_wanted(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), work)
+                .await
+                .is_err()
+        );
+        let end = tokio::time::timeout(Duration::from_secs(3), ended.recv()).await;
+        assert_eq!(end, Ok(None));
     }
 
     #[tokio::test]
