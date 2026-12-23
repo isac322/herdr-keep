@@ -7491,7 +7491,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const isDark = relLuminance(themeObj.colors?.surface || themeObj.background) < 0.25;
     assert.ok(typeof cols.ring === "string" && cols.ring.startsWith("#"), `${themeName}: defines ring token`);
     for (const bgKey of ["surface", "chrome", "popover", "raised"]) {
-      for (const fgKey of ["foreground", "muted", "dim"]) {
+      for (const fgKey of ["foreground", "muted", "text_muted", "dim"]) {
         const cr = contrastRatio(cols[fgKey], cols[bgKey]);
         assert.ok(
           cr >= 4.5,
@@ -7521,7 +7521,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         ["fg", ["surface", "chrome", "popover", "raised", "selected"]],
         ["muted", ["surface", "chrome", "popover", "raised", "selected"]],
         ["dim", ["surface", "chrome", "popover", "raised", "selected"]],
-        ["accentText", ["surface", "chrome", "popover", "raised", "selected", "accentSurface"]],
+        ["accentText", ["surface", "chrome", "popover", "raised", "selected", "segOn", "accentSurface"]],
         ["working", ["workingSurface", "popover", "chrome", "selected"]],
         ["blocked", ["blockedSurface", "popover", "chrome", "selected"]],
         ["done", ["doneSurface", "popover", "chrome", "selected"]],

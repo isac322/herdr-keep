@@ -36,6 +36,7 @@ const IN_BOX = [
   ["resume", "set"],
   ["snzsleep", "snz"],
   ["snzresume", "snz"],
+  ["worktree", "any"],
 ];
 const EDGES = ["settle", "sleep", "resume", "snztimes", "wake", "snzsleep", "cleanup", "worktree"];
 
@@ -101,18 +102,27 @@ describe("Settings thread lifecycle (round 2)", () => {
                 h: s.h - 14,
               };
             });
-          for (const k of ["arc", "del"]) {
+          for (const k of ["arc", "del", "wt"]) {
             const n = nodeBox(tree, `set-lc-node-${k}`);
             assert.ok(
-              segments.some((s) => s.edge === "cleanup" && s.left === n.left + n.w / 2 && s.top + s.h === n.top),
+              segments.some((s) => s.edge === "cleanup" && s.left + s.w === n.left && s.top === n.top + n.h / 2),
               `${at}: the cleanup line reaches ${k}`
             );
           }
+          for (const edge of ["snztimes", "wake"]) {
+            const chip = nodeBox(tree, `set-lc-slot-${edge}`);
+            const [above, below] = ["act", "snz"].map((k) => nodeBox(tree, `set-lc-node-${k}`));
+            const lane = chip.left + chip.w / 2;
+            assert.ok(
+              chip.top - (above.top + above.h) >= 16 && below.top - (chip.top + chip.h) >= 16,
+              `${at}: ${edge}`
+            );
+            for (const n of [above, below])
+              assert.ok(lane > n.left && lane < n.left + n.w, `${at}: ${edge} meets both`);
+          }
           for (const [edge, from, to] of [
-            ["snztimes", "snz", "act"],
-            ["wake", "snz", "act"],
             ["settle", "act", "set"],
-            ["worktree", "any", "wt"],
+            ["cleanup", "set", "arc"],
           ]) {
             const [chip, a, b] = [`slot-${edge}`, `node-${from}`, `node-${to}`].map((id) =>
               nodeBox(tree, `set-lc-${id}`)
@@ -124,7 +134,10 @@ describe("Settings thread lifecycle (round 2)", () => {
           for (const [slot, k] of IN_BOX) {
             const [chip, n] = [`slot-${slot}`, `node-${k}`].map((id) => nodeBox(tree, `set-lc-${id}`));
             assert.ok(
-              chip.left === n.left + 12 && chip.left + chip.w <= n.left + n.w - 12 && chip.top + chip.h < n.top + n.h,
+              chip.left >= n.left + 12 &&
+                chip.left + chip.w <= n.left + n.w - 12 &&
+                chip.top > n.top &&
+                chip.top + chip.h < n.top + n.h,
               `${at}: ${slot} stands inside ${k}`
             );
           }

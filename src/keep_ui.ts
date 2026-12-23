@@ -1891,6 +1891,7 @@ export function C(): ThemePalette {
     tTok.input || "",
     tTok.foreground || "",
     tTok.muted || "",
+    tTok.text_muted || "",
     tTok.dim || "",
     tTok.disabled || "",
     tTok.rule_on_popover || "",
@@ -1929,16 +1930,20 @@ export function C(): ThemePalette {
         : "#dde2ec";
   const borderOpaque = compositeHex(rawBorder, surface, isDark ? "#1c212c" : "#dde2ec");
   const fg = resolveColor(tTok.foreground, surface, isDark ? "#f3f4f6" : "#111827");
-  const muted = resolveColor(tTok.muted, surface, isDark ? "#b6bdc9" : "#3f4957");
+  // The host paints every placeholder in the theme's `muted`, so Keep's themes set that to a hint tone
+  // and name the color of secondary text `text_muted`.
+  const muted = resolveColor(tTok.text_muted || tTok.muted, surface, isDark ? "#b6bdc9" : "#3f4957");
   const dim = resolveColor(tTok.dim, surface, isDark ? "#9aa3b2" : "#525965");
   // About 3:1 on popover and chrome: readable, but clearly apart from `dim` and `muted`.
   const disabled = resolveColor(tTok.disabled, popover, mixHex(popover, dim, isDark ? 0.58 : 0.7));
 
   const accent = resolveColor(tTok.accent, surface, isDark ? "#2563eb" : "#1d4ed8");
+  // On light the pale `selected` is too close to any gray track, so a chosen segment is a shade deeper.
+  const segOn = isDark ? selected : mixHex(selected, accent, 0.08);
   const accentTextFallback = isDark ? (tTok.accent ? accent : "#60a5fa") : accent;
   const accentText = pickContrastColor(
     [tTok.accent_text, accentTextFallback, isDark ? mixHex(accent, "#ffffff", 0.45) : mixHex(accent, "#000000", 0.25)],
-    [surface, chrome, popover, raised, selected],
+    [surface, chrome, popover, raised, selected, segOn],
     isDark ? "#60a5fa" : "#1d4ed8"
   );
   const accentFg = resolveColor(tTok.accent_foreground, accent, "#ffffff");
@@ -1970,6 +1975,8 @@ export function C(): ThemePalette {
     raised,
     hover,
     selected,
+    segTrack: mixHex(raised, popover, isDark ? 0.5 : 0.2),
+    segOn,
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
     inputBg,
@@ -2372,15 +2379,14 @@ function fieldLine(c: ThemePalette, focused: boolean, invalid: boolean, quiet: b
   return quiet ? null : edgeLine("bottom", c.fieldLine, 1);
 }
 
-/** Leads a run of sub-agent tabs from the tab of their thread. */
+/** Stands between the tab of a thread and the group of its sub-agents, on neither fill. */
 export function branchMark(c: ThemePalette, id: string): Element {
   return h_flex()
     .id(id)
     .flex_none()
     .h_full()
-    .pl(8)
+    .px(6)
     .items_center()
-    .bg(c.tabGroup)
     .child(svg(I("corner-down-right")).size(UI.iconSm).flex_none().text_color(c.dim));
 }
 
@@ -2845,6 +2851,7 @@ export function zedBtn(
     icon = null,
     kbd = null,
     variant = "default",
+    hoverBg = null,
     size = "sm",
     flush = false,
     minW = null,
@@ -2866,6 +2873,8 @@ export function zedBtn(
     size?: "sm" | "xs" | string;
     flush?: boolean;
     minW?: number | null;
+    /** For a button on a surface whose own hover fill is `c.hover`. */
+    hoverBg?: Color | null;
     /** For a label of any length: the button shrinks and ends its label in an ellipsis. */
     maxW?: number | null;
     onClick?: (ev: ClickEvent, cx: Context) => void;
@@ -2908,6 +2917,8 @@ export function zedBtn(
     fg = c.muted;
     hovBg = c.hover;
   }
+
+  if (hoverBg) hovBg = hoverBg;
 
   if (disabled && !busy) {
     // A primary keeps its bounds, in a fill that no enabled button has.
@@ -3732,7 +3743,8 @@ export function machineIcon(machine: string | null | undefined): "monitor" | "se
 }
 
 /** Color of an agent's own state, for the dot of a thread or sub-agent tab. */
-export function activityColor(c: ThemePalette, status: string | null | undefined): Color {
+/** A finished turn is green only until it has been seen (`unread`), as in `renderCompletion`. */
+export function activityColor(c: ThemePalette, status: string | null | undefined, unread = false): Color {
   switch (status) {
     case "pending_approval":
       return c.blocked;
@@ -3743,7 +3755,7 @@ export function activityColor(c: ThemePalette, status: string | null | undefined
     case "failed":
       return c.error;
     case "completed":
-      return c.done;
+      return unread ? c.done : c.dim;
     default:
       return c.dim;
   }
@@ -4553,6 +4565,13 @@ export function zedSwitch(
   });
 }
 
+/** One of a few stored choices, chosen: a segment, an agent chip, a view. `el` must be `relative()`. */
+export function chosenLook(c: ThemePalette, el: Element, enabled = true): Element {
+  return el
+    .bg(enabled ? c.segOn : mixHex(c.raised, c.fg, 0.08))
+    .child(edgeLine("bottom", enabled ? c.selRail : c.disabled));
+}
+
 export function zedSeg<T extends string = string>(
   c: ThemePalette,
   idPrefix: string,
@@ -4566,7 +4585,7 @@ export function zedSeg<T extends string = string>(
     allow,
   }: { flush?: boolean; h?: number; enabled?: boolean; allow?: UiAllowFn<any> } = {}
 ): Element {
-  let box = h_flex().flex_none().rounded(0).bg(c.raised).overflow_hidden().items_stretch();
+  let box = h_flex().flex_none().rounded(0).bg(c.segTrack).overflow_hidden().items_stretch();
   if (idPrefix) box = box.id(idPrefix);
   box = flush ? box.h_full() : box.h(h);
   const selPrim = mountPrimitive(idPrefix, createSelection, {
@@ -4599,12 +4618,13 @@ export function zedSeg<T extends string = string>(
           .px(8)
           .role("button")
           .aria_selected(on)
-          .bg(on ? (enabled ? c.selected : mixHex(c.raised, c.fg, 0.08)) : "#00000000")
+          .relative()
           .flex()
           .items_center()
           .justify_center()
           .text_size(UI.fsControl)
           .text_color(enabled ? (on ? c.accentText : c.muted) : on ? c.dim : mixHex(c.disabled, c.dim, 0.4));
+        if (on) cell = chosenLook(c, cell, enabled);
         if (enabled) {
           cell = cell
             .cursor_pointer()
@@ -4963,8 +4983,8 @@ export function editorSyntaxColors(on: Color[] = []): Record<string, string> {
     boolean: ansi(6),
     constant: ansi(6),
     variable: th.foreground,
-    operator: th.muted,
-    punctuation: th.muted,
+    operator: th.text_muted || th.muted,
+    punctuation: th.text_muted || th.muted,
   };
   const out: Record<string, string> = {};
   for (const [kind, color] of Object.entries(map)) if (color) out[kind] = color;

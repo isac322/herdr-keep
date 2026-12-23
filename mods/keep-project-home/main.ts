@@ -1844,22 +1844,24 @@ export default class KeepProjectHome extends View {
           });
       };
 
+      // Inside the field, so the field starts on the same edge as the launch bar below it.
+      const inputLabel = (): Element =>
+        div()
+          .pl(10)
+          .pr(12)
+          .flex_none()
+          .text_size(UI.fsSub)
+          .font_medium()
+          .text_color(isOnline ? c.dim : c.disabled)
+          .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"));
+
       const inputRow = (): Element =>
         h_flex()
           .id("ph-input-row")
           .w_full()
           .h(UI.inputH)
-          .gap(8)
           .items_center()
-          .child(
-            div()
-              .w(48)
-              .flex_none()
-              .text_size(UI.fsSub)
-              .font_medium()
-              .text_color(isOnline ? c.muted : c.disabled)
-              .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"))
-          )
+          .when(!isOnline, (row) => row.child(inputLabel()))
           .child(
             isOnline
               ? zedInputBar(c, {
@@ -1870,6 +1872,7 @@ export default class KeepProjectHome extends View {
                   flush: true,
                   flex: true,
                   onChrome: !c.isDark,
+                  leading: inputLabel(),
                   inputPadX: 10,
                   // Always reserved, so typing never changes the field's width.
                   trailing: h_flex()
@@ -1901,7 +1904,7 @@ export default class KeepProjectHome extends View {
                   enabled: false,
                   flex: true,
                   hFull: true,
-                  px: 10,
+                  px: 0,
                   textColor: c.disabled,
                 })
           );

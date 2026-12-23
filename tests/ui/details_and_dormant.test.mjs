@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeProps } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -86,10 +86,8 @@ describe("Banner, details & AgentInfo.since timing", () => {
         const dmSnzTxt = collectText(dmSnzTree).join(" ");
         assert.ok(dmSnzIds.includes("dormant-resume-keep"), "Dormant snoozed bar offers to resume in Snoozed");
         assert.ok(
-          collectText(findById(dmSnzTree, "dormant-resume-primary").node)
-            .join(" ")
-            .includes(core.t("dormant.activeAndResume")),
-          "Dormant snoozed primary button says where the thread goes"
+          collectText(findById(dmSnzTree, "dormant-resume-primary").node).join(" ").includes(core.t("common.resume")),
+          "Dormant snoozed primary button resumes"
         );
         assert.ok(
           dmSnzTxt.includes(core.t("dormant.statusSnoozed")),
@@ -199,6 +197,29 @@ describe("Banner, details & AgentInfo.since timing", () => {
       const headTree = getTree();
       assert.ok(collectIds(headTree).includes("dt-head"), "Details renders the shared 40px location bar");
       assert.ok(collectText(headTree).includes("Active Thread"), "Details location bar names the focused thread");
+
+      // A result is green until it is seen, then grey, as in the lists.
+      const prevSession = core.getState().sessions.tb1;
+      const completedColor = (unread) => {
+        core.mutateState((d) => {
+          d.sessions.tb1 = { ...prevSession, ownActivity: "completed", effectiveActivity: "completed", unread };
+        });
+        const find = (node) => {
+          const kids = nodeChildren(node);
+          if (kids.includes(core.t("badge.completed"))) return nodeProps(node).text_color;
+          for (const kid of kids) {
+            const color = find(kid);
+            if (color) return color;
+          }
+          return null;
+        };
+        return find(getTree());
+      };
+      assert.equal(completedColor(true), core.C().done);
+      assert.equal(completedColor(false), core.C().dim);
+      core.mutateState((d) => {
+        d.sessions.tb1 = prevSession;
+      });
 
       // Missing thread: an explicit empty state instead of blank sections.
       const savedSpaces = host.spaces;

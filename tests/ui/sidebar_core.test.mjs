@@ -362,7 +362,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const heldHead = drv.collectText(drv.findById(held, "sec-hdr-settled").node);
       assert.ok(heldHead.includes("2") && heldHead.includes(drv.core.t("sidebar.showMore", { n: 1 })));
       assert.equal(drv.findById(held, "sb-dock-sash").node, null, "One held row needs no sash");
-      drv.clickElement(held, "sec-hdr-settled");
+      drv.clickElement(held, "sb-more-settled");
       const opened = open("r2");
       assert.deepEqual([shelfRows(opened).length, bodyH(opened)], [2, 84]);
       drv.clickElement(opened, "sec-hdr-settled");
@@ -370,6 +370,44 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       open("r0");
       assert.equal(bodyH(open("r0")), 0);
     } finally {
+      view.close();
+    }
+  });
+
+  test("A project head counts its threads that wait for the user, open or folded", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core } = drv;
+    const { view, cx, open } = mountList(drv, 3, 900);
+    try {
+      core.updateSettings({ boringSidebarEnabled: true });
+      const counts = () => {
+        const tree = open("r0");
+        return drv
+          .collectIds(tree)
+          .filter((id) => id.startsWith("pg-attn-"))
+          .map((id) => drv.collectText(drv.findById(tree, id).node).join(""));
+      };
+      assert.deepEqual(counts(), []);
+      core.mutateState((d) => {
+        for (const [id, ownActivity] of [
+          ["r1", "pending_approval"],
+          ["r2", "awaiting_input"],
+        ]) {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+            ownActivity,
+            effectiveActivity: ownActivity,
+            isOwnBlocked: true,
+          });
+        }
+      });
+      assert.deepEqual(counts(), ["2"]);
+      const chevron = drv.collectIds(view.render(cx)).find((id) => id.startsWith("pg-chevron-"));
+      drv.clickElement(view.render(cx), chevron);
+      assert.deepEqual(counts(), ["2"]);
+      drv.clickElement(view.render(cx), chevron);
+    } finally {
+      core.updateSettings({ boringSidebarEnabled: false });
       view.close();
     }
   });
@@ -1892,7 +1930,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         "keep-dormant disables resume click while resumingByTab is active"
       );
       assert.ok(
-        collectText(resumeBtn).join(" ").includes(core.t("dormant.resumeSession")),
+        collectText(resumeBtn).join(" ").includes(core.t("common.resume")),
         "keep-dormant keeps the button's label while resuming"
       );
       dormBusyView.close?.();
@@ -2917,7 +2955,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         });
       });
       const headText = () => drv.collectText(findById(view.render(cx), "sec-hdr-working").node);
-      assert.ok(headText().includes(`2 · ${core.t("sidebar.pinnedAbove", { n: 1 })}`));
+      assert.ok(headText().includes(`3 · ${core.t("sidebar.pinnedAbove", { n: 1 })}`));
       const hover = (on) => nodeHandler(findById(view.render(cx), "sb-top-region").node, "hover")(on, cx);
       hover(true);
       assert.equal(body(560).h, 84, "The shelf does not move under the pointer");
@@ -2929,12 +2967,16 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(shown().length, 1);
       assert.ok(headText().includes(core.t("sidebar.showMore", { n: 1 })));
       assert.ok(
-        headText().some((text) => text.startsWith("2 · ")),
-        "The count stays the shelf's own"
+        headText().some((text) => text.startsWith("3 · ")),
+        "The count holds every working thread"
       );
-      hover(true);
       drv.clickElement(view.render(cx), "sec-hdr-working");
-      assert.equal(shown().length, 2, "The head shows the rest, also under the pointer");
+      assert.equal(shown().length, 0, "The head folds a capped shelf too");
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(shown().length, 1);
+      hover(true);
+      drv.clickElement(view.render(cx), "sb-more-working");
+      assert.equal(shown().length, 2, "The button shows the rest, also under the pointer");
       assert.ok(!headText().includes(core.t("sidebar.showMore", { n: 1 })));
       hover(false);
       assert.equal(shown().length, 2, "It stays open");

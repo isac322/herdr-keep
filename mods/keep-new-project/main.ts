@@ -47,6 +47,7 @@ import {
   zedNotice,
   machineIcon,
   zedDialogFrame,
+  zedDlgHead,
   createViewScope,
   AsyncLoader,
   normalizeKey,
@@ -782,7 +783,8 @@ export default class KeepNewProject extends View {
         : this.fallbackNotice;
       this.rowsSeen = Math.max(this.rowsSeen, items.length, this.discoveredRepos.length);
       const toolbarH = UI.ctlH + 2 * 8 + 1;
-      const chromeH = UI.dlgHeadH + toolbarH + UI.dlgActionH + 2 * UI.menuPadY + 2;
+      // Title and machine tabs, then the search row.
+      const chromeH = 2 * UI.dlgHeadH + toolbarH + UI.dlgActionH + 2 * UI.menuPadY + 2;
 
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
@@ -820,8 +822,16 @@ export default class KeepNewProject extends View {
           .bg(c.popover)
           .overflow_hidden()
           .child(
+            zedDlgHead(c, {
+              title: t("newProject.title"),
+              closeId: "np-close",
+              onClose: () => safeCloseOverlay(this.liveProps().overlay),
+            })
+          )
+          .child(
             h_flex()
               .flex_none()
+              .w_full()
               .h(UI.dlgHeadH)
               .items_stretch()
               .child(
@@ -862,40 +872,24 @@ export default class KeepNewProject extends View {
                       );
                     })
                   )
-                  .child(
-                    zedInteractive(
-                      h_flex()
-                        .h_full()
-                        .px(8)
-                        .gap(4)
-                        .items_center()
-                        .hover((sh) => sh.bg(c.hover))
-                        .child(svg(I("plus")).size(UI.iconSm).flex_none().text_color(c.muted))
-                        .child(
-                          div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(t("newProject.hostShort"))
-                        ),
-                      {
-                        id: "np-m-add",
-                        role: "button",
-                        label: t("newProject.hostShort"),
-                        onClick: () => {
-                          safeCloseOverlay(this.liveProps().overlay);
-                          run("mod.open", { name: "machine-add" });
-                        },
-                      }
-                    )
-                  )
               )
               .child(
-                zedIconBtn(c, {
-                  id: "np-close",
-                  icon: "x",
-                  tip: t("common.close"),
-                  flush: true,
-                  size: UI.dlgHeadH,
-                  iconSize: 14,
-                  onClick: () => safeCloseOverlay(this.liveProps().overlay),
-                })
+                h_flex()
+                  .flex_none()
+                  .px(UI.inset)
+                  .items_center()
+                  .child(
+                    zedBtn(c, {
+                      id: "np-m-add",
+                      label: t("projectHome.addMachine"),
+                      icon: "server",
+                      size: "xs",
+                      onClick: () => {
+                        safeCloseOverlay(this.liveProps().overlay);
+                        run("mod.open", { name: "machine-add" });
+                      },
+                    })
+                  )
               )
           )
           .child(
@@ -959,13 +953,14 @@ export default class KeepNewProject extends View {
                 bar: "fill",
                 padY: items.length > 0 ? UI.menuPadY : 0,
                 children: [
-                  ...(this.scanning && items.length === 0 ? [zedEmpty(c, { title: t("newProject.scanning") })] : []),
-                  ...(!this.scanning && !this.error && items.length === 0
+                  ...(items.length === 0 && (this.scanning || !this.error)
                     ? [
-                        zedEmpty(c, {
-                          title: t(this.query.trim() ? "newProject.noMatches" : "newProject.noRepos"),
-                          hint: t("newProject.addHint"),
-                        }),
+                        this.query.trim() && !this.scanning
+                          ? zedEmpty(c, { title: t("newProject.noMatches"), hint: t("newProject.addHint") })
+                          : zedEmpty(c, {
+                              title: t("newProject.startTitle"),
+                              hint: t(this.scanning ? "newProject.scanning" : "newProject.noRepos"),
+                            }),
                       ]
                     : []),
                   ...items.map((item, i) => {

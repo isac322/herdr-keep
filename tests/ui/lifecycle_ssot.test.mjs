@@ -3507,7 +3507,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         assert.ok(dmTxt.includes(core.t("dormant.statusWoke")), "27b: keep-dormant renders dormant.statusWoke");
         const dmPrimaryTxt = collectText(findById(dmTree, "dormant-resume-primary")?.node).join(" ");
         assert.ok(
-          dmPrimaryTxt.includes(core.t("dormant.resumeSession")),
+          dmPrimaryTxt.includes(core.t("common.resume")),
           "27b: keep-dormant primary button shows Resume Session"
         );
         assert.ok(!dmIds.includes("dormant-resume-keep"), "27b: keep-dormant omits Resume here when woke");

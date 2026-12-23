@@ -398,6 +398,8 @@ describe("pull request list", () => {
       [3, 2, 1]
     );
     view.loading = false;
+    view.prs = [{ ...list[0], state: "OPEN", isDraft: true }];
+    assert.ok(drv.collectText(view.render(drv.makeCx())).includes("Draft"), "a draft says so in its row");
     view.prs = list;
     const height = (filter) => {
       view.filter = filter;

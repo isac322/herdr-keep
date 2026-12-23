@@ -50,9 +50,9 @@ import {
 } from "../../src/keep_core.ts";
 import type { ChildAgentView, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
-function statusDot(c: ThemePalette, status: string | undefined): Element {
+function statusDot(c: ThemePalette, status: string | undefined, unread = false): Element {
   const st = status || "idle";
-  const dotColor = activityColor(c, st);
+  const dotColor = activityColor(c, st, unread);
   const isPulsing = st === "working" || st === "pending_approval" || st === "awaiting_input";
   return div()
     .w(10)
@@ -420,7 +420,7 @@ export default class KeepSubtabs extends View {
         if (!showRightFileZone || this._barWidth <= 0) return false;
         let sessChildrenW = 0;
         for (const ch of children) sessChildrenW += this._childWidths[ch.address] || 110;
-        const sessNaturalW = this._mainAnchorWidth + (children.length > 0 ? 21 + sessChildrenW : 0) + 16;
+        const sessNaturalW = this._mainAnchorWidth + (children.length > 0 ? 26 + sessChildrenW : 0) + 16;
         let filesNaturalW = 0;
         for (const ft of openFiles) {
           filesNaturalW += this._fileTabWidths[fileTabKey(ft.path, ft.machine)] || 138;
@@ -475,7 +475,7 @@ export default class KeepSubtabs extends View {
             const zoom = hostZoom();
             this._mainAnchorWidth = sz.width / zoom;
           })
-          .child(statusDot(c, ownStatus))
+          .child(statusDot(c, ownStatus, Boolean(view?.unread)))
           .child(
             flexTruncateText(t("subtabs.parentTab"), {
               size: UI.fsSub,

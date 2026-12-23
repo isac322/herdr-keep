@@ -171,6 +171,8 @@ const PROJECT_ROW_H = 58;
 const PROJECT_HEAD_H = UI.sectionHeadH;
 /** Space above each shelf head, in place of a line. */
 const SHELF_GAP = 4;
+/** An xs button's own padding, taken back so its label ends at the inset. */
+const MORE_PAD = 8;
 /** Room an empty top list asks for: a title and two small buttons. */
 const EMPTY_LIST_H = 134;
 /** Space above every project but the first. */
@@ -191,8 +193,10 @@ const RAIL_W = 3;
 const ROW_PAD = UI.inset - RAIL_W;
 /** Bar padding beside an icon button, whose own padding completes the inset. */
 const BAR_PAD = UI.inset - (UI.iconBtn - UI.icon) / 2;
-/** By Project rows step in from their project's head. */
-const GROUP_INDENT = 12;
+/** The arrow's column on a project head, before its tile. */
+const PROJECT_ARROW_W = 12;
+/** By Project rows step in past their project's tile, so its name leads them. */
+const GROUP_INDENT = PROJECT_ARROW_W + 12;
 /** What a card's text column gives up of the sidebar's width: both insets, the icon column and its gap. */
 const CARD_TEXT_INSET = 55;
 /** Rows this far outside the visible part of a list are drawn, the rest only hold their place. */
@@ -1019,7 +1023,6 @@ export default class KeepSidebar extends View {
       trailing?: Element;
       bg: Color;
       holdsActive?: boolean;
-      onToggle?: () => void;
     }
   ): Element {
     return div()
@@ -1036,7 +1039,7 @@ export default class KeepSidebar extends View {
           trailing: opts.trailing,
           expanded: opts.expanded,
           bg: opts.holdsActive ? c.selected : opts.bg,
-          onToggle: opts.onToggle ?? (() => this.toggleSection(key)),
+          onToggle: () => this.toggleSection(key),
         })
       )
       .when(Boolean(opts.holdsActive), (el) =>
@@ -1239,8 +1242,7 @@ export default class KeepSidebar extends View {
       return c.done;
     }
     if (sec === "working") return c.working;
-    if (sec === "settled") return c.done;
-    if (sec === "snoozed") return c.dim;
+    if (sec === "settled" || sec === "snoozed") return c.dim;
     return c.accent;
   }
 
@@ -3539,6 +3541,9 @@ export default class KeepSidebar extends View {
                   )
               );
             if (!showActions && getQaFrameCollector()) buildActions();
+            const asking = pg.rows.filter(
+              (r) => r.badge?.id === "pending_approval" || r.badge?.id === "awaiting_input"
+            );
             const headBg = isMarked ? c.selected : menuOpen ? c.hover : c.chrome;
             const rowBase = h_flex()
               .id(`pg-row-${pg.key}`)
@@ -3553,9 +3558,8 @@ export default class KeepSidebar extends View {
               .items_center()
               .child(
                 zedDisclosureHeader(
-                  // The arrow, the tile and the name share the columns of the shelf arrows, agent icons and titles.
                   h_flex()
-                    .w(ROW_PAD + GROUP_INDENT)
+                    .w(ROW_PAD + PROJECT_ARROW_W)
                     .pl(ROW_PAD)
                     .h_full()
                     .flex_none()
@@ -3607,6 +3611,19 @@ export default class KeepSidebar extends View {
                       })
                     )
                     .when(pg.rows.length > 0, (e3) => e3.child(zedKbd(c, `${pg.rows.length}`, c.muted)))
+                    .when(asking.length > 0, (e3) =>
+                      e3.child(
+                        zedPill(c, {
+                          id: `pg-attn-${pg.key}`,
+                          label: `${asking.length}`,
+                          icon: "alert-circle",
+                          tone: asking.some((r) => r.badge?.id === "pending_approval") ? "blocked" : "indigo",
+                          size: "xs",
+                          fontWeight: "semibold",
+                          tooltip: t("sideHead.nextWaiting", { n: asking.length }),
+                        })
+                      )
+                    )
                     .when(Boolean(countTxt), (e3) => e3.child(zedPill(c, { label: countTxt, size: "xs" })))
                     .when(!countTxt && !pg.isMultiMachine && Boolean(pg.machine), (e3) =>
                       e3.child(zedPill(c, { label: `@${pg.machine}`, size: "xs" }))
@@ -3742,34 +3759,34 @@ export default class KeepSidebar extends View {
         });
         return { rows, contentH };
       };
-      // A shut shelf that shows the open thread's row stands open and offers the rest. The count is the shelf's own.
+      // The arrow folds the shelf; a button of its own shows the rows that a shut or capped shelf hides.
       const shelfHead = (
         key: "working" | "snoozed" | "settled",
         label: string,
         rows: ShelfRow[],
         folded: boolean,
         note = "",
-        /** Shows the rest of an open shelf that holds one row. */
-        onMore: (() => void) | undefined = undefined
+        onMore: () => void = () => this.toggleSection(key)
       ) => {
-        const total = rows.length;
-        const partial = folded && rows.some((r) => r.drawn);
+        const drawn = rows.filter((r) => r.drawn).length;
+        const hidden = rows.length - drawn;
         const pinned = key === "working" ? pinnedRows.filter((i) => i.isWorkingNow).length : 0;
-        const count = pinned > 0 ? `${total} · ${t("sidebar.pinnedAbove", { n: pinned })}` : total;
+        const count = pinned > 0 ? `${rows.length + pinned} · ${t("sidebar.pinnedAbove", { n: pinned })}` : rows.length;
         const trailing =
-          (partial || onMore) && total > 1
-            ? zedKbd(c, t("sidebar.showMore", { n: total - 1 }), c.muted)
+          drawn === 1 && hidden > 0
+            ? zedBtn(c, {
+                id: `sb-more-${key}`,
+                label: t("sidebar.showMore", { n: hidden }),
+                variant: "ghost",
+                size: "xs",
+                // The head under it has the usual hover fill.
+                hoverBg: c.borderStrong,
+                onClick: onMore,
+              }).mr(-MORE_PAD)
             : note
               ? zedKbd(c, note)
               : undefined;
-        return this.sectionHead(c, key, {
-          label,
-          count,
-          expanded: !folded || partial,
-          trailing,
-          bg: c.chrome,
-          onToggle: onMore,
-        });
+        return this.sectionHead(c, key, { label, count, expanded: !folded, trailing, bg: c.chrome });
       };
       if (q.length === 0) {
         if (!s.boringSidebarEnabled && workingRows.length > 0) {
@@ -5081,7 +5098,7 @@ export default class KeepSidebar extends View {
                       : h_flex()
                           .id("sb-footer-mode")
                           .flex_none()
-                          .bg(c.raised)
+                          .bg(c.segTrack)
                           .children(
                             modeTabs.map((tab) =>
                               zedIconBtn(c, {
@@ -5090,6 +5107,8 @@ export default class KeepSidebar extends View {
                                 tip: tab.label,
                                 size: "sm",
                                 active: tab.value === mode,
+                                activeBg: c.segOn,
+                                activeUnderline: c.selRail,
                                 onClick: () => setMode(tab.value),
                               })
                             )

@@ -224,6 +224,7 @@ import {
   bindPopupEscapeKey,
   zedSwitch,
   zedSeg,
+  chosenLook,
   zedStepper,
   SIDEBAR_MOTION,
   planSidebarMotion,
@@ -409,6 +410,7 @@ export {
   bindPopupEscapeKey,
   zedSwitch,
   zedSeg,
+  chosenLook,
   zedStepper,
   SIDEBAR_MOTION,
   planSidebarMotion,
@@ -1660,7 +1662,8 @@ export function renderLaunchBar(
         .px(8)
         .gap(6)
         .items_center()
-        .bg(on ? c.selected : "#00000000")
+        .relative()
+        .when(on, (el) => chosenLook(c, el, enabled))
         .hover((sh) => {
           if (!on && enabled) sh.bg(c.hover);
         })
@@ -1698,7 +1701,9 @@ export function renderLaunchBar(
       .gap(6)
       .items_center()
       .justify_center()
-      .bg(menuOpen ? c.hover : named ? c.selected : "#00000000")
+      .relative()
+      .when(named && !menuOpen, (el) => chosenLook(c, el, enabled))
+      .when(menuOpen, (el) => el.bg(c.hover))
       .hover((sh) => {
         if (enabled && !menuOpen && !named) sh.bg(c.hover);
       })

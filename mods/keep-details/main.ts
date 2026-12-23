@@ -323,7 +323,11 @@ export default class KeepDetails extends View {
     const stateRows: Array<() => Element> = [];
     // A sleeping thread has no agent state; the Terminal row says it sleeps.
     if (info.badge?.label && info.badge.id !== "sleeping") {
-      stateRows.push(() => this.kv(c, t("details.badge"), info.badge.label, { valColor: info.badge.color }));
+      // Green only until the result is seen, as `renderCompletion` marks it in the lists.
+      const seen = info.badge.id === "completed" && !info.unread;
+      stateRows.push(() =>
+        this.kv(c, t("details.badge"), info.badge.label, { valColor: seen ? c.dim : info.badge.color })
+      );
       const since = threadStateSince(info);
       if (since) {
         if (!this.collapsed.state) this._shownSince = since;

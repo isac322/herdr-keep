@@ -153,7 +153,7 @@ function labelWidth(text: string): number {
 /** A sub-agent tab without its name: padding, icon, dot and edge. */
 const SUBTAB_CHROME_W = 58;
 /** The mark before the first sub-agent tab. */
-const BRANCH_MARK_W = 22;
+const BRANCH_MARK_W = 26;
 const TAB_ICON = 15;
 
 /** What every thread and sub-agent tab starts with: the agent, and a dot that is larger the more it matters. */
@@ -161,13 +161,12 @@ function agentAndDot(
   c: ThemePalette,
   icon: Element,
   activity: string | undefined,
-  blocked = activity === "pending_approval" || activity === "awaiting_input",
-  dotId = ""
+  { unread = false, blocked = activity === "pending_approval" || activity === "awaiting_input", dotId = "" } = {}
 ): Element {
   let dot = div()
     .size(blocked || activity === "failed" ? 10 : activity === "working" ? 8 : 6)
     .rounded_full()
-    .bg(activityColor(c, activity))
+    .bg(activityColor(c, activity, unread))
     .transition("width", { duration: 140, easing: "ease-out" })
     .transition("height", { duration: 140, easing: "ease-out" });
   if (dotId) dot = dot.id(dotId);
@@ -1254,9 +1253,9 @@ export default class KeepHeader extends View {
                 agentAndDot(
                   c,
                   renderAgentIcon(info.agent, TAB_ICON, { c }),
-                  info.ownActivity,
-                  info.isOwnBlocked,
-                  "hdr-activity-dot"
+                  // An unread mark can stand over an idle agent.
+                  info.unread && info.ownActivity === "idle" ? "completed" : info.ownActivity,
+                  { unread: Boolean(info.unread), blocked: info.isOwnBlocked, dotId: "hdr-activity-dot" }
                 ).id("hdr-thread-agent")
               )
               .child(
@@ -1481,13 +1480,15 @@ export default class KeepHeader extends View {
                                     },
                                   }
                                 );
-                                // One tone under the sub-agents, led by a branch from their parent's tab.
-                                return h_flex()
-                                  .h_full()
-                                  .flex_none()
-                                  .bg(c.tabGroup)
-                                  .when(idx === 0, (el) => el.child(branchMark(c, "hdr-subtabs-branch")))
-                                  .child(subTab);
+                                // One tone under the sub-agents, after a branch from their parent's tab.
+                                const cell = h_flex().h_full().flex_none().bg(c.tabGroup).child(subTab);
+                                return idx > 0
+                                  ? cell
+                                  : h_flex()
+                                      .h_full()
+                                      .flex_none()
+                                      .child(branchMark(c, "hdr-subtabs-branch"))
+                                      .child(cell);
                               }),
                               ...leftFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, false)),
                             ])

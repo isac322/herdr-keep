@@ -379,7 +379,7 @@ export default class KeepPullRequests extends View {
             flexTruncateText(pr.title, {
               size: UI.fsControl,
               weight: "medium",
-              color: pr.state === "OPEN" ? c.fg : c.muted,
+              color: pr.state === "OPEN" && !pr.isDraft ? c.fg : c.muted,
             })
           )
           .child(
@@ -387,6 +387,9 @@ export default class KeepPullRequests extends View {
               .max_w(200)
               .flex_none()
               .child(flexTruncateText(place, { size: UI.fsMeta, color: c.dim, align: "right", flex: false }))
+          )
+          .when(pr.state === "OPEN" && Boolean(pr.isDraft), (el) =>
+            el.child(div().flex_none().text_size(UI.fsMeta).font_semibold().text_color(c.muted).child(vis.state))
           )
           .when(hasThreads, (el) =>
             el.child(

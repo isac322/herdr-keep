@@ -510,8 +510,8 @@ export default class KeepHandoff extends View {
   }
 
   /**
-   * One line of the notice above the action: what happens, then why or what to do about it. A
-   * problem that stops the switch is red; `command` can be copied to run on the other machine.
+   * One line of the notice above the action: what happens, then why or what to do about it. Only a
+   * problem that stops the switch is red and filled; `command` can be copied to run on the other machine.
    */
   private issueRow(
     c: ThemePalette,
@@ -548,7 +548,7 @@ export default class KeepHandoff extends View {
             div()
               .text_size(UI.fsSub)
               .font_medium()
-              .text_color(blocking ? c.error : c.fg)
+              .text_color(blocking ? c.error : c.blocked)
               .child(title)
           )
           .when(Boolean(hint), (x) => x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint)))
@@ -1148,7 +1148,7 @@ export default class KeepHandoff extends View {
                         .child(fate)
                     )
                     .when(blockRows.length > 0, (x) => x.child(this.notice(blockRows).bg(c.errorSurface)))
-                    .when(warnRows.length > 0, (x) => x.child(this.notice(warnRows).bg(c.blockedSurface)))
+                    .when(warnRows.length > 0, (x) => x.child(this.notice(warnRows)))
                 )
             )
           )

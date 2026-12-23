@@ -570,7 +570,7 @@ const LC_WIDEST: Record<LcEdgeId, ReadonlyArray<Partial<LcVals>>> = {
   worktree: [{ wcOn: true, wcOnDelete: true, wcOnClose: true }],
 };
 
-/** The three values a preset card names: settle · sleep · removal. */
+/** What a preset does, value by value: settle · sleep · removal. A card names two, its tooltip all. */
 function lcPresetParts(v: LcVals) {
   const settle =
     v.settleDays != null
@@ -611,19 +611,16 @@ function lcPresetParts(v: LcVals) {
       tooltip: sleep,
     },
     {
-      // This part speaks of threads; a rule that only removes worktrees keeps them.
       label:
-        !rules || v.action === "worktree_only"
-          ? t("settings.lcPillThreadsKept")
-          : v.wcSettledDays != null
-            ? t("settings.lcPillGoneShort", { act: lcCleanupName(v.action), n: v.wcSettledDays })
-            : lcCleanupName(v.action),
+        v.wcSettledDays != null
+          ? t("settings.lcPillGoneShort", { act: lcCleanupName(v.action), n: v.wcSettledDays })
+          : lcCleanupName(v.action),
       tooltip: gone,
     },
   ];
 }
 
-/** What happens to worktrees, under the line that speaks of threads. */
+/** What happens to worktrees, after the values that speak of threads. */
 function lcWorktreeLine(v: LcVals): string {
   const cleanup = lcCleanupOn(v);
   const del = v.wcOn && v.wcOnDelete;
@@ -643,25 +640,28 @@ const WC_DAYS_STEPPER_W = 96;
  * font size or the dialog width changes it. A chip on a line is a move between places; a chip inside a box
  * is a rule for the threads kept there. Sleep is such a rule: a sleeping thread stays Settled or Snoozed.
  */
-const LC_NODE_H = 40;
+const LC_NODE_H = 34;
 const LC_CHIP_H = 22;
 /** From one stacked chip to the next. */
-const LC_CHIP_STEP = 28;
+const LC_CHIP_STEP = 26;
 /** Bare line on each side of a chip: enough for the arrow head and a piece of the line. */
 const LC_LINE_END = 16;
-/** Height of the boxes on the thread's own path: a title and two chips. */
-const LC_PLACE_H = LC_NODE_H + LC_CHIP_STEP + LC_CHIP_H + 12;
-/** Where the cleanup line forks to its results, below the chip on it. */
-const LC_FORK_Y = LC_PLACE_H + 2 * LC_LINE_END + LC_CHIP_H;
-const LC_RESULT_TOP = LC_FORK_Y + 14;
-/** Between Archived and Deleted; the line to "Worktree removed" runs through it. */
-const LC_RESULT_GAP = 24;
-const LC_WORKTREE_TOP = LC_RESULT_TOP + LC_NODE_H + 20;
-const LC_GRAPH_H = LC_WORKTREE_TOP + LC_NODE_H;
+/** Between chips side by side. */
+const LC_CHIP_GAP = 6;
+/** Settled: a title and two chips under it. */
+const LC_SETTLED_H = LC_NODE_H + LC_CHIP_STEP + LC_CHIP_H + 10;
+/** From one result of the cleanup to the next, stacked at the right edge. */
+const LC_RESULT_STEP = LC_NODE_H + 4;
+/** From the cleanup fork to its results. */
+const LC_FORK_W = 14;
+/** The second row: Snoozed, and the rule for any thread. Their chips stand beside the title. */
+const LC_ROW2_TOP = 2 * LC_RESULT_STEP + LC_NODE_H + 8;
+const LC_GRAPH_H = LC_ROW2_TOP + LC_NODE_H;
 /** Padding, icon and gap around a node's text (12 + 14 + 8 on the left, 12 on the right). */
 const LC_NODE_PAD = 46;
-/** Boxes of one width: the places with their chips, Active, and the two results. */
-const LC_WIDTH_OF: Record<LcNodeId, 0 | 1 | 2 | 3> = { snz: 0, any: 0, act: 1, set: 2, wt: 2, arc: 3, del: 3 };
+/** Boxes whose titles are measured together: the three results share one width. */
+const LC_WIDTH_OF: Record<LcNodeId, number> = { snz: 0, any: 1, act: 2, set: 3, arc: 4, del: 4, wt: 4 };
+const LC_WIDTHS = [0, 1, 2, 3, 4] as const;
 const LC_NODE_META: Record<LcNodeId, { key: string; sub: string | null; icon: string }> = {
   act: { key: "settings.lcNodeActive", sub: null, icon: ACTION_ICON.resume },
   snz: { key: "settings.lcNodeSnoozed", sub: null, icon: ACTION_ICON.snooze },
@@ -669,7 +669,7 @@ const LC_NODE_META: Record<LcNodeId, { key: string; sub: string | null; icon: st
   set: { key: "settings.lcNodeSettled", sub: null, icon: ACTION_ICON.settle },
   arc: { key: "settings.lcNodeArchived", sub: "settings.lcSubArchived", icon: ACTION_ICON.archive },
   del: { key: "settings.lcNodeDeleted", sub: "settings.lcSubDeleted", icon: ACTION_ICON.delete },
-  wt: { key: "settings.lcNodeWorktree", sub: "settings.lcSubWorktree", icon: "git-branch" },
+  wt: { key: "settings.wcActWtOnly", sub: "settings.lcSubWorktree", icon: "git-branch" },
 };
 /** The rules in the order the narrow list shows them: along the thread's path, then the worktree rule. */
 const LC_EDGES: readonly LcEdgeId[] = [
@@ -695,13 +695,19 @@ const LC_SLOTS: readonly LcSlotId[] = [
   "cleanup",
   "worktree",
 ];
-/** Chips that stand in their box, on its left edge, instead of on a line. */
-const LC_IN_BOX: ReadonlySet<LcSlotId> = new Set(["snzsleep", "snzresume", "sleep", "resume"]);
+/** Chips that stand in their box, on the left of their slot, instead of on a line. */
+const LC_IN_BOX: Partial<Record<LcSlotId, true>> = {
+  snzsleep: true,
+  snzresume: true,
+  sleep: true,
+  resume: true,
+  worktree: true,
+};
 const lcSlotEdge = (slot: LcSlotId): LcEdgeId => (slot === "snzresume" ? "resume" : slot);
 
 /** Text widths the layout needs, measured by hidden probes beside the graph. */
 interface LcMeasure {
-  /** Widest title or subtitle per box width. */
+  /** Widest title or subtitle per entry of LC_WIDTHS. */
   box: number[];
   /** Widest chip per edge, padding and icon included. */
   chip: Record<LcEdgeId, number>;
@@ -719,7 +725,7 @@ interface LcGeom {
   nodes: Record<LcNodeId, { x: number; y: number; w: number; h: number }>;
   /** Center and reserved width. */
   chips: Record<LcSlotId, { x: number; y: number; w: number }>;
-  /** Where the cleanup line comes down from Settled. */
+  /** Where the cleanup line forks to its results. */
   forkX: number;
 }
 
@@ -729,46 +735,51 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
   const even = (w: number) => 2 * Math.ceil(w / 2);
   const chipW = (id: LcSlotId) => even(m.chip[lcSlotEdge(id)]);
   const box = m.box.map((w) => even(w) + LC_NODE_PAD);
-  const inBox = (id: LcSlotId) => chipW(id) + 2 * UI.inset;
-  const wSnz = Math.max(box[0], inBox("snzsleep"), inBox("snzresume"));
-  const wAct = box[1];
-  const wSet = Math.max(box[2], inBox("sleep"), inBox("resume"), 2 * box[3] + LC_RESULT_GAP);
-  const gapSnz = Math.max(chipW("snztimes"), chipW("wake")) + 2 * LC_LINE_END;
+  // Active stands over the Snooze and Wake chips. When room is short it ends a little after the Wake line.
+  const xSnooze = chipW("snztimes") / 2;
+  const xWake = chipW("snztimes") + 2 * LC_CHIP_GAP + chipW("wake") / 2;
+  const wSet = Math.max(box[3], Math.max(chipW("sleep"), chipW("resume")) + 2 * UI.inset);
   const gapSet = chipW("settle") + 2 * LC_LINE_END;
-  const slack = avail - (wSnz + gapSnz + wAct + gapSet + wSet);
-  if (slack < 0) return null;
-  const xAct = wSnz + gapSnz + 2 * Math.floor(slack / 4);
-  const xSet = avail - wSet;
-  const wResult = (wSet - LC_RESULT_GAP) / 2;
+  const gapOut = chipW("cleanup") + 2 * (LC_LINE_END + LC_FORK_W);
+  const room = avail - (gapSet + wSet + gapOut + box[4]);
+  const wAct = Math.min(room, Math.max(box[2], xWake + chipW("wake") / 2));
+  if (wAct < Math.max(box[2], xWake + UI.inset)) return null;
+  const wSnz = box[0] + chipW("snzsleep") + LC_CHIP_GAP + chipW("snzresume") + UI.inset;
+  const wAny = box[1] + chipW("worktree") + UI.inset;
+  if (wSnz + UI.inset + wAny > avail) return null;
+  const xSet = wAct + gapSet + 2 * Math.floor((room - wAct) / 4);
+  const xOut = avail - box[4];
+  const xAny = avail - wAny;
+  const axis = LC_NODE_H / 2;
+  const row2 = LC_ROW2_TOP + axis;
+  const lane = (LC_NODE_H + LC_ROW2_TOP) / 2;
   const node = (x: number, y: number, w: number, h = LC_NODE_H) => ({ x, y, w, h });
-  const midSnz = Math.round((wSnz + xAct) / 2);
-  const midSet = Math.round((xAct + wAct + xSet) / 2);
   const chip = (id: LcSlotId, x: number, y: number) => ({ x, y, w: chipW(id) });
-  const row = (i: number) => LC_NODE_H + LC_CHIP_H / 2 + i * LC_CHIP_STEP;
-  const inside = (id: LcSlotId, x: number, i: number) => chip(id, x + UI.inset + chipW(id) / 2, row(i));
+  const chipAt = (id: LcSlotId, left: number, y: number) => chip(id, left + chipW(id) / 2, y);
+  const stacked = (i: number) => LC_NODE_H + LC_CHIP_H / 2 + i * LC_CHIP_STEP;
   return {
     W: avail,
     nodes: {
-      snz: node(0, 0, wSnz, LC_PLACE_H),
-      act: node(xAct, 0, wAct, LC_PLACE_H),
-      set: node(xSet, 0, wSet, LC_PLACE_H),
-      arc: node(xSet, LC_RESULT_TOP, wResult),
-      del: node(avail - wResult, LC_RESULT_TOP, wResult),
-      any: node(0, LC_WORKTREE_TOP, wSnz),
-      wt: node(xSet, LC_WORKTREE_TOP, wSet),
+      act: node(0, 0, wAct),
+      set: node(xSet, 0, wSet, LC_SETTLED_H),
+      arc: node(xOut, 0, box[4]),
+      del: node(xOut, LC_RESULT_STEP, box[4]),
+      wt: node(xOut, 2 * LC_RESULT_STEP, box[4]),
+      snz: node(0, LC_ROW2_TOP, wSnz),
+      any: node(xAny, LC_ROW2_TOP, wAny),
     },
     chips: {
-      snztimes: chip("snztimes", midSnz, LC_PLACE_H / 2 - 20),
-      wake: chip("wake", midSnz, LC_PLACE_H / 2 + 20),
-      settle: chip("settle", midSet, LC_PLACE_H / 2),
-      snzsleep: inside("snzsleep", 0, 0),
-      snzresume: inside("snzresume", 0, 1),
-      sleep: inside("sleep", xSet, 0),
-      resume: inside("resume", xSet, 1),
-      cleanup: chip("cleanup", xSet + wSet / 2, LC_PLACE_H + LC_LINE_END + LC_CHIP_H / 2),
-      worktree: chip("worktree", Math.round((wSnz + xSet) / 2), LC_WORKTREE_TOP + LC_NODE_H / 2),
+      snztimes: chip("snztimes", xSnooze, lane),
+      wake: chip("wake", xWake, lane),
+      settle: chip("settle", Math.round((wAct + xSet) / 2), axis),
+      sleep: chipAt("sleep", xSet + UI.inset, stacked(0)),
+      resume: chipAt("resume", xSet + UI.inset, stacked(1)),
+      cleanup: chip("cleanup", Math.round((xSet + wSet + xOut) / 2), axis),
+      snzsleep: chipAt("snzsleep", box[0], row2),
+      snzresume: chipAt("snzresume", box[0] + chipW("snzsleep") + LC_CHIP_GAP, row2),
+      worktree: chipAt("worktree", xAny + box[1], row2),
     },
-    forkX: xSet + wSet / 2,
+    forkX: xOut - LC_FORK_W,
   };
 }
 
@@ -782,39 +793,44 @@ function lcLines(g: LcGeom, v: LcVals): LcLine[] {
     arrow,
   });
   const right = (k: LcNodeId) => n[k].x + n[k].w;
-  const across = (id: LcEdgeId, from: number, to: number, kind?: LcKind) =>
+  const down = (id: LcEdgeId, from: number, to: number, kind?: LcKind) =>
     line(
       id,
       [
-        [from, chips[id].y],
-        [to, chips[id].y],
+        [chips[id].x, from],
+        [chips[id].x, to],
       ],
       kind
     );
   const target = lcTarget(v);
-  const branchTo = (k: LcNodeId): Array<[number, number]> => {
-    const x = n[k].x + n[k].w / 2;
-    const end: [number, number] = [x, n[k].y];
-    return x === forkX ? [[forkX, LC_FORK_Y], end] : [[forkX, LC_FORK_Y], [x, LC_FORK_Y], end];
+  const axis = chips.cleanup.y;
+  const yDel = n.del.y + n.del.h / 2;
+  // No two branches draw the same piece: overlapping dashes would read as a solid line.
+  const branch = (k: LcNodeId, from: number): LcLine => {
+    const y = n[k].y + n[k].h / 2;
+    const end: [number, number] = [n[k].x, y];
+    const pts: Array<[number, number]> = y === from ? [[forkX, from], end] : [[forkX, from], [forkX, y], end];
+    return line("cleanup", pts, k === target ? undefined : "off");
   };
-  const branches: LcNodeId[] =
-    target === "wt" ? ["arc", "del", "wt"] : target === "arc" ? ["del", "arc"] : ["arc", "del"];
   return [
-    across("snztimes", n.act.x, right("snz"), "manual"),
-    across("wake", right("snz"), n.act.x),
-    across("settle", right("act"), n.set.x),
+    down("snztimes", n.act.h, n.snz.y, "manual"),
+    down("wake", n.snz.y, n.act.h),
+    line("settle", [
+      [right("act"), axis],
+      [n.set.x, axis],
+    ]),
     line(
       "cleanup",
       [
-        [forkX, LC_PLACE_H],
-        [forkX, LC_FORK_Y],
+        [right("set"), axis],
+        [forkX, axis],
       ],
       undefined,
       false
     ),
-    // The branch in use comes last, so it is painted over the part it shares with the others.
-    ...branches.map((k) => line("cleanup", branchTo(k), k === target ? undefined : "off")),
-    across("worktree", right("any"), n.wt.x),
+    branch("arc", axis),
+    branch("del", target === "wt" ? yDel : axis),
+    branch("wt", target === "wt" ? axis : yDel),
   ];
 }
 
@@ -1178,7 +1194,7 @@ export default class KeepSettings extends View {
     applied: Record<string, any>;
     stamp: number;
   } | null;
-  /** Lifecycle graph probe widths (`box0..3` and each edge id), in logical px. */
+  /** Lifecycle graph probe widths (`box0..4` and each edge id), in logical px. */
   _lcTW!: Record<string, number>;
   /** Laid-out width of each chip in the graph: its line stops there. */
   _lcChipW!: Partial<Record<LcEdgeId, number>>;
@@ -3061,21 +3077,20 @@ export default class KeepSettings extends View {
     return lcVals(ms, presets.length);
   }
 
-  /** Lifecycle preset cards: three presets plus ‘사용자 지정’, each with its three value pills. */
+  /** Lifecycle presets: three cards, each a sentence and two values, and ‘사용자 지정’, plain text until it applies. */
   renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
     const active = this.getActivePolicyPreset(ms);
     const cur = this.lcScopeVals(ms);
-    // Threads first, then worktrees; full descriptions on hover.
     const line = (text: string) =>
       div().w_full().text_size(UI.fsMeta).line_height("16px").text_color(c.muted).child(text);
-    const lines = (id: string, values: LcVals) => {
-      const parts = lcPresetParts(values);
+    const lines = (id: string, sentence: string, values: LcVals) => {
+      const [settle, sleep, gone] = lcPresetParts(values);
       return v_flex()
         .id(`set-preset-${id}-values`)
         .w_full()
-        .tooltip(parts.map((p) => p.tooltip).join(" · "))
-        .child(line(parts.map((p) => p.label).join(" · ")))
-        .child(line(lcWorktreeLine(values)));
+        .tooltip([settle.tooltip, sleep.tooltip, gone.tooltip, lcWorktreeLine(values)].join(" · "))
+        .child(line(sentence))
+        .child(line([settle, lcCleanupOn(values) ? gone : sleep].map((p) => p.label).join(" · ")));
     };
     const cards = POLICY_PRESETS.map((p) => {
       const on = active === p.id;
@@ -3103,7 +3118,7 @@ export default class KeepSettings extends View {
               )
               .when(on, (el) => el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText)))
           )
-          .child(lines(p.id, pv)),
+          .child(lines(p.id, t(p.subKey), pv)),
         {
           id: `set-preset-policy-${p.id}`,
           on,
@@ -3120,50 +3135,55 @@ export default class KeepSettings extends View {
       );
     });
     const custom = active === null;
-    const base = custom ? this.lcNearestPreset(ms) : null;
-    const customCard = zedTile(
-      c,
-      v_flex()
-        .flex_1()
-        .min_w(0)
-        .p(8)
-        .gap(4)
-        .child(
-          h_flex()
-            .w_full()
-            .h(18)
-            .items_center()
-            .justify_between()
-            .gap(6)
-            .child(
-              flexTruncateText(t("settings.lcCustom"), {
-                size: UI.fsControl,
-                weight: "semibold",
-                color: custom ? c.accentText : c.fg,
-              })
-            )
-            .when(custom && Boolean(base), (el) =>
-              el.child(
+    const base = custom ? POLICY_PRESETS.find((p) => p.id === this.lcNearestPreset(ms))! : null;
+    const customBody = v_flex()
+      .flex_1()
+      .min_w(0)
+      .p(8)
+      .gap(4)
+      .child(
+        h_flex()
+          .w_full()
+          .h(18)
+          .items_center()
+          .justify_between()
+          .gap(6)
+          .child(
+            flexTruncateText(t("settings.lcCustom"), {
+              size: UI.fsControl,
+              weight: custom ? "semibold" : null,
+              color: custom ? c.accentText : c.muted,
+            })
+          )
+          .when(Boolean(base), (el) =>
+            el
+              .child(
                 zedBtn(c, {
                   id: "set-preset-policy-revert",
                   label: t("settings.lcRevert"),
                   icon: "rotate-ccw",
                   size: "xs",
-                  onClick: (_e, c2) => this.applyLcPreset(base!, ms, c2),
+                  onClick: (_e, c2) => this.applyLcPreset(base!.id, ms, c2),
                 })
               )
-            )
-            .when(custom, (el) => el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText)))
-        )
-        .child(custom ? lines("custom", cur) : line(t("settings.lcCustomHint"))),
-      {
-        id: "set-preset-policy-custom",
-        on: custom,
-        label: t("settings.lcCustom"),
-        enabled: false,
-        cursorPointer: false,
-      }
-    );
+              .child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText))
+          )
+      )
+      .child(
+        base
+          ? lines("custom", t("settings.lcCustomNear", { name: t(base.titleKey) }), cur)
+          : line(t("settings.lcCustomHint"))
+      );
+    // Nothing to click while a preset applies, so it is a line of status, not a card.
+    const customCard = custom
+      ? zedTile(c, customBody, {
+          id: "set-preset-policy-custom",
+          on: true,
+          label: t("settings.lcCustom"),
+          enabled: false,
+          cursorPointer: false,
+        })
+      : customBody.id("set-preset-policy-custom");
     // Allow for the padding of the card and a line of about 36 letters.
     // Only the column count changes with the window or font, never the button height.
     const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 30) / 4 < 18 + 18 * UI.fsMeta;
@@ -3350,7 +3370,7 @@ export default class KeepSettings extends View {
     }
     const tw = this._lcTW;
     return {
-      box: [0, 1, 2, 3].map((i) => tw[`box${i}`] ?? boxEst(i)),
+      box: LC_WIDTHS.map((i) => tw[`box${i}`] ?? boxEst(i)),
       chip: Object.fromEntries(
         LC_EDGES.map((id) => [
           id,
@@ -3431,7 +3451,7 @@ export default class KeepSettings extends View {
       .flex_col()
       .items_start()
       .children([
-        ...[0, 1, 2, 3].map((group) => probe(`box${group}`, nodeTexts(group))),
+        ...LC_WIDTHS.map((group) => probe(`box${group}`, nodeTexts(group))),
         ...LC_EDGES.map((id) =>
           probe(
             id,
@@ -3527,7 +3547,6 @@ export default class KeepSettings extends View {
   renderLcGraph(c: ThemePalette, v: LcVals, peekVals: LcVals | null, g: LcGeom): Element {
     const shown = peekVals || v;
     const lines = lcLines(g, shown);
-    const target = lcTarget(shown);
 
     const root = div().id("set-lc-graph").relative().w(g.W).h(LC_GRAPH_H).flex_none();
 
@@ -3574,7 +3593,6 @@ export default class KeepSettings extends View {
     for (const key of Object.keys(LC_NODE_META) as LcNodeId[]) {
       const n = g.nodes[key];
       const meta = LC_NODE_META[key];
-      const showSub = Boolean(meta.sub) && (key !== "wt" || target === "wt");
       root.child(
         h_flex()
           .id(`set-lc-node-${key}`)
@@ -3598,13 +3616,21 @@ export default class KeepSettings extends View {
                   .child(
                     div()
                       .text_size(UI.fsControl)
+                      .line_height("16px")
                       .font_semibold()
                       .text_color(c.fg)
                       .whitespace_nowrap()
                       .child(t(meta.key))
                   )
-                  .when(showSub, (el) =>
-                    el.child(div().text_size(UI.fsMeta).text_color(c.dim).whitespace_nowrap().child(t(meta.sub!)))
+                  .when(Boolean(meta.sub), (el) =>
+                    el.child(
+                      div()
+                        .text_size(UI.fsMeta)
+                        .line_height("14px")
+                        .text_color(c.dim)
+                        .whitespace_nowrap()
+                        .child(t(meta.sub!))
+                    )
                   )
               )
           )
@@ -3613,17 +3639,19 @@ export default class KeepSettings extends View {
 
     for (const id of LC_SLOTS) {
       const chip = g.chips[id];
+      // The slot before it is as wide as its longest value; this chip follows the value on screen.
+      const unused = id === "snzresume" ? g.chips.snzsleep.w - (this._lcChipW.snzsleep ?? g.chips.snzsleep.w) : 0;
       root.child(
         div()
           .id(`set-lc-slot-${id}`)
           .absolute()
-          .left(chip.x - chip.w / 2)
+          .left(chip.x - chip.w / 2 - unused)
           .top(chip.y - LC_CHIP_H / 2)
           .w(chip.w)
           .h(LC_CHIP_H)
           .flex()
           .items_center()
-          .when(!LC_IN_BOX.has(id), (el) => el.justify_center())
+          .when(!LC_IN_BOX[id], (el) => el.justify_center())
           .child(this.lcRule(c, id, v, peekVals, chip.w))
       );
     }
@@ -3729,8 +3757,10 @@ export default class KeepSettings extends View {
         .relative()
         .w_full()
         .flex_none()
-        // Four box widths and every edge; once all are measured the probes are gone until locale or font change.
-        .when(Object.keys(this._lcTW).length < 4 + LC_EDGES.length, (el) => el.child(this.lcProbes(c, v)))
+        // Every box width and every edge; once all are measured the probes are gone until locale or font change.
+        .when(Object.keys(this._lcTW).length < LC_WIDTHS.length + LC_EDGES.length, (el) =>
+          el.child(this.lcProbes(c, v))
+        )
         .child(this.renderLcPresets(c, ms))
         .child(this.sectionHead(c, t("settings.lcGraphTitle"), hint, g ? this.renderLcLegend(c) : null))
         .when(Boolean(g), (el) =>
@@ -6861,7 +6891,8 @@ export default class KeepSettings extends View {
                 : this.systemSections(c);
           // Cards are the scroll list's own items, so a search result can scroll one into view.
           bodyRegion = zedScrollRegion(
-            v_flex().px(UI.inset).gap(16),
+            // At the usual window sizes this leaves the bottom edge between rows, not through a line of text.
+            v_flex().px(UI.inset).gap(20),
             `set-body-scroll-${this._tab}`,
             this.tabScrolls[this._tab],
             {

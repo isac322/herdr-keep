@@ -440,11 +440,7 @@ export default class KeepDormant extends View {
               : null;
         resumeThread(tabId, snap, keepShelf ? null : leaveShelf);
       };
-      const primaryLabel = archived
-        ? t("common.restore")
-        : settled || snoozed
-          ? t("dormant.activeAndResume")
-          : t("dormant.resumeSession");
+      const primaryLabel = archived ? t("common.restore") : t("common.resume");
       const renderSpecRow = (label: string, valueEl: Element): Element =>
         h_flex()
           .w_full()
@@ -827,6 +823,7 @@ export default class KeepDormant extends View {
                       zedBtn(c, {
                         id: "dormant-resume-keep",
                         label: settled ? t("dormant.resumeKeepSettled") : t("dormant.resumeKeepSnoozed"),
+                        tooltip: settled ? t("dormant.resumeKeepSettledTip") : t("dormant.resumeKeepSnoozedTip"),
                         size: "xs",
                         disabled: isResuming,
                         onClick: () => triggerResume(true),
@@ -837,7 +834,7 @@ export default class KeepDormant extends View {
                     el.child(
                       zedBtn(c, {
                         id: "dormant-resume-primary",
-                        label: narrow && !archived ? t("common.resume") : primaryLabel,
+                        label: primaryLabel,
                         tooltip: resumeHint,
                         kbd: "↵",
                         icon: archived ? ACTION_ICON.restore : "play",
