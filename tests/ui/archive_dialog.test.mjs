@@ -400,6 +400,12 @@ describe("pull request list", () => {
     view.loading = false;
     view.prs = [{ ...list[0], state: "OPEN", isDraft: true }];
     assert.ok(drv.collectText(view.render(drv.makeCx())).includes("Draft"), "a draft says so in its row");
+    view.prs = [{ ...list[0], state: "MERGED", isDraft: false }];
+    const mergedCount = (filter) => {
+      view.filter = filter;
+      return drv.collectText(view.render(drv.makeCx())).filter((text) => text === "Merged").length;
+    };
+    assert.equal(mergedCount("ALL") - mergedCount("MERGED"), 1, "only All names the state in the row");
     view.prs = list;
     const height = (filter) => {
       view.filter = filter;

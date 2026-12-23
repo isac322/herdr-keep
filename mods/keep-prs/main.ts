@@ -338,6 +338,8 @@ export default class KeepPullRequests extends View {
       const showSettle = threadId != null && (this.hovered === rowId || idx === this.at);
       const place = places.get(pr) ?? "";
       const draft = pr.state === "OPEN" && Boolean(pr.isDraft);
+      // The other filters already name the state of their rows.
+      const showState = draft || (this.filter === "ALL" && pr.state !== "OPEN");
       const age = formatRelativeAge(Date.parse(pr.updatedAt));
       const updated = age && t(age === t("time.now") ? "time.updatedNow" : "time.updatedAgo", { age });
       const row = zedListRow(
@@ -385,7 +387,9 @@ export default class KeepPullRequests extends View {
                   flex: false,
                 })
               )
-              .when(draft, (el) => el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(vis.state)))
+              .when(showState, (el) =>
+                el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(vis.state))
+              )
           )
           .child(
             div()

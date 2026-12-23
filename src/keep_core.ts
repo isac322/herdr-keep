@@ -1598,6 +1598,7 @@ export const LAUNCH_BAR_H = 2 * UI.ctlH + 8;
  * Agents of a launch bar `width` wide. Chips are the first ones that fit with their full names; the menu
  * holds only the others. When the chosen agent has no chip, the menu button names it and takes its room.
  * With room for one chip or none, the button alone is the control: a dropdown.
+ * The menu never hides a single choice: beside Shell it holds at least one agent.
  * `complete`: every choice is a chip, Shell included, so there is no menu.
  */
 export function splitLaunchAgents(
@@ -1612,7 +1613,7 @@ export function splitLaunchAgents(
     const room = width - LAUNCH_START_W - 12;
     if (every.reduce((w, a) => w + chipW(a), 0) <= room) return { chips: every, menu: [], complete: true };
   }
-  const all = agents.slice(0, LAUNCH_CHIP_LIMIT);
+  const all = agents.slice(0, Math.min(LAUNCH_CHIP_LIMIT, agents.length - 1));
   const fitting = (room: number): readonly AgentDef[] => {
     let left = room;
     const end = all.findIndex((a) => {
@@ -1624,7 +1625,7 @@ export function splitLaunchAgents(
   const room = width - LAUNCH_START_W - UI.ctlH - 8;
   let chips = fitting(room);
   if (!chips.some((a) => a.id === current)) chips = fitting(room - LAUNCH_NAMED_MENU_W);
-  if (chips.length < Math.min(2, all.length)) chips = [];
+  if (chips.length < 2) chips = [];
   return { chips, menu: agents.filter((a) => !chips.includes(a)), complete: false };
 }
 
@@ -1702,13 +1703,13 @@ export function renderLaunchBar(
         .child(
           div()
             .flex_none()
-            .child(renderAgentIcon(on && def.id === "shell" ? { ...def, color: c.segText } : def, UI.icon, { c }))
+            .child(renderAgentIcon(on && def.id === "shell" ? { ...def, color: c.fg } : def, UI.icon, { c }))
         )
         .child(
           flexTruncateText(def.name, {
             size: UI.fsControl,
             weight: "medium",
-            color: !enabled ? c.disabled : on ? c.segText : c.muted,
+            color: !enabled ? c.disabled : on ? c.fg : c.muted,
             flex: false,
           })
         ),
@@ -1758,7 +1759,7 @@ export function renderLaunchBar(
               flexTruncateText(agent.name, {
                 size: UI.fsControl,
                 weight: "medium",
-                color: enabled ? c.segText : c.disabled,
+                color: enabled ? c.fg : c.disabled,
                 flex: false,
                 maxW: 96,
               })
@@ -9818,6 +9819,13 @@ export function formatRelativeAge(ts: number | null | undefined, fmt = "relative
   const days = Math.floor(hrs / 24);
   if (days < 30) return t("time.day", { n: days });
   return t("time.month", { n: Math.floor(days / 30) });
+}
+
+/** When something happened, inside a sentence: "1m ago". A bare age in a list is `formatRelativeAge`. */
+export function formatSinceAge(ts: number | null | undefined, fmt = "relative", nowMs = Date.now()): string {
+  const age = formatRelativeAge(ts, fmt, nowMs);
+  if (!age || fmt === "12h" || fmt === "24h" || fmt === "locale") return age;
+  return age === t("time.now") ? t("common.justNow") : t("time.ago", { age });
 }
 
 /** How long a thread has waited in its state, for a badge that ticks once a minute: "" under a minute

@@ -278,8 +278,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       view.topScroll._mockOffset = { x: 0, y: 219 };
       await drv.clock.advance(60);
       assert.equal(target(open("r5")), null, "A visible row stays put");
-      assert.equal(target(open("r1")), 73, "Upwards the row itself is the first one");
-      view.topScroll._mockOffset = { x: 0, y: 73 };
+      assert.equal(target(open("r4")), null);
+      assert.equal(target(open("r1")), 0, "Upwards to the top, when the row stays in view there");
+      view.topScroll._mockOffset = { x: 0, y: 0 };
       await drv.clock.advance(60);
       assert.equal(target(open("r11")), 511, "The last row leaves room under the list instead of cutting the first");
       assert.equal(view._revealEnd.top - listH, 511);
@@ -336,6 +337,46 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         !("overflow_hidden" in nodeProps(findById(view.render(cx), "sb-top-scroll").node)),
         "The host ignores scroll_to_item on an element that also hides overflow"
       );
+    } finally {
+      view.close();
+    }
+  });
+
+  test("Pinned cards scrolled away leave a row that brings them back", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById, collectIds } = drv;
+    const { view, cx, open } = mountList(drv, 8, 900);
+    try {
+      core.mutateState((d) => {
+        d.sessions.r0 = drv.patchSessionView(d.sessions.r0, { shelf: "pinned", pinnedAt: drv.now() });
+      });
+      const resize = (rows) => {
+        const height = rows * 73 + core.UI.barH + core.UI.statusH;
+        nodeHandler(findById(view.render(cx), "keep-sidebar-root").node, "size_change")({ width: 312, height }, cx);
+      };
+      const mark = (tree) => nodeProps(findById(tree, "sb-reveal-mark").node)?.top ?? null;
+      const row = () => collectIds(view.render(cx)).includes("sb-pinned-row");
+      open("r3");
+      resize(4);
+      await drv.clock.advance(60);
+      assert.ok(!row(), "The pinned card and the open one fit");
+
+      const at = mark(open("r5"));
+      assert.equal(at, 3 * 73 - 28, "The first card starts below the row");
+      view.topScroll._mockOffset = { x: 0, y: at };
+      await drv.clock.advance(60);
+      assert.ok(row());
+      assert.ok(
+        drv.collectText(findById(view.render(cx), "sb-pinned-row").node).includes(core.t("sidebar.pinnedRow", { n: 1 }))
+      );
+
+      drv.clickElement(view.render(cx), "sb-pinned-row");
+      assert.equal(mark(view.render(cx)), 0);
+      view.topScroll._mockOffset = { x: 0, y: 0 };
+      await drv.clock.advance(60);
+      assert.ok(!row());
+      assert.equal(mark(view.render(cx)), null, "The open thread does not pull the list back");
     } finally {
       view.close();
     }
@@ -561,6 +602,14 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.deepEqual([312, 300, 299, 305, 309, 310].map(at), [92, 92, 110, 110, 110, 92]);
       assert.deepEqual([399, 400, 395, 390, 389, 395].map(at), [92, 73, 73, 73, 92, 92]);
       assert.deepEqual([248, 440, 248].map(at), [110, 73, 110], "A jump skips the layout between");
+
+      // A few pixels too much cut the title; they do not make every card taller.
+      const tab1 = host.spaces[0].tabs.find((tab) => tab.id === "tb1");
+      tab1.name = "Move Terraform state to the shared bucket";
+      assert.equal(at(312), 73);
+      tab1.name = `${tab1.name} soon`;
+      assert.equal(at(312), 92);
+      tab1.name = base.title;
 
       // A drag reports every pixel; the switch lands on the boundary, not on the next 8px redraw.
       const drag = (width) => {
@@ -2986,24 +3035,31 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       hover(true);
       assert.equal(body(560).h, 84, "The shelf does not move under the pointer");
       hover(false);
+      assert.equal(body(560).h, 0, "A pinned card that scrolls away leaves a row, which takes the shelf's last one");
+      const shown = () => drv.collectIds(view.render(cx)).filter((id) => ["th-item-r6", "th-item-r7"].includes(id));
+      const more = (n) => headText().includes(core.t("sidebar.showMore", { n }));
+      assert.ok(more(2));
+      core.mutateState((d) => {
+        d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
+          shelf: "active",
+          pinnedAt: null,
+          ownActivity: "idle",
+          effectiveActivity: "idle",
+          isWorkingEffective: false,
+          workingSince: null,
+        });
+      });
       const capped = body(560);
       assert.equal(capped.h, 42);
       assert.ok(!("overflow_y_scroll" in capped), "No scrollbar of its own");
-      const shown = () => drv.collectIds(view.render(cx)).filter((id) => ["th-item-r6", "th-item-r7"].includes(id));
       assert.equal(shown().length, 1);
-      assert.ok(headText().includes(core.t("sidebar.showMore", { n: 1 })));
-      assert.ok(
-        headText().some((text) => text.startsWith("3 · ")),
-        "The count holds every working thread"
-      );
+      assert.ok(more(1));
       drv.clickElement(view.render(cx), "sec-hdr-working");
       assert.equal(shown().length, 0, "The head folds a capped shelf too");
-      drv.clickElement(view.render(cx), "sec-hdr-working");
-      assert.equal(shown().length, 1);
       hover(true);
-      drv.clickElement(view.render(cx), "sb-more-working");
-      assert.equal(shown().length, 2, "The button shows the rest, also under the pointer");
-      assert.ok(!headText().includes(core.t("sidebar.showMore", { n: 1 })));
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(shown().length, 2, "Opening it shows every row, also under the pointer");
+      assert.ok(!more(1));
       hover(false);
       assert.equal(shown().length, 2, "It stays open");
     } finally {

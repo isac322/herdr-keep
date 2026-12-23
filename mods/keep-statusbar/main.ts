@@ -44,7 +44,7 @@ import {
   handoffDismissBanner,
   formatTimeLeft,
   formatTimeClock,
-  formatRelativeAge,
+  formatSinceAge,
   getHeaderSubtabsMode,
   HEADER_BOUNDS_KEY,
   hostZoom,
@@ -213,7 +213,7 @@ export default class KeepStatusbar extends View {
         } else if (bannerModel.kind === "handoff_done" || bannerModel.kind === "handoff_info") {
           nBg = bannerModel.kind === "handoff_info" ? c.accentSurface : c.doneSurface;
           nFg = bannerModel.kind === "handoff_info" ? c.accentText : c.done;
-          nIcon = bannerModel.kind === "handoff_info" ? "info" : "circle-check";
+          nIcon = bannerModel.kind === "handoff_info" ? "info" : "circle-check-filled";
           const hbObj = bmSess?.handoffBanner as { fromMachine?: string } | null | undefined;
           const fromHost = hbObj?.fromMachine || sp.machine || getLocalHostLabel();
           nText =
@@ -244,7 +244,7 @@ export default class KeepStatusbar extends View {
           nIcon = ACTION_ICON.settle;
           const age =
             typeof bmSess?.settledAt === "number"
-              ? formatRelativeAge(bmSess.settledAt, s.timestampFormat, Date.now())
+              ? formatSinceAge(bmSess.settledAt, s.timestampFormat, Date.now())
               : "";
           let suffix = "";
           if (bmSess?.residency === "unloaded") {

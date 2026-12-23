@@ -2349,6 +2349,11 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     core.openFileInStage("tb1", { path: "/tmp/alpha/src/app.js", machine: null, preview: true, switchMode: "keep" });
     fTree = fm.view.render(fm.cx);
     assert.ok(collectIds(fTree).includes("files-active"), "Files shows the file open in the main view");
+    assert.equal(
+      collectText(findById(fTree, "files-active").node)[0],
+      core.t("files.openTag"),
+      "the strip says why first"
+    );
     clickElement(fTree, "files-reveal-active");
     await flushAsync();
     assert.equal(fm.view.cwd, "/tmp/alpha/src", "Show current file walks the tree to it");

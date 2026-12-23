@@ -164,6 +164,7 @@ import type { UnifiedProject } from "../../src/keep_core.ts";
 const TRAY_OUT = 4;
 /** What stands in the place of a project's tile on a shelf head. */
 const SHELF_ICON: Record<string, string> = {
+  working: "spinner",
   attn: "alert-circle",
   snoozed: ACTION_ICON.snooze,
   settled: ACTION_ICON.settle,
@@ -195,26 +196,30 @@ const CARD_LINE_GAP = 2;
 /** How much wider medium and semibold run than the regular weight `estimateTextW` measures. */
 const MEDIUM_W = 1.025;
 const SEMIBOLD_W = 1.05;
-/** How far a card's title may run into the right inset, which the lines around it keep. */
-const TITLE_OUT = 4;
+/** A title this much too long for its line is cut: a second line would make every card taller for a word's end. */
+const TITLE_SLACK = 16;
 /** The selection rail, and the side padding after it that puts row content on the sidebar's inset. */
 const RAIL_W = 3;
 const ROW_PAD = UI.inset - RAIL_W;
 /** Bar padding beside an icon button, whose own padding completes the inset. */
 const BAR_PAD = UI.inset - (UI.iconBtn - UI.icon) / 2;
-/** Between a project head's arrow and tile. The arrow hangs in the inset, right after the rail: titles need the room. */
+/** Where the arrow of a project or shelf head starts: its ink is on the inset, its label on the titles' column. */
+const HEAD_ARROW_X = UI.inset - 2;
+/** Between a head's arrow and its icon. */
 const PROJECT_ARROW_GAP = 2;
 /** Icon and gap before the name on project heads and their rows. */
 const GROUP_ICON = 14;
 const GROUP_ICON_GAP = 6;
 /** By Project rows step in 12px from their project's head. */
-const GROUP_INDENT = RAIL_W + UI.iconXs + PROJECT_ARROW_GAP + 12 - UI.inset;
+const GROUP_INDENT = HEAD_ARROW_X + UI.iconXs + PROJECT_ARROW_GAP + 12 - UI.inset;
 /** What a card's text column gives up of the sidebar's width: both insets, the icon column and its gap. */
 const CARD_TEXT_INSET = 55;
 /** Rows this far outside the visible part of a list are drawn, the rest only hold their place. */
 const ROW_OVERSCAN = 400;
 /** When a requested scroll has been laid out. */
 const SCROLL_SETTLE_MS = 50;
+/** The row over the list's top edge that stands for the pinned cards above it. */
+const PINNED_ROW_H = 28;
 /** A model sync that has not run after this long was dropped with an overrun host turn. */
 const MODEL_SYNC_LOST_MS = 1000;
 // Full cards keep one order at every width; the width only decides how many lines they take.
@@ -251,7 +256,8 @@ function revealOffset(
     top = row.y;
     bottom = row.y + row.h;
   }
-  if (row.y < at) return top;
+  // All the way up when the row stays in view there: the pinned cards are at the top.
+  if (row.y < at) return bottom <= viewH ? 0 : top;
   const least = bottom - viewH;
   return rows.reduce((best, r) => (r.y >= least && r.y < best ? r.y : best), top);
 }
@@ -545,13 +551,13 @@ export default class KeepSidebar extends View {
   private _wrapBelow = 0;
   /** The pointer is over the list or the shelves, so their rows keep their height. */
   private _hoveredLists = new Set<string>();
-  /** The Working shelf shows one row so the inbox keeps its own; null before the first frame. */
-  private _workingCapped: boolean | null = null;
+  /** How many rows a short window leaves the Working shelf; null before the first layout. */
+  private _workingLimit: number | null = null;
   /** The user asked for every row of a capped Working shelf. */
   private _workingAll = false;
   /** The open thread, when the user folded its shelf over it: the shelf's head is marked in place of its row. */
   private _foldedOver: string | null = null;
-  /** A change of `_workingCapped` waits until the pointer leaves the lists. */
+  /** A change of `_workingLimit` waits until the pointer leaves the lists. */
   private _capPending = false;
   /** The search of this frame, and the result the arrow keys are on while the field has focus. */
   private _query = "";
@@ -573,6 +579,10 @@ export default class KeepSidebar extends View {
   private _openRow: { y: number; h: number; viewH: number } | null = null;
   /** The open thread's row had no room beside the waiting ones; it is shown once it has, unless the user scrolls. */
   private _revealOwed = false;
+  /** Where the pinned cards of the inbox end, and whether the last frame drew the row that stands for them. */
+  private _pinnedEnd = 0;
+  private _pinnedAway = false;
+  private _pinnedRowHovered = false;
   /** The pointer over the list holds back a reveal. */
   private _openHeld = false;
 
@@ -652,6 +662,9 @@ export default class KeepSidebar extends View {
     this._scrollEdgeState = {};
     this._cancelScrollEdgeTimers = [];
     this._drawnAt = {};
+    this._pinnedEnd = 0;
+    this._pinnedAway = false;
+    this._pinnedRowHovered = false;
     this._reveal = null;
     this._revealSig = "";
     this.search = this.makeSearchInput("", false);
@@ -863,7 +876,12 @@ export default class KeepSidebar extends View {
           changed = true;
         }
       }
-      if (changed || this.rowWindowMoved()) this._scope?.notify?.();
+      if (
+        changed ||
+        this.pinnedAwayAt(Number(this.topScroll?.offset?.()?.y) || 0) !== this._pinnedAway ||
+        this.rowWindowMoved()
+      )
+        this._scope?.notify?.();
     };
     for (const delay of [45, 160]) {
       const cancel = this._scope.after(delay, check, cx);
@@ -886,6 +904,11 @@ export default class KeepSidebar extends View {
     });
   }
 
+  /** Whether a list scrolled to `at` shows no pinned card below the row that stands for them. */
+  private pinnedAwayAt(at: number): boolean {
+    return this._pinnedEnd > 0 && at + PINNED_ROW_H >= this._pinnedEnd;
+  }
+
   /** Brings a row into view by `revealOffset`, through the mark drawn as the list's child 1. False when it has no room. */
   private revealRow(
     container: string,
@@ -901,8 +924,18 @@ export default class KeepSidebar extends View {
       return true;
     }
     const at = Number(handle.offset()?.y) || 0;
-    const target = revealOffset(row, rows, waiting, at, viewH, waiting.includes(row));
-    if (target === null) return row.y >= at && row.y + row.h <= at + viewH;
+    const offsetBelow = (over: number) => {
+      const top = revealOffset(row, rows, waiting, at + over, viewH - over, waiting.includes(row));
+      return top === null ? null : Math.max(0, top - over);
+    };
+    const over = container === "top" && this.pinnedAwayAt(at) ? PINNED_ROW_H : 0;
+    let target = offsetBelow(over);
+    // The way there may bring the pinned row in or take it out.
+    if (target !== null && container === "top") {
+      const overThen = this.pinnedAwayAt(target) ? PINNED_ROW_H : 0;
+      if (overThen !== over) target = offsetBelow(overThen);
+    }
+    if (target === null) return row.y >= at + over && row.y + row.h <= at + viewH;
     this._revealEnd[container] = target + viewH;
     // As tall as the view: scrolling it into view puts its top at the top edge from either side.
     this.scrollList(container, 1, target, Number(handle.viewport_size?.()?.height) || viewH);
@@ -1040,7 +1073,6 @@ export default class KeepSidebar extends View {
       onToggle?: () => void;
     }
   ): Element {
-    const icon = SHELF_ICON[key];
     return div()
       .id(`sec-head-${key}`)
       .relative()
@@ -1055,8 +1087,8 @@ export default class KeepSidebar extends View {
           trailing: opts.trailing,
           expanded: opts.expanded,
           bg: opts.holdsActive ? c.selected : opts.bg,
-          // By project a shelf has the columns of the project heads: arrow, icon, name.
-          lead: icon && getSettings().boringSidebarEnabled ? { x: RAIL_W, icon } : null,
+          // The columns of the project heads: arrow, icon, name.
+          lead: { x: HEAD_ARROW_X, icon: SHELF_ICON[key] },
           onToggle: opts.onToggle ?? (() => this.toggleSection(key)),
         })
       )
@@ -1071,7 +1103,9 @@ export default class KeepSidebar extends View {
    */
   private rowPointer(tabId: string, inert: boolean): { isHov: boolean; hasMenu: boolean } {
     const open = this._popupTrigger;
-    if (inert || open === null) return { isHov: !inert && this.hoveredRow === tabId, hasMenu: false };
+    if (inert || open === null) {
+      return { isHov: !inert && this.hoveredRow === tabId && !this._pinnedRowHovered, hasMenu: false };
+    }
     const snoozes = open === `ra-snz-${tabId}`;
     const hasMenu = snoozes || [`row-cm-${tabId}`, `cmd-cm-${tabId}`, `cmd-snz-${tabId}`].includes(open);
     return { isHov: snoozes, hasMenu };
@@ -1855,8 +1889,7 @@ export default class KeepSidebar extends View {
       .text_color(titleColor)
       .child(
         // The marked text is one line, so a title that wraps stays plain.
-        (titleW <= textRoom + TITLE_OUT ? matchedText(c, item.title, this._query, UI.fsBody, titleColor) : null) ??
-          item.title
+        (titleW <= textRoom ? matchedText(c, item.title, this._query, UI.fsBody, titleColor) : null) ?? item.title
       );
     const branchPrEl = branchPr
       ? div()
@@ -2078,13 +2111,10 @@ export default class KeepSidebar extends View {
                 div()
                   .flex_none()
                   .my(CARD_LINE_GAP)
-                  .mr(-TITLE_OUT)
                   .max_h(titleH)
                   .overflow_hidden()
                   // It would open over the actions below, so only a title that may be cut has one.
-                  .when(titleW > (textRoom + TITLE_OUT) * Math.max(1, this.cardTitleLines - 0.1), (el) =>
-                    el.tooltip(item.title)
-                  )
+                  .when(titleW > textRoom * Math.max(1, this.cardTitleLines - 0.1), (el) => el.tooltip(item.title))
                   .child(title)
               )
               .child(
@@ -3310,7 +3340,7 @@ export default class KeepSidebar extends View {
       this._wrapBelow = 0;
       const fitTitles = (rows: ResolvedSession[]) => {
         for (const row of rows) {
-          const w = (titleEms.get(row.tabId) || 0) * UI.fsBody * MEDIUM_W + CARD_TEXT_INSET - TITLE_OUT;
+          const w = (titleEms.get(row.tabId) || 0) * UI.fsBody * MEDIUM_W + CARD_TEXT_INSET - TITLE_SLACK;
           if (w > this._wrapBelow) this._wrapBelow = w;
         }
       };
@@ -3589,6 +3619,7 @@ export default class KeepSidebar extends View {
               .child(
                 zedDisclosureHeader(
                   h_flex()
+                    .pl(HEAD_ARROW_X - RAIL_W)
                     .pr(PROJECT_ARROW_GAP)
                     .h_full()
                     .flex_none()
@@ -3633,7 +3664,7 @@ export default class KeepSidebar extends View {
                     .child(
                       flexTruncateText(pg.name, {
                         size: UI.fsSub,
-                        weight: "medium",
+                        weight: "semibold",
                         color: c.fg,
                         flex: false,
                       })
@@ -3793,16 +3824,20 @@ export default class KeepSidebar extends View {
         label: string,
         rows: ShelfRow[],
         folded: boolean,
-        note = "",
-        onMore: () => void = () => this.toggleSection(key)
+        note = ""
       ) => {
         const drawn = rows.filter((r) => r.drawn).length;
         const hidden = rows.length - drawn;
         const holdsActive = rows.some((r) => isActiveRow(r.item));
         const pinned = key === "working" ? pinnedRows.filter((i) => i.isWorkingNow).length : 0;
         const count = pinned > 0 ? `${rows.length + pinned} · ${t("sidebar.pinnedAbove", { n: pinned })}` : rows.length;
+        const show = () => {
+          if (key === "working") this._workingAll = true;
+          if (folded) this.toggleSection(key);
+          else this._scope?.notify();
+        };
         const trailing =
-          drawn === 1 && hidden > 0
+          hidden > 0 && (drawn === 1 || (drawn === 0 && !folded))
             ? zedBtn(c, {
                 id: `sb-more-${key}`,
                 label: t("sidebar.showMore", { n: hidden }),
@@ -3810,7 +3845,7 @@ export default class KeepSidebar extends View {
                 size: "xs",
                 // The head under it has the usual hover fill.
                 hoverBg: c.borderStrong,
-                onClick: onMore,
+                onClick: show,
               }).mr(-MORE_PAD)
             : note
               ? zedKbd(c, note)
@@ -3824,8 +3859,9 @@ export default class KeepSidebar extends View {
           holdsActive: holdsActive && drawn === 0,
           onToggle: () => {
             this._foldedOver = holdsActive && drawn > 0 ? activeTabId : null;
+            if (drawn === 0) show();
             // A shut shelf that shows the open thread's row has only that row left to fold.
-            if (folded && drawn > 0) this._scope?.notify();
+            else if (folded) this._scope?.notify();
             else this.toggleSection(key);
           },
         });
@@ -3997,23 +4033,25 @@ export default class KeepSidebar extends View {
         working !== undefined &&
         working.contentH > shelfRowH &&
         availH - fixedHeadersH - bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0) < inboxNeedH;
-      if (!isShort) this._workingAll = false;
-      const wantsCap = isShort && !this._workingAll;
-      const capHeld = this._workingCapped !== null && this._hoveredLists.size > 0 && !this._workingAll;
-      const capChanged = this._workingCapped !== null && !capHeld && wantsCap !== this._workingCapped;
-      if (!capHeld) this._workingCapped = wantsCap;
-      this._capPending = wantsCap !== this._workingCapped;
-      if (this._workingCapped && working && activeDockRatio === null && working.contentH > shelfRowH) {
-        const kept = workingRows.find(isActiveRow) ?? workingRows[0];
-        Object.assign(
-          working,
-          layoutShelf(workingRows, (item) => item === kept),
-          { allocH: shelfRowH, needsScroll: false }
-        );
-        working.head = shelfHead("working", t("shelf.titleWorking"), working.rows, false, "", () => {
-          this._workingAll = true;
-          this._scope?.notify();
+      if (!isShort && activeDockRatio === null) this._workingAll = false;
+      // Pinned cards that scroll away leave a row over the list, which takes the shelf's last one.
+      const listH =
+        availH - fixedHeadersH - bottomShelves.reduce((acc, sh) => acc + (sh === working ? 0 : sh.allocH), 0);
+      const wanted =
+        !isShort || this._workingAll ? Infinity : pinnedRows.length > 0 && listH - shelfRowH < inboxNeedH ? 0 : 1;
+      const capHeld = this._workingLimit !== null && this._hoveredLists.size > 0 && !this._workingAll;
+      const capChanged = this._workingLimit !== null && !capHeld && wanted !== this._workingLimit;
+      if (!capHeld) this._workingLimit = wanted;
+      this._capPending = wanted !== this._workingLimit;
+      if (this._workingLimit !== Infinity && working && activeDockRatio === null && working.contentH > shelfRowH) {
+        const kept = this._workingLimit === 0 ? null : (workingRows.find(isActiveRow) ?? workingRows[0]);
+        const capped = layoutShelf(workingRows, (item) => item === kept);
+        Object.assign(working, capped, {
+          collapsed: capped.contentH === 0,
+          allocH: capped.contentH,
+          needsScroll: false,
         });
+        working.head = shelfHead("working", t("shelf.titleWorking"), working.rows, false);
       }
       for (const sh of bottomShelves) {
         for (const r of sh.rows) listThread(r.item.tabId, r.drawn);
@@ -4040,6 +4078,9 @@ export default class KeepSidebar extends View {
       const activeShelfRow = activeShelf?.rows.find((r) => isActiveRow(r.item));
       const revealSig = `${activeTabId}|${s.boringSidebarEnabled ? 1 : 0}`;
       const opened = revealSig !== this._revealSig;
+      const pinnedIds = new Set(q || s.boringSidebarEnabled ? [] : pinnedRows.map((i) => i.tabId));
+      const pinnedCards = topRows.filter((r) => r.tabId !== null && pinnedIds.has(r.tabId));
+      this._pinnedEnd = topContentH > topViewportH ? Math.max(0, ...pinnedCards.map((r) => r.y + r.h)) : 0;
       if (this.viewH > 0 && activeTopRow) {
         // Rows that arrive, grow or lose room must not push the open thread out of view. What the
         // user scrolled away stays away, and nothing scrolls under the pointer.
@@ -4074,6 +4115,54 @@ export default class KeepSidebar extends View {
           ? div().id("sb-reveal-mark").absolute().left(0).top(this._reveal.y).w(1).h(this._reveal.h)
           : null;
       const topTail = topContentH > topViewportH ? Math.max(0, (this._revealEnd.top || 0) - topContentH) : 0;
+
+      this._pinnedAway = this.pinnedAwayAt(
+        this._reveal?.container === "top" ? this._reveal.y : Number(this.topScroll?.offset?.()?.y) || 0
+      );
+      if (!this._pinnedAway) this._pinnedRowHovered = false;
+      const pinnedRow = this._pinnedAway
+        ? zedInteractive(
+            h_flex()
+              .absolute()
+              .top(0)
+              .left(0)
+              .right(0)
+              .h(PINNED_ROW_H)
+              .pl(HEAD_ARROW_X)
+              .items_center()
+              .bg(c.chrome)
+              .border_b(1)
+              .border_color(c.borderStrong)
+              .hover((sh) => sh.bg(c.hover))
+              .tooltip(t("sidebar.pinnedRowTip"))
+              .child(svg(I("chevron-up")).size(UI.iconXs).flex_none().text_color(c.dim))
+              .child(svg(I(ACTION_ICON.pin)).size(GROUP_ICON).flex_none().ml(PROJECT_ARROW_GAP).text_color(c.dim))
+              .child(
+                div()
+                  .ml(GROUP_ICON_GAP)
+                  .text_size(UI.fsSub)
+                  .text_color(c.muted)
+                  .child(t("sidebar.pinnedRow", { n: pinnedCards.length }))
+              ),
+            {
+              id: "sb-pinned-row",
+              role: "button",
+              label: t("sidebar.pinnedRow", { n: pinnedCards.length }),
+              stopProp: true,
+              // The card under it is not the one pointed at.
+              onHover: (hovered, c2) => {
+                this._pinnedRowHovered = hovered;
+                c2.notify();
+              },
+              onClick: (_ev, c2) => {
+                this._revealOwed = false;
+                this._openRow = null;
+                this.scrollList("top", 1, Math.min(...pinnedCards.map((r) => r.y)), topViewportH);
+                c2.notify();
+              },
+            }
+          )
+        : null;
 
       this._drawnAt = {};
       const inTopWindow = this.rowWindow("top", topContentH, topViewportH);
@@ -4750,7 +4839,16 @@ export default class KeepSidebar extends View {
                 )
               )
               .when(topContentH > topViewportH, (el) => el.child(zedScrollThumb("sb-top-scroll")))
-              .child(this.scrollEdge(c, "sb-top-edge-top", "top", Boolean(this._scrollEdgeState.top?.top), shadowMs))
+              .child(
+                this.scrollEdge(
+                  c,
+                  "sb-top-edge-top",
+                  "top",
+                  Boolean(this._scrollEdgeState.top?.top) && !pinnedRow,
+                  shadowMs
+                )
+              )
+              .when(pinnedRow !== null, (el) => el.child(pinnedRow!))
               .child(
                 this.scrollEdge(
                   c,
@@ -5151,7 +5249,7 @@ export default class KeepSidebar extends View {
                                 active: tab.value === mode,
                                 activeBg: c.segOn,
                                 activeUnderline: c.selRail,
-                                activeColor: c.segText,
+                                activeColor: c.fg,
                                 hoverBg: c.segHover,
                                 onClick: () => setMode(tab.value),
                               })

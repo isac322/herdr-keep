@@ -101,7 +101,7 @@ import type {
   ViewScope,
 } from "../../src/keep_types.ts";
 
-const CARD_W = 640;
+const CARD_W = 660;
 /** Inner width of the launch bar: the card less its border and the bar's insets. */
 const LAUNCH_BAR_W = CARD_W - 2 - 2 * UI.inset;
 /** The launch bar's surface under the list, with its top line. */

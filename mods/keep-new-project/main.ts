@@ -777,7 +777,7 @@ export default class KeepNewProject extends View {
 
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
-        width: 640,
+        width: 660,
         captureEscape: Boolean(this.query),
         height: launchDialogHeight(chromeH + this.rowsSeen * UI.listRowH, chromeH + 4 * UI.listRowH, CARD_MAX_H),
         onClose: () => safeCloseOverlay(this.liveProps().overlay),

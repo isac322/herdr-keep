@@ -239,6 +239,16 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         pressKey(ntView.render(ntCx), null, "tab", { shift: true });
         assert.equal(ntView.agent, "omo");
 
+        // The five default agents and Shell fit the dialog; a menu never opens for Shell alone
+        const fiveDefs = ["claude", "codex", "agy", "omp", "omo"].map((id) => core.agentMeta(id));
+        const barW = nodeProps(findById(ntView.render(ntCx), "keep-new-thread-card").node).w - 2 - 2 * core.UI.inset;
+        assert.equal(core.splitLaunchAgents(fiveDefs, "claude", barW).complete, true, "Shell fits beside five agents");
+        for (let w = 200; w <= barW; w += 4) {
+          const { chips, menu, complete } = core.splitLaunchAgents(fiveDefs, "claude", w);
+          assert.ok(complete || menu.length > 0, `At ${w}px the menu holds an agent beside Shell`);
+          assert.ok(chips.length !== 1, `At ${w}px one chip gives way to the dropdown`);
+        }
+
         // Beyond five agents the menu lists the others directly
         const prevKaNt = host.knownAgents;
         const prevPinsNt = core.getSettings().pinnedAgentsByMachine;

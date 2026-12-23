@@ -18,7 +18,7 @@ import {
   renderAgentIcon,
   getState,
   getSettings,
-  formatRelativeAge,
+  formatSinceAge,
   formatTimeLeft,
   formatTimeClock,
   resumeThread,
@@ -371,9 +371,9 @@ export default class KeepDormant extends View {
         sess?.resuming || (tabId && st.ui?.resumingByTab?.[tabId]) || (normId && st.ui?.resumingByTab?.[normId])
       );
       const unloadedAge = sess?.unloadedAt
-        ? formatRelativeAge(sess.unloadedAt, s.timestampFormat, now)
+        ? formatSinceAge(sess.unloadedAt, s.timestampFormat, now)
         : snap.capturedAt
-          ? formatRelativeAge(snap.capturedAt, s.timestampFormat, now)
+          ? formatSinceAge(snap.capturedAt, s.timestampFormat, now)
           : t("common.justNow");
       const look = hostTerminalLook();
       const fontKey = `${look.family}/${look.size}/${look.weight}`;
@@ -401,7 +401,7 @@ export default class KeepDormant extends View {
         : settled
           ? sess?.settledAt
             ? t("banner.settled", {
-                age: formatRelativeAge(sess.settledAt, s.timestampFormat, now),
+                age: formatSinceAge(sess.settledAt, s.timestampFormat, now),
                 // The moon beside it says that it sleeps.
                 suffix: narrow ? "" : t("banner.settledSuffixUnloaded"),
               })
@@ -422,12 +422,15 @@ export default class KeepDormant extends View {
             : t("dormant.stripSuspended");
       // A settled thread's label already says when.
       const stripAge =
-        archived && sess?.archivedAt ? formatRelativeAge(sess.archivedAt, s.timestampFormat, now) : unloadedAge;
+        archived && sess?.archivedAt ? formatSinceAge(sess.archivedAt, s.timestampFormat, now) : unloadedAge;
       const stripText = [
         stripDetail,
         // A settled label says when it settled, a snoozed one when it wakes.
         (settled && !backup && sess?.settledAt) || snoozedDetail ? null : stripAge,
-        lines.length > 0 && !narrow ? t("dormant.lastOutput", { agent: am.name }) : null,
+        // Beside two buttons it has room from about 680px.
+        lines.length > 0 && !(this._paneW > 0 && this._paneW < 680)
+          ? t("dormant.lastOutput", { agent: am.name })
+          : null,
       ]
         .filter(Boolean)
         .map((part) => `· ${part}`)
@@ -833,7 +836,9 @@ export default class KeepDormant extends View {
                             ? "bell"
                             : archived
                               ? ACTION_ICON.archive
-                              : ACTION_ICON.sleep
+                              : settled
+                                ? ACTION_ICON.settle
+                                : ACTION_ICON.sleep
                       )
                     )
                       .size(UI.iconSm)

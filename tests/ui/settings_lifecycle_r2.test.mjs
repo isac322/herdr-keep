@@ -17,8 +17,8 @@ afterEach(() => {
   activeDrv = null;
 });
 
-function mountLifecycle(opts = {}) {
-  const drv = createUiDriver();
+function mountLifecycle(opts = {}, driverOpts = {}) {
+  const drv = createUiDriver(driverOpts);
   activeDrv = drv;
   drv.seedWorkspace();
   const { view, cx } = drv.mountView("keep-settings", { tab: "automation", ...opts });
@@ -30,16 +30,15 @@ const nodeBox = (tree, id) => {
   return { left: p.left, top: p.top, w: p.w, h: p.h };
 };
 
-const NODES = ["act", "snz", "any", "set", "arc", "del", "wt"];
+const NODES = ["act", "snz", "set", "arc", "del", "wt"];
 const IN_BOX = [
   ["child", "act"],
   ["sleep", "set"],
   ["resume", "set"],
   ["snzsleep", "snz"],
   ["snzresume", "snz"],
-  ["worktree", "any"],
 ];
-const EDGES = ["child", "settle", "sleep", "resume", "snztimes", "wake", "snzsleep", "cleanup", "worktree"];
+const EDGES = ["child", "settle", "sleep", "resume", "snztimes", "wake", "snzsleep", "cleanup"];
 
 describe("Settings thread lifecycle (round 2)", () => {
   test("graph layout does not depend on setting values", () => {
@@ -139,11 +138,16 @@ describe("Settings thread lifecycle (round 2)", () => {
           const [left, right] = edges("node-act");
           assert.deepEqual(edges("node-snz"), [left, right], `${at}: Snoozed is as wide as Active`);
           assert.deepEqual([edges("slot-snztimes")[0], edges("slot-wake")[1]], [left, right], `${at}: Snooze and Wake`);
-          assert.deepEqual(
-            edges("node-any"),
-            [edges("node-set")[0], edges("node-arc")[1]],
-            `${at}: Any thread runs from Settled to the right edge`
-          );
+          for (const k of ["act", "snz", "set"]) {
+            const n = nodeBox(tree, `set-lc-node-${k}`);
+            const chips = IN_BOX.filter(([, box]) => box === k).map(([slot]) => nodeBox(tree, `set-lc-slot-${slot}`));
+            assert.deepEqual(
+              chips.map((chip) => [chip.left - n.left, chip.top - n.top]),
+              chips.map((_, i) => [12, 40 + 26 * i]),
+              `${at}: the chips of ${k} stack under its title`
+            );
+          }
+          assert.ok(collectText(findById(tree, "set-lc-chip-worktree").node).length === 3, `${at}: worktree row`);
           for (const [slot, k] of IN_BOX) {
             const [chip, n] = [`slot-${slot}`, `node-${k}`].map((id) => nodeBox(tree, `set-lc-${id}`));
             assert.ok(
@@ -346,6 +350,36 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
+  test("a rule opened in the narrow list scrolls its settings into view", async () => {
+    const { drv, view, cx } = mountLifecycle({}, { virtualClock: true });
+    try {
+      drv.host.gpuiWindow = { viewport_size: () => ({ width: 900, height: 640 }) };
+      const calls = view.tabScrolls.automation.scrollToCalls;
+      calls.length = 0;
+      // A spawned task starts a microtask after the click; only then does its first sleep join the clock.
+      const click = async () => {
+        drv.clickElement(view.render(cx), "set-lc-chip-worktree");
+        await drv.clock.advance(0);
+      };
+      const row = EDGES.length + 1;
+      await click();
+      await drv.clock.advance(32);
+      assert.deepEqual(calls, [row], "the last row, once its settings are laid out");
+      await drv.clock.advance(32);
+      assert.deepEqual(calls, [row, row], "and again from its top when it is too tall");
+      await click();
+      await click();
+      await drv.clock.advance(32);
+      calls.length = 0;
+      await click();
+      await drv.clock.advance(200);
+      assert.deepEqual(calls, [], "closing a rule scrolls nothing");
+    } finally {
+      drv.host.gpuiWindow = undefined;
+      view.close?.();
+    }
+  });
+
   test("the cleanup rule keeps its name in the graph and the list, and its pane names every outcome", () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
@@ -493,16 +527,19 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("an inherited project cell names the value in force", () => {
+  test("an inherited project cell reads Default and names the value in force on hover", () => {
     const { drv, view, cx, core } = mountLifecycle({ tab: "storage" });
     try {
       const cells = () => collectText(findById(view.render(cx), "pc-proj-0").node);
       core.updateFleetSettings({ gitAutoFetchMinutes: 0 });
-      const inherited = core.t("settings.pcInherited", { value: core.t("settings.lcOff") });
-      assert.ok(cells().includes(inherited), "auto-fetch is off by default");
+      const inherited = core.t("settings.pcInherit");
+      const inForce = () => collectTooltips(view.render(cx)).get("pc-proj-0-value-1");
+      assert.equal(cells().filter((text) => text === inherited).length, 3, "nothing is overridden");
+      assert.equal(inForce(), `${inherited}: ${core.t("settings.lcOff")}`);
       drv.clickElement(view.render(cx), "pc-proj-0-toggle");
       drv.clickElement(view.render(cx), "pc-fetch-mode-0-custom");
-      assert.ok(!cells().includes(inherited) && cells().includes(core.t("time.min", { n: 15 })));
+      assert.ok(cells().includes(core.t("time.min", { n: 15 })), "an override shows its value");
+      assert.equal(inForce(), undefined);
     } finally {
       view.close?.();
     }

@@ -26,6 +26,7 @@ import type { MachineOption } from "../../src/keep_core.ts";
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
 import {
   openConfirmDialog,
+  mixHex,
   C,
   I,
   UI,
@@ -65,7 +66,7 @@ import {
   cleanupRemovedMachineLocalPrefs,
   getState,
   runStorageCleanup,
-  formatRelativeAge,
+  formatSinceAge,
   formatSnoozePresetItem,
   refreshMachinesList,
   getMachineOptions,
@@ -382,8 +383,8 @@ function sameSnoozePreset(a: SnoozePreset, b: SnoozePreset): boolean {
 /* ---------- Thread lifecycle graph (스레드 수명주기 탭) ---------- */
 
 type LcEdgeId = "child" | "snztimes" | "wake" | "snzsleep" | "sleep" | "resume" | "settle" | "cleanup" | "worktree";
-type LcNodeId = "snz" | "act" | "set" | "arc" | "del" | "wt" | "any";
-type LcKind = "on" | "off" | "manual";
+type LcNodeId = "snz" | "act" | "set" | "arc" | "del" | "wt";
+type LcKind = "on" | "off";
 
 /** The lifecycle values the graph, the preset cards and the edge panes read. */
 interface LcVals {
@@ -660,25 +661,23 @@ const LC_CHIP_STEP = 26;
 const LC_LINE_END = 16;
 /** Between chips side by side. */
 const LC_CHIP_GAP = 8;
-/** Active and Snoozed: a title and one line of chips under it. Settled has two lines. */
-const LC_BOX_H = LC_NODE_H + LC_CHIP_H + 8;
-const LC_SETTLED_H = LC_NODE_H + LC_CHIP_STEP + LC_CHIP_H + 8;
+/** A state: its title, then its chips stacked under it. */
+const lcNodeH = (chips: number) => LC_NODE_H + (chips - 1) * LC_CHIP_STEP + LC_CHIP_H + UI.inset;
 /** From one result of the cleanup to the next, stacked at the right edge. */
 const LC_RESULT_STEP = LC_NODE_H + 4;
 /** From the cleanup fork to its results. */
 const LC_FORK_W = 10;
-/** The second row: Snoozed under Active, and the rule for any thread from Settled to the right edge. */
-const LC_ROW2_TOP = 2 * LC_RESULT_STEP + LC_NODE_H + 8;
-const LC_GRAPH_H = LC_ROW2_TOP + LC_BOX_H;
+/** Snoozed stands under Active, one chip and its two pieces of line below it. */
+const LC_ROW2_TOP = lcNodeH(1) + LC_CHIP_H + 2 * 18;
+const LC_GRAPH_H = LC_ROW2_TOP + lcNodeH(2);
 /** Padding, icon and gap around a node's text (12 + 14 + 8 on the left, 12 on the right). */
 const LC_NODE_PAD = 46;
-/** Boxes whose titles are measured together: the three results share one width. */
-const LC_WIDTH_OF: Record<LcNodeId, number> = { snz: 0, any: 1, act: 2, set: 3, arc: 4, del: 4, wt: 4 };
-const LC_WIDTHS = [0, 1, 2, 3, 4] as const;
+/** Boxes whose titles are measured together: Active and Snoozed share a column, the three results another. */
+const LC_WIDTH_OF: Record<LcNodeId, number> = { act: 0, snz: 0, set: 1, arc: 2, del: 2, wt: 2 };
+const LC_WIDTHS = [0, 1, 2] as const;
 const LC_NODE_META: Record<LcNodeId, { key: string; sub: string | null; icon: string }> = {
   act: { key: "settings.lcNodeActive", sub: null, icon: ACTION_ICON.resume },
   snz: { key: "settings.lcNodeSnoozed", sub: null, icon: ACTION_ICON.snooze },
-  any: { key: "settings.lcNodeAny", sub: null, icon: "terminal" },
   set: { key: "settings.lcNodeSettled", sub: null, icon: ACTION_ICON.settle },
   arc: { key: "settings.lcNodeArchived", sub: "settings.lcSubArchived", icon: ACTION_ICON.archive },
   del: { key: "settings.lcNodeDeleted", sub: "settings.lcSubDeleted", icon: ACTION_ICON.delete },
@@ -696,8 +695,10 @@ const LC_EDGES: readonly LcEdgeId[] = [
   "cleanup",
   "worktree",
 ];
+/** The rules in the graph. Removing worktrees is no step of a thread: its row stands under the graph. */
+const LC_GRAPH_EDGES = LC_EDGES.filter((id): id is Exclude<LcEdgeId, "worktree"> => id !== "worktree");
 /** The chips of the graph. One restart rule serves both places a thread can sleep in, so each shows it. */
-type LcSlotId = LcEdgeId | "snzresume";
+type LcSlotId = Exclude<LcEdgeId, "worktree"> | "snzresume";
 const LC_SLOTS: readonly LcSlotId[] = [
   "child",
   "snztimes",
@@ -708,7 +709,6 @@ const LC_SLOTS: readonly LcSlotId[] = [
   "sleep",
   "resume",
   "cleanup",
-  "worktree",
 ];
 /** Chips that stand in their box, on the left of their slot, instead of on a line. */
 const LC_IN_BOX: Partial<Record<LcSlotId, true>> = {
@@ -717,11 +717,10 @@ const LC_IN_BOX: Partial<Record<LcSlotId, true>> = {
   snzresume: true,
   sleep: true,
   resume: true,
-  worktree: true,
 };
 /** Chips that fill their slot, so their edges stand on the edges of the boxes above and below. */
 const LC_FILL: Partial<Record<LcSlotId, true>> = { snztimes: true, wake: true };
-const lcSlotEdge = (slot: LcSlotId): LcEdgeId => (slot === "snzresume" ? "resume" : slot);
+const lcSlotEdge = (slot: LcSlotId | LcEdgeId): LcEdgeId => (slot === "snzresume" ? "resume" : slot);
 
 /** Text widths the layout needs, measured by hidden probes beside the graph. */
 interface LcMeasure {
@@ -732,7 +731,7 @@ interface LcMeasure {
 }
 
 interface LcLine {
-  id: LcEdgeId;
+  id: Exclude<LcEdgeId, "worktree">;
   kind: LcKind;
   pts: ReadonlyArray<readonly [number, number]>;
   arrow: boolean;
@@ -755,26 +754,22 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
   const box = m.box.map((w) => even(w) + LC_NODE_PAD);
   // Active and Snoozed are one column. The Snooze and Wake chips between them halve its width.
   const half = Math.max(chipW("snztimes"), chipW("wake"));
-  const wSet = Math.max(box[3], Math.max(chipW("sleep"), chipW("resume")) + 2 * UI.inset);
+  const wSet = Math.max(box[1], Math.max(chipW("sleep"), chipW("resume")) + 2 * UI.inset);
   const gapSet = chipW("settle") + 2 * LC_LINE_END;
   const gapOut = chipW("cleanup") + 2 * (LC_LINE_END + LC_FORK_W);
-  const room = avail - (gapSet + wSet + gapOut + box[4]);
+  const room = avail - (gapSet + wSet + gapOut + box[2]);
   const wAct = Math.max(
-    box[2],
+    box[0],
     2 * half + LC_CHIP_GAP,
     chipW("child") + 2 * UI.inset,
-    box[0] + chipW("snzsleep") + UI.inset,
-    chipW("snzresume") + 2 * UI.inset
+    Math.max(chipW("snzsleep"), chipW("snzresume")) + 2 * UI.inset
   );
   if (room < wAct) return null;
   const xSet = wAct + gapSet + 2 * Math.floor((room - wAct) / 4);
-  const xOut = avail - box[4];
-  const wAny = avail - xSet;
-  if (wAny < box[1] + chipW("worktree") + UI.inset) return null;
+  const xOut = avail - box[2];
   const halfW = (wAct - LC_CHIP_GAP) / 2;
   const axis = LC_NODE_H / 2;
-  const row2 = LC_ROW2_TOP + axis;
-  const lane = (LC_BOX_H + LC_ROW2_TOP) / 2;
+  const lane = (lcNodeH(1) + LC_ROW2_TOP) / 2;
   const node = (x: number, y: number, w: number, h = LC_NODE_H) => ({ x, y, w, h });
   const chip = (id: LcSlotId, x: number, y: number) => ({ x, y, w: chipW(id) });
   const chipAt = (id: LcSlotId, left: number, y: number) => chip(id, left + chipW(id) / 2, y);
@@ -782,13 +777,12 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
   return {
     W: avail,
     nodes: {
-      act: node(0, 0, wAct, LC_BOX_H),
-      set: node(xSet, 0, wSet, LC_SETTLED_H),
-      arc: node(xOut, 0, box[4]),
-      del: node(xOut, LC_RESULT_STEP, box[4]),
-      wt: node(xOut, 2 * LC_RESULT_STEP, box[4]),
-      snz: node(0, LC_ROW2_TOP, wAct, LC_BOX_H),
-      any: node(xSet, LC_ROW2_TOP, wAny),
+      act: node(0, 0, wAct, lcNodeH(1)),
+      set: node(xSet, 0, wSet, lcNodeH(2)),
+      arc: node(xOut, 0, box[2]),
+      del: node(xOut, LC_RESULT_STEP, box[2]),
+      wt: node(xOut, 2 * LC_RESULT_STEP, box[2]),
+      snz: node(0, LC_ROW2_TOP, wAct, lcNodeH(2)),
     },
     chips: {
       child: chipAt("child", UI.inset, stacked(0)),
@@ -798,9 +792,8 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
       sleep: chipAt("sleep", xSet + UI.inset, stacked(0)),
       resume: chipAt("resume", xSet + UI.inset, stacked(1)),
       cleanup: chip("cleanup", Math.round((xSet + wSet + xOut) / 2), axis),
-      snzsleep: chipAt("snzsleep", box[0], row2),
-      snzresume: chipAt("snzresume", UI.inset, LC_ROW2_TOP + stacked(0)),
-      worktree: chipAt("worktree", xSet + box[1], row2),
+      snzsleep: chipAt("snzsleep", UI.inset, LC_ROW2_TOP + stacked(0)),
+      snzresume: chipAt("snzresume", UI.inset, LC_ROW2_TOP + stacked(1)),
     },
     forkX: xOut - LC_FORK_W,
   };
@@ -809,22 +802,18 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
 /** Every line of the graph for the given values. The cleanup line forks; only the branch in use is on. */
 function lcLines(g: LcGeom, v: LcVals): LcLine[] {
   const { nodes: n, chips, forkX } = g;
-  const line = (id: LcEdgeId, pts: Array<[number, number]>, kind = lcEdgeKind(id, v), arrow = true): LcLine => ({
+  const line = (id: LcLine["id"], pts: Array<[number, number]>, kind = lcEdgeKind(id, v), arrow = true): LcLine => ({
     id,
     kind,
     pts,
     arrow,
   });
   const right = (k: LcNodeId) => n[k].x + n[k].w;
-  const down = (id: LcEdgeId, from: number, to: number, kind?: LcKind) =>
-    line(
-      id,
-      [
-        [chips[id].x, from],
-        [chips[id].x, to],
-      ],
-      kind
-    );
+  const down = (id: LcLine["id"], from: number, to: number) =>
+    line(id, [
+      [chips[id].x, from],
+      [chips[id].x, to],
+    ]);
   const target = lcTarget(v);
   const axis = chips.cleanup.y;
   const yDel = n.del.y + n.del.h / 2;
@@ -836,7 +825,7 @@ function lcLines(g: LcGeom, v: LcVals): LcLine[] {
     return line("cleanup", pts, k === target ? undefined : "off");
   };
   return [
-    down("snztimes", n.act.h, n.snz.y, "manual"),
+    down("snztimes", n.act.h, n.snz.y),
     down("wake", n.snz.y, n.act.h),
     line("settle", [
       [right("act"), axis],
@@ -1219,6 +1208,8 @@ export default class KeepSettings extends View {
   /** Lifecycle graph probe widths (`box0..4` and each edge id), in logical px. */
   _lcTW!: Record<string, number>;
   /** Laid-out width of each chip in the graph: its line stops there. */
+  /** Counts scrolls that finish after a layout; a newer one, or closing the rule, drops the one still pending. */
+  _scrollTurn!: number;
   _lcChipW!: Partial<Record<LcEdgeId, number>>;
   /** The locale and font size `_lcTW` was measured in. */
   _lcTWKey!: string;
@@ -1390,6 +1381,7 @@ export default class KeepSettings extends View {
     this._lcToast = null;
     this._lcTW = {};
     this._lcChipW = {};
+    this._scrollTurn = 0;
     this._lcTWKey = "";
     this._enter = {};
     this.searchInput = this.mkSearchInput();
@@ -1918,8 +1910,8 @@ export default class KeepSettings extends View {
   }
 
   /** A label between the rows of a card: the row line above it and no fill, so it is not a table head. */
-  cardSubhead(c: ThemePalette, spec: Omit<Parameters<typeof zedSectionHead>[1], "bg">): Element {
-    return zedSectionHead(c, { ...spec, asRow: true, bg: null })
+  cardSubhead(c: ThemePalette, spec: Parameters<typeof zedSectionHead>[1]): Element {
+    return zedSectionHead(c, { ...spec, asRow: true })
       .relative()
       .child(topRule(c));
   }
@@ -2344,8 +2336,8 @@ export default class KeepSettings extends View {
   /** A layout drawn small, in neutral tones: only the selected row and a waiting thread carry color. */
   renderMiniSidebarPreview(c: ThemePalette, id: (typeof SIDEBAR_PRESETS)[number]["id"]): Element {
     const bar = (color: Color, w: number, h = 3) => div().h(h).w(w).bg(color).flex_none();
-    // Card rows are three lines tall, like the sidebar's cards; a compact row is one.
-    const row = (w: number, { sel = false, attn = false, card = false, indent = 0 } = {}) =>
+    // A card is three lines tall, a row of By project two and a compact row one, as in the sidebar.
+    const row = (w: number, { sel = false, attn = false, card = false, two = false, indent = 0 } = {}) =>
       v_flex()
         .ml(indent)
         .px(4)
@@ -2362,7 +2354,7 @@ export default class KeepSettings extends View {
             .child(bar(sel ? c.fg : c.borderStrong, w))
             .when(attn, (el) => el.child(div().size(4).rounded_full().bg(c.blocked).flex_none()))
         )
-        .when(card, (el) => el.child(bar(c.border, 22, 2)));
+        .when(card || two, (el) => el.child(bar(c.border, 22, 2)));
     const group = (w: number) =>
       h_flex()
         .px(4)
@@ -2372,11 +2364,10 @@ export default class KeepSettings extends View {
         .child(bar(c.borderStrong, 5, 5))
         .child(bar(c.borderStrong, w));
     // The same threads in every layout, so only the layout differs: the second one waits for the user.
-    const [open, waits, third, fourth] = [
+    const [open, waits, third] = [
       (o = {}) => row(44, { ...o, sel: true }),
       (o = {}) => row(36, { ...o, attn: true }),
       (o = {}) => row(48, o),
-      (o = {}) => row(30, o),
     ];
     const attention = () => h_flex().px(6).pt(2).pb(1).child(bar(c.blocked, 26));
     const rule = () => div().w_full().border_t(1).border_color(c.borderStrong);
@@ -2386,15 +2377,23 @@ export default class KeepSettings extends View {
       inbox: () => [attention(), waits({ card: true }), rule(), open({ card: true }), third({ card: true })],
       projects: () => [
         attention(),
-        waits(),
+        waits({ two: true }),
         rule(),
         group(28),
+        open({ two: true, indent: 8 }),
+        group(34),
+        third({ two: true, indent: 8 }),
+      ],
+      compact: () => [
+        group(28),
         open({ indent: 8 }),
+        waits({ indent: 8 }),
         group(34),
         third({ indent: 8 }),
-        fourth({ indent: 8 }),
+        row(30, { indent: 8 }),
+        group(24),
+        row(40, { indent: 8 }),
       ],
-      compact: () => [open(), waits(), third(), fourth(), row(40), row(34), row(46), row(28)],
     };
 
     return v_flex()
@@ -3255,11 +3254,28 @@ export default class KeepSettings extends View {
   scrollToTop(handle: ScrollHandle | null | undefined, idx: number, last: number): void {
     if (!handle) return;
     handle.scroll_to_item?.(last);
+    const turn = ++this._scrollTurn;
     this._scope?.spawn(async (c3, isClosed) => {
       await c3?.sleep?.(32);
-      if (isClosed()) return;
+      if (isClosed() || turn !== this._scrollTurn) return;
       handle.scroll_to_item?.(idx);
       c3.notify();
+    });
+  }
+
+  /** Once a list row has opened, scrolls just far enough to show it whole, or from its top when it is too tall. */
+  showLcRow(idx: number): void {
+    const handle = this.tabScrolls?.automation;
+    if (!handle) return;
+    const turn = ++this._scrollTurn;
+    this._scope?.spawn(async (c3, isClosed) => {
+      // The host lays the row out first. A tall row then ends at the bottom edge; the second pass shows its top.
+      for (let pass = 0; pass < 2; pass++) {
+        await c3?.sleep?.(32);
+        if (isClosed() || turn !== this._scrollTurn) return;
+        handle.scroll_to_item?.(idx);
+        c3.notify();
+      }
     });
   }
 
@@ -3296,15 +3312,15 @@ export default class KeepSettings extends View {
   }
 
   /**
-   * One graph line as native paths: on = solid, off = dashed, manual = dotted; accent only when picked.
+   * One graph line as native paths: on = solid, off = dashed, as the legend says. The chosen rule marks its chip.
    * It stops at the chip that sits on it, and each piece starts and ends with a whole dash.
    */
-  lcPathEl(line: LcLine, c: ThemePalette, active: boolean, chip: { x: number; y: number; w: number }): Element[] {
+  lcPathEl(line: LcLine, c: ThemePalette, chip: { x: number; y: number; w: number }): Element[] {
     const pb = PathBuilder as any;
     const win = (globalThis as any).window;
     if (typeof pb?.stroke !== "function" || typeof win?.paint_path !== "function") return [];
     // The dash alone tells the kinds apart, so the lines stay behind the values.
-    const color: Color = active ? c.accentText : c.disabled;
+    const color: Color = c.disabled;
     const out: Element[] = [];
     const pts = line.pts.map(([x, y]): [number, number] => [x, y]);
     if (line.arrow) {
@@ -3342,10 +3358,9 @@ export default class KeepSettings extends View {
       break;
     }
     for (const piece of pieces) {
-      let b = pb.stroke(active ? 2 : 1.5);
-      // Selection recolors and thickens the line but keeps its dash, so an off rule still reads as off.
+      let b = pb.stroke(1.5);
       if (line.kind !== "on") {
-        const [dash, gap] = line.kind === "off" ? [5, 4] : [1.5, 3];
+        const [dash, gap] = [5, 4];
         const len = piece.slice(1).reduce((n, [x, y], i) => n + Math.hypot(x - piece[i][0], y - piece[i][1]), 0);
         const count = Math.max(1, Math.round((len + gap) / (dash + gap)));
         const fit = len / (count * dash + (count - 1) * gap);
@@ -3386,7 +3401,7 @@ export default class KeepSettings extends View {
     return {
       box: LC_WIDTHS.map((i) => tw[`box${i}`] ?? boxEst(i)),
       chip: Object.fromEntries(
-        LC_EDGES.map((id) => [
+        LC_GRAPH_EDGES.map((id) => [
           id,
           // Padding and a gap take 16px beside the text.
           tw[id] ?? Math.max(...this.lcWidestLabels(id, v).map(([n, val]) => est(`${n}:${val}`, UI.fsSub, 0.45) + 16)),
@@ -3463,7 +3478,7 @@ export default class KeepSettings extends View {
       .items_start()
       .children([
         ...LC_WIDTHS.map((group) => probe(`box${group}`, nodeTexts(group))),
-        ...LC_EDGES.map((id) =>
+        ...LC_GRAPH_EDGES.map((id) =>
           probe(
             id,
             this.lcWidestLabels(id, v).map(([n, val]) => this.lcChipBody(n, val, look, null))
@@ -3472,35 +3487,45 @@ export default class KeepSettings extends View {
       ]);
   }
 
-  /** One rule as a control that opens its settings: a chip on its graph line, or a full row of the narrow list. */
-  lcRule(c: ThemePalette, slot: LcSlotId, v: LcVals, peekVals: LcVals | null, maxW: number | null): Element {
+  /** One rule as a control that opens its settings: a chip in the graph, or a full row under it or in the narrow list. */
+  lcRule(
+    c: ThemePalette,
+    slot: LcSlotId | LcEdgeId,
+    v: LcVals,
+    peekVals: LcVals | null,
+    maxW: number | null,
+    paneOpen = true
+  ): Element {
     const id = lcSlotEdge(slot);
     const shown = peekVals || v;
     const [name, value] = lcChipLabel(id, shown);
     const fullValue = lcChipLabel(id, shown, true)[1];
     const title = lcRuleTitle(id);
     const kind = lcEdgeKind(id, shown);
-    const sel = this._lcSel === id && (maxW != null || this._lcListOpen);
+    const sel = this._lcSel === id && paneOpen;
     const hot = this._lcHot === id && !sel;
     const peek =
       Boolean(peekVals) && lcChipLabel(id, v, true).join("|") + lcEdgeKind(id, v) !== `${name}|${fullValue}${kind}`;
-    // In the graph the value is the control; in the list the whole row is.
-    const bg = sel || peek ? c.selected : hot ? c.hover : maxW != null ? c.raised : c.popover;
+    // In the graph the value is the control, half as strong while its rule is off; in the list the whole row is.
+    const quiet = kind === "off" && !sel && !peek && !hot;
+    const rest =
+      maxW == null ? c.popover : quiet ? mixHex(c.raised, slot in LC_IN_BOX ? c.well : c.popover, 0.5) : c.raised;
+    const bg = sel || peek ? c.selected : hot ? c.hover : rest;
     const body = this.lcChipBody(
       // The list row already carries the rule's title.
       maxW == null && name === title ? null : name,
       value,
       {
         bg,
-        name: c.muted,
-        value: sel ? c.accentText : kind === "on" || peek || hot ? c.fg : c.muted,
+        name: quiet ? c.dim : c.muted,
+        value: sel ? c.accentText : quiet ? c.dim : c.fg,
       },
       maxW
     );
     const el =
       maxW != null
         ? // A chip between Active and Snoozed fills its half of their width.
-          (LC_FILL[slot] ? body.w(maxW).justify_center() : body).on_size_change((sz, cx) => {
+          (slot in LC_FILL ? body.w(maxW).justify_center() : body).on_size_change((sz, cx) => {
             const w = sz.width / hostZoom();
             if (this._closed || Math.abs(w - (this._lcChipW[id] ?? -1)) < 0.5) return;
             this._lcChipW[id] = w;
@@ -3542,7 +3567,7 @@ export default class KeepSettings extends View {
         .relative()
         .w_full()
         .bg(c.popover)
-        .child(this.lcRule(c, id, v, peekVals, null))
+        .child(this.lcRule(c, id, v, peekVals, null, this._lcListOpen))
         .when(i > 0, (el) => el.child(topRule(c)))
         .when(this._lcListOpen && this._lcSel === id, (el) =>
           el.child(
@@ -3565,11 +3590,9 @@ export default class KeepSettings extends View {
 
     const paths = div().absolute().top(0).left(0).w(g.W).h(LC_GRAPH_H);
     for (const line of lines) {
-      // The cleanup branch that is not in use stays quiet while its rule is on.
-      const live = line.kind === "manual" || line.kind === lcEdgeKind(line.id, shown);
       const chip = g.chips[line.id];
       paths.children(
-        this.lcPathEl(line, c, live && (this._lcSel === line.id || this._lcHot === line.id), {
+        this.lcPathEl(line, c, {
           ...chip,
           w: this._lcChipW[line.id] ?? chip.w,
         })
@@ -3614,13 +3637,12 @@ export default class KeepSettings extends View {
           .top(n.y)
           .w(n.w)
           .h(n.h)
-          .px(11)
+          .px(UI.inset)
           .items_start()
-          .border_1()
-          .border_color(c.ruleOnPopover)
+          .bg(c.well)
           .child(
             h_flex()
-              .h(LC_NODE_H - 2)
+              .h(LC_NODE_H)
               .gap(8)
               .items_center()
               .child(svg(I(meta.icon)).size(UI.icon).flex_none().text_color(c.muted))
@@ -3689,10 +3711,13 @@ export default class KeepSettings extends View {
     if (this._lcSel !== id) this.kickEnter("lcPane");
     this._lcSel = id;
     if (moves) this.revealLcDetail();
+    else if (this._lcListOpen) this.showLcRow(1 + LC_EDGES.indexOf(id));
+    // Closed before its scroll was done: the rest of it would move the list under the pointer.
+    else this._scrollTurn++;
     c2?.notify?.();
   }
 
-  /** What the three line styles mean, at the right end of the graph's heading. */
+  /** What the two line styles mean, at the right end of the graph's heading. */
   renderLcLegend(c: ThemePalette): Element {
     const pb = PathBuilder as any;
     const win = (globalThis as any).window;
@@ -3701,7 +3726,6 @@ export default class KeepSettings extends View {
       if (typeof pb?.stroke !== "function" || typeof win?.paint_path !== "function") return box;
       let b = pb.stroke(1.5);
       if (kind === "off") b = b.dash_array([5, 4]);
-      else if (kind === "manual") b = b.dash_array([1.5, 3]);
       return box.child(win.paint_path(b.move_to(0, 4).line_to(16, 4).build(), c.disabled));
     };
     const item = (kind: LcKind, key: string) =>
@@ -3715,9 +3739,8 @@ export default class KeepSettings extends View {
       .flex_none()
       .gap(12)
       .items_center()
-      .child(item("on", "settings.lcLegendAuto"))
-      .child(item("off", "settings.lcLegendOff"))
-      .child(item("manual", "settings.lcLegendManual"));
+      .child(item("on", "settings.lcOn"))
+      .child(item("off", "settings.lcOff"));
   }
 
   /** A title on the page with its hint: one line height for both, so their text shares a baseline. */
@@ -3771,7 +3794,7 @@ export default class KeepSettings extends View {
         .w_full()
         .flex_none()
         // Every box width and every edge; once all are measured the probes are gone until locale or font change.
-        .when(Object.keys(this._lcTW).length < LC_WIDTHS.length + LC_EDGES.length, (el) =>
+        .when(Object.keys(this._lcTW).length < LC_WIDTHS.length + LC_GRAPH_EDGES.length, (el) =>
           el.child(this.lcProbes(c, v))
         )
         .child(this.renderLcPresets(c, ms))
@@ -3781,9 +3804,19 @@ export default class KeepSettings extends View {
             v_flex()
               .w_full()
               .mb(SECTION_GAP)
-              .p(UI.inset)
               .bg(c.popover)
-              .child(this.renderLcGraph(c, v, peekVals, g!))
+              .child(
+                div()
+                  .p(UI.inset)
+                  .child(this.renderLcGraph(c, v, peekVals, g!))
+              )
+              .child(
+                div()
+                  .relative()
+                  .w_full()
+                  .child(this.lcRule(c, "worktree", v, peekVals, null))
+                  .child(topRule(c))
+              )
           )
         )
     );
@@ -4613,7 +4646,7 @@ export default class KeepSettings extends View {
             flexTruncateText(
               lastRun
                 ? t("settings.cleanupLastRun", {
-                    age: formatRelativeAge(lastRun.finishedAt),
+                    age: formatSinceAge(lastRun.finishedAt),
                     removed: lastRun.counts.removed,
                     kept: lastRun.counts.kept,
                     failed: lastRun.counts.failed,
@@ -5072,21 +5105,23 @@ export default class KeepSettings extends View {
             .child(flexTruncateText(t(key), { size: UI.fsSub, color: c.muted, flex: false }))
         )
       );
-    // An inherited cell names the value in force and stays quiet; an override of the project stands out.
-    const pcValues = (cells: Array<{ value: string; own: boolean }>) =>
+    // An inherited cell stays quiet and names the value in force on hover; an override of the project stands out.
+    const pcValues = (idx: number, cells: Array<{ value: string; own: boolean }>) =>
       h_flex()
         .flex_none()
         .items_center()
         .children(
           cells.map(({ value, own }, i) =>
             div()
+              .id(`pc-proj-${idx}-value-${i}`)
               .flex_none()
               .w(pcColW[i])
               .pl(8)
               .flex()
               .justify_end()
+              .when(!own, (el) => el.tooltip(`${t("settings.pcInherit")}: ${value}`))
               .child(
-                flexTruncateText(own || pcNarrow ? value : t("settings.pcInherited", { value }), {
+                flexTruncateText(own ? value : t("settings.pcInherit"), {
                   size: own ? UI.fsControl : UI.fsSub,
                   color: own ? c.fg : c.dim,
                   flex: false,
@@ -5225,7 +5260,7 @@ export default class KeepSettings extends View {
                               // Keeps the project text clear of the reset button.
                               .when(hasOwn, (el) => el.child(div().w(24).flex_none()))
                               .child(
-                                pcValues([
+                                pcValues(idx, [
                                   {
                                     value:
                                       cMode === "custom"
@@ -6631,7 +6666,6 @@ export default class KeepSettings extends View {
           label: t("sidebar.results"),
           count: results.length,
           trailing: !compact && results.length > 0 ? zedKbd(c, t("settings.searchKeys")) : null,
-          bg: null,
         })
       );
     if (!results.length) {

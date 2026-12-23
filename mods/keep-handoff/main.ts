@@ -28,6 +28,7 @@ import {
   machineIcon,
   machineTone,
   handoffPreflight,
+  hostCodeFont,
   handoffStart,
   markPopupOpened,
   markPopupClosed,
@@ -545,22 +546,54 @@ export default class KeepHandoff extends View {
                 .text_color(blocking ? c.error : c.blocked)
                 .child(title)
             )
-            .when(Boolean(hint), (x) => x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint)))
-        )
-        .when(command != null, (x) =>
-          x.child(
-            zedIconBtn(c, {
-              id: `ho-copy-${command!.split(" ")[0]}`,
-              icon: copied ? "check" : "copy",
-              tip: copied ? t("common.copied") : t("handoff.copyCommand", { command }),
-              size: "sm",
-              onClick: (_e, c2) => {
-                copyToClipboard(command!, c2);
-                this.copied = command;
-                c2.notify();
-              },
-            })
-          )
+            .when(command != null, (x) =>
+              x.child(
+                h_flex()
+                  .w_full()
+                  .min_w(0)
+                  .h(UI.btnSmH)
+                  .gap(6)
+                  .items_center()
+                  .child(div().flex_none().text_size(UI.fsSub).text_color(c.muted).child(hint))
+                  // The box is as wide as its command; Copy sits in the icon column of the popup.
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .child(
+                        div()
+                          .min_w(0)
+                          .px(6)
+                          .py(2)
+                          .bg(c.raised)
+                          .child(
+                            flexTruncateText(command, {
+                              size: UI.fsMeta,
+                              color: c.fg,
+                              fontFamily: hostCodeFont().family,
+                              flex: false,
+                            })
+                          )
+                      )
+                  )
+                  .child(
+                    zedIconBtn(c, {
+                      id: `ho-copy-${command!.split(" ")[0]}`,
+                      icon: copied ? "check" : "copy",
+                      tip: copied ? t("common.copied") : t("handoff.copyCommand", { command }),
+                      size: "sm",
+                      onClick: (_e, c2) => {
+                        copyToClipboard(command!, c2);
+                        this.copied = command;
+                        c2.notify();
+                      },
+                    })
+                  )
+              )
+            )
+            .when(command == null && Boolean(hint), (x) =>
+              x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint))
+            )
         )
     );
   }

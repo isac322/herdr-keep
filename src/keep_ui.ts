@@ -2003,13 +2003,6 @@ export function C(): ThemePalette {
     selected,
     segTrack,
     segOn,
-    segText: isDark
-      ? accentText
-      : pickContrastColor(
-          [accentText, mixHex(accentText, "#000000", 0.1), mixHex(accentText, "#000000", 0.3)],
-          [segOn],
-          fg
-        ),
     segHover: isDark ? hover : mixHex(segTrack, fg, 0.07),
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
@@ -2754,7 +2747,7 @@ const ICON_BTN_SIZES = {
 
 /** One icon per action and state, the same on every surface. */
 export const ACTION_ICON = {
-  settle: "circle-check",
+  settle: "tray-down",
   unsettle: "rotate-ccw",
   sleep: "moon",
   resume: "play",
@@ -3902,7 +3895,7 @@ export function zedSectionHead(
     expanded = true,
     lead = null,
     onToggle = null,
-    bg = c.raised,
+    bg = null,
     tooltip = null,
     meta,
   }: {
@@ -4679,7 +4672,7 @@ export function zedSeg<T extends string = string>(
           .items_center()
           .justify_center()
           .text_size(UI.fsControl)
-          .text_color(enabled ? (on ? c.segText : c.muted) : on ? c.dim : mixHex(c.disabled, c.dim, 0.4));
+          .text_color(enabled ? (on ? c.fg : c.muted) : on ? c.dim : mixHex(c.disabled, c.dim, 0.4));
         if (on) cell = chosenLook(c, cell, enabled);
         if (enabled) {
           cell = cell

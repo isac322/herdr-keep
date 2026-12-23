@@ -153,7 +153,7 @@ describe("Banner, details & AgentInfo.since timing", () => {
   test("3-(6): keep-details section collapsibles & inline row actions", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
-    const { host, resetLayout, mountView, core, collectIds, collectText, clickElement } = drv;
+    const { host, resetLayout, mountView, core, findById, collectIds, collectText, clickElement } = drv;
     drv.seedWorkspace();
     // --- (6) keep-details: section collapsibles & inline row actions (#09 Option A) ---
     {
@@ -221,25 +221,25 @@ describe("Banner, details & AgentInfo.since timing", () => {
       assert.ok(collectIds(headTree).includes("dt-head"), "Details renders the shared 40px location bar");
       assert.ok(collectText(headTree).includes("Active Thread"), "Details location bar names the focused thread");
 
-      // A result is green until it is seen, then grey, as in the lists.
+      // The status keeps the value color; its glyph is the lists' mark, filled and green until seen.
       const prevSession = core.getState().sessions.tb1;
-      const completedColor = (unread) => {
+      const completedLook = (unread) => {
         core.mutateState((d) => {
           d.sessions.tb1 = { ...prevSession, ownActivity: "completed", effectiveActivity: "completed", unread };
         });
-        const find = (node) => {
-          const kids = nodeChildren(node);
-          if (kids.includes(core.t("badge.completed"))) return nodeProps(node).text_color;
-          for (const kid of kids) {
-            const color = find(kid);
-            if (color) return color;
-          }
-          return null;
+        const nodes = [];
+        const walk = (node) => {
+          nodes.push(node);
+          for (const kid of nodeChildren(node)) walk(kid);
         };
-        return find(getTree());
+        walk(findById(getTree(), `dt-row-${core.t("details.badge")}`).node);
+        const icon = nodes.map(nodeProps).find((p) => p.src);
+        const value = nodes.find((n) => nodeChildren(n).includes(core.t("badge.completed")));
+        return [icon.src.split("/").pop(), icon.text_color, nodeProps(value).text_color];
       };
-      assert.equal(completedColor(true), core.C().done);
-      assert.equal(completedColor(false), core.C().dim);
+      const { done, dim, fg } = core.C();
+      assert.deepEqual(completedLook(true), ["circle-check-filled.svg", done, fg]);
+      assert.deepEqual(completedLook(false), ["check.svg", dim, fg]);
       core.mutateState((d) => {
         d.sessions.tb1 = prevSession;
       });

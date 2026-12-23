@@ -18,7 +18,6 @@ import {
 } from "herdr";
 import type { FolderWatch } from "herdr";
 import {
-  ACTION_ICON,
   C,
   I,
   UI,
@@ -785,10 +784,20 @@ export default class KeepFiles extends View {
                   .min_w(0)
                   .h(UI.listRowH)
                   .px(UI.inset)
+                  .mb(8)
                   .gap(8)
                   .items_center()
+                  .bg(c.raised)
                   .tooltip(af.path)
-                  .child(svg(I("file")).size(UI.icon).flex_none().text_color(c.accentText))
+                  // Its own band, led by its label: the file the main view shows, not a row of the tree.
+                  .child(
+                    div()
+                      .flex_none()
+                      .whitespace_nowrap()
+                      .text_size(UI.fsMeta)
+                      .text_color(c.dim)
+                      .child(t("files.openTag"))
+                  )
                   .child(
                     h_flex()
                       .flex_1()
@@ -799,22 +808,13 @@ export default class KeepFiles extends View {
                       .child(flexTruncateText(afDir, { size: UI.fsMeta, color: c.dim, flex: true }))
                   )
                   .child(
-                    // Says why a file stands above the filter: it is what the main view shows.
-                    div()
-                      .flex_none()
-                      .whitespace_nowrap()
-                      .text_size(UI.fsMeta)
-                      .text_color(c.dim)
-                      .child(t("files.openTag"))
-                  )
-                  .child(
                     h_flex()
                       .flex_none()
                       .gap(4)
                       .child(
                         zedIconBtn(c, {
                           id: "files-reveal-active",
-                          icon: ACTION_ICON.showInFiles,
+                          icon: "locate",
                           tip: t("files.revealActive"),
                           size: "sm",
                           onClick: (_e, c2) => {
@@ -828,7 +828,7 @@ export default class KeepFiles extends View {
                       .child(
                         zedIconBtn(c, {
                           id: "files-view-diff",
-                          icon: "file-diff",
+                          icon: "plus-minus",
                           tip: t("files.viewDiff"),
                           size: "sm",
                           onClick: (_e, c2) => this.showDiffFor(af.path, af.machine, c2),

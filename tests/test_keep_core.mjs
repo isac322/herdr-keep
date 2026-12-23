@@ -2814,6 +2814,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.formatDurationCompact(125000), "2분");
     assert.equal(core.formatDurationCompact(3725000), "1시간 2분");
     assert.equal(core.formatRelativeAge(now - 3600000, "relative", now), "1시간");
+    assert.equal(core.formatSinceAge(now - 3600000, "relative", now), "1시간 전");
+    assert.equal(core.formatSinceAge(now, "relative", now), "방금 전");
+    assert.equal(core.formatSinceAge(now, "24h", now), core.formatRelativeAge(now, "24h", now));
     assert.equal(core.formatTimeLeft(120000), "2분");
     assert.equal(core.getLocalHostLabel(), "이 컴퓨터");
 
@@ -7522,7 +7525,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         ["muted", ["surface", "chrome", "popover", "raised", "selected"]],
         ["dim", ["surface", "chrome", "popover", "raised", "selected"]],
         ["accentText", ["surface", "chrome", "popover", "raised", "selected", "accentSurface"]],
-        ["segText", ["segOn"]],
+        ["fg", ["segOn"]],
         ["muted", ["segTrack", "segHover"]],
         ["working", ["workingSurface", "popover", "chrome", "selected"]],
         ["blocked", ["blockedSurface", "popover", "chrome", "selected"]],

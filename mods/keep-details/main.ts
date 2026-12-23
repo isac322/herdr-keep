@@ -6,6 +6,7 @@ import { FILE_LINK_REQUEST_KEY, panelRequest } from "../../src/keep_links.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
   ACTION_ICON,
+  activityGlyph,
   C,
   UI,
   getState,
@@ -26,7 +27,7 @@ import {
   openRightPanel,
   unloadThread,
   resumeThread,
-  formatRelativeAge,
+  formatSinceAge,
   formatTimeClock,
   threadStateSince,
   copyToClipboard,
@@ -157,6 +158,7 @@ export default class KeepDetails extends View {
     v: string,
     {
       valColor = null,
+      mark = null,
       link = null,
       tail = [],
       action = null,
@@ -164,6 +166,7 @@ export default class KeepDetails extends View {
       rest = null,
     }: {
       valColor?: Color | null;
+      mark?: Element | null;
       link?: { id: string; open: (cx: Context) => void } | null;
       tail?: Array<{ text: string; color: Color }>;
       action?: Element | null;
@@ -190,6 +193,7 @@ export default class KeepDetails extends View {
           .pr(8)
           .child(flexTruncateText(k, { size: UI.fsSub, color: c.dim, flex: false }))
       )
+      .when(Boolean(mark), (el) => el.child(mark!).child(div().w(6).flex_none()))
       .child(
         link
           ? zedInteractive(
@@ -323,10 +327,10 @@ export default class KeepDetails extends View {
     const stateRows: Array<() => Element> = [];
     // A sleeping thread has no agent state; the Terminal row says it sleeps.
     if (info.badge?.label && info.badge.id !== "sleeping") {
-      // Green only until the result is seen, as `renderCompletion` marks it in the lists.
-      const seen = info.badge.id === "completed" && !info.unread;
       stateRows.push(() =>
-        this.kv(c, t("details.badge"), info.badge.label, { valColor: seen ? c.dim : info.badge.color })
+        this.kv(c, t("details.badge"), info.badge.label, {
+          mark: activityGlyph(c, info.badge.id, { unread: Boolean(info.unread) }),
+        })
       );
       const since = threadStateSince(info);
       if (since) {
@@ -337,7 +341,7 @@ export default class KeepDetails extends View {
             t("details.since"),
             t("details.sinceValue", {
               time: formatTimeClock(since, s.timestampFormat),
-              age: formatRelativeAge(since, "relative", now),
+              age: formatSinceAge(since, "relative", now),
             })
           )
         );
@@ -348,7 +352,7 @@ export default class KeepDetails extends View {
         this.kv(
           c,
           t("details.settled"),
-          t("details.settledYes", { age: formatRelativeAge(info.settledAt, s.timestampFormat) })
+          t("details.settledYes", { age: formatSinceAge(info.settledAt, s.timestampFormat) })
         )
       );
       if (info.session?.settledReason) {
@@ -381,7 +385,7 @@ export default class KeepDetails extends View {
         this.kv(
           c,
           t("details.pinned"),
-          t("details.pinnedYes", { age: formatRelativeAge(info.pinnedAt, s.timestampFormat) })
+          t("details.pinnedYes", { age: formatSinceAge(info.pinnedAt, s.timestampFormat) })
         )
       );
     }

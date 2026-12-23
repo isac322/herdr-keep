@@ -112,11 +112,9 @@ export interface ThemePalette {
   hover: Color;
   /** A stored choice, with `accentText` label and icon, or the current item of a list, with the `selRail` line. */
   selected: Color;
-  /** The track of a segmented control, and the fill of its chosen segment and of a chosen chip. */
+  /** The track of a segmented control, and the fill of its chosen segment and of a chosen chip, with an `fg` label. */
   segTrack: Color;
   segOn: Color;
-  /** Label and icon on `segOn`. */
-  segText: Color;
   /** An unchosen segment under the pointer. */
   segHover: Color;
   active: Color;

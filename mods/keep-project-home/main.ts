@@ -1128,7 +1128,7 @@ export default class KeepProjectHome extends View {
     const scrollMap: number[] = [];
     const items: Element[] = [];
     for (const g of groups) {
-      items.push(zedSectionHead(c, { label: g.label, bg: null }));
+      items.push(zedSectionHead(c, { label: g.label }));
       for (const row of g.rows) {
         const rowIdx = scrollMap.length;
         scrollMap.push(items.length);
@@ -1320,28 +1320,27 @@ export default class KeepProjectHome extends View {
         label: formatWakeIn(view.snoozedUntil - now),
       });
     }
-    if (!view.settled) {
-      if (!view.isOwnBlocked && view.children?.attention) {
-        return renderThreadStatus(c, { icon: "alert-circle", color: c.blocked, label: t("sidebar.childWaitingBadge") });
-      }
-      if (view.children?.failed || view.recentFailedChildren?.length) {
-        return renderThreadStatus(c, { icon: "x", color: c.error, label: t("sidebar.childFailedBadge") });
-      }
-      if (view.badge?.id === "working") {
-        return renderThreadStatus(c, {
-          icon: "spinner",
-          color: c.working,
-          label: workingLabel(view.workingSince, now),
-        });
-      }
-      if (view.children?.working) {
-        const label = t("sidebar.childWorkingBadge", { n: view.children.working });
-        return renderThreadStatus(c, { icon: "spinner", color: c.working, label });
-      }
-      if (view.badge?.id === "completed") return renderCompletion(c, { unread: Boolean(view.unread), label: age });
-      if (view.isUnloaded) {
-        return renderThreadStatus(c, { icon: ACTION_ICON.sleep, color: c.dim, label: t("badge.sleeping") });
-      }
+    if (view.settled) return renderThreadStatus(c, { icon: ACTION_ICON.settle, color: c.dim, label: age });
+    if (!view.isOwnBlocked && view.children?.attention) {
+      return renderThreadStatus(c, { icon: "alert-circle", color: c.blocked, label: t("sidebar.childWaitingBadge") });
+    }
+    if (view.children?.failed || view.recentFailedChildren?.length) {
+      return renderThreadStatus(c, { icon: "x", color: c.error, label: t("sidebar.childFailedBadge") });
+    }
+    if (view.badge?.id === "working") {
+      return renderThreadStatus(c, {
+        icon: "spinner",
+        color: c.working,
+        label: workingLabel(view.workingSince, now),
+      });
+    }
+    if (view.children?.working) {
+      const label = t("sidebar.childWorkingBadge", { n: view.children.working });
+      return renderThreadStatus(c, { icon: "spinner", color: c.working, label });
+    }
+    if (view.badge?.id === "completed") return renderCompletion(c, { unread: Boolean(view.unread), label: age });
+    if (view.isUnloaded) {
+      return renderThreadStatus(c, { icon: ACTION_ICON.sleep, color: c.dim, label: t("badge.sleeping") });
     }
     return quiet(age);
   }
@@ -2039,7 +2038,7 @@ export default class KeepProjectHome extends View {
       const threadOrder: string[] = [];
       const threadPageIndex: number[] = [];
       for (const g of this.groupThreadRows(this.filteredThreadRows(buckets))) {
-        addToPage(zedSectionHead(c, { id: `ph-th-group-${g.id}`, label: g.label, count: g.rows.length, bg: null }), 16);
+        addToPage(zedSectionHead(c, { id: `ph-th-group-${g.id}`, label: g.label, count: g.rows.length }), 16);
         const limit = this._groupLimits[g.id] ?? GROUP_ROWS;
         for (const row of g.rows.slice(0, limit)) {
           threadOrder.push(row.tabId);
