@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::model::{GitInfo, Shelf, Thread};
+use crate::model::{GitInfo, Shelf, Thread, fold_case, utf16};
 
 pub(crate) const SCRATCH_PROJECT_KEY: &str = "__no_project__";
 
@@ -67,8 +67,8 @@ pub enum ProjectGrouping {
 pub fn project_grouping(setting: String) -> ProjectGrouping {
     match setting.as_str() {
         "separate" => ProjectGrouping::Separate,
-        "repository_path" => ProjectGrouping::RepositoryPath,
-        _ => ProjectGrouping::Repository,
+        "repository" => ProjectGrouping::Repository,
+        _ => ProjectGrouping::RepositoryPath,
     }
 }
 
@@ -126,7 +126,9 @@ pub fn parent_folder(folder: String) -> Option<String> {
 
 #[uniffi::export]
 pub fn same_folder(first: String, second: String) -> bool {
-    comparison_path(&first) == comparison_path(&second)
+    let (a, b) = (first.replace('\\', "/"), second.replace('\\', "/"));
+    let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+    a == b || is_drive(a) && is_drive(b) && fold_case(a) == fold_case(b)
 }
 
 pub(crate) fn git_at<'a>(
@@ -282,7 +284,7 @@ impl<'a> Bindings<'a> {
         let space = t.space_id.as_deref().unwrap_or(&s.tab_id);
         let id = self.local_key(
             &s.core_id,
-            root.as_deref().unwrap_or_default(),
+            root.as_deref().unwrap_or(space),
             info,
             Some(space),
         );
@@ -434,8 +436,8 @@ pub(crate) fn build_catalog(
                 let b = &c.binding;
                 (
                     b.peer_alias.is_some(),
-                    b.machine_name.to_lowercase(),
-                    b.folder.clone(),
+                    utf16(&b.machine_name.to_lowercase()),
+                    utf16(&b.folder),
                 )
             });
             let remote_slug = group.iter().find_map(|c| c.git?.remote_slug.clone());
@@ -593,6 +595,26 @@ mod tests {
         assert_eq!(folders, [main]);
         let c = build_catalog(&threads, &[], &git, ProjectGrouping::RepositoryPath);
         assert_eq!(c.projects.len(), 2);
+    }
+
+    #[test]
+    fn spaces_without_a_folder_stay_apart() {
+        let space = |id: &str| {
+            let mut t = live(id, "a", "");
+            t.space_folder = None;
+            t.space_id = Some(id.into());
+            t.space_name = Some(id.into());
+            t
+        };
+        let threads = [space("one"), space("two")];
+        let c = build_catalog(
+            &threads,
+            &[],
+            &GitByCore::new(),
+            ProjectGrouping::Repository,
+        );
+        assert_eq!(c.key_by_session["a/one"], "path:a:one");
+        assert_eq!(c.key_by_session["a/two"], "path:a:two");
     }
 
     #[test]

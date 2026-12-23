@@ -46,7 +46,6 @@ data class ConnSnapshot(
     val status: ConnStatus = ConnStatus.Idle,
     /** The machine may still accept the pre-upgrade key, even if this login used the device key. */
     val usesLegacyKey: Boolean = false,
-    val localCoreId: String? = null,
 )
 
 /** The core keeps this alive as long as its [MachineState], so it must not lead back to one. */
@@ -262,7 +261,7 @@ class MachineConn(
         machine = link.machine
         generation++
         _state.update {
-            it.copy(status = ConnStatus.Online(link.info, generation), usesLegacyKey = link.usesLegacyKey, localCoreId = link.info.coreId)
+            it.copy(status = ConnStatus.Online(link.info, generation), usesLegacyKey = link.usesLegacyKey)
         }
         link.machine.activate()
     }

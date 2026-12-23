@@ -67,7 +67,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
-import io.github.isac322.keep.data.ConnSnapshot
+import io.github.isac322.keep.data.MachineView
 import io.github.isac322.keep.data.ConnStatus
 import io.github.isac322.keep.core.CoreRoute
 import io.github.isac322.keep.data.DeviceKeyInfo
@@ -98,7 +98,7 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = fals
     val views = remember(hub.machines) { hub.machines.associateBy { it.entry.id } }
     val oldKeys = remember(hub.machines) { hub.machines.filter { it.snap.usesLegacyKey } }
     val peersByConnection = remember(hub.cores, hub.machines) {
-        val direct = hub.machines.mapNotNullTo(hashSetOf()) { it.snap.localCoreId }
+        val direct = hub.machines.mapNotNullTo(hashSetOf()) { it.localCoreId }
         hub.cores.filter { it.peerAlias != null && it.coreId !in direct }.groupBy { it.connId }
     }
 
@@ -160,7 +160,7 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = fals
             for (e in entries) {
                 key(e.id) {
                     MachineCard(
-                        app, e, views[e.id]?.snap, switches.issues[e.id], e.id in switches.pending,
+                        app, e, views[e.id], switches.issues[e.id], e.id in switches.pending,
                         colors, peersByConnection[e.id].orEmpty(), ::setColor,
                         canSwitch = switches.pending.isEmpty(),
                         onSwitch = { app.hub.switchMachineKeys(listOf(e.id)) },
@@ -298,7 +298,7 @@ private fun PhoneKeyCard(app: KeepApp) {
 private fun MachineCard(
     app: KeepApp,
     e: MachineEntry,
-    snap: ConnSnapshot?,
+    machine: MachineView?,
     issue: KeySwitchIssue?,
     switching: Boolean,
     colors: Map<String, Int>,
@@ -308,6 +308,7 @@ private fun MachineCard(
     onSwitch: () -> Unit,
     onEdit: () -> Unit,
 ) {
+    val snap = machine?.snap
     val st = snap?.status ?: ConnStatus.Idle
     Column(Modifier.fillMaxWidth().background(K.chrome).border(1.dp, K.border).padding(16.dp)) {
         Text(e.label, color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -373,7 +374,7 @@ private fun MachineCard(
             else -> {}
         }
         KButton(stringResource(R.string.mc_edit), onEdit, modifier = Modifier.heightIn(min = 48.dp), icon = Icons.Default.Edit)
-        val coreId = snap?.localCoreId
+        val coreId = machine?.localCoreId
         MachineColorPicker(e.label, coreId?.let(colors::get)) { index -> if (coreId != null) onColor(coreId, index) }
         for (peer in peers) {
             key(peer.coreId) {

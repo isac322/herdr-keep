@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use jiff::civil::{Date, Time, Weekday};
-use jiff::tz::{Disambiguation, TimeZone};
+use jiff::tz::{Disambiguation, Offset, TimeZone};
 use jiff::{Timestamp, ToSpan, Zoned};
 use regex::Regex;
 use serde_json::Value;
@@ -20,8 +20,28 @@ pub struct SnoozePreset {
 const MINUTE: i64 = 60_000;
 const MAX_MINUTES: i64 = 43_200;
 
+/// `GMT+05:30`, as platforms name a zone without rules.
+fn fixed_zone(name: &str) -> Option<TimeZone> {
+    let offset = ["GMT", "UTC", "UT"]
+        .iter()
+        .find_map(|p| name.strip_prefix(p))
+        .unwrap_or(name);
+    let (sign, clock) = match offset.split_at_checked(1)? {
+        ("+", clock) => (1, clock),
+        ("-", clock) => (-1, clock),
+        _ => return None,
+    };
+    let (hours, minutes) = clock.split_once(':').unwrap_or((clock, "0"));
+    let (hours, minutes): (i32, i32) = (hours.parse().ok()?, minutes.parse().ok()?);
+    let offset = Offset::from_seconds(sign * (hours * 60 + minutes) * 60).ok()?;
+    Some(TimeZone::fixed(offset))
+}
+
 fn at(ms: i64, zone: &str) -> Zoned {
-    let zone = TimeZone::get(zone).unwrap_or(TimeZone::UTC);
+    let zone = TimeZone::get(zone)
+        .ok()
+        .or_else(|| fixed_zone(zone))
+        .unwrap_or(TimeZone::UTC);
     Timestamp::from_millisecond(ms)
         .unwrap_or_default()
         .to_zoned(zone)
@@ -45,13 +65,14 @@ fn local_ms(date: Date, time: Time, zone: &TimeZone, pick: Disambiguation) -> Op
 }
 
 fn weekday(day: &str) -> Weekday {
-    match day {
-        "sunday" | "0" => Weekday::Sunday,
-        "tuesday" | "2" => Weekday::Tuesday,
-        "wednesday" | "3" => Weekday::Wednesday,
-        "thursday" | "4" => Weekday::Thursday,
-        "friday" | "5" => Weekday::Friday,
-        "saturday" | "6" => Weekday::Saturday,
+    let number = day.parse::<i32>().ok();
+    match (day, number) {
+        ("sunday", _) | (_, Some(0)) => Weekday::Sunday,
+        ("tuesday", _) | (_, Some(2)) => Weekday::Tuesday,
+        ("wednesday", _) | (_, Some(3)) => Weekday::Wednesday,
+        ("thursday", _) | (_, Some(4)) => Weekday::Thursday,
+        ("friday", _) | (_, Some(5)) => Weekday::Friday,
+        ("saturday", _) | (_, Some(6)) => Weekday::Saturday,
         _ => Weekday::Monday,
     }
 }
@@ -134,10 +155,9 @@ pub(crate) fn snooze_presets(
 }
 
 static DURATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([0-9]+(?:\.[0-9]+)?)[ \t]*(m|min|mins|분|h|hr|hrs|시간|d|day|days|일)?\z")
-        .unwrap()
+    Regex::new(r"^(\d+(?:\.\d+)?)\s*(m|min|mins|분|h|hr|hrs|시간|d|day|days|일)?\z").unwrap()
 });
-static CLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]{1,2}:[0-9]{2}\z").unwrap());
+static CLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,2}:\d{2}\z").unwrap());
 
 /// What the user typed: a duration such as `90`, `1.5h` or `2일`, or the next `07:30`.
 #[uniffi::export]
@@ -218,6 +238,22 @@ mod tests {
         assert_eq!(list[1].until_ms, ms(now) + 15 * MINUTE);
         let after: Vec<_> = list.iter().filter_map(|p| p.after_minutes).collect();
         assert_eq!(after, [15, 20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn a_zone_without_rules_and_values_written_as_text_count() {
+        let now = ms("2026-12-14T02:30:00Z"); // 08:00 on a Monday at +05:30.
+        let at = |day: &str, zone: &str| {
+            let spec = json!([{"kind": "at", "day": day, "time": "09:00"}]);
+            snooze_presets(Some(&spec), now, zone)[0].until_ms
+        };
+        assert_eq!(at("today", "GMT+05:30"), ms("2026-12-14T03:30:00Z"));
+        assert_eq!(at("02", "Asia/Kolkata"), ms("2026-12-15T03:30:00Z"));
+        let after = presets(
+            json!([{"kind": "after", "minutes": "15"}]),
+            "2026-12-14T00:00:00Z",
+        );
+        assert_eq!(after[0].after_minutes, Some(15));
     }
 
     #[test]

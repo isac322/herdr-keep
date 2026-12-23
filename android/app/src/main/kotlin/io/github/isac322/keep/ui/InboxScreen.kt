@@ -361,7 +361,7 @@ internal fun InboxScreen(
                     val elapsed = started?.takeIf { expandedMode }?.let { compactDuration(now.value - it).format(context) }
                     val label = elapsed?.let { stringResource(R.string.sb_sidebar_working_elapsed, it) } ?: stringResource(R.string.j_working)
                     ShelfHeader(label, working.size, workingOpen, !presentation.moving, presentation, animateShelves,
-                        working = true, angle = angle, asking = displayed.urgentMark(working)) { toggleShelf(SidebarShelf.Working, !workingOpen) }
+                        working = true, angle = angle, asking = displayed.asking) { toggleShelf(SidebarShelf.Working, !workingOpen) }
                     ShelfBody(workingOpen, animateShelves) {
                         ShelfRows(working, minOf(168.dp, shelfLimit.value), listState, presentation, workingOpen, rowContent)
                     }

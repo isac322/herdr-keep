@@ -12,6 +12,30 @@ pub(crate) trait Json {
     fn list(&self, key: &str) -> &[Value];
 }
 
+/// A Boolean, also when it is written as a string.
+pub(crate) fn truth(v: &Value) -> Option<bool> {
+    let is = |word: &str| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(word));
+    v.as_bool()
+        .or_else(|| is("true").then_some(true))
+        .or_else(|| is("false").then_some(false))
+}
+
+/// Equal for texts that differ only in case, character by character: `İ` equals `i`.
+pub(crate) fn fold_case(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            let c = if upper.len() == 1 { upper.next() } else { None }.unwrap_or(c);
+            c.to_lowercase().next().unwrap_or(c)
+        })
+        .collect()
+}
+
+/// A sort key that orders texts as Kotlin, Swift's `NSString` and JavaScript do.
+pub(crate) fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
 impl Json for Value {
     fn at(&self, key: &str) -> &Value {
         self.get(key).unwrap_or(&Value::Null)
@@ -24,10 +48,13 @@ impl Json for Value {
     }
     fn int(&self, key: &str) -> Option<i64> {
         let v = self.at(key);
-        v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
+        let written = || v.as_str().and_then(|s| s.parse().ok());
+        v.as_i64()
+            .or_else(|| v.as_str()?.parse().ok())
+            .or_else(|| v.as_f64().or_else(written).map(|f: f64| f as i64))
     }
     fn flag(&self, key: &str) -> Option<bool> {
-        self.at(key).as_bool()
+        truth(self.at(key))
     }
     fn list(&self, key: &str) -> &[Value] {
         self.at(key).as_array().map_or(&[], Vec::as_slice)
@@ -238,8 +265,8 @@ pub(crate) struct Thread {
     /// The title found by the rules in titles.rs; None when only a generic one is left.
     pub display_title: Option<String>,
     pub manual_title: bool,
-    pub resume_when_shown: bool,
-    pub resume_when_restored: bool,
+    /// The connection that carries its terminals has its layout.
+    pub has_layout: bool,
 }
 
 /// What titles.rs chooses from.
@@ -302,7 +329,10 @@ pub(crate) fn parse_thread(v: &Value, route: &Route) -> Option<(Thread, TitleSou
     let attention = Attention::of(attention_view.at("kind").as_str());
     let elevates =
         attention != Attention::None && attention_view.flag("elevatesInActive") == Some(true);
-    let attention_rank = attention_view.int("urgencyRank").unwrap_or(0);
+    let attention_rank = attention_view
+        .int("urgencyRank")
+        .filter(|_| attention_view.at("kind").is_string())
+        .unwrap_or(0);
     let awaiting = v.int("awaitingChildrenSince");
     let count = |key: &str| rollup.int(key).unwrap_or(0) as i32;
     let (children_working, children_attention) = (count("working"), count("attention"));
@@ -440,8 +470,7 @@ pub(crate) fn parse_thread(v: &Value, route: &Route) -> Option<(Thread, TitleSou
         space_folder: None,
         display_title: None,
         manual_title: manual,
-        resume_when_shown: false,
-        resume_when_restored: false,
+        has_layout: false,
         session,
     };
     let titles = TitleSources {

@@ -144,8 +144,8 @@ fn main() {
         };
         println!("pinning {fp}");
         cfg.pinned_host_key = Some(fp);
-        let m = Machine::new(cfg, state.clone(), Arc::new(L));
-        let info = m.clone().connect(signer, None).await.unwrap();
+        let m = Machine::new(cfg.clone(), state.clone(), Arc::new(L));
+        let info = m.clone().connect(signer.clone(), None).await.unwrap();
         println!(
             "core {} {} keepd={} {:?} {:?}",
             info.core_name,
@@ -157,8 +157,14 @@ fn main() {
         m.clone().activate();
         let agents = m.clone().probe_agents(info.core_id.clone()).await;
         assert!(agents.contains(&"shell".to_string()), "{agents:?}");
-        let tab_id = m
-            .clone()
+        // The phone changes networks: what was asked of the old connection goes on over the new one.
+        let old = m;
+        let m = Machine::new(cfg, state.clone(), Arc::new(L));
+        m.clone().connect(signer, None).await.unwrap();
+        old.retire();
+        m.clone().activate();
+        old.clone().disconnect().await;
+        let tab_id = old
             .new_thread(NewThread {
                 core_id: info.core_id.clone(),
                 mode: ThreadMode::Scratch,
@@ -179,7 +185,8 @@ fn main() {
         let rename = SessionCommand::Rename {
             title: Some("smoke".into()),
         };
-        let run = m.clone().run_session(view.clone(), key.clone(), rename);
+        let session = find(&view.sessions()).unwrap();
+        let run = m.clone().run_session(view.clone(), session.clone(), rename);
         run.await.unwrap();
         until("the new title", &state, |sessions| {
             find(sessions).filter(|s| s.title == "smoke")
@@ -230,9 +237,7 @@ fn main() {
         screen(&f).for_each(|line| println!("{line}"));
         println!("---");
         s.detach();
-        let delete = m
-            .clone()
-            .run_session(view, key.clone(), SessionCommand::Delete);
+        let delete = m.clone().run_session(view, session, SessionCommand::Delete);
         delete.await.unwrap();
         until("the thread is gone", &state, |sessions| {
             find(sessions).is_none().then_some(())

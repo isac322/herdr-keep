@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::CoreError;
 use crate::hub::HubView;
 use crate::machine::{Machine, on_rt};
-use crate::model::{Json, Thread};
+use crate::model::{Json, Session, truth};
 use crate::projects::folder_leaf;
 
 #[derive(uniffi::Enum, Clone, Debug)]
@@ -43,9 +43,9 @@ pub enum SessionCommand {
 }
 
 impl SessionCommand {
-    /// The daemon's method and its parameters.
-    fn request(self, t: &Thread) -> (&'static str, Value) {
-        let shown = t.resume_when_shown;
+    /// The daemon's method and its parameters. `s` is the thread as the user saw it.
+    fn request(self, s: &Session, view: &HubView) -> (&'static str, Value) {
+        let shown = view.should_resume(s, false);
         let (method, mut params, resume) = match self {
             Self::Pin => ("session.pin", json!({"pinned": true}), shown),
             Self::Unpin => ("session.pin", json!({"pinned": false}), false),
@@ -67,7 +67,7 @@ impl SessionCommand {
             Self::Restore => (
                 "session.archive",
                 json!({"archived": false}),
-                t.resume_when_restored,
+                view.should_resume(s, true),
             ),
             Self::Delete => ("session.delete", json!({}), false),
             Self::Rename { title } => ("session.rename", json!({"title": title}), false),
@@ -78,7 +78,7 @@ impl SessionCommand {
                 false,
             ),
             Self::MarkSeen => {
-                let turn = t.session.seen_turn.max(t.session.last_turn);
+                let turn = s.seen_turn.max(s.last_turn);
                 ("session.mark_seen", json!({"seen_turn": turn}), false)
             }
             Self::MarkUnread => ("session.mark_unread", json!({}), false),
@@ -92,8 +92,8 @@ impl SessionCommand {
                 ("session.kill_child", json!({"address": address}), false)
             }
         };
-        params["target_core"] = json!(t.session.core_id);
-        params["tab_id"] = json!(t.session.tab_id);
+        params["target_core"] = json!(s.core_id);
+        params["tab_id"] = json!(s.tab_id);
         if resume {
             params["resume_if_unloaded"] = json!(true);
         }
@@ -138,6 +138,8 @@ pub struct NewThread {
 /// The step of starting a thread that gave no usable answer.
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadStep {
+    /// This connection does not reach the machine.
+    Reach,
     Prepare,
     Folder,
     Terminal,
@@ -178,23 +180,24 @@ fn add_tab(doc: &mut Value, tab: &NewTab) -> String {
     let spaces = doc["spaces"].as_array_mut().expect("just ensured");
     for space in spaces.iter_mut().filter(|s| s.is_object()) {
         space["active"] = json!(false);
-        let tabs = space.get_mut("tabs").and_then(Value::as_array_mut);
-        for t in tabs.into_iter().flatten().filter(|t| t.is_object()) {
+        if !space.at("tabs").is_array() {
+            space["tabs"] = json!([]);
+        }
+        let tabs = space["tabs"].as_array_mut().expect("just ensured");
+        for t in tabs.iter_mut().filter(|t| t.is_object()) {
             t["active"] = json!(false);
         }
     }
     let known = spaces.iter_mut().find(|s| {
         tab.reuse_space
             && s.at("folder").as_str() == Some(tab.folder)
-            && s.at("machine").is_null()
+            && !s.at("machine").is_string()
             && s.at("id").is_string()
     });
     if let Some(space) = known {
         space["active"] = json!(true);
-        match space.get_mut("tabs").and_then(Value::as_array_mut) {
-            Some(tabs) => tabs.push(view),
-            None => space["tabs"] = json!([view]),
-        }
+        let tabs = space["tabs"].as_array_mut().expect("just ensured");
+        tabs.push(view);
         return space.text("id").expect("just checked");
     }
     let id = random_id("sp");
@@ -218,7 +221,7 @@ fn agent_choices(probe: Option<&Value>) -> Vec<String> {
         Some(Value::Object(map)) if !map.get("agents").is_some_and(Value::is_array) => map
             .iter()
             .map(|(id, v)| {
-                let found = v.as_bool().or(v.flag("available")).or(v.flag("installed"));
+                let found = truth(v).or(v.flag("available")).or(v.flag("installed"));
                 (id.clone(), found.unwrap_or(true))
             })
             .collect(),
@@ -254,20 +257,18 @@ fn agent_choices(probe: Option<&Value>) -> Vec<String> {
     ids
 }
 
-impl Machine {
-    /// The alias of a core on this machine; None for the machine itself.
-    fn alias_of(&self, core: &str) -> Result<Option<String>, CoreError> {
-        let snap = self.state.snapshot();
-        let alias = snap.alias(core).ok_or_else(|| CoreError::Unavailable {
-            detail: "this machine is not reachable".into(),
-        })?;
-        Ok(alias.map(str::to_owned))
-    }
+/// The agents to offer while no machine answers what it has.
+#[uniffi::export]
+pub fn default_agents() -> Vec<String> {
+    agent_choices(None)
+}
 
-    async fn create_thread(&self, new: NewThread) -> Result<String, CoreError> {
+impl Machine {
+    /// Each step uses the machine's current connection: the phone may change networks on the way.
+    async fn create_thread(self: &Arc<Self>, new: NewThread) -> Result<String, CoreError> {
         let step = |step| CoreError::NewThread { step };
-        let alias = self.alias_of(&new.core_id)?;
-        let alias = alias.as_deref();
+        let snap = self.state.snapshot();
+        let alias = snap.alias(&new.core_id).ok_or(step(ThreadStep::Reach))?;
         let scratch = new.mode == ThreadMode::Scratch;
         let mut params = json!({
             "target_core": new.core_id, "folder": if scratch { "" } else { &new.folder },
@@ -281,7 +282,10 @@ impl Machine {
         if !new.branch.trim().is_empty() {
             params["branch_name"] = json!(new.branch.trim());
         }
-        let prep = self.keep("workspace.prepare_thread", params).await?;
+        let prep = self
+            .latest()
+            .keep("workspace.prepare_thread", params)
+            .await?;
         if prep.flag("ok") != Some(true) {
             return Err(prep
                 .text("error")
@@ -292,7 +296,7 @@ impl Machine {
         if !prep.list("argv").is_empty() {
             run["argv"] = prep.at("argv").clone();
         }
-        let run = self.hc("terminal.run", on(alias, run)).await?;
+        let run = self.latest().hc("terminal.run", on(alias, run)).await?;
         let address = run
             .text("address")
             .or_else(|| run.at("terminal").text("address"))
@@ -319,13 +323,14 @@ impl Machine {
         let mut attempt = 0;
         let space_id = loop {
             let got = self
+                .latest()
                 .hc("doc.get", on(alias, json!({"name": "herdr-app"})))
                 .await?;
             let mut doc = got.at("value").clone();
             let space_id = add_tab(&mut doc, &tab);
             let version = got.int("version").unwrap_or(0);
             let save = json!({"name": "herdr-app", "value": doc, "version": version});
-            match self.hc("doc.set", on(alias, save)).await {
+            match self.latest().hc("doc.set", on(alias, save)).await {
                 Ok(_) => break space_id,
                 Err(e) if attempt == 5 => return Err(e),
                 Err(_) => attempt += 1,
@@ -336,21 +341,22 @@ impl Machine {
             "where": format!("space:{space_id}"),
         });
         let label = json!({"terminal": local, "labels": labels});
-        self.hc("terminal.label", on(alias, label)).await?;
-        self.read_doc(&new.core_id, alias).await;
+        self.latest().hc("terminal.label", on(alias, label)).await?;
+        self.latest().read_doc(&new.core_id, alias).await;
         Ok(tab_id)
     }
 }
 
 #[uniffi::export]
 impl Machine {
+    /// `session` as the user saw it when they asked: a newer turn stays unread.
     pub async fn run_session(
         self: Arc<Self>,
         view: Arc<HubView>,
-        session_key: String,
+        session: Session,
         command: SessionCommand,
     ) -> Result<(), CoreError> {
-        let (method, params) = command.request(view.thread(&session_key)?);
+        let (method, params) = command.request(&session, &view);
         on_rt(async move { self.keep(method, params).await.map(drop) }).await
     }
 
@@ -431,7 +437,7 @@ impl Machine {
         let hex = v
             .at("hex")
             .as_str()
-            .filter(|h| (2..1_048_576).contains(&h.len()));
+            .filter(|h| (2..=1_048_576).contains(&h.len()));
         Ok(hex.and_then(decode_hex))
     }
 
@@ -474,15 +480,20 @@ mod tests {
     use super::*;
     use crate::model::tests::thread;
 
-    fn params(t: &Thread, command: SessionCommand) -> Value {
-        command.request(t).1
+    fn params(s: &Session, command: SessionCommand) -> Value {
+        command.request(s, &HubView::default()).1
     }
 
     #[test]
     fn commands_name_the_thread_and_resume_only_what_was_unloaded() {
-        let mut t = thread(json!({"id": "t", "seenTurn": 3, "lastTurn": 5}));
+        let mut t = thread(json!({"id": "t", "seenTurn": 3, "lastTurn": 5})).session;
+        // The daemon has reported turn 6 since the user looked.
+        let newer = HubView {
+            threads: vec![thread(json!({"id": "t", "seenTurn": 3, "lastTurn": 6}))],
+            ..Default::default()
+        };
         assert_eq!(
-            SessionCommand::MarkSeen.request(&t),
+            SessionCommand::MarkSeen.request(&t, &newer),
             (
                 "session.mark_seen",
                 json!({"seen_turn": 5, "target_core": "core", "tab_id": "t"})
@@ -493,7 +504,13 @@ mod tests {
                 .at("resume_if_unloaded")
                 .is_null()
         );
-        (t.resume_when_shown, t.resume_when_restored) = (true, true);
+        t.unloaded = true;
+        let off = HubView {
+            no_resume: [t.core_id.clone()].into(),
+            ..Default::default()
+        };
+        let quiet = SessionCommand::Pin.request(&t, &off).1;
+        assert_eq!(quiet.flag("resume_if_unloaded"), None);
         for c in [
             SessionCommand::Pin,
             SessionCommand::Wake,
@@ -563,6 +580,15 @@ mod tests {
         assert_eq!((spaces.len(), spaces[2].text("id")), (3, Some(id)));
         let active: Vec<_> = spaces.iter().map(|s| s.flag("active")).collect();
         assert_eq!(active, [Some(false), Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn a_space_without_tabs_gets_a_list() {
+        let mut doc =
+            json!({"spaces": [{"id": "s", "folder": "/work", "machine": false}, {"id": "o"}]});
+        assert_eq!(add_tab(&mut doc, &tab(true)), "s");
+        assert_eq!(doc["spaces"][0].list("tabs").len(), 1);
+        assert_eq!(doc["spaces"][1]["tabs"], json!([]));
     }
 
     #[test]

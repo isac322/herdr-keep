@@ -1,11 +1,10 @@
 //! All machines merged into one state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::CoreError;
 use crate::model::*;
 use crate::projects::{
     GitByCore, Project, comparison_path, folder_leaf, git_at, is_scratch_folder,
@@ -60,6 +59,14 @@ pub struct HubView {
     pub(crate) names: Vec<MachineName>,
     /// core id → the snooze presets its daemon has set.
     pub(crate) snooze: HashMap<String, Value>,
+    /// Core ids whose daemon must not load a thread again when it leaves a shelf.
+    pub(crate) no_resume: HashSet<String>,
+}
+
+/// The address of a machine's terminal on a connection that knows the machine as `alias`.
+#[uniffi::export]
+pub fn terminal_address(alias: Option<String>, terminal: String) -> String {
+    address(alias.as_deref(), &terminal)
 }
 
 /// Which connection carries a core's terminals, and the core's alias there. It depends on SSH
@@ -212,10 +219,12 @@ impl HubView {
         }
         let settings = machine.facts.at("settings");
         let scratch_base = settings.text("scratchBaseDir");
-        let auto_resume = settings.flag("autoResumeOnUnsettle") != Some(false);
         if settings.at("snoozePresets").is_array() {
             self.snooze
                 .insert(core.into(), settings.at("snoozePresets").clone());
+        }
+        if settings.flag("autoResumeOnUnsettle") == Some(false) {
+            self.no_resume.insert(core.into());
         }
         let handoffs: HashMap<&str, &Value> = machine
             .facts
@@ -309,10 +318,11 @@ impl HubView {
             for child in &mut s.children {
                 child.terminal = address(alias, &child.address);
             }
-            s.tabs = tabs(s, panes, alias, link_snap);
-            let has_layout = live_layouts.is_some_and(|l| l.iter().any(|l| l.tab_id == s.tab_id));
-            t.resume_when_shown = auto_resume && s.unloaded;
-            t.resume_when_restored = auto_resume && (s.unloaded || !has_layout);
+            // Another connection's document may be older: it names the thread, but its panes
+            // are not attached.
+            let live = live_layouts.and_then(|l| l.iter().find(|l| l.tab_id == s.tab_id));
+            s.tabs = tabs(s, live.map_or(&[][..], |l| &l.terminals), alias, link_snap);
+            t.has_layout = live.is_some();
             t.display_title = display_title(&t, &titles);
             self.threads.push(t);
         }
@@ -352,9 +362,14 @@ impl HubView {
         self.git.insert(core.into(), git);
     }
 
-    pub(crate) fn thread(&self, key: &str) -> Result<&Thread, CoreError> {
-        let found = self.threads.iter().find(|t| t.session.key == key);
-        found.ok_or_else(|| CoreError::other("this thread no longer exists"))
+    /// Whether an action on this thread should also load it again. `restoring` it from the
+    /// archive also counts a thread whose tab is gone.
+    pub(crate) fn should_resume(&self, s: &Session, restoring: bool) -> bool {
+        let has_layout = || {
+            let known = self.threads.iter().find(|t| t.session.key == s.key);
+            known.is_some_and(|t| t.has_layout)
+        };
+        !self.no_resume.contains(&s.core_id) && (s.unloaded || restoring && !has_layout())
     }
 }
 
@@ -454,7 +469,7 @@ pub fn machine_color_indices(
             used.insert(index);
         }
     }
-    core_ids.sort();
+    core_ids.sort_by_cached_key(|id| utf16(id));
     for id in core_ids {
         if out.contains_key(&id) {
             continue;
@@ -734,9 +749,9 @@ pub(crate) mod tests {
                 ("t9", Some("codex"), None)
             ],
         );
-        assert!(!t.resume_when_shown && !t.resume_when_restored);
-        let late = &view.threads[1];
-        assert!(late.resume_when_shown && late.resume_when_restored);
+        assert!(!view.should_resume(s, false) && !view.should_resume(s, true));
+        let late = &view.threads[1].session;
+        assert!(view.should_resume(late, false) && view.should_resume(late, true));
         // The home folder is no project.
         assert_eq!(view.projects.len(), 1);
         assert_eq!(
@@ -750,6 +765,39 @@ pub(crate) mod tests {
                 name: "Mine".into()
             }]
         );
+    }
+
+    // Guards: I6
+    #[test]
+    fn panes_come_only_from_the_connection_that_carries_the_terminals() {
+        let doc = json!({"value": {"spaces": [{"id": "s", "name": "tool", "tabs": [
+            {"id": "t", "root": {"content": {"terminal": "t1"}}},
+        ]}]}});
+        let peer = input(&seen("y", Some("x-peer")));
+        peer.state.set_doc("x", doc.at("value"));
+        let direct = input(&Seen {
+            keepd: false,
+            known: false,
+            ..seen("x", None)
+        });
+        let state = direct.state.clone();
+        let view = HubView::derive(vec![peer, direct]);
+        let t = &view.threads[0];
+        assert_eq!(t.session.conn_id, "x");
+        assert_eq!(t.space_name.as_deref(), Some("tool"));
+        assert!(t.session.tabs.is_empty());
+
+        state.set_doc("x", doc.at("value"));
+        let peer = input(&seen("y", Some("x-peer")));
+        let direct = MachineInput {
+            conn_id: "x".into(),
+            label: "x".into(),
+            online: true,
+            keepd: false,
+            state,
+        };
+        let view = HubView::derive(vec![peer, direct]);
+        assert_eq!(view.threads[0].session.tabs[0].address, "t1");
     }
 
     #[test]

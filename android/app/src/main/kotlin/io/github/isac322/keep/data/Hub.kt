@@ -13,6 +13,7 @@ import io.github.isac322.keep.core.Project
 import io.github.isac322.keep.core.ProjectFavicon
 import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.core.SessionCommand
+import io.github.isac322.keep.core.defaultAgents
 import io.github.isac322.keep.core.deriveHub
 import io.github.isac322.keep.ui.BiometricGate
 import kotlinx.coroutines.CancellationException
@@ -36,7 +37,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 
-data class MachineView(val entry: MachineEntry, val snap: ConnSnapshot)
+data class MachineView(
+    val entry: MachineEntry,
+    val snap: ConnSnapshot,
+    /** Known once it was connected. */
+    val localCoreId: String?,
+)
 
 /** All machines at one moment. The core derives everything but [machines] in [view]. */
 data class HubState(
@@ -185,7 +191,7 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
     }.scan(HubState(), ::next).stateIn(scope, SharingStarted.Eagerly, HubState())
 
     private fun next(previous: HubState, conns: List<Pair<MachineConn, ConnSnapshot>>): HubState {
-        val machines = conns.map { (c, snap) -> MachineView(c.entry, snap) }
+        val machines = conns.map { (c, snap) -> MachineView(c.entry, snap, c.reported.localCoreId()) }
         val view = deriveHub(previous.view, conns.map { (c, snap) ->
             val online = snap.status as? ConnStatus.Online
             MachineInput(c.id, c.entry.label, online != null, online?.info?.keepd?.available == true, c.reported)
@@ -240,7 +246,7 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
     // --- actions ----------------------------------------------------------------
 
     suspend fun run(s: Session, command: SessionCommand) =
-        on(s.coreId) { it.runSession(state.value.view, s.key, command) }
+        on(s.coreId) { it.runSession(state.value.view, s, command) }
 
     suspend fun preview(s: Session): List<String> = on(s.coreId) { it.preview(s.coreId, s.tabId) }
 
@@ -250,5 +256,5 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
 
     /** The agents a new thread can run on this core. */
     suspend fun probeAgents(connId: String, coreId: String): List<String> =
-        (conn(connId) ?: throw HubMachineUnavailable()).use { it.probeAgents(coreId) }
+        conn(connId)?.takeIf { it.machine != null }?.use { it.probeAgents(coreId) } ?: defaultAgents()
 }

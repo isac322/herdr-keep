@@ -17,6 +17,7 @@ import io.github.isac322.keep.core.KeepdInfo
 import io.github.isac322.keep.core.Machine
 import io.github.isac322.keep.core.MachineState
 import io.github.isac322.keep.core.NoHandle
+import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.core.SessionCommand
 import io.github.isac322.keep.core.TermFrame
 import io.github.isac322.keep.core.TermKey
@@ -111,7 +112,7 @@ class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
     override suspend fun disconnect() = Unit
     override suspend fun ping(timeoutMs: UInt) = true
     override fun isConnected() = true
-    override suspend fun runSession(view: HubView, sessionKey: String, command: SessionCommand) = Unit
+    override suspend fun runSession(view: HubView, session: Session, command: SessionCommand) = Unit
     override suspend fun preview(coreId: String, tabId: String) = emptyList<String>()
     override suspend fun readFavicon(coreId: String, path: String): ByteArray? = null
     override suspend fun probeAgents(coreId: String) = listOf("shell")
@@ -157,7 +158,6 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         set(conn, "machine", machine)
         flow<ConnSnapshot>(conn, "_state").value = ConnSnapshot(
             status = ConnStatus.Online(ConnectInfo("SHA256:$core", false, core, core, "0", emptyList(), KeepdInfo(true, "0", null, false))),
-            localCoreId = core,
         )
         conn.reported.playThreads(core, sessions)
         // The hub leaves a connection it already has alone, so nothing dials.

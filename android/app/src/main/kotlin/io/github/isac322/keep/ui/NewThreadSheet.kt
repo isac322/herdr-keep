@@ -161,8 +161,9 @@ fun NewThreadSheet(
                             throw cancelled
                         } catch (failure: Exception) {
                             error = when (failure) {
-                                is HubMachineUnavailable, is CoreException.Unavailable -> R.string.flow_thread_offline
+                                is HubMachineUnavailable -> R.string.flow_thread_offline
                                 is CoreException.NewThread -> when (failure.step) {
+                                    ThreadStep.REACH -> R.string.flow_thread_offline
                                     ThreadStep.PREPARE -> R.string.flow_thread_prepare
                                     ThreadStep.FOLDER -> R.string.flow_thread_folder
                                     ThreadStep.TERMINAL -> R.string.flow_thread_terminal

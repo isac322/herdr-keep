@@ -4,12 +4,11 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::Instant;
 
 use crate::hc::{Hc, StreamMsg};
 use crate::keepd::Keepd;
@@ -157,6 +156,18 @@ impl Feed {
         if !self.retired.load(Ordering::SeqCst) {
             self.state.on_keep_event(v);
         }
+    }
+}
+
+/// Lets events through again if the task that reads a snapshot is stopped.
+struct SnapshotRead<'a> {
+    state: &'a MachineState,
+    id: u64,
+}
+
+impl Drop for SnapshotRead<'_> {
+    fn drop(&mut self) {
+        self.state.end_snapshot(self.id, None);
     }
 }
 
@@ -403,7 +414,6 @@ impl Machine {
             hc: hc.clone(),
             keepd,
         });
-        self.state.set_local_core(&info.core_id);
         self.subscribe_events(&hc).await?;
         if let Some(docs) = self.docs.lock().unwrap().take() {
             *self.pending.lock().unwrap() = Some(Pending {
@@ -486,14 +496,18 @@ impl Machine {
                 _ = refresh.notified() => {}
                 _ = std::future::ready(()) => {}
             }
-            self.state.begin_snapshot();
-            let read = self.keep("state.snapshot", json!({"machine": "all"})).await;
-            if read.is_err() {
+            let read = SnapshotRead {
+                state: &self.state,
+                id: self.state.begin_snapshot(),
+            };
+            let answer = self.keep("state.snapshot", json!({"machine": "all"})).await;
+            if answer.is_err() {
                 log::warn!("cannot read state.snapshot");
             }
-            let read = read.ok();
-            let ok = read.is_some();
-            self.state.finish_snapshot(read);
+            let answer = answer.ok();
+            let ok = answer.is_some();
+            self.state.end_snapshot(read.id, answer);
+            drop(read);
             if ok {
                 for target in unread_docs(&self.state.snapshot()) {
                     let _ = self.feed.docs.send(target);
@@ -515,7 +529,8 @@ impl Machine {
         loop {
             if let Some(mut closed) = closed.take() {
                 self.state.keepd_seen.store(true, Ordering::SeqCst);
-                let since = Instant::now();
+                // Unlike `Instant`, this counts the time the phone sleeps.
+                let since = SystemTime::now();
                 let reason = tokio::select! {
                     reason = closed.recv() => reason,
                     never = self.follow_snapshots() => match never {},
@@ -528,7 +543,7 @@ impl Machine {
                     missing,
                 });
                 // One that keeps dying right after it starts must not reset the backoff.
-                if since.elapsed() >= KEEPD_RETRY_MAX {
+                if since.elapsed().is_ok_and(|up| up >= KEEPD_RETRY_MAX) {
                     attempt = 0;
                 }
             }
@@ -562,6 +577,12 @@ impl Machine {
             _ => return Err(CoreError::Closed.into()),
         }
         Ok((opened.version, opened.closed))
+    }
+
+    /// The connection that serves this machine now: this one, or the one that took over.
+    pub(crate) fn latest(self: &Arc<Self>) -> Arc<Machine> {
+        let active = self.state.active.lock().unwrap().upgrade();
+        active.unwrap_or_else(|| self.clone())
     }
 
     fn stop_tasks(&self) {
@@ -616,6 +637,8 @@ impl Machine {
         let Some(p) = self.pending.lock().unwrap().take() else {
             return;
         };
+        *self.state.active.lock().unwrap() = Arc::downgrade(&self);
+        self.state.set_local_core(&p.core_id);
         let _ = self.feed.docs.send(DocTarget {
             core_id: p.core_id,
             alias: None,

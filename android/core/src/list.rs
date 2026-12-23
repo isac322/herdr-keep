@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::hub::HubView;
-use crate::model::{Shelf, Thread, ThreadMark};
+use crate::model::{Shelf, Thread, ThreadMark, fold_case, utf16};
 use crate::projects::{Catalog, ProjectGrouping, UnifiedProject, build_catalog};
 use crate::titles::agent_name;
 
@@ -122,7 +122,7 @@ fn number(threads: &[Thread], rows: &mut [ThreadRow]) {
         }
     }
     for mut group in groups.into_values().filter(|g| g.len() > 1) {
-        group.sort_by_key(|&i| (threads[i].created_at, &threads[i].session.key));
+        group.sort_by_cached_key(|&i| (threads[i].created_at, utf16(&threads[i].session.key)));
         for (n, i) in group.into_iter().enumerate() {
             rows[i].number = Some(n as i32 + 1);
         }
@@ -229,7 +229,7 @@ impl ThreadList {
 
     /// Every match on any shelf except the archive, most recent first.
     pub fn search(&self, query: String, by_created: bool) -> Vec<String> {
-        let query = query.to_lowercase();
+        let query = fold_case(&query);
         let mut found: Vec<&Thread> = self
             .view
             .threads
@@ -249,7 +249,7 @@ impl ThreadList {
                     && texts
                         .into_iter()
                         .flatten()
-                        .any(|t| t.to_lowercase().contains(&query))
+                        .any(|t| fold_case(t).contains(&query))
             })
             .map(|(t, _)| t)
             .collect();
@@ -257,15 +257,13 @@ impl ThreadList {
         keys(&found)
     }
 
-    /// The mark of the most urgent of these threads, if it needs you.
+    /// The mark of the most urgent of these threads, if it needs you. The first of equals counts.
     pub fn urgent_mark(&self, session_keys: Vec<String>) -> Option<ThreadMark> {
-        let wanted: HashSet<String> = session_keys.into_iter().collect();
-        self.view
-            .threads
-            .iter()
-            .filter(|t| wanted.contains(&t.session.key) && t.session.mark.needs_you())
-            .max_by_key(|t| t.attention_rank)
-            .map(|t| t.session.mark)
+        let threads = self.view.threads.iter();
+        let by_key: HashMap<_, _> = threads.map(|t| (&t.session.key, t)).collect();
+        let shown = session_keys.iter().filter_map(|k| by_key.get(k));
+        let most = shown.min_by_key(|t| Reverse(t.attention_rank))?;
+        Some(most.session.mark).filter(|m| m.needs_you())
     }
 }
 
@@ -436,6 +434,36 @@ mod tests {
         assert_eq!((b.focus_count, b.needs_attention), (2, true));
         assert_eq!(list.urgent_mark(b.working), Some(ThreadMark::Approval));
         assert_eq!(list.urgent_mark(vec!["local/unread".into()]), None);
+    }
+
+    #[test]
+    fn the_first_of_equally_urgent_threads_marks_the_shelf() {
+        let asks = |id: &str, kind: &str, last: i64| {
+            json!({"id": id, "isWorkingEffective": true, "lastActivityAt": last,
+                "primaryAttention": {"kind": kind, "elevatesInActive": true}})
+        };
+        let list = local(&[asks("a", "failed", 1), asks("b", "awaiting_input", 2)]);
+        let working = list.buckets(vec![], false).working;
+        assert_eq!(ids(&working), ["b", "a"]);
+        assert_eq!(list.urgent_mark(working), Some(ThreadMark::Input));
+    }
+
+    #[test]
+    fn a_rank_without_a_reason_lifts_nothing() {
+        let b = local(&[
+            json!({"id": "odd", "lastActivityAt": 1, "primaryAttention": {"urgencyRank": 9, "elevatesInActive": true}}),
+            json!({"id": "new", "lastActivityAt": 2}),
+        ]);
+        assert_eq!(ids(&b.buckets(vec![], false).active), ["new", "odd"]);
+    }
+
+    #[test]
+    fn search_ignores_case_letter_by_letter() {
+        let list = local(&[json!({"id": "t", "title": "İstanbul ΣΑΣ Straße"})]);
+        for query in ["istanbul", "ISTANBUL", "σας", "STRAßE"] {
+            assert_eq!(list.search(query.into(), false).len(), 1, "{query}");
+        }
+        assert!(list.search("ankara".into(), false).is_empty());
     }
 
     #[test]

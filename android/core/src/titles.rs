@@ -46,22 +46,22 @@ macro_rules! pattern {
     };
 }
 pattern!(USER_HOST, r"[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::.*)?");
-pattern!(PATH, r"(?:~|/)[^ \t\n\x0B\f\r]*");
+pattern!(PATH, r"(?:~|/)[^\s]*");
 pattern!(
     WORKTREE,
-    r"(?i)(?:keep|t3)-(?:[0-9]{8,}-[0-9a-f]{4,}(?:-[0-9a-f]{4,})?|[a-z0-9]{6,})"
+    r"(?i)(?:keep|t3)-(?:\d{8,}-[0-9a-f]{4,}(?:-[0-9a-f]{4,})?|[a-z0-9]{6,})"
 );
 pattern!(
     TAB_PLACEHOLDER,
-    r"(?i)(?:[0-9]+|(?:tab|thread)[ \t]+[0-9]+|new thread|keep-dormant)"
+    r"(?i)(?:\d+|(?:tab|thread)\s+\d+|new thread|keep-dormant)"
 );
 pattern!(
     GENERIC_BRANCH,
-    r"(?i)(?:main|master|develop|trunk|head|(?:keep|t3)[/-][0-9]{8,}(?:-[0-9a-f]{4,}){0,2})"
+    r"(?i)(?:main|master|develop|trunk|head|(?:keep|t3)[/-]\d{8,}(?:-[0-9a-f]{4,}){0,2})"
 );
 static NEWLINES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\r\n\t]+").unwrap());
 static SPINNER_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[^\p{L}\p{N}]{1,2}[ \t\n\x0B\f\r]+").unwrap());
+    LazyLock::new(|| Regex::new(r"^[^\p{L}\p{N}]{1,2}\s+").unwrap());
 
 const BRAILLE: &str = r"\x{2800}-\x{28ff}";
 const PRIVATE_USE: &str = r"\x{E000}-\x{F8FF}\x{F0000}-\x{FFFFD}";
@@ -82,8 +82,7 @@ fn spin_pattern(classes: &[String]) -> Regex {
             })
             .collect()
     };
-    Regex::new(&format!(r"^(?:⚙\x{{FE0F}}|[ \t\n\x0B\f\r{chars}])+"))
-        .expect("valid spinner pattern")
+    Regex::new(&format!(r"^(?:⚙\x{{FE0F}}|[\s{chars}])+")).expect("valid spinner pattern")
 }
 
 fn strings(v: &Value, key: &str) -> Vec<String> {
@@ -131,7 +130,7 @@ impl Agents {
         prefixes.sort_by_key(|p| std::cmp::Reverse(p.chars().count()));
         let prefixes = (!prefixes.is_empty()).then(|| {
             let any: Vec<_> = prefixes.iter().map(|p| regex::escape(p)).collect();
-            Regex::new(&format!(r"(?i)^(?:{})[ \t]*[>:|·-][ \t]*", any.join("|"))).unwrap()
+            Regex::new(&format!(r"(?i)^(?:{})\s*[>:|·-]\s*", any.join("|"))).unwrap()
         });
         Agents {
             all_marks: list.iter().flat_map(|a| a.marks.clone()).collect(),

@@ -114,6 +114,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.core.TermKey
+import io.github.isac322.keep.core.terminalAddress
 import io.github.isac322.keep.core.Attention
 import io.github.isac322.keep.core.ChildAgent
 import io.github.isac322.keep.data.FitMode
@@ -183,8 +184,9 @@ internal fun SessionScreen(
     }
     var selectedAddress by rememberSaveable { mutableStateOf<String?>(null) }
     val requestedTab = childAddress?.let { child ->
-        val terminal = session.children.firstOrNull { it.address == child }?.terminal
-        tabs.indexOfFirst { it.address == terminal }.takeIf { it >= 0 }
+        // A helper that is no longer listed can still be a pane.
+        val terminal = terminalAddress(session.peerAlias, child)
+        tabs.indexOfFirst { it.child?.address == child || it.address == terminal }.takeIf { it >= 0 }
     }
     val activeIndex = requestedTab ?: tabs.indexOfFirst { it.address == selectedAddress }.coerceAtLeast(0)
     val current = tabs.getOrNull(activeIndex)

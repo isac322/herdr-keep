@@ -5,11 +5,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
 use tokio::sync::Notify;
 
+use crate::machine::Machine;
 use crate::model::{Json, TabLayout, TermRecord, entries, grid, parse_layouts};
 
 /// Called from core threads after the state changed.
@@ -92,8 +93,10 @@ struct Inner {
     snap: Arc<Snapshot>,
     /// core id → the last sequenced change applied.
     seq: HashMap<Option<String>, i64>,
-    /// Events since a snapshot was requested; None when none is on its way.
-    held: Option<Vec<Value>>,
+    /// The snapshot on its way and the events since it was requested.
+    held: Option<(u64, Vec<Value>)>,
+    /// Counts the snapshots requested.
+    reads: u64,
 }
 
 /// A herdr-app document that changed: read it again.
@@ -114,6 +117,8 @@ pub struct MachineState {
     pub(crate) refresh: Notify,
     /// herdr-keepd answered on this machine before.
     pub(crate) keepd_seen: AtomicBool,
+    /// The connection that reports into this state now.
+    pub(crate) active: Mutex<Weak<Machine>>,
 }
 
 fn is_broken(peer: &Value) -> bool {
@@ -244,15 +249,30 @@ impl MachineState {
         self.inner.lock().unwrap().seq.clear();
     }
 
-    pub(crate) fn begin_snapshot(&self) {
-        self.inner.lock().unwrap().held = Some(Vec::new());
+    /// Hold events back until `end_snapshot` with the number returned.
+    pub(crate) fn begin_snapshot(&self) -> u64 {
+        if self.inner.lock().unwrap().held.is_some() {
+            self.finish_snapshot(None); // Another connection gave its snapshot up.
+        }
+        let mut s = self.inner.lock().unwrap();
+        s.reads += 1;
+        s.held = Some((s.reads, Vec::new()));
+        s.reads
+    }
+
+    /// Like `finish_snapshot`, unless that snapshot was already finished or replaced.
+    pub(crate) fn end_snapshot(&self, read: u64, snapshot: Option<Value>) {
+        let current = self.inner.lock().unwrap().held.as_ref().map(|(id, _)| *id);
+        if current == Some(read) {
+            self.finish_snapshot(snapshot);
+        }
     }
 
     /// Replace the state, then apply what happened while the snapshot was on its way.
     /// None when it could not be read.
     pub(crate) fn finish_snapshot(&self, snapshot: Option<Value>) {
         let refresh = self.update(|s| {
-            let held = s.held.take().unwrap_or_default();
+            let held = s.held.take().map(|(_, events)| events).unwrap_or_default();
             let replaced = snapshot.is_some();
             if let Some(v) = snapshot {
                 self.install(s, v);
@@ -290,6 +310,7 @@ impl MachineState {
             let is_local = local.as_deref() == Some(&core);
             let alias = if is_local { None } else { m.text("machine") };
             snap.aliases.insert(core.clone(), alias);
+            snap.keep.retain(|(id, _)| *id != core); // The last one of a core counts.
             snap.keep.push((core, KeepMachine::parse(m)));
         }
         for peer in v.list("peers") {
@@ -319,7 +340,7 @@ impl MachineState {
     pub(crate) fn on_keep_event(&self, event: Value) {
         let refresh = {
             let mut s = self.inner.lock().unwrap();
-            if let Some(held) = &mut s.held {
+            if let Some((_, held)) = &mut s.held {
                 held.push(event);
                 return;
             }
@@ -409,6 +430,7 @@ impl MachineState {
             inner: Mutex::default(),
             refresh: Notify::new(),
             keepd_seen: AtomicBool::new(false),
+            active: Mutex::default(),
         })
     }
 
@@ -624,6 +646,20 @@ pub(crate) mod tests {
         upserted(&s, session("b", "B", 1), Some(11));
         s.finish_snapshot(None);
         expect(&s, &[("a", "A"), ("b", "B")]);
+    }
+
+    #[tokio::test]
+    async fn events_are_not_lost_when_a_connection_gives_its_snapshot_up() {
+        let s = connected();
+        let given_up = s.begin_snapshot();
+        upserted(&s, session("b", "B", 1), Some(11));
+        let next = s.begin_snapshot();
+        expect(&s, &[("a", "A"), ("b", "B")]);
+        upserted(&s, session("c", "C", 1), Some(12));
+        s.end_snapshot(given_up, None); // Too late: these events belong to the next one.
+        expect(&s, &[("a", "A"), ("b", "B")]);
+        s.end_snapshot(next, None);
+        expect(&s, &[("a", "A"), ("b", "B"), ("c", "C")]);
     }
 
     #[tokio::test]

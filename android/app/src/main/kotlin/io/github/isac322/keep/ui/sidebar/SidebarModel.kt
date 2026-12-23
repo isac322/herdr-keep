@@ -79,7 +79,8 @@ internal class SidebarBuckets(
         return data.search(query, sortByCreated).filter { it.session.key in shown }
     }
 
-    fun urgentMark(rows: List<SidebarRow>): ThreadMark? = data.urgentMark(rows)
+    /** What the closed Working shelf shows about its rows. */
+    val asking: ThreadMark? by lazy(LazyThreadSafetyMode.NONE) { data.urgentMark(working) }
 }
 
 @Composable
