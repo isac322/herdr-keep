@@ -161,7 +161,6 @@ fn main() {
         let old = m;
         let m = Machine::new(cfg, state.clone(), Arc::new(L));
         m.clone().connect(signer, None).await.unwrap();
-        old.retire();
         m.clone().activate();
         old.clone().disconnect().await;
         let tab_id = old

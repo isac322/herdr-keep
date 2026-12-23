@@ -243,7 +243,6 @@ class MachineConn(
             val next = replacement(link) ?: break
             Log.i(TAG, "Moved to another network")
             link.events.retired = true
-            link.machine.retire()
             publish(next)
             release(link) // Terminals hold it until they are attached to the new one.
             link = next

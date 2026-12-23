@@ -613,11 +613,14 @@ impl Machine {
         self: &Arc<Self>,
     ) -> Result<(Arc<Machine>, OwnedRwLockReadGuard<()>), CoreError> {
         let latest = || {
-            let active = self.state.active.lock().unwrap().upgrade();
-            let retired = self.feed.retired.load(Ordering::SeqCst);
-            active
-                .or_else(|| (!retired).then(|| self.clone()))
-                .ok_or(CoreError::Closed)
+            let active = self.state.active.lock().unwrap();
+            let machine = active.upgrade().unwrap_or_else(|| self.clone());
+            let retired = machine.feed.retired.load(Ordering::SeqCst);
+            if retired {
+                Err(CoreError::Closed)
+            } else {
+                Ok(machine)
+            }
         };
         loop {
             let machine = latest()?;
@@ -676,12 +679,19 @@ impl Machine {
     }
 
     /// Make this connected machine the one that keeps the state current: follow herdr-keepd
-    /// and the herdr-app documents until `retire` or `disconnect`.
+    /// and the herdr-app documents until `retire` or `disconnect`. The last one retires.
     pub fn activate(self: Arc<Self>) {
         let Some(p) = self.pending.lock().unwrap().take() else {
             return;
         };
-        *self.state.active.lock().unwrap() = Arc::downgrade(&self);
+        {
+            // In one step, so that `latest` always finds a connection.
+            let mut active = self.state.active.lock().unwrap();
+            if let Some(old) = active.upgrade().filter(|old| !Arc::ptr_eq(old, &self)) {
+                old.retire();
+            }
+            *active = Arc::downgrade(&self);
+        }
         self.state.set_local_core(&p.core_id);
         let _ = self.feed.docs.send(DocTarget {
             core_id: p.core_id,
@@ -699,7 +709,8 @@ impl Machine {
         }
     }
 
-    /// Another connection took over. Terminals attached here stay until `disconnect`.
+    /// Stop reporting: the connection is lost, or another one was activated. Terminals attached
+    /// here stay until `disconnect`.
     pub fn retire(&self) {
         self.feed.retired.store(true, Ordering::SeqCst);
         self.stop_tasks();
@@ -1007,6 +1018,8 @@ mod tests {
         assert!(*second.closed.borrow());
 
         // The one that took over is gone: the first is not used again.
+        third.retire();
+        assert!(matches!(first.latest().await, Err(CoreError::Closed)));
         first.retire();
         drop(third);
         assert!(matches!(first.latest().await, Err(CoreError::Closed)));
