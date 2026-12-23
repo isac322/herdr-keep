@@ -523,7 +523,7 @@ describe("pull request list", () => {
     badge.loading = false;
     badge.prs = list;
     const yours = badge.render(drv.makeCx());
-    assert.ok(drv.collectText(yours).includes("Yours 1"), "the first segment names the count of the badge");
+    assert.ok(drv.collectText(yours).includes("My branches 1"), "the first segment names the count of the badge");
     assert.deepEqual(
       Array.from(drv.collectIds(yours)).filter((id) => id.startsWith("pr-row-")),
       ["pr-row-3"],

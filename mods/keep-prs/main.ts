@@ -22,6 +22,7 @@ import {
   openExternalUrl,
   formatHostLabel,
   listCursorIndex,
+  mixHex,
   estimateTextW,
   prRepoName,
   prVisual,
@@ -41,6 +42,8 @@ import {
   zedInertRegion,
   zedListRow,
   zedParentScope,
+  zedInteractive,
+  formatStroke,
   zedPill,
   isKeepLayoutActive,
   renderKeepLayoutRequiredDialog,
@@ -249,7 +252,7 @@ export default class KeepPullRequests extends View {
 
   /**
    * State, number, title, repository and branch, age or actions: each column keeps its place on every row.
-   * The first rows have a thread, which a press opens; the others open the pull request.
+   * A press opens the pull request; the second line of the first rows opens their thread.
    */
   private renderRows(
     c: ThemePalette,
@@ -312,16 +315,14 @@ export default class KeepPullRequests extends View {
               place,
               updated,
               // What a press on the row does.
-              threadId != null
-                ? [t("prs.openThread"), threadTitle, agent?.name].filter(Boolean).join(" · ")
-                : t("prs.openPr"),
+              t("prs.openPr"),
             ]
               .filter(Boolean)
               .join("\n")
           ),
         {
           id: rowId,
-          label: threadId != null ? `${pr.title} · ${t("prs.openThread")}: ${threadTitle}` : pr.title,
+          label: pr.title,
           focused: idx === this.at,
           onHover: (hovered, c2) => {
             const next = hovered ? rowId : this.hovered === rowId ? null : this.hovered;
@@ -329,7 +330,7 @@ export default class KeepPullRequests extends View {
             this.hovered = next;
             c2?.notify?.();
           },
-          onClick: (_e, c2) => (threadId != null ? this.openThread(threadId, c2) : openExternalUrl(pr.url, c2)),
+          onClick: (_e, c2) => openExternalUrl(pr.url, c2),
         }
       );
       return zedParentScope(rowId, () =>
@@ -423,12 +424,34 @@ export default class KeepPullRequests extends View {
             el.child(
               h_flex()
                 .w_full()
-                .h(16)
-                .pl(UI.icon + 8 + numberW + 8)
-                .gap(6)
-                .items_center()
-                .when(agent != null, (x) => x.child(renderAgentIcon(agent, 12, { c })))
-                .child(flexTruncateText(threadTitle, { size: UI.fsMeta, color: c.muted }))
+                .min_w(0)
+                .h(18)
+                .pl(UI.icon + 8 + numberW + 4)
+                .child(
+                  zedInteractive(
+                    h_flex()
+                      .min_w(0)
+                      .h_full()
+                      .px(4)
+                      .gap(6)
+                      .items_center()
+                      .hover((sh) => sh.bg(mixHex(c.hover, c.fg, 0.08)))
+                      .tooltip(
+                        [t("prs.openThread"), threadTitle, agent?.name, formatStroke("shift-enter")]
+                          .filter(Boolean)
+                          .join(" · ")
+                      )
+                      .when(agent != null, (x) => x.child(renderAgentIcon(agent, 12, { c })))
+                      .child(flexTruncateText(threadTitle, { size: UI.fsMeta, color: c.muted, flex: false })),
+                    {
+                      id: `pr-thread-${idSuffix}`,
+                      role: "button",
+                      label: `${t("prs.openThread")}: ${threadTitle}`,
+                      stopProp: true,
+                      onClick: (_e, c2) => this.openThread(threadId!, c2),
+                    }
+                  )
+                )
             )
           )
       );
@@ -474,7 +497,8 @@ export default class KeepPullRequests extends View {
             others.length * UI.listRowH +
             (linked.length ? UI.sectionHeadH : 0) +
             (linked.length && others.length ? UI.groupGap + UI.sectionHeadH : 0) +
-            UI.menuPadY * 2
+            UI.menuPadY +
+            UI.listEndPad
           : failed && !this.loading
             ? 0
             : EMPTY_H) +
@@ -503,12 +527,16 @@ export default class KeepPullRequests extends View {
 
       return zedDialogFrame(c, {
         id: "keep-prs-card",
-        width: 660,
+        width: UI.dialogW,
         height: Math.min(UI.dialogH, wantH),
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
+          const shiftOnly = nk.shift && !nk.control && !nk.alt && !nk.platform;
+          if (nk.key === "enter" && shiftOnly && linked[this.at]) {
+            return this.openThread(linked[this.at].threadId, c2);
+          }
           if (!nk.unmodified) return;
           if (nk.key === "escape") return void safeCloseOverlay(this.liveProps().overlay);
           const next = listCursorIndex(nk.key, this.at, shown.length);
@@ -517,10 +545,7 @@ export default class KeepPullRequests extends View {
             // The group heads are items of the list too.
             this.listScroll?.scroll_to_item(next + (linked.length === 0 ? 0 : next < linked.length ? 1 : 2));
             c2.notify();
-          } else if (nk.key === "enter") {
-            if (linked[this.at]) this.openThread(linked[this.at].threadId, c2);
-            else if (shown[this.at]) openExternalUrl(shown[this.at].url, c2);
-          }
+          } else if (nk.key === "enter" && shown[this.at]) openExternalUrl(shown[this.at].url, c2);
         },
         child: v_flex()
           .size_full()
@@ -575,7 +600,7 @@ export default class KeepPullRequests extends View {
               zedScrollRegion(v_flex(), "prs-list", this.listScroll, {
                 trackScroll: true,
                 bar: "fill",
-                padY: UI.menuPadY,
+                padY: [UI.menuPadY, UI.listEndPad],
                 children: items,
               })
             )

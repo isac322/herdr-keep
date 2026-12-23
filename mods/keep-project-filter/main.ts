@@ -22,6 +22,7 @@ import {
   markPopupClosed,
   closePopupAction,
   zedFocusOrder,
+  zedInertRegion,
   zedIconBtn,
   zedMenuRow,
   zedSectionHead,
@@ -41,9 +42,6 @@ import type { ViewScope } from "../../src/keep_types.ts";
 
 type AnchorBounds = { x: number; y: number; width: number; height: number };
 
-/** Right inset that centers the check of All projects over the menu buttons below it. */
-const CHECK_INSET = UI.inset + Math.round((UI.btnSmH - UI.iconSm) / 2);
-
 export default class KeepProjectFilter extends View {
   _scope!: ViewScope | null;
   _props!: Record<string, any>;
@@ -51,6 +49,8 @@ export default class KeepProjectFilter extends View {
   handle!: FocusHandle | null;
   scroll!: ScrollHandle | null;
   _menuBounds!: AnchorBounds | null;
+
+  private hovered: string | null = null;
 
   private liveProps(initial?: Record<string, any> | null): Record<string, any> {
     return overlayProps(this, initial);
@@ -173,8 +173,9 @@ export default class KeepProjectFilter extends View {
                     icon: "layers",
                     cursor: this.at === 0,
                     current: !active,
+                    selectable: true,
                     onClick: () => selectFilter(null),
-                  }).pr(CHECK_INSET),
+                  }),
                   ...projects.map((up, i) => {
                     const pid = projIdOf(up);
                     const defB = up.bindings?.[0] || null;
@@ -216,6 +217,7 @@ export default class KeepProjectFilter extends View {
                         },
                       });
                     };
+                    const inUse = this.hovered === pid || this.at === i + 1;
                     const trailing = () =>
                       h_flex()
                         .flex_none()
@@ -236,35 +238,42 @@ export default class KeepProjectFilter extends View {
                             renderHostPill(c, { machine: singleMachine, online: !allOffline, size: "xs", maxW: 84 })
                           )
                         )
+                        // Their places stay, so nothing moves when they show.
                         .when(!isScratchProj, (el) =>
-                          el
-                            .child(
-                              zedIconBtn(c, {
-                                id: `pf-home-${pid}`,
-                                icon: "home",
-                                tip: t("projectHome.openTip"),
-                                size: "sm",
-                                onClick: () => {
-                                  openProjectHome(pid);
-                                  closePopupAction(this.liveProps());
-                                },
-                              })
+                          el.child(
+                            zedInertRegion(!inUse, () =>
+                              h_flex()
+                                .gap(2)
+                                .when(!inUse, (x) => x.invisible())
+                                .child(
+                                  zedIconBtn(c, {
+                                    id: `pf-home-${pid}`,
+                                    icon: "home",
+                                    tip: t("projectHome.openTip"),
+                                    size: "sm",
+                                    onClick: () => {
+                                      openProjectHome(pid);
+                                      closePopupAction(this.liveProps());
+                                    },
+                                  })
+                                )
+                                .child(
+                                  zedIconBtn(c, {
+                                    id: menuTriggerId,
+                                    icon: "more-vertical",
+                                    tip: t("sidebar.projectMenuTip"),
+                                    size: "sm",
+                                    onMouseDown: (ev) => {
+                                      this._menuBounds = captureAnchorBounds(ev);
+                                    },
+                                    onClick: (ev) => {
+                                      openProjMenu(ev, this._menuBounds);
+                                      this._menuBounds = null;
+                                    },
+                                  })
+                                )
                             )
-                            .child(
-                              zedIconBtn(c, {
-                                id: menuTriggerId,
-                                icon: "more-vertical",
-                                tip: t("sidebar.projectMenuTip"),
-                                size: "sm",
-                                onMouseDown: (ev) => {
-                                  this._menuBounds = captureAnchorBounds(ev);
-                                },
-                                onClick: (ev) => {
-                                  openProjMenu(ev, this._menuBounds);
-                                  this._menuBounds = null;
-                                },
-                              })
-                            )
+                          )
                         );
                     // Tab reaches a row before the buttons on it.
                     return zedFocusOrder(i * 2 + 1, () =>
@@ -285,6 +294,13 @@ export default class KeepProjectFilter extends View {
                         trailing: zedFocusOrder(i * 2 + 2, trailing),
                         cursor: this.at === i + 1,
                         current: isSel,
+                        selectable: true,
+                        onHover: (hovered, c2) => {
+                          const next = hovered ? pid : this.hovered === pid ? null : this.hovered;
+                          if (next === this.hovered) return;
+                          this.hovered = next;
+                          c2.notify();
+                        },
                         onClick: () => selectFilter(pid),
                         onRightClick: !isScratchProj ? (ev) => openProjMenu(ev) : null,
                       })

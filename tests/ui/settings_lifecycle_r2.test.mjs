@@ -287,8 +287,13 @@ describe("Settings thread lifecycle (round 2)", () => {
     const { drv, view, cx, core } = mountLifecycle({ tab: "system" });
     try {
       drv.host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
+      drv.host.machines.push({ name: "gpu-box", status: "connected" });
+      const marked = () =>
+        /icons\/monitor\b/.test(JSON.stringify(findById(view.render(cx), "set-ag-host-dd-btn").node));
+      assert.ok(marked(), "agents are per machine while the other choice is All machines");
       drv.clickElement(view.render(cx), "set-scope-dd-btn");
       drv.clickElement(view.render(cx), "set-scope-dd-local");
+      assert.ok(!marked(), "both choices name the same machine");
       const tree = view.render(cx);
       assert.equal(view._targetScope, core.LOCAL_SCOPE_ID);
       assert.ok(!collectIds(tree).includes("set-scope-dd-menu"), "picking a machine closes the menu");

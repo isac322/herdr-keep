@@ -960,6 +960,8 @@ export const UI = {
   dlgHeadH: 32,
   /** Tallest dialog. Every dialog but a confirmation keeps the top edge this height gives. */
   dialogH: 640,
+  /** Width of a list dialog: New thread, Add project, Pull requests and Archive. */
+  dialogW: 680,
   dlgFootH: 32,
   /** Foot of a dialog or popup: 28px buttons with 8px above and below. */
   dlgActionH: 44,
@@ -985,6 +987,8 @@ export const UI = {
   switchH: 18,
   /** Space above and below a menu's row list. Heads, input bars and feet stay flush. */
   menuPadY: 4,
+  /** Space after the last row of a list in a dialog, which may end at the dialog's edge. */
+  listEndPad: 8,
   popupMenuW: 240,
   popupSnoozeW: 240,
   popupFilterW: 240,
@@ -2847,6 +2851,7 @@ export function zedIconBtn(
     icon,
     tip = "",
     active = false,
+    pressed = false,
     bordered = false,
     flush = false,
     bg = null,
@@ -2867,7 +2872,10 @@ export function zedIconBtn(
     id: string;
     icon: string;
     tip?: string;
+    /** Selected or navigated to: blue. */
     active?: boolean;
+    /** A view option that is on, such as line wrap: a neutral fill. */
+    pressed?: boolean;
     bordered?: boolean;
     flush?: boolean;
     bg?: Color | null;
@@ -2893,7 +2901,7 @@ export function zedIconBtn(
     role: "button",
     label: tip || icon,
     enabled: !disabled,
-    selected: Boolean(active),
+    selected: Boolean(active || pressed),
     confirmRequired: Boolean(confirmRequired),
     allow,
     onClick: onClick ? (m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context) : null,
@@ -2903,15 +2911,21 @@ export function zedIconBtn(
   });
   const box = typeof size === "number" ? size : ICON_BTN_SIZES[size].box;
   const glyph = typeof size === "number" ? UI.icon : ICON_BTN_SIZES[size].icon;
-  const fg = disabled ? c.disabled : active ? activeColor || c.accentText : open ? c.fg : color || c.muted;
-  const hovBg: Color = active ? activeBg || c.active : hoverBg || c.hover;
-  const idleBg: Color = open ? hovBg : active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
+  const fg = disabled ? c.disabled : active ? activeColor || c.accentText : open || pressed ? c.fg : color || c.muted;
+  const hovBg: Color = active ? activeBg || c.active : pressed ? mixHex(c.hover, c.fg, 0.1) : hoverBg || c.hover;
+  const idleBg: Color = open
+    ? hovBg
+    : active
+      ? activeBg || bg || c.selected
+      : pressed
+        ? mixHex(c.hover, c.fg, 0.04)
+        : bg || (bordered ? c.btnBg : "#00000000");
   let el = div()
     .flex_none()
     .rounded(0)
     .bg(idleBg)
     .when(active && Boolean(activeUnderline), (x) => x.child(edgeLine("bottom", activeUnderline!)))
-    .opacity(quiet && !active && !open && !disabled ? 0.72 : 1)
+    .opacity(quiet && !active && !pressed && !open && !disabled ? 0.72 : 1)
     .flex()
     .items_center()
     .justify_center()
@@ -3279,15 +3293,11 @@ export function zedMenuRow(
   } else if (icon) row = row.child(icon);
   row = row.child(flexTruncateText(label, { size: UI.fsControl, color: fg }));
   const check = current ? svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText) : null;
-  if (typeof trailing === "string" || typeof trailing === "number") {
-    if (trailing !== "") row = row.child(zedKbd(c, String(trailing), disabled ? c.disabled : c.dim));
-    if (check) row = row.child(check);
-    else if (selectable) row = row.child(div().w(UI.iconSm).flex_none());
-  } else {
-    // Row buttons keep the right inset, with or without the check.
-    if (check) row = row.child(check);
-    if (trailing) row = row.child(trailing);
-  }
+  const slot = check ?? (selectable ? div().w(UI.iconSm).flex_none() : null);
+  const isText = typeof trailing === "string" || typeof trailing === "number";
+  const end = !isText ? trailing : trailing === "" ? null : zedKbd(c, String(trailing), disabled ? c.disabled : c.dim);
+  // In a menu with a current value the check has the right edge; in others the row's own buttons do.
+  for (const el of isText || selectable ? [end, slot] : [slot, end]) if (el) row = row.child(el);
   return zedInteractive(row, {
     id,
     role,

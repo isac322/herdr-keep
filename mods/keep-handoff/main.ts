@@ -11,6 +11,7 @@ import type {
   ViewScope,
 } from "../../src/keep_types.ts";
 import {
+  ACTION_ICON,
   C,
   I,
   UI,
@@ -85,7 +86,7 @@ interface HarnessRow {
   selected: boolean;
 }
 
-const POPUP_WIDTH = 304;
+const POPUP_WIDTH = 320;
 /** Right insets that center the check of a row, a chevron and a small icon button under Close in the head. */
 const CHECK_INSET = Math.round((UI.dlgHeadH - UI.iconSm) / 2);
 const CHEVRON_INSET = (UI.dlgHeadH - UI.icon) / 2;
@@ -100,11 +101,12 @@ const ISSUE_COMMANDS: Record<string, string> = {
 /** Caveats that go away once something is set up on the target machine; the others only inform. */
 const SETUP_ISSUES = new Set([...Object.keys(ISSUE_COMMANDS), "used_mcp_missing", "codex_provider_mismatch"]);
 /** What the switch does to the thread it leaves behind. */
-const SOURCE_FATES: Record<string, string> = {
-  settle_unload: "handoff.sourceSettle",
-  archive: "handoff.sourceArchive",
-  keep_live: "handoff.sourceKeep",
+const SOURCE_FATES: Record<string, { icon: string; text: string }> = {
+  settle_unload: { icon: ACTION_ICON.settle, text: "handoff.sourceSettle" },
+  archive: { icon: ACTION_ICON.archive, text: "handoff.sourceArchive" },
+  keep_live: { icon: "info", text: "handoff.sourceKeep" },
 };
+const FATE_H = 32;
 
 /** Notes for a state that says more than "Offline". */
 const STATE_LABEL_KEYS: Record<string, string> = {
@@ -754,7 +756,7 @@ export default class KeepHandoff extends View {
         ]
           .filter(Boolean)
           .join(" · ") || t("handoff.optionsDefault");
-      const fate = pf ? t(SOURCE_FATES[pf.sourceDisposition] ?? SOURCE_FATES.settle_unload) : "";
+      const fate = SOURCE_FATES[pf?.sourceDisposition ?? ""] ?? SOURCE_FATES.settle_unload;
 
       const canStart =
         Boolean(id && selectedCand?.online && !this.starting && !this.preflightLoading && !this.preflightErr) &&
@@ -801,7 +803,9 @@ export default class KeepHandoff extends View {
         zedScrollRegion(
           v_flex()
             .w_full()
-            .when(columnH > 0, (el) => el.max_h(Math.max(0, columnH - UI.dlgHeadH - UI.dlgActionH - 2))),
+            .when(columnH > 0, (el) =>
+              el.max_h(Math.max(0, columnH - UI.dlgHeadH - (remoteMachines.length ? FATE_H : 0) - UI.dlgActionH - 2))
+            ),
           "handoff-body-scroll",
           this.bodyScroll,
           { trackScroll: true, bar: "fit", children: [content] }
@@ -1179,12 +1183,19 @@ export default class KeepHandoff extends View {
                           this.settingRow(c, {
                             id: "ho-caveats",
                             icon: svg(I("alert-triangle")).size(UI.icon).flex_none().text_color(c.blocked),
-                            label: t(
-                              warnings.every(({ code }) => SETUP_ISSUES.has(code))
-                                ? "handoff.caveatsSetUp"
-                                : "handoff.caveats",
-                              { n: warnings.length, target: formatHostLabel(target) }
-                            ),
+                            label: [
+                              blockRows.length === 0 && pf?.canMove && t("handoff.canSwitch"),
+                              t(
+                                warnings.every(({ code }) => SETUP_ISSUES.has(code))
+                                  ? "handoff.caveatsSetUp"
+                                  : "handoff.caveats",
+                                {
+                                  n: warnings.length,
+                                }
+                              ),
+                            ]
+                              .filter(Boolean)
+                              .join(" · "),
                             caveat: true,
                             expanded: this.showCaveats,
                             onToggle: (c2) => {
@@ -1212,20 +1223,26 @@ export default class KeepHandoff extends View {
                           )
                         )
                     )
-                    // What becomes of the thread left behind, right above the buttons.
-                    .child(
-                      div()
-                        .id("ho-source")
-                        .flex_none()
-                        .min_h(UI.listRowH)
-                        .pt(4)
-                        .pb(8)
-                        .pl(UI.inset + UI.icon + 8)
-                        .pr(UI.inset)
-                        .text_size(UI.fsSub)
-                        .text_color(c.muted)
-                        .child(fate)
-                    )
+                )
+            )
+          )
+          // What becomes of the thread left behind: apart from the caveats, right above the buttons.
+          .when(remoteMachines.length > 0, (el) =>
+            el.child(
+              h_flex()
+                .id("ho-source")
+                .flex_none()
+                .w_full()
+                .h(FATE_H)
+                .px(UI.inset)
+                .gap(8)
+                .items_center()
+                .border_t(1)
+                .border_color(c.ruleOnPopover)
+                .when(pf != null, (x) =>
+                  x
+                    .child(svg(I(fate.icon)).size(UI.icon).flex_none().text_color(c.muted))
+                    .child(flexTruncateText(t(fate.text), { size: UI.fsSub, color: c.muted }))
                 )
             )
           )

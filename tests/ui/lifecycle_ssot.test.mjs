@@ -4124,12 +4124,18 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       };
       const setUp = [issue("warn", "linux_linger_disabled"), issue("warn", "gh_auth_missing")];
       const folded = khTextWith(setUp);
-      assert.ok(folded.includes("2 things to set up on") && !folded.includes("gh auth login"), "28a: caveats fold");
+      assert.ok(
+        folded.includes("You can switch now · 2 optional setup steps") && !folded.includes("gh auth login"),
+        "28a: caveats fold"
+      );
       clickElement(kh28.view.render(kh28.cx), "ho-caveats");
       assert.ok(khTextWith(setUp).includes("gh auth login"), "28a: the line opens to the commands");
       clickElement(kh28.view.render(kh28.cx), "ho-caveats");
       const mixed = khTextWith([issue("warn", "claude_cross_os_strip"), issue("block", "git_in_progress")]);
-      assert.ok(mixed.includes("1 thing to know about"), "28a: nothing to set up for this one");
+      assert.ok(
+        mixed.includes("1 note") && !mixed.includes("You can switch now"),
+        "28a: nothing to set up for this one"
+      );
       assert.ok(mixed.includes(core.t("handoff.issue.git_in_progress")), "28a: a blocking problem shows open");
       kh28.view.preflight.issues = issuesBefore;
       clickElement(khTree1, "ho-busy-now");

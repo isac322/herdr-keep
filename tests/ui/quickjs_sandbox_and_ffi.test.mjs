@@ -65,7 +65,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
       };
 
       try {
-        // 1. keep-new-project: compact card (660 wide) & browser (600x440), remote fs.repos + fs.dirs work without setTimeout
+        // 1. keep-new-project: compact card (680 wide) & browser (600x440), remote fs.repos + fs.dirs work without setTimeout
         const { view: npCompactView, cx: npCompactCx } = mountView("keep-new-project", { machine: "gpu-box" });
         await flushAsync();
         await flushAsync();
@@ -76,8 +76,8 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
           "keep-new-project discovers remote repos without global setTimeout"
         );
         const npCard = findCardProps(npCompactView.render(npCompactCx), "keep-new-project-card");
-        assert.equal(npCard?.w, 660, "keep-new-project is as wide as New thread");
-        assert.equal(npCard?.h, 275, "keep-new-project with one repository opens at its minimum height");
+        assert.equal(npCard?.w, 680, "keep-new-project is as wide as New thread");
+        assert.equal(npCard?.h, 279, "keep-new-project with one repository opens at its minimum height");
         assert.equal(npCard?.rounded, 0, "keep-new-project card uses square corners (rounded 0)");
 
         clickElement(npCompactView.render(npCompactCx), "np-browse");
@@ -135,7 +135,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         const { view: ntCompactView, cx: ntCompactCx } = mountView("keep-new-thread", {});
         await flushAsync();
         const ntCard = findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card");
-        assert.equal(ntCard?.w, 660, "keep-new-thread is 660 wide");
+        assert.equal(ntCard?.w, 680, "keep-new-thread is 680 wide");
         assert.ok(ntCard.h >= 200 && ntCard.h <= 640, "Launcher opens between 200px and 640px tall");
         ntCompactView.searchInput.set_value("not-a-project");
         ntCompactView.searchInput.emit("change", {}, ntCompactCx);
@@ -157,11 +157,11 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         assert.equal(cfCard?.rounded, 0, "keep-confirm card uses square corners (rounded 0)");
         cfCompactView.close?.();
 
-        // 4. keep-prs compact card: 660 wide, as tall as its rows, up to 640
+        // 4. keep-prs compact card: 680 wide, as tall as its rows, up to 640
         const { view: prCompactView, cx: prCompactCx } = mountView("keep-prs", {});
         await flushAsync();
         const prCard = findCardProps(prCompactView.render(prCompactCx), "keep-prs-card");
-        assert.equal(prCard?.w, 660, "keep-prs compact width === 660");
+        assert.equal(prCard?.w, 680, "keep-prs compact width === 680");
         assert.ok(prCard?.h > 0 && prCard?.h <= 640, "keep-prs fits its rows, up to 640");
         assert.equal(prCard?.rounded, 0, "keep-prs card uses square corners (rounded 0)");
         prCompactView.close?.();

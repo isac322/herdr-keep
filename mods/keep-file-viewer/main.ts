@@ -1590,7 +1590,7 @@ export default class KeepFileViewer extends View {
                 id: `fv-find-toggle-${mySlot}`,
                 icon: "search",
                 tip: `${t("files.findInFile")} (⌘/Ctrl+F)`,
-                active: this.findOpen,
+                pressed: this.findOpen,
                 size: "sm",
                 onClick: (_ev, c2) => {
                   if (this.findOpen) this.closeFind(c2);
@@ -1604,7 +1604,7 @@ export default class KeepFileViewer extends View {
                   id: `fv-md-toggle-${mySlot}`,
                   icon: "eye",
                   tip: t("files.renderMarkdown"),
-                  active: this.primaryDoc.markdownRendered,
+                  pressed: this.primaryDoc.markdownRendered,
                   size: "sm",
                   onClick: (_ev, c2) => {
                     this.primaryDoc = {
@@ -1625,7 +1625,7 @@ export default class KeepFileViewer extends View {
                     id: `fv-wrap-toggle-${mySlot}`,
                     icon: "wrap-text",
                     tip: t("files.softWrap"),
-                    active: getFileViewerSoftWrap(),
+                    pressed: getFileViewerSoftWrap(),
                     size: "sm",
                     onClick: (_ev, c2) => this.toggleSoftWrap(c2),
                   })
@@ -1636,7 +1636,7 @@ export default class KeepFileViewer extends View {
                 id: `fv-compare-toggle-${mySlot}`,
                 icon: "columns-2",
                 tip: t("files.compareSplit"),
-                active: fileStage.splitCompare,
+                pressed: fileStage.splitCompare,
                 size: "sm",
                 onClick: (_ev, c2) => {
                   toggleFileSplitCompare(tabId);
@@ -1650,7 +1650,7 @@ export default class KeepFileViewer extends View {
                   id: `fv-axis-toggle-${mySlot}`,
                   icon: isColSplit ? "panel-right" : "panel-bottom",
                   tip: isColSplit ? t("files.splitRight") : t("files.splitBottom"),
-                  active: isColSplit,
+                  pressed: isColSplit,
                   size: "sm",
                   onClick: (_ev, c2) => {
                     setFileSplitAxis(tabId, isColSplit ? "row" : "col");

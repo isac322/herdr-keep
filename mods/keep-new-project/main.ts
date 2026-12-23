@@ -772,11 +772,11 @@ export default class KeepNewProject extends View {
       this.rowsSeen = Math.max(this.rowsSeen, items.length, this.discoveredRepos.length);
       const toolbarH = UI.ctlH + 2 * 8 + 1;
       // Title and machine tabs, then the search row.
-      const chromeH = 2 * UI.dlgHeadH + toolbarH + UI.dlgActionH + 2 * UI.menuPadY + 2;
+      const chromeH = 2 * UI.dlgHeadH + toolbarH + UI.dlgActionH + UI.menuPadY + UI.listEndPad + 2;
 
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
-        width: 660,
+        width: UI.dialogW,
         captureEscape: Boolean(this.query),
         height: launchDialogHeight(chromeH + this.rowsSeen * UI.listRowH, chromeH + 4 * UI.listRowH, CARD_MAX_H),
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
@@ -881,7 +881,7 @@ export default class KeepNewProject extends View {
               return zedScrollRegion(v_flex().bg(c.popover), "np-list", this.listScroll, {
                 trackScroll: true,
                 bar: "fill",
-                padY: items.length > 0 ? UI.menuPadY : 0,
+                padY: items.length > 0 ? [UI.menuPadY, UI.listEndPad] : 0,
                 children: [
                   ...(items.length === 0 && (this.scanning || !this.error)
                     ? [

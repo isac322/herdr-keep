@@ -1071,9 +1071,8 @@ export default class KeepProjectHome extends View {
           zedMenuList([
             zedMenuRow(c, {
               id: "ph-m-add-host",
-              label: t("projectHome.addMachine"),
+              label: t("projectHome.addAnotherMachine"),
               icon: "plus",
-              tooltip: t("projectHome.addAnotherMachine"),
               cursor: this.popIdx === addIdx,
               onHover: (hov, c2) => this.hoverRow(addIdx, hov, c2),
               onClick: (_e, c2) => {
@@ -1781,8 +1780,8 @@ export default class KeepProjectHome extends View {
               zedBtn(c, {
                 id: "ph-link-machine",
                 icon: "plus",
-                label: t("projectHome.addMachine"),
-                tooltip: t("projectHome.addAnotherMachine"),
+                label: t("projectHome.addAnotherMachine"),
+                variant: "ghost",
                 onClick: () => openNewProjectDialog({ linkProjectKey: proj.projectId }),
               })
             )

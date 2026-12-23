@@ -128,6 +128,7 @@ import {
   measuredHeight,
   formatStroke,
   shortFolder,
+  machineIcon,
   isMacPlatform,
   safeCloseOverlay,
   overlayProps,
@@ -1739,11 +1740,14 @@ export default class KeepSettings extends View {
       label,
       current,
       all,
+      apart = false,
       onPick,
     }: {
       id: string;
       label: string;
       current: string | null;
+      /** Its machine differs from the other choice on the tab: an icon and a stronger label say so. */
+      apart?: boolean;
       /** Offers the settings all machines share; their overrides are counted beside each machine. */
       all: boolean;
       onPick: (scope: string | null, cx: Context) => void;
@@ -1767,7 +1771,22 @@ export default class KeepSettings extends View {
         .items_center()
         .bg(open ? c.hover : chosen ? c.selected : c.raised)
         .hover((sh) => sh.bg(c.hover))
-        .child(div().flex_none().text_size(UI.fsControl).text_color(c.muted).whitespace_nowrap().child(`${label}:`))
+        .when(apart, (el) =>
+          el.child(
+            svg(I(machineIcon(current === LOCAL_SCOPE_ID ? null : current)))
+              .size(UI.iconSm)
+              .flex_none()
+              .text_color(chosen ? c.accentText : c.fg)
+          )
+        )
+        .child(
+          div()
+            .flex_none()
+            .text_size(UI.fsControl)
+            .text_color(apart ? c.fg : c.muted)
+            .whitespace_nowrap()
+            .child(`${label}:`)
+        )
         .child(
           div()
             .max_w(180)
@@ -5400,10 +5419,24 @@ export default class KeepSettings extends View {
         .child(grid);
     const installedGrid = agentPad(agentGrid("on", ordered));
     const missingOpen = Boolean(this._open[AG_MISSING]);
+    const statusBadge = offline
+      ? zedPill(c, { label: t("settings.machineStateOffline"), tone: "neutral", size: "xs" })
+      : !this.agentsLoaded
+        ? zedPill(c, { label: t("settings.agentChecking"), tone: "neutral", size: "xs" })
+        : div()
+            .id("set-ag-pin-count")
+            .flex_none()
+            .text_size(UI.fsSub)
+            .text_color(this._agentPinLimitHit ? c.blocked : c.muted)
+            .whitespace_nowrap()
+            .tooltip(t("agents.pinLimitTip", { max: MAX_PINNED_AGENTS }))
+            .child(t("agents.pinnedCount", { count: pinnedCount, max: MAX_PINNED_AGENTS }));
+
     const agentsBody = v_flex()
       .w_full()
       .relative()
       .child(topRule(c))
+      .child(h_flex().w_full().h(UI.sectionHeadH).px(UI.inset).items_center().child(statusBadge))
       .child(
         ordered.length === 0
           ? v_flex()
@@ -5445,19 +5478,6 @@ export default class KeepSettings extends View {
           .when(missingOpen, (sub) => sub.child(agentPad(agentGrid("off", missing))))
       );
 
-    const statusBadge = offline
-      ? zedPill(c, { label: t("settings.machineStateOffline"), tone: "neutral", size: "xs" })
-      : !this.agentsLoaded
-        ? zedPill(c, { label: t("settings.agentChecking"), tone: "neutral", size: "xs" })
-        : div()
-            .id("set-ag-pin-count")
-            .flex_none()
-            .text_size(UI.fsSub)
-            .text_color(this._agentPinLimitHit ? c.blocked : c.muted)
-            .whitespace_nowrap()
-            .tooltip(t("agents.pinLimitTip", { max: MAX_PINNED_AGENTS }))
-            .child(t("agents.pinnedCount", { count: pinnedCount, max: MAX_PINNED_AGENTS }));
-
     const agentsCard = this.section(c, {
       id: "set-card-agents",
       title: t("settings.cardAgentsTitle"),
@@ -5473,21 +5493,17 @@ export default class KeepSettings extends View {
             last: formatStroke(`secondary-${MAX_PINNED_AGENTS}`),
           })
         ),
-      rightEl: h_flex()
-        .gap(12)
-        .items_center()
-        .child(statusBadge)
-        .when(machinesUi.length > 1, (el) =>
-          el.child(
-            this.renderScopeMenu(c, {
+      rightEl:
+        machinesUi.length > 1
+          ? this.renderScopeMenu(c, {
               id: "set-ag-host",
               label: t("settings.appliesTo"),
               current: activeInspect,
               all: false,
+              apart: activeInspect !== this._targetScope,
               onPick: (scope, c2) => selectAgentHost(scope ?? LOCAL_SCOPE_ID, c2),
             })
-          )
-        ),
+          : null,
       bodyEl: agentsBody,
     });
 

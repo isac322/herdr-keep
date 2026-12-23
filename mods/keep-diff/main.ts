@@ -1116,7 +1116,7 @@ export default class KeepDiff extends View {
                     id: "diff-wrap-toggle",
                     icon: "wrap-text",
                     tip: t("files.softWrap"),
-                    active: wrap,
+                    pressed: wrap,
                     size: "sm",
                     onClick: (_e, c2) => {
                       setFileViewerSoftWrap(!getFileViewerSoftWrap());

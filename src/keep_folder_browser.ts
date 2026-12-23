@@ -662,7 +662,7 @@ export class FolderBrowserController {
                 id: "fb-hidden",
                 icon: this.showHidden ? "eye" : "eye-off",
                 tip: this.showHidden ? t("browser.hideHiddenTip") : t("browser.showHiddenTip"),
-                active: this.showHidden,
+                pressed: this.showHidden,
                 flush: true,
                 size: UI.dlgHeadH,
                 onClick: (_e, c2) => {

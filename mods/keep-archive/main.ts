@@ -516,7 +516,8 @@ export default class KeepArchive extends View {
       visible.length * UI.listRowH +
       groups * UI.sectionHeadH +
       Math.max(0, groups - 1) * UI.groupGap +
-      UI.menuPadY * 2;
+      UI.menuPadY +
+      UI.listEndPad;
     const footH = ((picked.length ? 1 : 0) + (toast ? 1 : 0)) * UI.dlgActionH;
     this.fitH = UI.dlgHeadH + TOOLBAR_H + 1 + (items.length ? listH : EMPTY_H) + footH + 2;
     const undo = t("common.undo");
@@ -581,7 +582,7 @@ export default class KeepArchive extends View {
           ? zedScrollRegion(v_flex(), "archive-list", this.scroll, {
               trackScroll: true,
               bar: "fill",
-              padY: UI.menuPadY,
+              padY: [UI.menuPadY, UI.listEndPad],
               children: items,
               label: t("archive.title"),
             })
@@ -646,7 +647,7 @@ export default class KeepArchive extends View {
   private renderFrame(c: ThemePalette, child: Element, onKey?: (key: string, cx: Context) => void): Element {
     return zedDialogFrame(c, {
       id: "keep-archive-card",
-      width: this.confirming ? 420 : 660,
+      width: this.confirming ? 420 : UI.dialogW,
       captureEscape: Boolean(this.confirming || this.search.value()),
       height: this.confirming ? null : Math.min(UI.dialogH, this.fitH),
       centered: Boolean(this.confirming),

@@ -249,6 +249,20 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           assert.ok(chips.length !== 1, `At ${w}px one chip gives way to the dropdown`);
         }
 
+        // The keys show only where they fit, Tab first
+        const keysText = () => {
+          const hint = findById(ntView.render(ntCx), "nt-agent-keys")?.node;
+          return hint ? collectText(hint).join("") : null;
+        };
+        assert.equal(keysText(), `Tab · ${core.formatStroke("secondary-1")}–3`, "Few agents leave room for every key");
+        ntView.agentEntries = core.resolveMachineAgentCatalog(
+          null,
+          ["claude", "codex", "agy", "omp", "omo"].map((name) => ({ name, installed: true })),
+          []
+        );
+        assert.equal(keysText(), "Tab", "Five agents and Shell leave room for Tab");
+        assert.ok(collectIds(ntView.render(ntCx)).includes("nt-chip-shell"), "The keys never push out an agent");
+
         // Beyond five agents the menu lists the others directly
         const prevKaNt = host.knownAgents;
         const prevPinsNt = core.getSettings().pinnedAgentsByMachine;
@@ -897,11 +911,30 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "keep-prs matches unsettled live space git branch and renders pr-stl-7"
       );
       assert.ok(collectText(prTree).includes(`${core.t("prs.filterOpen")} 1`), "the filter counts its rows");
-      const runsBefore = host.runs.length;
-      clickElement(prTree, "pr-row-7");
+      const threadOpened = (press) => {
+        const before = host.runs.length;
+        press();
+        return host.runs.slice(before).some((run) => run.cmd === "tab.select");
+      };
+      const pressPr = (key, mods) => pressKey(prView.render(prCx), null, key, mods);
+      assert.equal(
+        threadOpened(() => clickElement(prTree, "pr-row-7")),
+        false,
+        "a press on a row opens its pull request, in every group"
+      );
       assert.ok(
-        host.runs.slice(runsBefore).some((run) => run.cmd === "tab.select"),
-        "a press on a linked row opens its thread"
+        threadOpened(() => clickElement(prTree, "pr-thread-7")),
+        "the thread line opens the thread"
+      );
+      pressPr("down");
+      assert.equal(
+        threadOpened(() => pressPr("enter")),
+        false,
+        "Enter opens the pull request"
+      );
+      assert.ok(
+        threadOpened(() => pressPr("enter", { shift: true })),
+        "Shift+Enter opens the thread"
       );
       assert.equal(
         collectTooltips(prTree).get("prs-close"),

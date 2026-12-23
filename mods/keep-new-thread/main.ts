@@ -102,13 +102,12 @@ import type {
   ViewScope,
 } from "../../src/keep_types.ts";
 
-const CARD_W = 660;
 /** Inner width of the launch bar: the card less its border and the bar's insets. */
-const LAUNCH_BAR_W = CARD_W - 2 - 2 * UI.inset;
+const LAUNCH_BAR_W = UI.dialogW - 2 - 2 * UI.inset;
 /** The launch bar's surface under the list, with its top line. */
 const CONTROLS_H = 1 + 2 * 8 + LAUNCH_BAR_H;
 /** Everything around the project rows: card border, search bar with its line, list padding, controls. */
-const LAUNCH_CHROME_H = 2 + UI.dlgHeadH + 1 + 2 * UI.menuPadY + CONTROLS_H;
+const LAUNCH_CHROME_H = 2 + UI.dlgHeadH + 1 + UI.menuPadY + UI.listEndPad + CONTROLS_H;
 /** Launch card height bounds; the card sizes to the project count once per opening. */
 const LAUNCH_MIN_H = LAUNCH_CHROME_H + 3 * UI.listRowH;
 /** Band pickers never show fewer rows than this before scrolling, nor more than the max. */
@@ -1308,7 +1307,7 @@ export default class KeepNewThread extends View {
       const agentSlots = this.getAgentSlots(agentBuckets);
       const slotKeyById = new Map(agentSlots.map((a, i) => [a.id, formatStroke(`secondary-${i + 1}`)]));
       const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
-      const { chips, menu: menuAgents, complete } = this.launchAgents(agentBuckets);
+      const { chips, menu: menuAgents, complete, spare } = this.launchAgents(agentBuckets);
       if (complete) this.showAgents = false;
       // The menu opens below the card, clear of the first row, unless the window leaves too little room.
       // The card hangs from the shared dialog top and its foot ends 9px under the button; 12 is the menu's
@@ -1347,7 +1346,7 @@ export default class KeepNewThread extends View {
 
       return zedDialogFrame(c, {
         id: "keep-new-thread-card",
-        width: CARD_W,
+        width: UI.dialogW,
         captureEscape: Boolean(this.query || this.showAgents || baseActive || hostActive),
         height: this.launchHeight,
         // Tab cycles the agent here instead of moving between controls.
@@ -1465,7 +1464,7 @@ export default class KeepNewThread extends View {
                 zedScrollRegion(v_flex().bg(c.popover), "nt-list", this.listScroll, {
                   trackScroll: true,
                   bar: "fill",
-                  padY: noMatches ? 0 : UI.menuPadY,
+                  padY: noMatches ? 0 : [UI.menuPadY, UI.listEndPad],
                   children: [
                     ...(noMatches ? [zedEmpty(c, { title: t("newThread.noMatches", { q: this.query }) })] : []),
                     ...filtered.map((item) => {
@@ -1912,6 +1911,12 @@ export default class KeepNewThread extends View {
                       complete,
                       agent: curDef,
                       shortcut: (id) => slotKeyById.get(id) || null,
+                      keys:
+                        agentSlots.length > 1
+                          ? [formatStroke("tab"), `${formatStroke("secondary-1")}–${agentSlots.length}`]
+                          : [formatStroke("tab")],
+                      spare,
+                      nextHint: t("newThread.nextAgent", { key: formatStroke("tab") }),
                       menuHint: t("common.withKey", { name: t("newThread.chooseAgent"), key: formatStroke("tab") }),
                       menuOpen: this.showAgents,
                       onMenu: (c2) => {

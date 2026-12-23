@@ -891,7 +891,7 @@ export function openHandoffPopup(
     pressState,
     fromShortcut,
     mod: "keep-handoff",
-    width: 304,
+    width: 320,
     side: "above",
     props,
   });
@@ -1591,6 +1591,8 @@ const LAUNCH_CHIP_LIMIT = 5;
 /** A chip around its name: 8 + 14px icon + 6 + name + 8. */
 const LAUNCH_CHIP_PAD_W = 36;
 const LAUNCH_START_W = 88;
+/** Least room between the agents and Start. */
+const LAUNCH_START_GAP = 12;
 /** What the menu button grows by when it names the chosen agent. */
 const LAUNCH_NAMED_MENU_W = 115;
 /** Height of `renderLaunchBar`: two rows of controls. */
@@ -1602,18 +1604,19 @@ export const LAUNCH_BAR_H = 2 * UI.ctlH + 8;
  * With room for one chip or none, the button alone is the control: a dropdown.
  * The menu never hides a single choice: beside Shell it holds at least one agent.
  * `complete`: every choice is a chip, Shell included, so there is no menu.
+ * `spare`: what is left between the agents and Start.
  */
 export function splitLaunchAgents(
   agents: readonly AgentDef[],
   current: string,
   width: number
-): { chips: readonly AgentDef[]; menu: readonly AgentDef[]; complete: boolean } {
+): { chips: readonly AgentDef[]; menu: readonly AgentDef[]; complete: boolean; spare: number } {
   const chipW = (a: AgentDef): number => LAUNCH_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.05;
+  const stripW = (list: readonly AgentDef[]): number => list.reduce((w, a) => w + chipW(a), 0);
   if (agents.length <= LAUNCH_CHIP_LIMIT) {
     const every = [...agents, shellAgentDef(C())];
-    // Clear of Start by 12px.
-    const room = width - LAUNCH_START_W - 12;
-    if (every.reduce((w, a) => w + chipW(a), 0) <= room) return { chips: every, menu: [], complete: true };
+    const spare = width - LAUNCH_START_W - stripW(every);
+    if (spare >= LAUNCH_START_GAP) return { chips: every, menu: [], complete: true, spare };
   }
   const all = agents.slice(0, Math.min(LAUNCH_CHIP_LIMIT, agents.length - 1));
   const fitting = (room: number): readonly AgentDef[] => {
@@ -1628,7 +1631,13 @@ export function splitLaunchAgents(
   let chips = fitting(room);
   if (!chips.some((a) => a.id === current)) chips = fitting(room - LAUNCH_NAMED_MENU_W);
   if (chips.length < 2) chips = [];
-  return { chips, menu: agents.filter((a) => !chips.includes(a)), complete: false };
+  const menuW = UI.ctlH + (chips.some((a) => a.id === current) ? 0 : LAUNCH_NAMED_MENU_W);
+  return {
+    chips,
+    menu: agents.filter((a) => !chips.includes(a)),
+    complete: false,
+    spare: width - LAUNCH_START_W - menuW - stripW(chips),
+  };
 }
 
 /**
@@ -1648,6 +1657,9 @@ export function renderLaunchBar(
     complete,
     agent,
     shortcut,
+    keys = [],
+    spare = 0,
+    nextHint = null,
     menuHint,
     menuOpen,
     onMenu,
@@ -1672,6 +1684,11 @@ export function renderLaunchBar(
     complete: boolean;
     agent: AgentDef;
     shortcut: (id: string) => string | null;
+    /** Keys that pick an agent, the most useful first. As many as fit in `spare` stand after the agents. */
+    keys?: readonly string[];
+    spare?: number;
+    /** How to reach the next agent, for the tooltips. */
+    nextHint?: string | null;
     menuHint: string;
     menuOpen: boolean;
     onMenu: (cx: Context) => void;
@@ -1701,7 +1718,7 @@ export function renderLaunchBar(
         .hover((sh) => {
           if (!on && enabled) sh.bg(c.segHover);
         })
-        .tooltip(key ? t("common.withKey", { name: def.name, key }) : def.name)
+        .tooltip([key ? t("common.withKey", { name: def.name, key }) : def.name, nextHint].filter(Boolean).join(" · "))
         .child(
           div()
             .flex_none()
@@ -1726,6 +1743,12 @@ export function renderLaunchBar(
     );
   };
   const named = !chips.some((a) => a.id === agent.id);
+  let keyHint = "";
+  for (const key of keys) {
+    const next = keyHint ? `${keyHint} · ${key}` : key;
+    if (8 + estimateTextW(next) + LAUNCH_START_GAP > spare) break;
+    keyHint = next;
+  }
   const menuButton = (): Element =>
     zedInteractive(
       h_flex()
@@ -1861,6 +1884,7 @@ export function renderLaunchBar(
               )
             )
         )
+        .when(keyHint !== "", (row) => row.child(zedKbd(c, keyHint).id(`${id}-agent-keys`).pl(8)))
         .child(div().flex_1())
         .child(
           zedBtn(c, {
