@@ -17,7 +17,6 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.*
@@ -35,9 +34,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -125,7 +125,7 @@ internal fun InboxScreen(
     }
     val hasWorking = working.isNotEmpty() || pinned.any { it.session.working }
     val angle = rememberWorkingAngle(hasWorking && (wide || expandedMode || presentation.moving))
-    val now = rememberSidebarClock(seconds = false, running = expandedMode && hasWorking)
+    val now = rememberSidebarClock(seconds = false, running = expandedMode || presentation.moving)
     val motion = LocalKeepMotion.current
     val animateShelves = !motion.reduced && !presentation.moving
     val projectTransition = if (byProject && animateShelves) {
@@ -139,7 +139,9 @@ internal fun InboxScreen(
             onOpen = { focus.clearFocus(); keyboard?.hide(); onOpen(row.session) },
             onActions = { onActions(row.session) },
             modifier = modifier, enabled = enabled, presentation = presentation, angle = angle,
-            machineTag = machineTags.of(row.session), workingLabel = status, foldedNumber = foldedNumbers[row.session.key])
+            machineTag = machineTags.of(row.session), workingLabel = status,
+            age = formatTimestamp(context, ageStart(row.session), settings.timestampFormat, now.value),
+            foldedNumber = foldedNumbers[row.session.key])
     }
     fun setFilter(project: UnifiedProject?) = app.store.updateSettings { it.copy(projectFilter = project?.key) }
     fun toggleShelf(shelf: SidebarShelf, open: Boolean) {
@@ -190,7 +192,7 @@ internal fun InboxScreen(
         val openShelves = ((if (workingOpen) 1 else 0) + (if (snoozedOpen) 1 else 0) +
             (if (settledOpen) 1 else 0)).coerceAtLeast(1)
         val filterHeight = if (filter == null) 0 else 44
-        val shelfTargetLimit = ((maxHeight - (SidebarToolbarDp + FooterHeightDp + headerHeight + filterHeight + 56).dp) /
+        val shelfTargetLimit = ((maxHeight - (SidebarToolbarDp + FooterHeightDp + headerHeight + filterHeight + ThreadRowDp).dp) /
             openShelves).coerceAtLeast(0.dp)
         val shelfLimit = if (animateShelves) {
             animateDpAsState(shelfTargetLimit, motion.spatial(), label = "Dock shelf limit")
@@ -207,35 +209,34 @@ internal fun InboxScreen(
                             keyboard?.hide()
                         }
                         onExpanded(!atRest)
-                    }, width = RailWidthDp.dp, height = SidebarToolbarDp.dp,
+                    }, width = RailWidthDp.dp, height = SidebarToolbarDp.dp, ink = 20.dp,
                 )
                 val searchLabel = stringResource(R.string.j_search_threads)
-                val shape = RoundedCornerShape(6.dp)
                 val expandedAccessibility = if (atRest) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }
                 Row(Modifier.weight(1f).then(expandedControls).then(expandedAccessibility)
-                    .heightIn(min = 40.dp).background(K.input, shape)
-                    .border(if (searchFocused) 2.dp else 1.dp, if (searchFocused) K.ring else K.border, shape),
+                    .heightIn(min = 44.dp).background(K.input, KShape.control)
+                    .border(if (searchFocused) 2.dp else 1.dp, if (searchFocused) K.ring else K.border, KShape.control),
                     verticalAlignment = Alignment.CenterVertically) {
                     BasicTextField(query, modifier = Modifier.weight(1f).focusRequester(requester)
                         .onFocusChanged { searchFocused = it.isFocused }
                         .semantics { contentDescription = searchLabel },
-                        enabled = atRest, textStyle = TextStyle(color = K.fg, fontSize = 13.sp), cursorBrush = SolidColor(K.ring),
+                        enabled = atRest, textStyle = TextStyle(color = K.fg, fontSize = 14.sp), cursorBrush = SolidColor(K.ring),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
                         onKeyboardAction = {
                             matches.firstOrNull()?.let { row -> focus.clearFocus(); keyboard?.hide(); onOpen(row.session) }
                         }, lineLimits = TextFieldLineLimits.SingleLine,
                         decorator = { inner ->
-                            Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(horizontal = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Icon(Icons.Default.Search, null, tint = K.muted, modifier = Modifier.size(16.dp))
+                            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 12.dp, end = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(Icons.Default.Search, null, tint = K.muted, modifier = Modifier.size(18.dp))
                                 Box(Modifier.weight(1f)) {
-                                    if (!hasQuery) SidebarText(searchLabel, K.muted, modifier = Modifier.clearAndSetSemantics {})
+                                    if (!hasQuery) SidebarText(searchLabel, K.dim, 14.sp, Modifier.clearAndSetSemantics {})
                                     inner()
                                 }
                             }
                         })
                     if (hasQuery) ChromeButton(Icons.Default.Close, stringResource(R.string.sb_clear_search),
-                        { query.clearText(); focusSearch() }.takeIf { atRest }, width = 40.dp, height = 40.dp, ink = 16.dp)
+                        { query.clearText(); focusSearch() }.takeIf { atRest }, width = 44.dp, height = 44.dp)
                 }
                 Box(expandedControls.then(expandedAccessibility)) {
                     val filterLabel = filter?.let { stringResource(R.string.sb_filter_active, wording.projectName(it)) }
@@ -246,9 +247,9 @@ internal fun InboxScreen(
                         filtering = true
                     }.takeIf { atRest }, width = 48.dp, height = SidebarToolbarDp.dp, ink = 20.dp,
                         tint = if (filter != null) K.accentText else K.muted)
-                    DropdownMenu(filtering, { filtering = false }, shape = RectangleShape, containerColor = K.popover) {
+                    DropdownMenu(filtering, { filtering = false }, shape = KShape.panel, containerColor = K.popover) {
                         ProjectFilterOption(stringResource(R.string.sb_all_projects), filter == null) { setFilter(null); filtering = false }
-                        HorizontalDivider(color = K.border)
+                        Divider()
                         val names = projects.groupingBy { wording.projectName(it) }.eachCount()
                         for (project in projects) {
                             val name = wording.projectName(project)
@@ -264,7 +265,8 @@ internal fun InboxScreen(
             if (filter != null) {
                 Row(Modifier.fillMaxWidth().then(expandedControls)
                     .then(if (atRest) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() })
-                    .background(K.selected).padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    .padding(horizontal = 4.dp).background(K.selected, KShape.control).padding(start = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.sb_filter_active, wording.projectName(filter)), color = K.fg, fontSize = 13.sp,
                         modifier = Modifier.weight(1f).padding(vertical = 6.dp))
                     ChromeButton(Icons.Default.Close, stringResource(R.string.j_clear_project_filter),
@@ -281,16 +283,25 @@ internal fun InboxScreen(
                 if (expandedMode && !searching) {
                     when {
                         locked -> item("inbox-locked") {
-                            KButton(stringResource(R.string.j_locked_unlock), app.hub::unlockKey,
-                                Modifier.padding(start = RailWidthDp.dp, top = 12.dp), tone = Tone.Quiet)
+                            InboxEmpty(R.string.inbox_locked, R.string.inbox_unlock, expandedControls,
+                                R.string.inbox_locked_detail, app.hub::unlockKey)
                         }
                         usableCores.isEmpty() -> item("inbox-no-machine") {
-                            InboxEmpty(noCoreLabel(state.machines.map { it.snap.status }), R.string.sb_machines, onMachines)
+                            InboxEmpty(noCoreLabel(state.machines.map { it.snap.status }), R.string.sb_machines, expandedControls,
+                                action = onMachines)
                         }
                         !byProject && pinned.isEmpty() && active.isEmpty() && working.isEmpty() && snoozed.isEmpty() && settled.isEmpty() ->
                             item("inbox-empty") {
-                                if (filter != null) InboxEmpty(R.string.sb_no_matching_threads, R.string.j_clear_project_filter) { setFilter(null) }
-                                else InboxEmpty(R.string.sb_sidebar_nothing, R.string.sb_new_thread) { onNewThread(null) }
+                                if (filter != null) InboxEmpty(R.string.sb_no_matching_threads, R.string.j_clear_project_filter,
+                                    expandedControls) { setFilter(null) }
+                                else InboxEmpty(R.string.sb_no_threads, R.string.sb_new_thread, expandedControls,
+                                    R.string.inbox_no_threads_detail) { onNewThread(null) }
+                            }
+                        // Only the shelves have threads, and none of the working ones asks for the user.
+                        !byProject && filter == null && pinned.isEmpty() && active.isEmpty() && mostUrgentMark(working) == null ->
+                            item("inbox-nothing") {
+                                InboxEmpty(R.string.sb_sidebar_nothing, R.string.sb_new_thread, expandedControls,
+                                    R.string.inbox_nothing_detail) { onNewThread(null) }
                             }
                     }
                 }
@@ -298,14 +309,15 @@ internal fun InboxScreen(
                     searching -> {
                         rows(matches)
                         if (matches.isEmpty()) item("inbox-search-empty") {
-                            InboxEmpty(R.string.j_no_matches, R.string.sb_clear_search) { query.clearText(); focusSearch() }
+                            InboxEmpty(R.string.j_no_matches, R.string.sb_clear_search, expandedControls) { query.clearText(); focusSearch() }
                         }
                     }
                     byProject -> {
                         if (projects.isEmpty() && pinned.isEmpty() && active.isEmpty() && working.isEmpty() && snoozed.isEmpty() &&
                             settled.isEmpty() && usableCores.isNotEmpty()
                         ) item("inbox-empty-projects") {
-                            InboxEmpty(R.string.sb_sidebar_nothing, R.string.sb_new_thread) { onNewThread(null) }
+                            InboxEmpty(R.string.sb_no_threads, R.string.sb_new_thread, expandedControls,
+                                R.string.inbox_no_threads_detail) { onNewThread(null) }
                         }
                         for (p in orderedProjects) {
                             // By key: while the list is touched, p can be older than filter.
@@ -354,33 +366,35 @@ internal fun InboxScreen(
                     val started = working.firstNotNullOfOrNull { it.session.workingSince }
                     val elapsed = started?.takeIf { expandedMode }?.let { compactDuration(now.value - it).format(context) }
                     val label = elapsed?.let { stringResource(R.string.sb_sidebar_working_elapsed, it) } ?: stringResource(R.string.j_working)
-                    ShelfHeader(label, working.size, workingOpen, !presentation.moving, presentation, animateShelves,
+                    ShelfHeader(label, working.size, workingOpen, !presentation.moving, presentation, animateShelves, first = true,
                         working = true, angle = angle, asking = mostUrgentMark(working)) { toggleShelf(SidebarShelf.Working, !workingOpen) }
                     ShelfBody(workingOpen, animateShelves) {
-                        ShelfRows(working, minOf(168.dp, shelfLimit.value), listState, presentation, workingOpen, rowContent)
+                        ShelfRows(working, minOf((ThreadRowDp * 3).dp, shelfLimit.value), listState, presentation, workingOpen, rowContent)
                     }
                 }
                 if (showSnoozed) {
                     val listState = rememberLazyListState()
                     ScaledShelf(presentation) {
-                        ShelfHeader(stringResource(R.string.sb_snoozed_shelf), snoozed.size, snoozedOpen, atRest, presentation, animateShelves) {
+                        ShelfHeader(stringResource(R.string.sb_snoozed_shelf), snoozed.size, snoozedOpen, atRest, presentation, animateShelves,
+                            first = !showWorking) {
                             toggleShelf(SidebarShelf.Snoozed, !snoozedOpen)
                         }
                         ShelfBody(snoozedOpen, animateShelves) {
-                            ShelfRows(snoozed, minOf(224.dp, shelfLimit.value), listState, presentation, snoozedOpen && atRest, rowContent)
+                            ShelfRows(snoozed, minOf((ThreadRowDp * 4).dp, shelfLimit.value), listState, presentation, snoozedOpen && atRest, rowContent)
                         }
                     }
                 }
                 if (showSettled) {
                     val listState = rememberLazyListState()
                     ScaledShelf(presentation) {
-                        ShelfHeader(stringResource(R.string.sb_settled_shelf), settled.size, settledOpen, atRest, presentation, animateShelves) {
+                        ShelfHeader(stringResource(R.string.sb_settled_shelf), settled.size, settledOpen, atRest, presentation, animateShelves,
+                            first = !showWorking && !showSnoozed) {
                             toggleShelf(SidebarShelf.Settled, !settledOpen)
                         }
                         ShelfBody(settledOpen, animateShelves) {
                             val visible = remember(settled, settledLimit) { settled.take(settledLimit) }
                             val enabled = settledOpen && atRest
-                            ShelfRows(visible, minOf(224.dp, shelfLimit.value), listState, presentation, enabled, rowContent) {
+                            ShelfRows(visible, minOf((ThreadRowDp * 4).dp, shelfLimit.value), listState, presentation, enabled, rowContent) {
                                 if (settled.size > settledLimit) item("settled-more") {
                                     val count = minOf(25, settled.size - settledLimit)
                                     ShelfPageButton(pluralStringResource(R.plurals.sb_sidebar_show_more, count, count), enabled) { settledLimit += 25 }
@@ -400,17 +414,20 @@ internal fun InboxScreen(
             val footerHeight = FooterHeightDp.dp
             Row(Modifier.fillMaxWidth().height(footerHeight), verticalAlignment = Alignment.CenterVertically) {
                 ChromeButton(Icons.Default.Add, stringResource(R.string.sb_new_thread), { onNewThread(null) },
-                    width = RailWidthDp.dp, height = footerHeight)
+                    width = RailWidthDp.dp, height = footerHeight, ink = 20.dp)
                 Row(Modifier.weight(1f).then(expandedControls)
-                    .then(if (atRest) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
-                    horizontalArrangement = Arrangement.SpaceEvenly) {
-                    ChromeButton(Icons.Default.CreateNewFolder, stringResource(R.string.sb_add_project),
-                        { if (usableCores.isEmpty()) onMachines() else addingProject = true }.takeIf { atRest },
-                        width = 48.dp, height = footerHeight)
-                    ChromeButton(Icons.Default.Archive, stringResource(R.string.sb_archived_threads),
-                        onArchived.takeIf { atRest }, width = 48.dp, height = footerHeight)
-                    ChromeButton(Icons.Default.SettingsIcon, stringResource(R.string.sb_settings),
-                        onSettings.takeIf { atRest }, width = 48.dp, height = footerHeight)
+                    .then(if (atRest) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() })) {
+                    // The add button is centered in the rail with 4dp beside it. The same margin here spaces all four evenly.
+                    @Composable
+                    fun action(icon: ImageVector, label: Int, onClick: () -> Unit) =
+                        Box(Modifier.weight(1f).padding(end = 4.dp), contentAlignment = Alignment.CenterEnd) {
+                            ChromeButton(icon, stringResource(label), onClick.takeIf { atRest }, width = 48.dp, height = footerHeight, ink = 20.dp)
+                        }
+                    action(Icons.Default.CreateNewFolder, R.string.sb_add_project) {
+                        if (usableCores.isEmpty()) onMachines() else addingProject = true
+                    }
+                    action(Icons.Default.Archive, R.string.sb_archived_threads, onArchived)
+                    action(Icons.Default.SettingsIcon, R.string.sb_settings, onSettings)
                 }
             }
         }
@@ -467,7 +484,7 @@ private fun ProjectFilterOption(name: String, active: Boolean, detail: String? =
                 if (detail != null) Text(detail, color = K.muted, fontSize = 12.sp)
             }
         },
-        modifier = Modifier.background(if (active) K.selected else K.popover).semantics { selected = active },
+        modifier = Modifier.heightIn(min = 48.dp).background(if (active) K.selected else K.popover).semantics { selected = active },
         leadingIcon = {
             Box(Modifier.size(18.dp)) {
                 if (active) Icon(Icons.Default.Check, null, tint = K.accentText, modifier = Modifier.fillMaxSize())
@@ -489,10 +506,13 @@ internal fun noCoreLabel(machines: List<ConnStatus>): Int {
 }
 
 @Composable
-private fun InboxEmpty(label: Int, actionLabel: Int, action: () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        Text(stringResource(label), color = K.muted, fontSize = 13.sp)
-        KButton(stringResource(actionLabel), action, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet)
+private fun InboxEmpty(label: Int, actionLabel: Int, modifier: Modifier, detail: Int? = null, action: () -> Unit) {
+    Column(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp)) {
+        Text(stringResource(label), color = K.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.semantics { heading() })
+        if (detail != null) Text(stringResource(detail), color = K.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+        Spacer(Modifier.height(16.dp))
+        KButton(stringResource(actionLabel), action)
     }
 }
 
@@ -527,12 +547,13 @@ private fun SidebarChevron(open: Boolean, animate: Boolean, modifier: Modifier) 
 @Composable
 private fun ShelfHeader(
     label: String, count: Int, open: Boolean, enabled: Boolean, presentation: SidebarPresentation, animate: Boolean,
-    working: Boolean = false, angle: State<Float>? = null, asking: ThreadMark? = null, toggle: () -> Unit,
+    first: Boolean, working: Boolean = false, angle: State<Float>? = null, asking: ThreadMark? = null, toggle: () -> Unit,
 ) {
     val state = stringResource(if (open) R.string.sb_expanded else R.string.sb_collapsed)
     // The shelf can be closed or scrolled, so its header also names the request inside.
     val description = listOfNotNull(stringResource(R.string.sb_sidebar_shelf_count, label, count), asking?.attentionWord()).joinToString(" · ")
-    Row(Modifier.fillMaxWidth().height(ShelfHeaderDp.dp).background(K.raised)
+    Row(Modifier.fillMaxWidth().height(ShelfHeaderDp.dp)
+        .drawBehind { if (first) drawRect(K.border, size = size.copy(height = 1.dp.toPx())) }
         .keepClickable(enabled = enabled, immediate = true, onClick = toggle).semantics {
             contentDescription = description
             stateDescription = state
@@ -541,14 +562,17 @@ private fun ShelfHeader(
         if (working) Row(Modifier.width(RailWidthDp.dp).clearAndSetSemantics {},
             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically) {
-            if (asking == null) WorkingArc(angle, Modifier.size(14.dp), sweep = 270f) else ThreadStateMark(asking)
-            SidebarText(if (count > 99) "99+" else count.toString(), asking?.wordColor() ?: K.fg, 12.sp)
+            if (asking == null) WorkingArc(angle, Modifier.size(14.dp), sweep = 270f) else ThreadStateBadge(asking)
+            SidebarText(if (count > 99) "99+" else count.toString(), asking?.wordColor() ?: K.muted, 12.sp,
+                weight = if (asking == null) FontWeight.Medium else FontWeight.SemiBold, tabular = true)
         } else Spacer(Modifier.width(RailWidthDp.dp))
-        Row(Modifier.weight(1f).padding(end = 8.dp).clearAndSetSemantics {}
+        Row(Modifier.weight(1f).padding(end = 12.dp).clearAndSetSemantics {}
             .graphicsLayer { alpha = smoothstep(0.30f, 0.80f, presentation.fraction) },
-            verticalAlignment = Alignment.CenterVertically) {
-            SidebarText(label, K.fg, 13.sp, Modifier.weight(1f), weight = FontWeight.Medium)
-            SidebarText(count.toString(), K.muted, 12.sp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            SidebarText(label, K.muted, 13.sp, Modifier.weight(1f), weight = FontWeight.Medium, tabular = true)
+            // The working count is already beside the mark, where the rail shows it.
+            if (!working) SidebarText(count.toString(), K.muted, 12.sp, tabular = true)
+            else if (asking != null) SidebarText(asking.attentionWord().orEmpty(), asking.wordColor(), 12.sp, weight = FontWeight.Medium)
             SidebarChevron(open, animate, Modifier.size(18.dp))
         }
     }
@@ -584,7 +608,7 @@ private fun ShelfRows(
 private fun ShelfPageButton(label: String, enabled: Boolean, action: () -> Unit) {
     Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).keepClickable(enabled = enabled, immediate = true, onClick = action)
         .padding(start = RailWidthDp.dp), contentAlignment = Alignment.CenterStart) {
-        SidebarText(label, K.accentText)
+        SidebarText(label, K.accentText, 14.sp, weight = FontWeight.Medium)
     }
 }
 
@@ -594,16 +618,19 @@ private fun ProjectHeading(project: UnifiedProject, name: String, app: KeepApp, 
     onMenu: () -> Unit, onLaunch: () -> Unit) {
     val toggle = stringResource(if (open) R.string.sb_collapse_project else R.string.sb_expand_project, name)
     val state = stringResource(if (open) R.string.sb_expanded else R.string.sb_collapsed)
-    Row(Modifier.fillMaxWidth().background(K.raised)
+    Row(Modifier.fillMaxWidth()
         .then(if (enabled) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).heightIn(min = 48.dp)
             .semantics { onClick(toggle) { onToggle(); true }; stateDescription = state }
             .keepClickable(enabled = enabled, onClick = onToggle).padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            verticalAlignment = Alignment.CenterVertically) {
+            // 8 + 16 + 4 + 20 + 8 is the rail's width, so that the name lines up with the titles below it.
             SidebarChevron(open, animate, Modifier.size(16.dp))
-            ProjectMark(project, name, settings, app.hub, activeCores, size = 16.dp)
-            SidebarText(name, size = 13.sp, weight = FontWeight.Medium, maxLines = 2)
+            Spacer(Modifier.width(4.dp))
+            ProjectMark(project, name, settings, app.hub, activeCores)
+            Spacer(Modifier.width(8.dp))
+            SidebarText(name, size = 13.sp, weight = FontWeight.SemiBold, maxLines = 2)
         }
         ChromeButton(Icons.Default.Add, stringResource(R.string.sb_new_thread_in, name), onLaunch.takeIf { enabled },
             width = 48.dp, height = 48.dp, ink = 18.dp)
@@ -619,14 +646,6 @@ internal fun rememberSidebarClock(seconds: Boolean, running: Boolean = true) = p
         value = now
         val step = if (seconds) 1_000L else 15_000L
         delay(step - now % step)
-    }
-}
-
-@Composable
-internal fun SidebarNote(label: String, height: Dp, horizontal: Dp = 16.dp) {
-    Box(Modifier.fillMaxWidth().heightIn(min = height).padding(horizontal = horizontal, vertical = 8.dp),
-        contentAlignment = Alignment.CenterStart) {
-        Text(label, color = K.muted, fontSize = 13.sp)
     }
 }
 
@@ -660,12 +679,11 @@ internal fun SidebarResultStrip(result: SidebarResult, onDismiss: () -> Unit, on
             onDismiss()
         }
     }
-    Row(Modifier.fillMaxWidth().background(if (result.error) K.errorSurface else K.raised).padding(start = 12.dp)
+    Row(Modifier.fillMaxWidth().padding(4.dp).background(if (result.error) K.errorSurface else K.raised, KShape.control).padding(start = 12.dp)
         .semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically) {
         SidebarText(result.message, if (result.error) K.error else K.fg, 13.sp,
             Modifier.weight(1f).padding(vertical = 8.dp), maxLines = 3)
-        if (result.undo != null) KButton(stringResource(R.string.sb_undo), onUndo,
-            modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet)
+        if (result.undo != null) KButton(stringResource(R.string.sb_undo), onUndo, tone = Tone.Quiet)
         KIcon(Icons.Default.Close, stringResource(R.string.sb_dismiss), onDismiss, target = 48.dp)
     }
 }
@@ -686,17 +704,20 @@ private fun ProjectHomeSheet(
     ThreadSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
             Text(stringResource(if (forLaunch) R.string.sb_new_thread_in else R.string.sb_project_home_named, name),
-                color = K.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
             project.remoteSlug?.let { SidebarText(it, K.muted, 13.sp, Modifier.padding(top = 4.dp)) }
             Spacer(Modifier.height(12.dp))
-            if (!forLaunch) KButton(stringResource(R.string.sb_filter), onFilter, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet)
+            if (!forLaunch) {
+                KButton(stringResource(R.string.sb_filter), onFilter, icon = Icons.Default.FilterList)
+                Spacer(Modifier.height(12.dp))
+            }
             for (binding in project.bindings) {
                 val online = binding.coreId in activeCores
                 Divider()
-                Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(vertical = 6.dp),
+                Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text(binding.machineName, color = K.fg, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text(binding.machineName, color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         Text(binding.folder.ifBlank { stringResource(R.string.sb_folder_unavailable) },
                             color = K.muted, fontSize = 12.sp, fontFamily = Mono)
                         if (!online) Text(stringResource(R.string.sb_machine_unavailable), color = K.attentionWord, fontSize = 12.sp)
@@ -708,7 +729,7 @@ private fun ProjectHomeSheet(
                 }
             }
             if (project.bindings.any { it.coreId !in activeCores }) {
-                KButton(stringResource(R.string.sb_machines), onMachines, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet)
+                KButton(stringResource(R.string.sb_machines), onMachines, tone = Tone.Quiet)
             }
         }
     }

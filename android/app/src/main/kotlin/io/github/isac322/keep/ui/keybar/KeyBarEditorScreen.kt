@@ -5,7 +5,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -14,14 +14,17 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -30,7 +33,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.maxLength
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -59,29 +62,38 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
@@ -91,11 +103,14 @@ import io.github.isac322.keep.ui.Divider
 import io.github.isac322.keep.ui.K
 import io.github.isac322.keep.ui.KButton
 import io.github.isac322.keep.ui.KField
+import io.github.isac322.keep.ui.KShape
+import io.github.isac322.keep.ui.LocalKeepMotion
 import io.github.isac322.keep.ui.Tone
-import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
+import io.github.isac322.keep.ui.pressScale
 import java.io.IOException
 import java.util.UUID
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 
 private val draftSaver = Saver<KeyBarConfig, String>(
     save = { it.encode().toString() },
@@ -108,7 +123,7 @@ internal class KeyBarEditorDraft(private val config: MutableState<KeyBarConfig>)
         private set
 
     fun requestLeave(app: KeepApp, leave: () -> Unit) {
-        if (value == KeyBarConfig.decode(app.store.settings.value.keyBar)) leave()
+        if (value == app.store.settings.value.keyBarConfig()) leave()
         else discardAction = leave
     }
 
@@ -116,7 +131,7 @@ internal class KeyBarEditorDraft(private val config: MutableState<KeyBarConfig>)
         val leave = discardAction
         discardAction = null
         if (discard && leave != null) {
-            value = KeyBarConfig.decode(app.store.settings.value.keyBar)
+            value = app.store.settings.value.keyBarConfig()
             leave()
         }
     }
@@ -125,7 +140,7 @@ internal class KeyBarEditorDraft(private val config: MutableState<KeyBarConfig>)
 @Composable
 internal fun rememberKeyBarEditorDraft(app: KeepApp): KeyBarEditorDraft {
     val config = rememberSaveable(stateSaver = draftSaver) {
-        mutableStateOf(KeyBarConfig.decode(app.store.settings.value.keyBar))
+        mutableStateOf(app.store.settings.value.keyBarConfig())
     }
     return remember(config) { KeyBarEditorDraft(config) }
 }
@@ -152,13 +167,14 @@ internal fun KeyBarEditorScreen(
     app: KeepApp,
     onBack: () -> Unit,
     editorDraft: KeyBarEditorDraft,
-    sessionWidth: Dp? = null,
+    /** Width of the terminal this window would show, which is wider than this page beside the settings list. */
+    sessionWidth: Dp,
     embedded: Boolean = false,
     routeActive: Boolean = true,
 ) {
     val settings by app.store.settings.collectAsState()
-    val saved = remember(settings.keyBar) { KeyBarConfig.decode(settings.keyBar) }
-    val selected = KeyBarStyle.of(settings.keyBarStyle)
+    val saved = remember(settings.keyBar, settings.keyLayout) { settings.keyBarConfig() }
+    val selected = KeyBarStyle.of(settings.keyLayout)
     val draft = editorDraft.value
     val canSave = remember(draft, saved) { draft.canSaveOver(saved) }
     var adding by rememberSaveable { mutableStateOf<PaletteSection?>(null) }
@@ -172,6 +188,8 @@ internal fun KeyBarEditorScreen(
     val density = LocalDensity.current
     val edgeDistance = with(density) { 48.dp.toPx() }
     val scrollStep = with(density) { 8.dp.toPx() }
+    val motion = LocalKeepMotion.current
+    val wide = LocalConfiguration.current.screenWidthDp >= 600
     val edge by remember(drag, edgeDistance) { derivedStateOf { drag.edgeDirection(edgeDistance) } }
 
     fun writeSettings(update: () -> Unit): Boolean = try {
@@ -215,13 +233,13 @@ internal fun KeyBarEditorScreen(
             if (!embedded) EditorIcon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.kb_back), onClick = leave)
             Text(
                 stringResource(R.string.kb_editor_title), color = K.fg,
-                style = if (embedded) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f).semantics { heading() },
             )
             KButton(
                 stringResource(R.string.kb_save_current), {
                     val current = editorDraft.value
-                    if (current.canSaveOver(KeyBarConfig.decode(app.store.settings.value.keyBar)) &&
+                    if (current.canSaveOver(app.store.settings.value.keyBarConfig()) &&
                         writeSettings { app.store.updateSettings { it.copy(keyBar = current.encode()) } } && !embedded
                     ) onBack()
                 }, Modifier.padding(horizontal = 4.dp).heightIn(min = 48.dp),
@@ -236,71 +254,77 @@ internal fun KeyBarEditorScreen(
             )
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val width = sessionWidth?.takeIf { it > 0.dp } ?: maxWidth
-            val visiblePreviewWidth = if (selected == KeyBarStyle.Current) width else maxWidth
-            val previewPx = with(density) { width.roundToPx() }
-            val onBar = remember(draft, previewPx, density) {
-                KeyBarLayout.fit(draft, previewPx) { dp -> with(density) { dp.dp.roundToPx() } }.rows.sumOf { it.keys.size }
+            val pageWidth = maxWidth
+            val previewWidth = if (selected.customizable) sessionWidth else pageWidth
+            val sessionPx = with(density) { sessionWidth.roundToPx() }
+            // Deck scrolls its keys, so it cuts none off.
+            val onBar = if (selected == KeyBarStyle.Deck) null else remember(draft, sessionPx, density) {
+                KeyBarLayout.fit(draft, sessionPx) { dp -> with(density) { dp.dp.roundToPx() } }.rows.sumOf { it.keys.size }
             }
-            LazyColumn(Modifier.fillMaxSize(), state = list) {
+            LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
                 item {
-                    KeyBarStylePicker(selected) { style ->
-                        if (style != KeyBarStyle.of(app.store.settings.value.keyBarStyle)) {
-                            writeSettings { app.store.updateSettings { it.copy(keyBarStyle = style.id) } }
+                    KeyBarStylePicker(selected, Modifier.editorPage()) { style ->
+                        val before = app.store.settings.value
+                        if (style != KeyBarStyle.of(before.keyLayout) &&
+                            writeSettings { app.store.updateSettings { it.copy(keyLayout = style.id) } } &&
+                            editorDraft.value == before.keyBarConfig()
+                        ) {
+                            // Layouts have different default keys. An untouched draft follows them.
+                            editorDraft.value = app.store.settings.value.keyBarConfig()
                         }
                     }
-                    Divider()
-                    val styleName = stringResource(selected.title)
-                    Column(
-                        Modifier.fillMaxWidth().background(K.chrome).padding(top = 12.dp, bottom = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            stringResource(R.string.kb_preview_style, styleName),
-                            color = K.fg, style = MaterialTheme.typography.titleSmall,
-                            modifier = Modifier.padding(horizontal = 16.dp).semantics { heading() },
-                        )
-                        key(selected) {
-                            Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                                selected.Preview(draft, Modifier.width(visiblePreviewWidth))
-                            }
-                        }
-                        if (visiblePreviewWidth > this@BoxWithConstraints.maxWidth) {
-                            Text(
-                                stringResource(R.string.kb_preview_scroll), color = K.muted, style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            )
-                        }
-                        Text(
-                            stringResource(selected.usage), color = K.muted, style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
-                    }
-                    Divider()
-                    CurrentEditorControls(
-                        draft, selected, canSave, onRows = { editorDraft.value = draft.copy(rows = it) },
-                        onPreset = { if (draft != KeyBarConfig.preset(it)) reset = it },
+                }
+                stickyHeader {
+                    EditorPreview(selected, draft, previewWidth, scrolls = previewWidth > pageWidth, unsaved = canSave)
+                }
+                item {
+                    KeyListControls(
+                        draft, selected, wide, Modifier.editorPage(),
+                        onRows = { editorDraft.value = draft.copy(rows = it) },
                         onAdd = { adding = it },
                     )
                 }
                 itemsIndexed(draft.keys, key = { _, key -> key.id }) { index, key ->
-                    if (index == onBar) {
-                        Text(
-                            stringResource(R.string.kb_cut_marker, width.value.toInt()),
-                            color = K.accentText, style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.fillMaxWidth().background(K.chrome).padding(horizontal = 16.dp, vertical = 8.dp),
+                    val active = drag.id == key.id
+                    Column(
+                        // The dragged row follows the finger, so only the rows it passes are animated.
+                        (if (active) Modifier else motion.item(this)).editorPage().padding(horizontal = 8.dp)
+                            .zIndex(if (active) 1f else 0f).graphicsLayer { translationY = drag.translation(key.id) },
+                    ) {
+                        if (index == onBar) {
+                            Text(
+                                stringResource(R.string.kb_cut_marker, sessionWidth.value.toInt()),
+                                color = K.accentText, fontSize = 12.sp,
+                                modifier = Modifier.fillMaxWidth().background(K.chrome).padding(horizontal = 16.dp, vertical = 8.dp),
+                            )
+                        }
+                        KeyEditorRow(
+                            key, drag, fixed = selected == KeyBarStyle.Deck && key.action.fixedOnDeck(wide),
+                            first = index == 0, last = index == draft.keys.lastIndex,
+                            onDragMove = { delta -> drag.target(key.id, delta)?.let { move(key.id, it, delta) } },
+                            onMoveUp = { draft.keys.getOrNull(index - 1)?.let { move(key.id, it.id, -1f) } },
+                            onMoveDown = { draft.keys.getOrNull(index + 1)?.let { move(key.id, it.id, 1f) } },
+                            onRemove = { editorDraft.value = draft.copy(keys = draft.keys.filterNot { it.id == key.id }) },
+                            onResize = { size ->
+                                editorDraft.value = draft.copy(keys = draft.keys.map { if (it.id == key.id) it.copy(size = size) else it })
+                            },
                         )
                     }
-                    KeyEditorRow(
-                        key, drag, canMoveUp = index != 0, canMoveDown = index != draft.keys.lastIndex,
-                        onDragMove = { delta -> drag.target(key.id, delta)?.let { move(key.id, it, delta) } },
-                        onMoveUp = { draft.keys.getOrNull(index - 1)?.let { move(key.id, it.id, -1f) } },
-                        onMoveDown = { draft.keys.getOrNull(index + 1)?.let { move(key.id, it.id, 1f) } },
-                        onRemove = { editorDraft.value = draft.copy(keys = draft.keys.filterNot { it.id == key.id }) },
-                        onResize = { size ->
-                            editorDraft.value = draft.copy(keys = draft.keys.map { if (it.id == key.id) it.copy(size = size) else it })
-                        },
-                    )
+                }
+                item {
+                    Box(Modifier.editorPage().padding(start = 16.dp, end = 16.dp, top = 24.dp)) {
+                        EditorPicker(
+                            stringResource(R.string.kb_reset), stringResource(R.string.kb_choose_preset), KeyBarPreset.entries,
+                            { preset ->
+                                stringResource(when (preset) {
+                                    KeyBarPreset.Deck -> R.string.kb_preset_deck
+                                    KeyBarPreset.Agent -> R.string.kb_preset_agent
+                                    KeyBarPreset.Shell -> R.string.kb_preset_shell
+                                })
+                            },
+                            pick = { if (draft != KeyBarConfig.preset(it)) reset = it },
+                        )
+                    }
                 }
             }
         }
@@ -322,73 +346,83 @@ internal fun KeyBarEditorScreen(
             if (adding != null && current.keys.size < KeyBarConfig.MAX_KEYS && key.isValid()) {
                 adding = null
                 editorDraft.value = current.copy(keys = current.keys + key)
-                // The editor controls occupy the first list item.
-                scope.launch { list.animateScrollToItem(current.keys.size + 1) }
+                val covered = list.previewBottom()
+                scope.launch { list.animateScrollToItem(KeysIndex + current.keys.size, -covered) }
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+/** Position of the preview, which stays at the top, and of the first key in the list. */
+private const val PreviewIndex = 1
+private const val KeysIndex = 3
+
+private fun LazyListState.previewBottom(): Int =
+    layoutInfo.visibleItemsInfo.firstOrNull { it.index == PreviewIndex }?.let { it.offset + it.size } ?: 0
+
+private fun Modifier.editorPage() = fillMaxWidth().wrapContentWidth().widthIn(max = 640.dp).fillMaxWidth()
+
 @Composable
-private fun CurrentEditorControls(
-    draft: KeyBarConfig,
-    selected: KeyBarStyle,
-    canSave: Boolean,
-    onRows: (Int) -> Unit,
-    onPreset: (KeyBarPreset) -> Unit,
-    onAdd: (PaletteSection) -> Unit,
-) {
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            stringResource(R.string.kb_customize_current), color = K.fg, style = MaterialTheme.typography.titleSmall,
-            modifier = Modifier.semantics { heading() },
-        )
-        Text(
-            stringResource(if (selected == KeyBarStyle.Current) R.string.kb_custom_current else R.string.kb_custom_other),
-            color = K.muted, style = MaterialTheme.typography.bodySmall,
-        )
-        if (canSave) {
-            Text(stringResource(R.string.kb_unsaved), color = K.accentText, style = MaterialTheme.typography.labelMedium)
+private fun EditorPreview(style: KeyBarStyle, draft: KeyBarConfig, width: Dp, scrolls: Boolean, unsaved: Boolean) {
+    // Above a dragged row, which is raised over its neighbors.
+    Column(Modifier.zIndex(2f).fillMaxWidth().background(K.chrome)) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.kb_preview_style, stringResource(style.title)), color = K.muted, fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).semantics { heading() })
+            if (unsaved) Text(stringResource(R.string.kb_unsaved), color = K.accentText, fontSize = 12.sp)
         }
-        Text(stringResource(R.string.kb_rows), color = K.muted, style = MaterialTheme.typography.labelMedium)
-        Row(Modifier.fillMaxWidth().selectableGroup()) {
-            for (rows in 1..2) {
-                EditorChip(
-                    stringResource(if (rows == 1) R.string.kb_one_row else R.string.kb_two_rows),
-                    draft.rows == rows, { onRows(rows) }, Modifier.weight(1f),
-                )
+        key(style) {
+            Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                style.Preview(draft, Modifier.width(width))
             }
         }
-        EditorPicker(
-            stringResource(R.string.kb_reset), stringResource(R.string.kb_choose_preset), KeyBarPreset.entries,
-            { preset -> stringResource(if (preset == KeyBarPreset.Agent) R.string.kb_preset_agent else R.string.kb_preset_shell) },
-            onPreset,
-        )
-        Text(
-            stringResource(R.string.kb_order), color = K.fg, style = MaterialTheme.typography.titleSmall,
-            modifier = Modifier.padding(top = 8.dp).semantics { heading() },
-        )
+        if (scrolls) Text(stringResource(R.string.kb_preview_scroll), color = K.muted, fontSize = 12.sp,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp))
+        Box(Modifier.height(8.dp))
+        Divider()
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun KeyListControls(
+    draft: KeyBarConfig,
+    selected: KeyBarStyle,
+    wide: Boolean,
+    modifier: Modifier,
+    onRows: (Int) -> Unit,
+    onAdd: (PaletteSection) -> Unit,
+) {
+    Column(modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.kb_customize_current), color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.semantics { heading() })
+        Text(stringResource(if (selected.customizable) R.string.kb_custom_current else R.string.kb_custom_other),
+            color = K.muted, fontSize = 13.sp)
+        if (selected == KeyBarStyle.Deck && draft.keys.any { it.action.fixedOnDeck(wide) }) {
+            Text(stringResource(if (wide) R.string.st_key_fixed_wide else R.string.st_key_fixed_cover, stringResource(selected.title)),
+                color = K.muted, fontSize = 13.sp)
+        }
+        if (selected != KeyBarStyle.Deck) {
+            Text(stringResource(R.string.kb_rows), color = K.muted, fontSize = 13.sp)
+            Row(Modifier.fillMaxWidth().selectableGroup()) {
+                for (rows in 1..2) {
+                    EditorChip(
+                        stringResource(if (rows == 1) R.string.kb_one_row else R.string.kb_two_rows),
+                        draft.rows == rows, { onRows(rows) }, Modifier.weight(1f),
+                    )
+                }
+            }
+        }
         val room = draft.keys.size < KeyBarConfig.MAX_KEYS
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            KButton(
-                stringResource(R.string.kb_add_key), { onAdd(PaletteSection.Terminal) }, Modifier.heightIn(min = 48.dp),
-                Tone.Quiet, enabled = room, icon = Icons.Default.Add,
-            )
-            KButton(
-                stringResource(R.string.kb_add_app_command), { onAdd(PaletteSection.App) }, Modifier.heightIn(min = 48.dp),
-                Tone.Quiet, enabled = room, icon = Icons.Default.Add,
-            )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            KButton(stringResource(R.string.kb_add_key), { onAdd(PaletteSection.Terminal) }, enabled = room, icon = Icons.Default.Add)
+            KButton(stringResource(R.string.kb_add_app_command), { onAdd(PaletteSection.App) }, enabled = room, icon = Icons.Default.Add)
         }
-        if (!room || draft.keys.isEmpty()) {
-            Text(
-                if (room) stringResource(R.string.kb_no_keys) else stringResource(R.string.kb_at_limit, KeyBarConfig.MAX_KEYS),
-                color = K.muted, style = MaterialTheme.typography.bodySmall,
-            )
-        }
+        if (!room) Text(stringResource(R.string.kb_at_limit, KeyBarConfig.MAX_KEYS), color = K.muted, fontSize = 13.sp)
+        Text(stringResource(if (draft.keys.isEmpty()) R.string.kb_no_keys else R.string.st_key_list_help), color = K.muted, fontSize = 13.sp)
     }
 }
 
@@ -413,8 +447,9 @@ private fun EditorConfirmDialog(
 private fun KeyEditorRow(
     item: KeyBarKey,
     drag: KeyOrderDrag,
-    canMoveUp: Boolean,
-    canMoveDown: Boolean,
+    fixed: Boolean,
+    first: Boolean,
+    last: Boolean,
     onDragMove: (Float) -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
@@ -423,66 +458,118 @@ private fun KeyEditorRow(
 ) {
     val action = actionName(item.action)
     val title = item.label ?: action
-    val detail = when (val a = item.action) {
+    val detail = if (fixed) stringResource(R.string.st_key_fixed, stringResource(KeyBarStyle.Deck.title)) else when (val a = item.action) {
         is KeyBarAction.Text -> if (item.label == null) a.value else stringResource(R.string.kb_labeled_action, action, a.value)
         is KeyBarAction.App -> if (item.label == null) stringResource(R.string.kb_app_action)
             else stringResource(R.string.kb_labeled_action, stringResource(R.string.kb_app_action), action)
         else -> action.takeIf { item.label != null }
     }
     val active = drag.id == item.id
-    val haptic = LocalHapticFeedback.current
-    val reorder = stringResource(R.string.kb_drag, title)
-    val sizeChips = @Composable { modifier: Modifier ->
-        Row(modifier.selectableGroup()) {
-            for (size in KeyBarSize.entries) {
-                EditorChip(
-                    stringResource(R.string.kb_size, stringResource(size.nameResource()), size.pitchDp), item.size == size,
-                    { onResize(size) }, Modifier.weight(1f),
-                )
+    val square = CornerSize(0.dp)
+    val shape = when {
+        active -> KShape.control
+        first && last -> KShape.panel
+        first -> KShape.panel.copy(bottomStart = square, bottomEnd = square)
+        last -> KShape.panel.copy(topStart = square, topEnd = square)
+        else -> RectangleShape
+    }
+    Box(Modifier.fillMaxWidth().clip(shape).background(if (active) K.raised else K.chrome)) {
+        if (!first && !active) Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(K.border))
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+            KeyHandle(title, item.id, drag, first, last, onDragMove, onMoveUp, onMoveDown)
+            Box(Modifier.width(KeyBarSize.L.pitchDp.dp).graphicsLayer { alpha = if (fixed) 0.5f else 1f }.clearAndSetSemantics {}) {
+                DeckKeyCap(item, Modifier.size(item.size.pitchDp.dp, DeckRowHeight))
             }
+            Column(Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                Text(title, color = K.fg, fontSize = 15.sp, lineHeight = 19.sp, maxLines = if (detail == null) 2 else 1,
+                    overflow = TextOverflow.Ellipsis)
+                if (detail != null) Text(detail, color = K.muted, fontSize = 12.sp, lineHeight = 15.sp,
+                    maxLines = if (fixed) 2 else 1, overflow = TextOverflow.Ellipsis)
+            }
+            KeySizeButton(title, item.size, onResize)
+            EditorIcon(Icons.Default.RemoveCircleOutline, stringResource(R.string.kb_remove, title), onClick = onRemove)
         }
     }
-    val actions = @Composable {
-        EditorIcon(Icons.Default.KeyboardArrowUp, stringResource(R.string.kb_move_up, title), canMoveUp, onMoveUp)
-        EditorIcon(Icons.Default.KeyboardArrowDown, stringResource(R.string.kb_move_down, title), canMoveDown, onMoveDown)
-        EditorIcon(Icons.Default.RemoveCircleOutline, stringResource(R.string.kb_remove, title), onClick = onRemove)
-    }
-    BoxWithConstraints(
-        Modifier.fillMaxWidth().zIndex(if (active) 1f else 0f)
-            .graphicsLayer { translationY = drag.translation(item.id) }
-            .background(if (active) K.raised else K.canvas),
-    ) {
-        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val inlineSizes = maxWidth >= 660.dp * fontScale
-        val inlineActions = maxWidth >= 340.dp * fontScale
-        Column(Modifier.fillMaxWidth()) {
-            Divider()
-            Row(Modifier.fillMaxWidth().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(48.dp).semantics { contentDescription = reorder }.pointerInput(drag, item.id) {
-                        detectDragGesturesAfterLongPress(
-                            onDragStart = { if (drag.start(item.id)) haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
-                            onDragEnd = { drag.stop(item.id) },
-                            onDragCancel = { drag.stop(item.id) },
-                            onDrag = { _, amount ->
-                                drag.dragBy(item.id, amount.y)
-                                onDragMove(amount.y)
-                            },
-                        )
-                    },
-                    contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Default.DragHandle, null, tint = K.muted, modifier = Modifier.size(20.dp)) }
-                Column(Modifier.weight(1f).padding(vertical = 7.dp)) {
-                    Text(title, color = K.fg, style = MaterialTheme.typography.bodyMedium)
-                    if (detail != null) {
-                        Text(detail, color = K.muted, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
+}
+
+/** Drag to reorder. A tap offers the same moves without dragging. */
+@Composable
+private fun KeyHandle(
+    title: String,
+    id: String,
+    drag: KeyOrderDrag,
+    first: Boolean,
+    last: Boolean,
+    onDragMove: (Float) -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val currentDragMove by rememberUpdatedState(onDragMove)
+    val label = stringResource(R.string.st_key_move, title)
+    val up = stringResource(R.string.st_key_move_up)
+    val down = stringResource(R.string.st_key_move_down)
+    Box {
+        Box(
+            Modifier.size(48.dp).clip(KShape.control)
+                .pointerInput(drag, id) {
+                    detectVerticalDragGestures(
+                        onDragStart = { if (drag.start(id)) haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) },
+                        onDragEnd = { drag.stop(id) },
+                        onDragCancel = { drag.stop(id) },
+                        onVerticalDrag = { _, amount ->
+                            drag.dragBy(id, amount)
+                            currentDragMove(amount)
+                        },
+                    )
                 }
-                if (inlineSizes) sizeChips(Modifier.width(320.dp * fontScale).padding(horizontal = 8.dp))
-                if (inlineActions) actions()
-            }
-            if (!inlineActions) Row(Modifier.fillMaxWidth().padding(end = 4.dp), horizontalArrangement = Arrangement.End) { actions() }
-            if (!inlineSizes) sizeChips(Modifier.fillMaxWidth().padding(horizontal = 12.dp))
+                .clickable(role = Role.Button) { menu = true }
+                .semantics {
+                    contentDescription = label
+                    customActions = buildList {
+                        if (!first) add(CustomAccessibilityAction(up) { onMoveUp(); true })
+                        if (!last) add(CustomAccessibilityAction(down) { onMoveDown(); true })
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) { Icon(Icons.Default.DragHandle, null, tint = K.muted, modifier = Modifier.size(20.dp)) }
+        DropdownMenu(menu, { menu = false }, shape = KShape.panel, containerColor = K.popover) {
+            // Stays open, so that a key can move several places.
+            MoveItem(up, Icons.Default.KeyboardArrowUp, !first, onMoveUp)
+            MoveItem(down, Icons.Default.KeyboardArrowDown, !last, onMoveDown)
+        }
+    }
+}
+
+@Composable
+private fun MoveItem(label: String, icon: ImageVector, enabled: Boolean, onClick: () -> Unit) {
+    val ink = if (enabled) K.fg else K.dim
+    DropdownMenuItem(
+        text = { Text(label, color = ink, fontSize = 15.sp) }, onClick = onClick, enabled = enabled,
+        leadingIcon = { Icon(icon, null, tint = ink, modifier = Modifier.size(20.dp)) },
+    )
+}
+
+/** A tap takes the next size and starts over after the largest. */
+@Composable
+private fun KeySizeButton(title: String, size: KeyBarSize, onResize: (KeyBarSize) -> Unit) {
+    val name = stringResource(size.nameResource())
+    val label = stringResource(R.string.st_key_size, title)
+    val state = stringResource(R.string.kb_size, name, size.pitchDp)
+    val next = KeyBarSize.entries[(size.ordinal + 1) % KeyBarSize.entries.size]
+    val nextLabel = stringResource(R.string.st_key_size_set, stringResource(next.nameResource()))
+    val actions = KeyBarSize.entries.filter { it != size }.map { option ->
+        CustomAccessibilityAction(stringResource(R.string.st_key_size_set, stringResource(option.nameResource()))) { onResize(option); true }
+    }
+    Box(
+        Modifier.size(48.dp).pressScale().clip(KShape.control)
+            .clickable(role = Role.Button, onClickLabel = nextLabel) { onResize(next) }
+            .semantics { contentDescription = label; stateDescription = state; customActions = actions },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.size(width = 36.dp, height = 32.dp).border(1.dp, K.border, KShape.key), contentAlignment = Alignment.Center) {
+            Text(name, color = K.fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.clearAndSetSemantics {})
         }
     }
 }
@@ -533,7 +620,7 @@ private class KeyOrderDrag(private val list: LazyListState) {
         val center = top + height / 2f
         val viewport = list.layoutInfo
         return when {
-            center < viewport.viewportStartOffset + distance && list.canScrollBackward -> -1
+            center < list.previewBottom() + distance && list.canScrollBackward -> -1
             center > viewport.viewportEndOffset - distance && list.canScrollForward -> 1
             else -> 0
         }
@@ -588,7 +675,7 @@ private fun KeyPalette(section: PaletteSection, onCancel: () -> Unit, onAdd: (Ke
     Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
             Modifier.padding(horizontal = 16.dp).widthIn(max = 480.dp).fillMaxWidth()
-                .heightIn(max = 600.dp).background(K.popover).padding(16.dp),
+                .heightIn(max = 600.dp).clip(KShape.panel).background(K.popover).padding(16.dp),
         ) {
             Text(
                 stringResource(if (section == PaletteSection.App) R.string.kb_add_app_command else R.string.kb_add_key),
@@ -609,7 +696,7 @@ private fun KeyPalette(section: PaletteSection, onCancel: () -> Unit, onAdd: (Ke
                     }
                 } else {
                     EditorPicker(stringResource(R.string.kb_action), stringResource(kind.title), PaletteKind.entries,
-                        { stringResource(it.title) }, { kind = it })
+                        { stringResource(it.title) }, pick = { kind = it })
                     when (kind) {
                         PaletteKind.Named -> NamedKeyPicker(named) { named = it }
                         PaletteKind.Character -> {
@@ -637,7 +724,7 @@ private fun KeyPalette(section: PaletteSection, onCancel: () -> Unit, onAdd: (Ke
                         }
                         PaletteKind.Latch -> EditorPicker(
                             stringResource(R.string.kb_modifier), stringResource(modifier.nameResource()), KeyBarModifier.entries,
-                            { stringResource(it.nameResource()) }, { modifier = it },
+                            { stringResource(it.nameResource()) }, pick = { modifier = it },
                         )
                     }
                     if (kind == PaletteKind.Character || (kind == PaletteKind.Named && named != null)) {
@@ -744,22 +831,38 @@ private fun NamedKeyPicker(selected: KeyBarNamedKey?, onSelect: (KeyBarNamedKey?
 }
 
 @Composable
-private fun <T> EditorPicker(title: String, value: String, options: List<T>, text: @Composable (T) -> String, pick: (T) -> Unit) {
+private fun <T> EditorPicker(
+    title: String,
+    value: String,
+    options: List<T>,
+    text: @Composable (T) -> String,
+    detail: (@Composable (T) -> String)? = null,
+    pick: (T) -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         Text(title, color = K.muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(bottom = 4.dp))
         Box(Modifier.fillMaxWidth()) {
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 48.dp).background(K.input).border(1.dp, K.border)
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(KShape.control).background(K.input)
+                    .border(1.dp, K.border, KShape.control)
                     .clickable(role = Role.Button) { open = true }.padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(value, color = K.fg, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                 Icon(Icons.Default.KeyboardArrowDown, null, tint = K.muted, modifier = Modifier.size(20.dp))
             }
-            DropdownMenu(open, { open = false }, shape = RectangleShape, containerColor = K.popover, modifier = Modifier.heightIn(max = 320.dp)) {
+            DropdownMenu(open, { open = false }, shape = KShape.panel, containerColor = K.popover, modifier = Modifier.heightIn(max = 400.dp)) {
                 for (option in options) DropdownMenuItem(
-                    text = { Text(text(option), color = K.fg) },
+                    text = {
+                        Column(Modifier.padding(vertical = if (detail != null) 6.dp else 0.dp)) {
+                            Text(text(option), color = K.fg, style = MaterialTheme.typography.bodyMedium)
+                            if (detail != null) Text(
+                                detail(option), color = K.muted, style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
                     onClick = { open = false; pick(option) },
                 )
             }
@@ -774,11 +877,11 @@ private fun EditorChip(text: String, selected: Boolean, onClick: () -> Unit, mod
     } else {
         Modifier.toggleable(selected, enabled = enabled, role = Role.Checkbox, onValueChange = { onClick() })
     }
-    val shape = RoundedCornerShape(2.dp)
     Box(
-        modifier.heightIn(min = 48.dp).then(input).padding(2.dp)
-            .background(if (selected) K.selected else K.raised, shape)
-            .border(1.dp, if (selected) K.ring else K.border, shape).padding(horizontal = 4.dp, vertical = 6.dp),
+        modifier.heightIn(min = 48.dp).clip(KShape.key).then(input).padding(2.dp)
+            .background(if (selected) K.selected else K.raised, KShape.key)
+            .then(if (selected) Modifier.border(1.dp, K.ring, KShape.key) else Modifier)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(text, color = if (selected) K.accentText else if (enabled) K.fg else K.muted,
@@ -789,7 +892,7 @@ private fun EditorChip(text: String, selected: Boolean, onClick: () -> Unit, mod
 @Composable
 private fun EditorIcon(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     Box(
-        Modifier.size(48.dp).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        Modifier.size(48.dp).clip(KShape.control).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
@@ -798,14 +901,16 @@ private fun EditorIcon(icon: ImageVector, label: String, enabled: Boolean = true
 }
 
 @Composable
-private fun KeyBarStylePicker(selected: KeyBarStyle, choose: (KeyBarStyle) -> Unit) {
+private fun KeyBarStylePicker(selected: KeyBarStyle, modifier: Modifier, choose: (KeyBarStyle) -> Unit) {
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        modifier.padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        EditorPicker(stringResource(R.string.kb_layout), stringResource(selected.title), KeyBarStyle.entries, {
-            stringResource(it.title)
-        }, choose)
-        Text(stringResource(R.string.kb_layout_immediate), color = K.muted, style = MaterialTheme.typography.bodySmall)
+        EditorPicker(
+            stringResource(R.string.kb_layout), stringResource(selected.title), KeyBarStyle.entries,
+            text = { stringResource(it.title) }, detail = { stringResource(it.usage) }, pick = choose,
+        )
+        Text(stringResource(selected.usage), color = K.muted, fontSize = 13.sp)
+        Text(stringResource(R.string.kb_layout_immediate), color = K.muted, fontSize = 13.sp)
     }
 }

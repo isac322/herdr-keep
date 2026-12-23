@@ -69,6 +69,9 @@ class FakeTerminal(first: GridSizeArgs, private val word: String = "word", priva
     var size = first
     val resizes = mutableListOf<GridSizeArgs>()
     val sent = mutableListOf<String>()
+
+    /** Input sent with a modifier, such as `ctrl+c`. It is in [sent] too, without the modifiers. */
+    val chords = mutableListOf<String>()
     var scrolled = 0
     var selections = 0
     var detached = false
@@ -86,8 +89,14 @@ class FakeTerminal(first: GridSizeArgs, private val word: String = "word", priva
     override fun scrollToBottom() = Unit
     override fun select(startRow: Int, startCol: UShort, endRow: Int, endCol: UShort) { selections++ }
     override fun selectionText() = ""
-    override fun sendKey(key: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean) { sent += "<$key>" }
-    override fun sendText(text: String, ctrl: Boolean, alt: Boolean) { sent += text }
+    override fun sendKey(key: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean) = record("<$key>", ctrl, alt, shift)
+    override fun sendText(text: String, ctrl: Boolean, alt: Boolean) = record(text, ctrl, alt)
+    private fun record(input: String, ctrl: Boolean, alt: Boolean, shift: Boolean = false) {
+        sent += input
+        if (ctrl || alt || shift) {
+            chords += (if (ctrl) "ctrl+" else "") + (if (alt) "alt+" else "") + (if (shift) "shift+" else "") + input
+        }
+    }
     override fun setLocalSize(cols: UShort, rows: UShort) = Unit
     override fun setTheme(theme: TermTheme) = Unit
     override fun snapshot() = TermFrame(
@@ -104,6 +113,12 @@ class FakeTerminal(first: GridSizeArgs, private val word: String = "word", priva
 class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
     val attached = mutableListOf<FakeTerminal>()
 
+    /** What the app asked herdr-keepd: method and parameters. */
+    val keepCalls = mutableListOf<Pair<String, String>>()
+
+    /** Holds the answers of herdr-keepd back until it completes. */
+    var keepGate: CompletableDeferred<Unit>? = null
+
     /** Holds an attach back until it completes. */
     var attachGate: CompletableDeferred<Unit>? = null
 
@@ -119,7 +134,11 @@ class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
     }
     override suspend fun disconnect() = Unit
     override suspend fun hcCall(method: String, paramsJson: String) = "{}"
-    override suspend fun keepCall(method: String, paramsJson: String) = "{}"
+    override suspend fun keepCall(method: String, paramsJson: String): String {
+        keepCalls += method to paramsJson
+        keepGate?.await()
+        return "{}"
+    }
     override suspend fun ping(timeoutMs: UInt) = true
     override fun isConnected() = true
     override suspend fun reopenKeepd() = KeepdInfo(true, null, null, false)
@@ -177,6 +196,12 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         state.value = state.value.copy(status = online.copy(generation = online.generation + 1))
         settle()
         return machine
+    }
+
+    /** [core] can no longer be reached; the app keeps what it reported last. */
+    fun loseConnection(core: String) {
+        val state = flow<ConnSnapshot>(checkNotNull(app.hub.conn(core)), "_state")
+        state.value = state.value.copy(status = ConnStatus.Failed("gone", null))
     }
 
     /** The daemon reports a new state of the threads on [core]. */

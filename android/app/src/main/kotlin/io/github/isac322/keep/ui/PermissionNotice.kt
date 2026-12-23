@@ -8,7 +8,10 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -61,12 +64,15 @@ private fun PermissionNotice(permission: String, explanation: Int, action: Int) 
         declined = !grant
         update(grant)
     }
-    Column(Modifier.padding(vertical = 8.dp)) {
+    Column(
+        Modifier.padding(bottom = 16.dp).fillMaxWidth().background(K.wash(K.blocked), KShape.panel).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Text(stringResource(explanation), color = K.fg, fontSize = 14.sp)
         KButton(stringResource(if (declined) R.string.mc_open_permissions else action), {
             if (declined) {
                 context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
             } else request.launch(permission)
-        }, tone = Tone.Quiet)
+        })
     }
 }

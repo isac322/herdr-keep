@@ -202,7 +202,7 @@ internal fun ThreadListFrame(
                                 val inSearch = openNow && panel.fraction > 0f && inColumn &&
                                     down.position.y < top.toPx() + SidebarToolbarDp.dp.toPx() && down.position.x >= RailWidthDp.dp.toPx() &&
                                     down.position.x < edge - 48.dp.toPx()
-                                // Anything right of the column can swipe, including the "Pick a thread" placeholder.
+                                // Anything right of the column can swipe, including the focus home.
                                 if (inSearch && !inStrip) return@awaitEachGesture
                                 val fromRest = !panel.moving
                                 val swipe = SidebarSwipe(opens = !inStrip && (!openNow || !fromRest), closes = openNow || !fromRest,
@@ -340,7 +340,7 @@ internal fun ThreadListFrame(
                     },
                 content = {
                     Box(Modifier.clipToBounds()) { session() }
-                    Box(Modifier.drawBehind { drawRect(Color.Black, alpha = 0.10f * panel.fraction) }
+                    Box(Modifier.drawBehind { drawRect(Color.Black, alpha = (if (K.isLight) 0.18f else 0.32f) * panel.fraction) }
                         .semantics { if (opened) contentDescription = collapseLabel else hideFromAccessibility() }
                         .focusProperties { canFocus = opened }
                         .clickable(interactionSource = null, indication = null, role = Role.Button) { updateOpen(false) })

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sheet_pin">Pin</string>
+    <string name="sheet_unpin">Unpin</string>
+    <string name="sheet_snooze">Snooze</string>
+    <string name="sheet_wake">Wake</string>
+    <string name="sheet_settle">Settle</string>
+    <string name="sheet_unsettle">Un-settle</string>
+    <string name="sheet_machine_offline">%1$s is offline. Choose another machine to continue.</string>
+    <string name="sheet_open_path_first">Open the path you entered, or clear it, to use this folder.</string>
+</resources>

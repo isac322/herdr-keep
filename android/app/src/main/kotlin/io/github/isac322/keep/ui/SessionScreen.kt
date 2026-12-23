@@ -3,14 +3,17 @@ package io.github.isac322.keep.ui
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import io.github.isac322.keep.ui.sidebar.*
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -46,12 +49,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -72,8 +77,6 @@ import androidx.compose.material.icons.filled.SubdirectoryArrowRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -89,6 +92,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -101,13 +105,13 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -130,6 +134,11 @@ import io.github.isac322.keep.term.TerminalDisplay
 import io.github.isac322.keep.term.TerminalRange
 import io.github.isac322.keep.term.isPlainPath
 import io.github.isac322.keep.term.readUpTo
+import io.github.isac322.keep.ui.keybar.DeckEnter
+import io.github.isac322.keep.ui.keybar.DeckFieldPadding
+import io.github.isac322.keep.ui.keybar.DeckKeyBar
+import io.github.isac322.keep.ui.keybar.deckBudget
+import io.github.isac322.keep.ui.keybar.deckRowHeight
 import io.github.isac322.keep.ui.keybar.KeyBarContext
 import io.github.isac322.keep.ui.keybar.KeyBarLayoutSpec
 import io.github.isac322.keep.ui.keybar.KeyBarShared
@@ -141,6 +150,7 @@ import io.github.isac322.keep.ui.keybar.spec
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.platform.LocalConfiguration
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -161,8 +171,9 @@ internal fun SessionScreen(
     onChildOpened: () -> Unit,
     ime: Boolean,
     toast: (String) -> Unit,
-    onEditKeyBar: (Dp) -> Unit,
+    onEditKeyBar: () -> Unit,
     visible: Boolean,
+    scene: Modifier = Modifier,
 ) {
     val hub = app.hub
     val ctx = LocalContext.current
@@ -267,10 +278,26 @@ internal fun SessionScreen(
 
     BoxWithConstraints(Modifier.fillMaxSize().background(K.canvas)) {
         val sessionWidth = maxWidth
-        // Keep one input row and at least a cursor row on the cover display.
-        val showKeyBar = maxHeight >= (if (tabs.size > 1) 188.dp else 160.dp)
-        val compactInput = ime && maxHeight < 232.dp
-        val keyStyle = KeyBarStyle.of(settings.keyBarStyle)
+        val density = LocalDensity.current
+        val keyboardHeight = with(density) {
+            (WindowInsets.ime.getBottom(this) - WindowInsets.systemBars.getBottom(this)).coerceAtLeast(0).toDp()
+        }
+        // The height without the keyboard: the pad must not vanish while the keyboard rises over it.
+        val fullHeight = maxHeight + keyboardHeight
+        val keyStyle = KeyBarStyle.of(settings.keyLayout)
+        val firstHeader = compactSessionBarHeight() + if (tabs.size > 1) 40.dp else 0.dp
+        var headerPx by remember { mutableIntStateOf(with(density) { firstHeader.roundToPx() }) }
+        var padOpen by remember { mutableStateOf(settings.keyPadOpen) }
+        val budget = if (keyStyle != KeyBarStyle.Deck) null else with(density) {
+            // About five lines of the terminal stay visible, also while its text is zoomed in.
+            val terminal = (settings.fontSizeSp.coerceAtMost(14f) * 1.5f * 5).sp.toDp()
+            deckBudget(
+                fullHeight - headerPx.toDp() - terminal, keyboardHeight, padOpen, FieldLineHeight.toDp(), deckRowHeight(fontScale),
+            )
+        }
+        // The other layouts keep one input row and at least a cursor row on the cover display.
+        val showKeyBar = budget?.row ?: (maxHeight >= (if (tabs.size > 1) 200.dp else 160.dp))
+        val fieldLines = budget?.fieldLines ?: if (ime && maxHeight < 232.dp) 1 else 6
         val keySpec = keyStyle.spec()
         val wide = LocalConfiguration.current.screenWidthDp >= 600
         // A null action state means that there is no terminal selection toolbar.
@@ -305,28 +332,44 @@ internal fun SessionScreen(
         val keyCtx = controller?.let {
             KeyBarContext(
                 c = it, settings = settings, wide = wide, ime = ime, barFits = showKeyBar,
+                padFits = budget?.pad == true && fullHeight >= 420.dp, padOpen = padOpen, visible = visible,
                 focused = inputFocused || terminalFocused,
                 approval = session.attention == Attention.Approval || session.attention == Attention.Input,
-                onAttachImage = { attachImage[0]() }, onEdit = { onEditKeyBar(sessionWidth) }, toast = toast,
+                onAttachImage = { attachImage[0]() }, onEdit = onEditKeyBar, toast = toast,
                 shared = keyShared,
                 onRequestInputFocus = requestInputFocus,
+                onPadOpen = { open ->
+                    if (padOpen != open) {
+                        padOpen = open
+                        app.scope.launch(Dispatchers.IO) {
+                            try {
+                                // Reads the state now, so that the last write has the last value in any order.
+                                app.store.updateSettings { s -> s.copy(keyPadOpen = padOpen) }
+                            } catch (e: IOException) {
+                                android.util.Log.w("KeepUi", "Cannot save the key pad state: ${e.javaClass.simpleName}")
+                            }
+                        }
+                    }
+                },
             )
         }
         Column(Modifier.fillMaxSize()) {
-            header({
-                SessionTabs(tabs, activeIndex, tabScroll, Modifier.fillMaxWidth()) {
-                    if (it != activeIndex) {
-                        selectedAddress = tabs[it].address
+            Box(Modifier.fillMaxWidth().onSizeChanged { headerPx = it.height }) {
+                header({
+                    SessionTabs(tabs, activeIndex, tabScroll, Modifier.fillMaxWidth()) {
+                        if (it != activeIndex) {
+                            selectedAddress = tabs[it].address
+                        }
                     }
-                }
-            }, tabs.size > 1)
+                }, tabs.size > 1)
+            }
 
             val gestureTarget = LocalListGestureTarget.current
             DisposableEffect(gestureTarget) { onDispose { gestureTarget?.bounds = null } }
             val bodyAccessibility = if (visible) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }
             Column(Modifier.weight(1f).fillMaxWidth().then(bodyAccessibility)) {
                 Row(Modifier.weight(1f).fillMaxWidth()) {
-                    Box(Modifier.weight(1f).fillMaxHeight().onGloballyPositioned { gestureTarget?.bounds = it.boundsInRoot() }) {
+                    Box(Modifier.weight(1f).fillMaxHeight().onGloballyPositioned { gestureTarget?.bounds = it.boundsInRoot() }.then(scene)) {
                         if (controller != null && attachState != null) {
                             // One view per attached terminal: its input sink is bound at creation.
                             key(controller) {
@@ -361,7 +404,7 @@ internal fun SessionScreen(
                         // Let focus in a layout's own field keep its row visible.
                         Column(Modifier.fillMaxWidth().onFocusChanged { inputFocused = it.hasFocus }.focusGroup()) {
                             SessionInput(
-                                controller, conn, keySpec, keyCtx, compactInput,
+                                controller, conn, keySpec, keyCtx, fieldLines,
                                 narrow = sessionWidth < 340.dp,
                                 ready = ready,
                                 showComposer = keyStyle != KeyBarStyle.Pills || pillsComposer,
@@ -369,6 +412,7 @@ internal fun SessionScreen(
                                 selectionHasLink = selectionHasLink.takeIf { ready },
                                 registerAttach = { attachImage[0] = it },
                             )
+                            keySpec.BelowInput(keyCtx)
                         }
                     }
                 }
@@ -380,8 +424,8 @@ internal fun SessionScreen(
 @Composable
 private fun SessionTabs(tabs: List<TermTab>, selected: Int, scroll: ScrollState, modifier: Modifier, onSelect: (Int) -> Unit) {
     Row(
-        modifier.height(28.dp).selectableGroup().horizontalScroll(scroll).padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        modifier.height(40.dp).selectableGroup().horizontalScroll(scroll).padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         tabs.forEachIndexed { i, tab ->
             key(tab.address) {
@@ -390,15 +434,14 @@ private fun SessionTabs(tabs: List<TermTab>, selected: Int, scroll: ScrollState,
                 var focused by remember { mutableStateOf(false) }
                 LaunchedEffect(active) { if (active) bringIntoView.bringIntoView() }
                 LaunchedEffect(focused) { if (focused && !active) bringIntoView.bringIntoView() }
-                val shape = RoundedCornerShape(4.dp)
                 Row(
-                    Modifier.height(28.dp).widthIn(min = 44.dp, max = 180.dp)
+                    Modifier.height(40.dp).widthIn(min = 48.dp, max = 180.dp)
                         .bringIntoViewRequester(bringIntoView)
                         .onFocusChanged { focused = it.isFocused }
+                        .clip(KShape.control)
+                        .then(if (active) Modifier.background(K.selected) else Modifier)
+                        .then(if (focused) Modifier.border(2.dp, K.ring, KShape.control) else Modifier)
                         .selectable(selected = active, role = Role.Tab) { onSelect(i) }
-                        .then(if (active) Modifier.background(K.selected, shape) else Modifier)
-                        .then(if (focused || active) Modifier.border(if (focused) 2.dp else 1.dp,
-                            if (focused) K.ring else K.accentText, shape) else Modifier)
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -425,9 +468,9 @@ private fun SessionTabs(tabs: List<TermTab>, selected: Int, scroll: ScrollState,
 }
 
 @Composable
-fun CenterNote(text: String, color: Color = K.muted) {
+fun CenterNote(text: String) {
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Text(text, color = color, fontSize = 14.sp)
+        Text(text, Modifier.widthIn(max = 320.dp), color = K.muted, fontSize = 14.sp, textAlign = TextAlign.Center)
     }
 }
 
@@ -522,12 +565,13 @@ private fun TerminalHost(
             visible = jump,
             modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
             enter = fadeIn(motion.timing(150, EmphasizedDecelerate)),
-            exit = fadeOut(motion.timing(150, EmphasizedAccelerate)),
+            exit = fadeOut(motion.timing(140, EmphasizedAccelerate)),
         ) {
             ChromeButton(
                 Icons.Default.KeyboardArrowDown, stringResource(R.string.ss_jump_to_latest),
                 action = if (jump) ({ c.scrollToBottom() }) else null,
-                modifier = Modifier.background(K.raised, RoundedCornerShape(8.dp)).border(1.dp, K.border, RoundedCornerShape(8.dp)),
+                modifier = Modifier.clip(KShape.control).background(K.raised),
+                tint = K.fg, width = 48.dp, height = 48.dp, ink = 20.dp,
             )
         }
         val attachState = state
@@ -536,19 +580,19 @@ private fun TerminalHost(
             if (display == null) {
                 Box(Modifier.fillMaxSize().semantics { liveRegion = LiveRegionMode.Polite }) { CenterNote(label) }
             } else {
-                Text(label, color = K.fg, fontSize = 13.sp, maxLines = 1,
-                    modifier = Modifier.align(Alignment.TopEnd).background(K.popover)
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                Text(label, color = K.muted, fontSize = 13.sp, maxLines = 1,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(8.dp).clip(KShape.mark).background(K.raised)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
                         .semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
         if (attachState is AttachState.Error) {
-            Column(Modifier.align(Alignment.Center).padding(horizontal = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.align(Alignment.Center).padding(horizontal = 24.dp).widthIn(max = 400.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(stringResource(R.string.ss_attach_error, attachState.message), color = K.error,
-                    fontSize = 13.sp, textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    fontSize = 14.sp, textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                KButton(stringResource(R.string.sb_retry), c::retryAttach, tone = Tone.Quiet)
+                KButton(stringResource(R.string.sb_retry), c::retryAttach)
             }
         }
         TerminalBanner((attachState as? AttachState.Ended)?.let { ended ->
@@ -569,13 +613,13 @@ private fun TerminalBanner(text: String?, color: Color) {
     val distance = with(LocalDensity.current) { 8.dp.roundToPx() }
     AnimatedVisibility(
         visible = text != null,
-        enter = fadeIn(motion.timing(EnterMillis, EmphasizedDecelerate)) +
-            slideInVertically(motion.timing(EnterMillis, EmphasizedDecelerate)) { -distance },
-        exit = fadeOut(motion.exitAlpha) +
-            slideOutVertically(motion.timing(ExitMillis, EmphasizedAccelerate)) { -distance },
+        enter = fadeIn(motion.timing(200, EmphasizedDecelerate)) +
+            slideInVertically(motion.timing(200, EmphasizedDecelerate)) { -distance },
+        exit = fadeOut(motion.timing(140, EmphasizedAccelerate)) +
+            slideOutVertically(motion.timing(140, EmphasizedAccelerate)) { -distance },
     ) {
         if (message != null) {
-            Box(Modifier.fillMaxWidth().background(K.popover).padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Box(Modifier.fillMaxWidth().background(K.raised).padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Text(message, color = color, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
@@ -583,13 +627,15 @@ private fun TerminalBanner(text: String?, color: Color) {
     }
 }
 
+private val FieldLineHeight = 20.sp
+
 @Composable
 private fun SessionInput(
     c: TerminalController,
     conn: MachineConn,
     keySpec: KeyBarLayoutSpec,
     keyCtx: KeyBarContext,
-    compact: Boolean,
+    fieldLines: Int,
     narrow: Boolean,
     ready: Boolean,
     showComposer: Boolean,
@@ -640,9 +686,10 @@ private fun SessionInput(
         flush()
         if (c.fieldKey(TermKey.ENTER)) reset()
     }
-    val forward = { key: TermKey ->
+    val forward = { key: TermKey, event: KeyEvent ->
         flush()
-        c.key(key) // Resets the field: the line changed in ways the field cannot mirror.
+        // Resets the field: the line changed in ways the field cannot mirror.
+        c.key(key, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)
     }
     val pickerLease = remember(c) { arrayOfNulls<Any>(1) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
@@ -667,9 +714,16 @@ private fun SessionInput(
     }
     SideEffect { registerAttach(attachImage) }
     var handledFocus by remember(c) { mutableIntStateOf(0) }
-    keySpec.AboveInput(keyCtx)
+    val deck = keySpec === DeckKeyBar
+    val deckRow = deck && DeckKeyBar.rowShown(keyCtx)
+    val inputHeight = remember(c) { IntArray(1) }
+    if (!deck || selectionHasLink == null) keySpec.AboveInput(keyCtx)
     if (selectionHasLink != null) {
-        TerminalSelectionBar(c, selectionHasLink)
+        // As tall as the rows it replaces, so that the terminal under the finger stays put.
+        val density = LocalDensity.current
+        val row = with(density) { if (showComposer) inputHeight[0].toDp() else 0.dp }
+        TerminalSelectionBar(c, selectionHasLink,
+            Modifier.height(maxOf(row, 48.dp) + if (deckRow) deckRowHeight(density.fontScale) else 0.dp))
         return
     }
     if (!showComposer) return
@@ -681,53 +735,74 @@ private fun SessionInput(
         }
     }
     Row(
-        Modifier.fillMaxWidth().background(K.chrome).padding(horizontal = 2.dp),
+        Modifier.fillMaxWidth().onSizeChanged { inputHeight[0] = it.height }.background(K.chrome)
+            .padding(horizontal = 2.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
         keySpec.InputLeading(keyCtx)
-        ChromeButton(Icons.Default.AddPhotoAlternate, stringResource(R.string.ss_attach_image), attachImage.takeIf { ready },
+        val attachLabel = stringResource(R.string.ss_attach_image)
+        if (!deck) ChromeButton(Icons.Default.AddPhotoAlternate, attachLabel, attachImage.takeIf { ready },
             tint = K.muted, width = 48.dp, height = 48.dp)
         val messageLabel = stringResource(R.string.ss_message)
-        BasicTextField(
-            state = state,
-            enabled = ready,
-            textStyle = TextStyle(color = K.fg, fontSize = 15.sp),
-            cursorBrush = SolidColor(K.ring),
-            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = if (compact) 1 else 6),
-            keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.None,
-                autoCorrectEnabled = false,
-                keyboardType = KeyboardType.Text,
-                imeAction = ImeAction.Send,
-            ),
-            onKeyboardAction = { enter() },
-            modifier = Modifier
-                .weight(1f)
-                .background(K.input)
-                .border(1.dp, K.border)
-                .heightIn(min = 48.dp)
-                .focusRequester(fieldFocus)
-                .onPreviewKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    when (event.key) {
-                        Key.Enter, Key.NumPadEnter -> if (event.isShiftPressed) false else true.also { enter() }
-                        Key.Backspace -> if (state.text.isEmpty()) true.also { c.fieldKey(TermKey.BACKSPACE) } else false
-                        else -> fieldForwardKey(event.key)?.let { forward(it); true } ?: false
-                    }
-                }
-                .padding(horizontal = 10.dp, vertical = 10.dp)
-                .semantics { contentDescription = messageLabel },
-            decorator = { inner ->
-                Box {
-                    if (!hasMessage) Text(
-                        if (narrow) messageLabel else stringResource(R.string.ss_message_agent),
-                        color = K.muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    inner()
-                }
-            },
-        )
-        ChromeButton(Icons.AutoMirrored.Filled.Send, stringResource(R.string.ss_send), enter.takeIf { ready },
+        var fieldFocused by remember { mutableStateOf(false) }
+        Box(Modifier.weight(1f).padding(end = if (deck) 2.dp else 0.dp)) {
+            // Drawn behind instead of around the content, whose touch targets use the full height.
+            Box(Modifier.matchParentSize().padding(vertical = 2.dp).background(K.input, KShape.control)
+                .border(if (fieldFocused) 2.dp else 1.dp, if (fieldFocused) K.ring else K.border, KShape.control))
+            Row(verticalAlignment = Alignment.Bottom) {
+                BasicTextField(
+                    state = state,
+                    enabled = ready,
+                    textStyle = TextStyle(color = K.fg, fontSize = 15.sp, lineHeight = FieldLineHeight),
+                    cursorBrush = SolidColor(K.ring),
+                    lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = fieldLines),
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None,
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Text,
+                        imeAction = ImeAction.Send,
+                    ),
+                    onKeyboardAction = { enter() },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .onFocusChanged { fieldFocused = it.isFocused }
+                        .focusRequester(fieldFocus)
+                        .onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (event.key) {
+                                Key.Enter, Key.NumPadEnter -> when {
+                                    event.isCtrlPressed || event.isAltPressed -> true.also { forward(TermKey.ENTER, event) }
+                                    event.isShiftPressed -> false
+                                    else -> true.also { enter() }
+                                }
+                                Key.Backspace -> if (state.text.isEmpty()) true.also { c.fieldKey(TermKey.BACKSPACE) } else false
+                                else -> fieldForwardKey(event.key)?.let { forward(it, event); true } ?: false
+                            }
+                        }
+                        .padding(start = 12.dp, end = if (deck) 4.dp else 12.dp, top = DeckFieldPadding, bottom = DeckFieldPadding)
+                        .semantics { contentDescription = messageLabel },
+                    decorator = { inner ->
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (!hasMessage) Text(
+                                when {
+                                    deck -> stringResource(R.string.deck_message)
+                                    narrow -> messageLabel
+                                    else -> stringResource(R.string.ss_message_agent)
+                                },
+                                color = K.muted, fontSize = 15.sp, lineHeight = FieldLineHeight,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            inner()
+                        }
+                    },
+                )
+                if (deck) ChromeButton(Icons.Default.AddPhotoAlternate, attachLabel, attachImage.takeIf { ready },
+                    tint = K.muted, width = 48.dp, height = 48.dp, ink = 20.dp)
+            }
+        }
+        if (deck) DeckEnter(filled = hasMessage && ready, onClick = enter.takeIf { ready })
+        else ChromeButton(Icons.AutoMirrored.Filled.Send, stringResource(R.string.ss_send), enter.takeIf { ready },
             tint = if (hasMessage) K.accentText else K.muted, width = 48.dp, height = 48.dp,
         )
     }
@@ -735,27 +810,29 @@ private fun SessionInput(
 
 /** Replaces the composer while selecting, so no action covers a terminal line or handle. */
 @Composable
-private fun TerminalSelectionBar(c: TerminalController, hasLink: Boolean) {
+private fun TerminalSelectionBar(c: TerminalController, hasLink: Boolean, modifier: Modifier) {
     val ctx = LocalContext.current
     val terminalLabel = stringResource(R.string.ss_terminal)
-    Row(Modifier.fillMaxWidth().background(K.chrome).padding(horizontal = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        SelectionButton(stringResource(R.string.term_copy), Modifier.weight(1f)) {
+    Row(modifier.fillMaxWidth().background(K.chrome).padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        SelectionButton(stringResource(R.string.term_copy), Modifier.weight(1f), primary = true) {
             c.copySelection()?.let { text ->
                 ctx.copyTerminalText(terminalLabel, text)
             }
         }
-        SelectionButton(stringResource(R.string.term_select_all), Modifier.weight(1f), c::selectAll)
-        if (hasLink) SelectionButton(stringResource(R.string.term_open_link), Modifier.weight(1f), c::openSelectedLink)
+        SelectionButton(stringResource(R.string.term_select_all), Modifier.weight(1f), action = c::selectAll)
+        if (hasLink) SelectionButton(stringResource(R.string.term_open_link), Modifier.weight(1f), action = c::openSelectedLink)
     }
 }
 
 @Composable
-private fun SelectionButton(label: String, modifier: Modifier, action: () -> Unit) {
-    TextButton(onClick = action, modifier = modifier.heightIn(min = 48.dp),
-        colors = ButtonDefaults.textButtonColors(contentColor = K.accentText),
-        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
-        Text(label, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+private fun SelectionButton(label: String, modifier: Modifier, primary: Boolean = false, action: () -> Unit) {
+    // The cap is 40dp tall in a 48dp target: this bar can be a single 48dp row.
+    Box(modifier.height(48.dp).pressScale().keepClickable(bounded = false, onClick = action).padding(vertical = 4.dp)
+        .clip(KShape.control).background(if (primary) K.accent else K.raised).padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center) {
+        Text(label, color = if (primary) K.accentFg else K.fg, fontSize = 14.sp, lineHeight = 16.sp,
+            fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -818,19 +895,20 @@ private fun DormantCard(app: KeepApp, s: Session, toast: (String) -> Unit, activ
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(s.key) { lines = runCatching { app.hub.preview(s) }.getOrDefault(emptyList()) }
     Column(Modifier.fillMaxSize().background(K.canvas).padding(16.dp)) {
-        Text(stringResource(R.string.ss_dormant), color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        Text(stringResource(R.string.ss_dormant), color = K.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.semantics { heading() })
         Spacer(Modifier.height(4.dp))
-        Text(stringResource(R.string.ss_dormant_body, s.agent ?: stringResource(R.string.ss_default_agent)), color = K.muted, fontSize = 13.sp)
-        Spacer(Modifier.height(12.dp))
-        Box(Modifier.weight(1f).fillMaxWidth().background(K.chrome).border(1.dp, K.border).padding(12.dp)) {
+        Text(stringResource(R.string.ss_dormant_body, s.agent ?: stringResource(R.string.ss_default_agent)), color = K.muted, fontSize = 14.sp)
+        Spacer(Modifier.height(16.dp))
+        Box(Modifier.weight(1f).fillMaxWidth().clip(KShape.panel).background(K.chrome).padding(12.dp)) {
             val l = lines
             when {
-                l == null -> Text(stringResource(R.string.ss_loading_preview), color = K.dim, fontSize = 12.sp)
-                l.isEmpty() -> Text(stringResource(R.string.ss_no_preview), color = K.dim, fontSize = 12.sp)
-                else -> Text(l.joinToString("\n"), color = K.dim, fontFamily = TermMono, fontSize = 11.sp, modifier = Modifier.verticalScroll(rememberScrollState(Int.MAX_VALUE)))
+                l == null -> Text(stringResource(R.string.ss_loading_preview), color = K.muted, fontSize = 13.sp)
+                l.isEmpty() -> Text(stringResource(R.string.ss_no_preview), color = K.muted, fontSize = 13.sp)
+                else -> Text(l.joinToString("\n"), color = K.muted, fontFamily = TermMono, fontSize = 12.sp, modifier = Modifier.verticalScroll(rememberScrollState(Int.MAX_VALUE)))
             }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(16.dp))
         KButton(stringResource(if (busy) R.string.ss_resuming else R.string.ss_resume), {
             busy = true
             scope.launch {
@@ -840,7 +918,8 @@ private fun DormantCard(app: KeepApp, s: Session, toast: (String) -> Unit, activ
                 }
                 busy = false
             }
-        }, tone = Tone.Primary, enabled = active && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp))
+        }, tone = Tone.Primary, enabled = active && !busy,
+            modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 400.dp).fillMaxWidth())
     }
 }
 

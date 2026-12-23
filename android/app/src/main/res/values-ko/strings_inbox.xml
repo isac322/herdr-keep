@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="inbox_nothing_detail">스레드가 답을 기다리거나 작업을 마치면 여기에 표시됩니다.</string>
+    <string name="inbox_no_threads_detail">프로젝트에서 에이전트를 시작하세요.</string>
+    <string name="inbox_locked">SSH 키가 잠겨 있습니다</string>
+    <string name="inbox_locked_detail">잠금을 해제하면 연결되어 스레드가 표시됩니다.</string>
+    <string name="inbox_unlock">잠금 해제</string>
+</resources>

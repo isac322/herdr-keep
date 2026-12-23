@@ -9,10 +9,14 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.background
@@ -35,6 +39,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -42,6 +47,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -49,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
@@ -56,15 +63,17 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import io.github.isac322.keep.data.ConnStatus
 import io.github.isac322.keep.data.Project
+import io.github.isac322.keep.data.Session
 import io.github.isac322.keep.data.Settings
+import io.github.isac322.keep.data.Shelf
 import io.github.isac322.keep.ui.EmphasizedAccelerate
 import io.github.isac322.keep.ui.EmphasizedDecelerate
 import io.github.isac322.keep.ui.FadeThroughInMillis
@@ -81,7 +90,10 @@ import io.github.isac322.keep.ui.SettingsScreen
 import io.github.isac322.keep.ui.rememberKeepMotion
 import io.github.isac322.keep.ui.rememberMachineTags
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
 
 class MainActivity : FragmentActivity() {
     private val openRequest = MutableStateFlow<String?>(null)
@@ -112,7 +124,9 @@ class MainActivity : FragmentActivity() {
                         .windowInsetsPadding(WindowInsets.safeDrawing)
                         .imePadding(),
                 ) {
-                    KeepRoot(app, settings, openRequest)
+                    CompositionLocalProvider(LocalKeepMotion provides rememberKeepMotion()) {
+                        KeepRoot(app, settings, openRequest)
+                    }
                 }
             }
         }
@@ -135,6 +149,30 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+/**
+ * [until] is the deadline of a snooze. [restores] puts a settled or snoozed thread back without asking;
+ * any other inverse asks as the action itself does. [reopens]: the thread was open when it was put away.
+ */
+private data class Undo(
+    val session: Session, val action: ThreadAction, val until: Long? = null,
+    val restores: Boolean = true, val reopens: Boolean = false,
+)
+
+/** Returns [s], as it was before it was settled or snoozed by [action], to its shelf. */
+private fun putBack(s: Session, action: ThreadAction): Undo {
+    val until = s.snoozedUntil?.takeIf { s.shelf == Shelf.Snoozed && it > System.currentTimeMillis() }
+    return when {
+        s.shelf == Shelf.Pinned -> Undo(s, ThreadAction.Pin)
+        s.shelf == Shelf.Settled -> Undo(s, ThreadAction.Settle)
+        until != null -> Undo(s, ThreadAction.Snooze, until)
+        action == ThreadAction.Settle -> Undo(s, ThreadAction.Unsettle)
+        else -> Undo(s, ThreadAction.Wake)
+    }
+}
+
+/** How the content of the session area arrives: [shown] goes from 0 to 1. */
+private class Scene(val shown: Animatable<Float, AnimationVector1D>, val slides: Boolean)
+
 @Composable
 private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableStateFlow<String?>) {
     val state by app.hub.state.collectAsState()
@@ -142,12 +180,12 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var settingsCategory by rememberSaveable { mutableStateOf<SettingsCategory?>(null) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    var keyBarPreviewWidth by rememberSaveable { mutableStateOf<Float?>(null) }
     var newThread by remember { mutableStateOf(false) }
     var newThreadProject by remember { mutableStateOf<Project?>(null) }
     var listSearch by rememberSaveable { mutableIntStateOf(0) }
     var pendingDeletes by remember { mutableStateOf(emptySet<String>()) }
     var actionKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var actionsFromList by rememberSaveable { mutableStateOf(false) }
     var childAddress by rememberSaveable { mutableStateOf<String?>(null) }
     val controls = remember { SessionActions() }
     var pendingOpen by rememberSaveable { mutableStateOf<String?>(null) }
@@ -159,7 +197,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val undoLabel = stringResource(R.string.sb_undo)
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val motion = rememberKeepMotion()
+    val motion = LocalKeepMotion.current
     val context = LocalContext.current
     val assets = rememberSidebarAssets()
     val data = rememberThreadListData(state, settings, assets)
@@ -170,35 +208,91 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val available = remember(state.cores) { state.cores.filter { it.available }.mapTo(hashSetOf()) { it.coreId } }
     // Working threads whose helper needs an answer.
     val asking = remember(buckets) { buckets.working.count { threadMark(it.session).needsYou } }
-    val attentionCount = remember(buckets) {
-        asking > 0 || buckets.pinned.any { threadMark(it.session).needsYou || it.session.unread && !it.session.working } ||
-            buckets.active.any { threadMark(it.session).needsYou || it.session.unread }
-    }
+    val waiting = remember(buckets) { threadsNeedingYou(buckets) }
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    var undo by remember { mutableStateOf<Pair<io.github.isac322.keep.data.Session, ThreadAction>?>(null) }
-    val dispatch = rememberThreadActions(app, settings, onDeleting = { pendingDeletes = pendingDeletes + it.key }) { s, action, error ->
+    var undo by remember { mutableStateOf<Undo?>(null) }
+    // The first screen of this run has been shown, so the focus home no longer makes an entrance.
+    var homeEntered by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(selected) { if (selected != null) homeEntered = true }
+    // Threads that the daemon agreed to put away, with the last state it reported before that. Until it reports
+    // a new one, they still look open, and the way to the next thread must not lead back to them.
+    var putAway by remember { mutableStateOf(emptyMap<String, JsonObject>()) }
+    fun leaving(s: Session) = putAway[s.key].let { it != null && it == s.raw }
+    val homeBuckets = remember(buckets, putAway) { if (putAway.isEmpty()) buckets else buckets.filter { !leaving(it.session) } }
+    val homeWaiting = remember(homeBuckets) { if (homeBuckets === buckets) waiting else threadsNeedingYou(homeBuckets) }
+    val waitingNow by rememberUpdatedState(waiting)
+    // The thread that took the place of a handled one.
+    var advancedTo by remember { mutableStateOf<String?>(null) }
+    /**
+     * [advance]: the action came from the open thread itself, so the next thread that waits takes its place.
+     * [undone]: it put a thread back, which leaves nothing to undo.
+     */
+    fun finished(s: Session, action: ThreadAction, error: Throwable?, advance: Boolean = false, undone: Boolean = false) {
         // The selected thread already shows the reason and the Resume action in place.
-        if (action == ThreadAction.Unload && error == null && selected == s.key && !settingsOpen) {
-            return@rememberThreadActions
-        }
+        if (action == ThreadAction.Unload && error == null && selected == s.key && !settingsOpen) return
         val result = threadResult(context, s, action, error)
         if (action == ThreadAction.Delete && error != null) pendingDeletes = pendingDeletes - s.key
         if ((action == ThreadAction.Archive || action == ThreadAction.Delete) && error == null && selected == s.key) selected = null
+        val handled = !undone && error == null && (action == ThreadAction.Settle || action == ThreadAction.Snooze)
+        val advanced = handled && advance && selected == s.key
+        val inverse = when {
+            undone -> null
+            handled -> putBack(s, action).copy(reopens = advanced)
+            else -> result.undo?.let { (thread, inverse) -> Undo(thread, inverse, restores = false) }
+        }
+        val sessions = app.hub.state.value.sessions
+        if (handled) sessions.firstOrNull { it.key == s.key }?.let { putAway = putAway + (it.key to it.raw) }
+        if (advanced) {
+            focus.clearFocus(force = true)
+            keyboard?.hide()
+            val next = waitingNow.firstNotNullOfOrNull { row ->
+                sessions.firstOrNull { it.key == row.session.key && it.key != s.key && threadMark(it).needsYou && !leaving(it) }
+            }
+            childAddress = next?.let(::askingHelper)
+            selected = next?.key
+            advancedTo = next?.key
+        }
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
             val response = snackbar.showSnackbar(
                 result.message,
-                actionLabel = result.undo?.let { undoLabel },
+                actionLabel = inverse?.let { undoLabel },
                 withDismissAction = true,
-                duration = SnackbarDuration.Long,
+                // After an advance it covers the first lines of the next terminal.
+                duration = if (advanced) SnackbarDuration.Short else SnackbarDuration.Long,
             )
-            if (response == SnackbarResult.ActionPerformed) undo = result.undo
+            if (response == SnackbarResult.ActionPerformed) undo = inverse
         }
     }
-    LaunchedEffect(undo) { undo?.let { (s, action) -> undo = null; dispatch(s, action) } }
+    val dispatch = rememberThreadActions(app, settings, onDeleting = { pendingDeletes = pendingDeletes + it.key }) { s, action, error ->
+        finished(s, action, error)
+    }
+    fun act(s: Session, action: ThreadAction, fromList: Boolean) =
+        dispatch(s, action) { thread, done, error -> finished(thread, done, error, advance = !fromList) }
+    LaunchedEffect(undo) {
+        val request = undo ?: return@LaunchedEffect
+        undo = null
+        if (!request.restores) {
+            dispatch(request.session, request.action)
+            return@LaunchedEffect
+        }
+        val from = selected
+        dispatch.restore(request.session, request.action, request.until) { s, action, error ->
+            finished(s, action, error, undone = true)
+            if (error == null) {
+                putAway = putAway - s.key
+                // Unless the user has gone elsewhere meanwhile.
+                if (request.reopens && selected == from) openRequest.value = s.key
+            }
+        }
+    }
     LaunchedEffect(state.sessions) {
         if (pendingDeletes.isNotEmpty()) {
             pendingDeletes = pendingDeletes.filterTo(hashSetOf()) { key -> state.sessions.any { it.key == key } }
+        }
+        if (putAway.isNotEmpty()) {
+            val still = state.sessions.filter(::leaving).mapTo(hashSetOf()) { it.key }
+            putAway = putAway.filterKeys(still::contains)
         }
     }
 
@@ -210,191 +304,243 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         expandList(true)
     }
 
-    fun openSettings(category: SettingsCategory? = null, sessionWidth: Dp? = null) {
+    fun openSettings(category: SettingsCategory? = null) {
         focus.clearFocus(force = true)
         keyboard?.hide()
         settingsCategory = category
-        keyBarPreviewWidth = sessionWidth?.value
         settingsOpen = true
     }
 
-    CompositionLocalProvider(LocalKeepMotion provides motion) {
-        BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
-            val wide = maxWidth >= WideMinDp.dp
-            val listOpen = settings.sidebarExpanded
-            fun openThread(key: String, child: String? = null) {
-                selected = key
-                childAddress = child
-                // On a narrow screen the list covers the thread.
-                if (!wide) expandList(false)
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+        val wide = maxWidth >= WideMinDp.dp
+        val listOpen = settings.sidebarExpanded
+        fun openThread(key: String, child: String? = null) {
+            selected = key
+            advancedTo = null
+            childAddress = child ?: app.hub.state.value.sessions.firstOrNull { it.key == key }?.let(::askingHelper)
+            // On a narrow screen the list covers the thread.
+            if (!wide) expandList(false)
+        }
+        // A notification can start the app before its thread, and the helper that asks, are known.
+        var unknownThread by remember { mutableStateOf<String?>(null) }
+        val req by openRequest.collectAsState()
+        LaunchedEffect(req) {
+            req?.let {
+                openThread(it)
+                actionKey = null
+                settingsOpen = false
+                openRequest.value = null
+                if (app.hub.state.value.sessions.none { s -> s.key == it }) unknownThread = it
             }
-            val req by openRequest.collectAsState()
-            LaunchedEffect(req) {
-                req?.let {
-                    openThread(it)
-                    actionKey = null
-                    settingsOpen = false
-                    openRequest.value = null
+        }
+        LaunchedEffect(unknownThread, selected) {
+            val key = unknownThread ?: return@LaunchedEffect
+            if (selected == key) {
+                val thread = app.hub.state.mapNotNull { hub -> hub.sessions.firstOrNull { it.key == key } }.first()
+                if (childAddress == null) childAddress = askingHelper(thread)
+            }
+            unknownThread = null
+        }
+        LaunchedEffect(pendingOpen, state.sessions) {
+            val p = pendingOpen ?: return@LaunchedEffect
+            if (state.sessions.any { it.key == p }) {
+                openThread(p)
+                pendingOpen = null
+            }
+        }
+        val distance = with(LocalDensity.current) { 30.dp.roundToPx() } *
+            if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
+        val route = updateTransition(settingsOpen, label = "Keep route")
+        val mainObscured = settingsOpen && route.currentState && !route.isRunning
+        // Keep the terminal mounted and stationary; only the Settings scene and its cover move.
+        Box(
+            Modifier.fillMaxSize().layout { measurable, constraints ->
+                val main = measurable.measure(constraints)
+                layout(main.width, main.height) { if (!mainObscured) main.place(0, 0) }
+            }.then(if (settingsOpen) Modifier.semantics { hideFromAccessibility() } else Modifier),
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                val row = data.live.firstOrNull { it.session.key == selected }
+                val session = row?.session
+                val machine = state.machines.firstOrNull { it.entry.id == session?.connId }?.snap?.status
+                // Created with the new content, so that no frame shows it in full before it fades in.
+                val sceneShown = remember { booleanArrayOf(false) }
+                val scene = remember(session?.key) {
+                    Scene(Animatable(if (motion.reduced || !sceneShown[0]) 1f else 0f), slides = advancedTo != null && session?.key == advancedTo)
                 }
-            }
-            LaunchedEffect(pendingOpen, state.sessions) {
-                val p = pendingOpen ?: return@LaunchedEffect
-                if (state.sessions.any { it.key == p }) {
-                    openThread(p)
-                    pendingOpen = null
+                SideEffect { sceneShown[0] = true }
+                LaunchedEffect(scene) { scene.shown.animateTo(1f, motion.timing(150, EmphasizedDecelerate)) }
+                val slide = distance * 0.4f
+                val arriving = Modifier.graphicsLayer {
+                    alpha = scene.shown.value
+                    if (scene.slides) translationX = (1f - scene.shown.value) * slide
                 }
-            }
-            val distance = with(LocalDensity.current) { 30.dp.roundToPx() } *
-                if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
-            val route = updateTransition(settingsOpen, label = "Keep route")
-            val mainObscured = settingsOpen && route.currentState && !route.isRunning
-            // Keep the terminal mounted and stationary; only the Settings scene and its cover move.
-            Box(
-                Modifier.fillMaxSize().layout { measurable, constraints ->
-                    val main = measurable.measure(constraints)
-                    layout(main.width, main.height) { if (!mainObscured) main.place(0, 0) }
-                }.then(if (settingsOpen) Modifier.semantics { hideFromAccessibility() } else Modifier),
-            ) {
-                Box(Modifier.fillMaxSize()) {
-                    val row = data.live.firstOrNull { it.session.key == selected }
-                    val session = row?.session
-                    val machine = state.machines.firstOrNull { it.entry.id == session?.connId }?.snap?.status
-                    fun newThread(project: Project? = null) {
-                        if (machines.isEmpty()) openSettings(SettingsCategory.Machines)
-                        else { newThreadProject = project; newThread = true }
-                    }
-                    fun openActions(s: io.github.isac322.keep.data.Session) {
-                        focus.clearFocus(force = true)
-                        keyboard?.hide()
-                        actionKey = s.key
-                    }
-                    val header: @Composable (@Composable () -> Unit, Boolean) -> Unit = { tabs, showTabs ->
-                        SessionChrome(wide, row, assets, machine, session?.coreId in available,
-                            buckets.needsFocus + asking, attentionCount, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
-                            { action -> if (session != null) dispatch(session, action) }, { if (session != null) openActions(session) },
-                            onReconnect = { session?.let {
-                                if (machine == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
-                                else app.hub.conn(it.connId)?.verify()
-                            } }, onUnlock = app.hub::unlockKey, onMachines = { openSettings(SettingsCategory.Machines) },
-                            tabs = tabs, showTabs = showTabs, machineTag = session?.let(machineTags::of))
-                    }
-                    ThreadListFrame(
-                        wide, listOpen, settings.sidebarWidthDp,
-                        gesturesEnabled = !newThread && !settingsOpen && actionKey == null,
-                        onOpened = ::expandList,
-                        onResize = { width -> app.store.updateSettings { it.copy(sidebarWidthDp = width) } },
-                        sidebar = { presentation ->
-                            InboxScreen(app, state, data, buckets, assets, settings, machineTags, presentation, selected, wide, listSearch,
-                                onExpanded = ::expandList,
-                                onOpen = { openThread(it.key) },
-                                onActions = ::openActions, onNewThread = ::newThread,
-                                onMachines = { openSettings(SettingsCategory.Machines) }, onSettings = { openSettings() },
-                                onArchived = { openSettings(SettingsCategory.Archived) })
-                        },
-                        session = {
-                            if (session == null) {
-                                Column(Modifier.fillMaxSize()) {
-                                    header({}, false)
-                                    if (machines.isEmpty()) {
-                                        Box(Modifier.weight(1f).fillMaxWidth()) { MachinesScreen(app, onBack = null) }
-                                    } else {
-                                        Column(Modifier.verticalScroll(rememberScrollState())) {
-                                            for (m in state.machines) {
-                                                val status = m.snap.status
-                                                if (status is ConnStatus.Online || status == ConnStatus.Connecting) continue
-                                                ConnectionLine(
-                                                    m.entry.label, status,
-                                                    onReconnect = {
-                                                        if (status == ConnStatus.KeyUnavailable) app.hub.retryKeys()
-                                                        else app.hub.conn(m.entry.id)?.verify()
-                                                    },
-                                                    onUnlock = app.hub::unlockKey,
-                                                    onMachines = { openSettings(SettingsCategory.Machines) },
-                                                )
+                fun newThread(project: Project? = null) {
+                    if (machines.isEmpty()) openSettings(SettingsCategory.Machines)
+                    else { newThreadProject = project; newThread = true }
+                }
+                fun openActions(s: Session, fromList: Boolean) {
+                    focus.clearFocus(force = true)
+                    keyboard?.hide()
+                    actionKey = s.key
+                    actionsFromList = fromList
+                }
+                val header: @Composable (@Composable () -> Unit, Boolean) -> Unit = { tabs, showTabs ->
+                    SessionChrome(wide, row, assets, machine, session?.coreId in available,
+                        buckets.needsFocus + asking, waiting, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
+                        { action -> if (session != null) act(session, action, fromList = false) }, { if (session != null) openActions(session, fromList = false) },
+                        onReconnect = { session?.let {
+                            if (machine == ConnStatus.KeyUnavailable) app.hub.retryKeys()
+                            else app.hub.conn(it.connId)?.verify()
+                        } }, onUnlock = app.hub::unlockKey, onMachines = { openSettings(SettingsCategory.Machines) },
+                        tabs = tabs, showTabs = showTabs, machineTag = session?.let(machineTags::of), scene = arriving)
+                }
+                ThreadListFrame(
+                    wide, listOpen, settings.sidebarWidthDp,
+                    gesturesEnabled = !newThread && !settingsOpen && actionKey == null,
+                    onOpened = ::expandList,
+                    onResize = { width -> app.store.updateSettings { it.copy(sidebarWidthDp = width) } },
+                    sidebar = { presentation ->
+                        InboxScreen(app, state, data, buckets, assets, settings, machineTags, presentation, selected, wide, listSearch,
+                            onExpanded = ::expandList,
+                            onOpen = { openThread(it.key) },
+                            onActions = { openActions(it, fromList = true) }, onNewThread = ::newThread,
+                            onMachines = { openSettings(SettingsCategory.Machines) }, onSettings = { openSettings() },
+                            onArchived = { openSettings(SettingsCategory.Archived) })
+                    },
+                    session = {
+                        if (session == null) {
+                            // The list covers everything below the bar of the cover, as it does a terminal.
+                            val covered = if (!wide && listOpen) Modifier.clearAndSetSemantics { hideFromAccessibility() } else Modifier
+                            Column(Modifier.fillMaxSize()) {
+                                header({}, false)
+                                if (machines.isEmpty()) {
+                                    Box(Modifier.weight(1f).fillMaxWidth().then(covered)) { MachinesScreen(app, onBack = null) }
+                                } else {
+                                    Column(covered.verticalScroll(rememberScrollState())) {
+                                        for (m in state.machines) {
+                                            val status = m.snap.status
+                                            if (status is ConnStatus.Online || status == ConnStatus.Connecting) continue
+                                            ConnectionLine(
+                                                m.entry.label, status,
+                                                onReconnect = {
+                                                    if (status == ConnStatus.KeyUnavailable) app.hub.retryKeys()
+                                                    else app.hub.conn(m.entry.id)?.verify()
+                                                },
+                                                onUnlock = app.hub::unlockKey,
+                                                onMachines = { openSettings(SettingsCategory.Machines) },
+                                            )
+                                        }
+                                    }
+                                    Box(Modifier.weight(1f).then(arriving).then(covered)) {
+                                        val loading = state.machines.isEmpty() || state.machines.any { (_, snap) ->
+                                            when (val status = snap.status) {
+                                                ConnStatus.Idle, ConnStatus.Connecting -> true
+                                                is ConnStatus.Online -> status.info.keepd.available
+                                                else -> false
                                             }
                                         }
-                                        Box(Modifier.weight(1f)) {
-                                            CenterNote(stringResource(if (selected == null) R.string.ss_pick_thread else R.string.ss_waiting_thread))
+                                        val offline = when {
+                                            available.isNotEmpty() -> null
+                                            loading -> stringResource(R.string.mc_connecting)
+                                            else -> stringResource(noCoreLabel(state.machines.map { it.snap.status }))
+                                        }
+                                        val unreachable = remember(state.machines, state.cores) {
+                                            val known = state.cores.mapTo(hashSetOf()) { it.coreId }
+                                            (state.cores.filterNot { it.available }.map { it.machineName } +
+                                                state.machines.filter { it.snap.localCoreId?.let(known::contains) != true }
+                                                    .map { it.entry.label }).distinct()
+                                        }
+                                        when {
+                                            selected != null -> CenterNote(stringResource(R.string.ss_waiting_thread))
+                                            offline == null || data.live.isNotEmpty() -> FocusHome(
+                                                homeWaiting, homeBuckets, settings, app.hub, available, machineTags, wide,
+                                                offline, unreachable, entering = !homeEntered, onEntered = { homeEntered = true },
+                                                onOpen = { openThread(it.session.key) }, onNew = { newThread() },
+                                            )
+                                            loading -> CenterNote(stringResource(R.string.home_loading))
+                                            else -> CenterNote(offline)
                                         }
                                     }
                                 }
-                            } else screenState.SaveableStateProvider("session:" + session.key) {
-                                key(session.key) {
-                                    SessionScreen(app, session, settings, header, controls, childAddress,
-                                        onChildOpened = { childAddress = null }, ime = ime, toast = toast,
-                                        onEditKeyBar = { width -> openSettings(SettingsCategory.KeyBar, width) },
-                                        visible = !settingsOpen && (wide || !listOpen))
-                                }
                             }
-                        },
-                    )
-                    if (!settingsOpen && actionKey != null) {
-                        val actionRow = data.live.firstOrNull { it.session.key == actionKey }
-                            ?: data.archived.firstOrNull { it.session.key == actionKey }
-                        if (actionRow != null) ThreadActionsSheet(app, actionRow, settings, controls, scope, onDismiss = { actionKey = null },
-                            onOpenChild = { target, child -> openThread(target.key, child.address) },
-                            onAction = dispatch, toast = toast)
-                    }
-                    val feedbackInset = when {
-                        !wide -> 0.dp
-                        listOpen -> clampSidebarWidth(settings.sidebarWidthDp).dp
-                        else -> RailWidthDp.dp
-                    }
-                    SnackbarHost(snackbar, Modifier.align(Alignment.TopCenter).padding(start = feedbackInset, top = 52.dp))
-                }
-            }
-
-            val cover = route.animateFloat(transitionSpec = {
-                when {
-                    !wide -> motion.timing(0)
-                    targetState -> motion.timing(FadeThroughOutMillis, EmphasizedAccelerate)
-                    else -> motion.timing(FadeThroughInMillis, EmphasizedDecelerate, FadeThroughOutMillis)
-                }
-            }, label = "Settings cover") { if (wide && it) 1f else 0f }
-            val canvas = K.canvas
-            val modal = settingsOpen || route.currentState || route.isRunning
-            route.AnimatedContent(
-                modifier = Modifier.fillMaxSize().drawBehind {
-                    val opacity = cover.value
-                    if (opacity > 0f) drawRect(canvas, alpha = opacity)
-                }.then(if (modal) Modifier.pointerInput(Unit) {
-                    // Non-interactive parts of the scene must not hit the terminal underneath.
-                    awaitPointerEventScope { while (true) awaitPointerEvent() }
-                } else Modifier),
-                transitionSpec = {
-                    when {
-                        wide -> motion.fadeThrough()
-                        targetState -> motion.route(motion.axisEnter(distance), ExitTransition.None)
-                        else -> motion.route(EnterTransition.None, motion.axisExit(distance))
-                    }
-                },
-            ) { showSettings ->
-                if (showSettings) SettingsScreen(
-                    app = app,
-                    selected = settingsCategory,
-                    onSelect = { category ->
-                        if (category != SettingsCategory.KeyBar) keyBarPreviewWidth = null
-                        settingsCategory = category
+                        } else screenState.SaveableStateProvider("session:" + session.key) {
+                            key(session.key) {
+                                SessionScreen(app, session, settings, header, controls, childAddress,
+                                    onChildOpened = { childAddress = null }, ime = ime, toast = toast,
+                                    onEditKeyBar = { openSettings(SettingsCategory.KeyBar) },
+                                    visible = !settingsOpen && (wide || !listOpen), scene = arriving)
+                            }
+                        }
                     },
-                    onBack = { settingsOpen = false },
-                    keyBarPreviewWidth = keyBarPreviewWidth?.dp,
-                    routeActive = settingsOpen,
                 )
-                else Box(Modifier.fillMaxSize())
+                if (!settingsOpen && actionKey != null) {
+                    val actionRow = data.live.firstOrNull { it.session.key == actionKey }
+                        ?: data.archived.firstOrNull { it.session.key == actionKey }
+                    if (actionRow != null) ThreadActionsSheet(app, actionRow, settings, controls, scope, onDismiss = { actionKey = null },
+                        onOpenChild = { target, child -> openThread(target.key, child.address) },
+                        onAction = { s, action -> act(s, action, actionsFromList) }, toast = toast)
+                }
+                val feedbackInset = when {
+                    !wide -> 0.dp
+                    listOpen -> clampSidebarWidth(settings.sidebarWidthDp).dp
+                    else -> RailWidthDp.dp
+                }
+                SnackbarHost(snackbar, Modifier.align(Alignment.TopCenter)
+                    .padding(start = feedbackInset, top = if (wide) 48.dp else compactSessionBarHeight()).widthIn(max = 480.dp)) {
+                    Snackbar(it, shape = KShape.control)
+                }
             }
         }
 
-        if (newThread && !settingsOpen && machines.isNotEmpty()) {
-            NewThreadSheet(
-                app, initialProject = newThreadProject,
-                onMachines = { newThread = false; newThreadProject = null; openSettings(SettingsCategory.Machines) },
-                onDismiss = { newThread = false; newThreadProject = null },
-            ) { _, core, tab ->
-                newThread = false
-                newThreadProject = null
-                pendingOpen = "$core/$tab"
-                toast(startingThread)
+        val cover = route.animateFloat(transitionSpec = {
+            when {
+                !wide -> motion.timing(0)
+                targetState -> motion.timing(FadeThroughOutMillis, EmphasizedAccelerate)
+                else -> motion.timing(FadeThroughInMillis, EmphasizedDecelerate, FadeThroughOutMillis)
             }
+        }, label = "Settings cover") { if (wide && it) 1f else 0f }
+        val canvas = K.canvas
+        val modal = settingsOpen || route.currentState || route.isRunning
+        route.AnimatedContent(
+            modifier = Modifier.fillMaxSize().drawBehind {
+                val opacity = cover.value
+                if (opacity > 0f) drawRect(canvas, alpha = opacity)
+            }.then(if (modal) Modifier.pointerInput(Unit) {
+                // Non-interactive parts of the scene must not hit the terminal underneath.
+                awaitPointerEventScope { while (true) awaitPointerEvent() }
+            } else Modifier),
+            transitionSpec = {
+                when {
+                    wide -> motion.fadeThrough()
+                    targetState -> motion.route(motion.axisEnter(distance), ExitTransition.None)
+                    else -> motion.route(EnterTransition.None, motion.axisExit(distance))
+                }
+            },
+        ) { showSettings ->
+            if (showSettings) SettingsScreen(
+                app = app,
+                selected = settingsCategory,
+                onSelect = { category ->
+                    settingsCategory = category
+                },
+                onBack = { settingsOpen = false },
+                routeActive = settingsOpen,
+            )
+            else Box(Modifier.fillMaxSize())
+        }
+    }
+
+    if (newThread && !settingsOpen && machines.isNotEmpty()) {
+        NewThreadSheet(
+            app, initialProject = newThreadProject,
+            onMachines = { newThread = false; newThreadProject = null; openSettings(SettingsCategory.Machines) },
+            onDismiss = { newThread = false; newThreadProject = null },
+        ) { _, core, tab ->
+            newThread = false
+            newThreadProject = null
+            pendingOpen = "$core/$tab"
+            toast(startingThread)
         }
     }
 }

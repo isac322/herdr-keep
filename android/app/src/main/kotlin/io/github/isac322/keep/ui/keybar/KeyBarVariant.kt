@@ -10,8 +10,9 @@ import io.github.isac322.keep.R
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.term.TerminalController
 
-/** Selectable key bar layouts. `id` is the persisted `Settings.keyBarStyle` value. */
+/** Selectable key bar layouts. `id` is the persisted `Settings.keyLayout` value. */
 internal enum class KeyBarStyle(val id: String, @StringRes val title: Int, @StringRes val usage: Int) {
+    Deck("deck", R.string.kb_layout_deck, R.string.kb_layout_deck_desc),
     Current("current", R.string.kb_layout_current, R.string.kb_layout_current_desc),
     Grid("grid", R.string.kb_layout_grid, R.string.kb_layout_grid_desc),
     Ring("ring", R.string.kb_layout_ring, R.string.kb_layout_ring_desc),
@@ -19,9 +20,18 @@ internal enum class KeyBarStyle(val id: String, @StringRes val title: Int, @Stri
     Rail("rail", R.string.kb_layout_rail, R.string.kb_layout_rail_desc);
 
     companion object {
-        fun of(id: String?): KeyBarStyle = entries.firstOrNull { it.id == id } ?: Current
+        fun of(id: String?): KeyBarStyle = entries.firstOrNull { it.id == id } ?: Deck
     }
 }
+
+/** Shows the user's own keys instead of a fixed set. */
+internal val KeyBarStyle.customizable get() = this == KeyBarStyle.Deck || this == KeyBarStyle.Current
+
+/** The keys of a customizable layout until the user saves their own. */
+internal val KeyBarStyle.defaultKeys: KeyBarConfig
+    get() = KeyBarConfig.preset(if (this == KeyBarStyle.Deck) KeyBarPreset.Deck else KeyBarPreset.Agent)
+
+internal fun Settings.keyBarConfig(): KeyBarConfig = KeyBarConfig.decode(keyBar, KeyBarStyle.of(keyLayout).defaultKeys)
 
 /** Everything a key bar layout may read. Built once per session screen recomposition. */
 @Immutable
@@ -34,6 +44,12 @@ internal class KeyBarContext(
     val ime: Boolean,
     /** The screen has room for a key row above the input (false on a very short cover window). */
     val barFits: Boolean,
+    /** The screen has room for a key pad in place of the soft keyboard. */
+    val padFits: Boolean,
+    /** The key pad is open. It may still be hidden, as while [padFits] is false. */
+    val padOpen: Boolean,
+    /** Nothing covers the session: not the thread list on a narrow screen, not Settings. */
+    val visible: Boolean,
     /** The input field or the terminal holds focus. */
     val focused: Boolean,
     /** The thread waits for an approval or an answer from the user. */
@@ -45,6 +61,8 @@ internal class KeyBarContext(
     val shared: KeyBarShared,
     /** Moves focus back to the ordinary input field (keeps the IME up). */
     val onRequestInputFocus: () -> Unit,
+    /** Opens or closes the key pad at once, and remembers it. */
+    val onPadOpen: (Boolean) -> Unit,
 )
 
 /** One instance per terminal controller. Each layout stores its own state under its own key. */
@@ -56,9 +74,11 @@ internal class KeyBarShared {
 }
 
 /**
- * A key bar layout fills up to four slots around the terminal. Unused slots draw nothing.
- * None of the slots may change the terminal height while the user types: [aboveInput] is
- * covered by the IME inset the terminal already ignores, and [terminalTrailing] has a fixed width.
+ * A key bar layout fills up to five slots around the terminal. Unused slots draw nothing.
+ * No slot may resize the remote terminal. Slots above and below the input may change the height
+ * of the terminal view, which only clips it. A slot that replaces the soft keyboard ([BelowInput])
+ * also reports its visible height in [TerminalController.occlusion], so that a fold while it is
+ * open still measures the full height. [TerminalTrailing] has a fixed width.
  */
 internal interface KeyBarLayoutSpec {
     /** Row between the terminal and the input field. */
@@ -66,6 +86,9 @@ internal interface KeyBarLayoutSpec {
 
     /** Inside the input row, before the attach button. */
     @Composable fun InputLeading(ctx: KeyBarContext) {}
+
+    /** Under the input row, where the soft keyboard would be. Stays while text is selected. */
+    @Composable fun BelowInput(ctx: KeyBarContext) {}
 
     /** Drawn over the terminal, filling its box. Must pass through touches it does not claim. */
     @Composable fun BoxScope.TerminalOverlay(ctx: KeyBarContext) {}
@@ -75,6 +98,7 @@ internal interface KeyBarLayoutSpec {
 }
 
 internal fun KeyBarStyle.spec(): KeyBarLayoutSpec = when (this) {
+    KeyBarStyle.Deck -> DeckKeyBar
     KeyBarStyle.Current -> CurrentKeyBar
     KeyBarStyle.Grid -> GridKeyBar
     KeyBarStyle.Ring -> RingKeyBar
@@ -86,6 +110,7 @@ internal fun KeyBarStyle.spec(): KeyBarLayoutSpec = when (this) {
 internal fun KeyBarStyle.Preview(draft: KeyBarConfig, modifier: Modifier = Modifier) {
     val wide = LocalConfiguration.current.screenWidthDp >= 600
     when (this) {
+        KeyBarStyle.Deck -> DeckKeyBarPreview(draft, wide, modifier)
         KeyBarStyle.Current -> KeyBarStrip(draft, modifier)
         KeyBarStyle.Grid -> GridKeyBarPreview(wide, modifier)
         KeyBarStyle.Ring -> KeyBarRingPreview(wide, modifier)

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kb_layout_deck">Deck</string>
+    <string name="kb_layout_deck_desc">Keys are always there, even without the keyboard. Tap Ctrl or Alt for the next key, hold to lock, tap to unlock. Open the key pad for numbers and arrows.</string>
+    <string name="kb_preset_deck">Deck</string>
+    <string name="deck_open_pad">Open key pad</string>
+    <string name="deck_open_keyboard">Open keyboard</string>
+    <string name="deck_type_key">Type another key</string>
+    <string name="deck_message">Sent as you type</string>
+
+    <!-- What a key combination does, in small text on the key. -->
+    <string name="deck_interrupt">interrupt</string>
+    <string name="deck_end_input">end input</string>
+    <string name="deck_search_history">search history</string>
+    <string name="deck_redraw">redraw</string>
+    <string name="deck_newline">newline</string>
+    <string name="deck_line_start">line start</string>
+    <string name="deck_line_end">line end</string>
+    <string name="deck_delete_word">delete word</string>
+    <string name="deck_delete_line">delete line</string>
+    <string name="deck_delete_to_end">delete to end</string>
+    <string name="deck_suspend">suspend</string>
+    <string name="deck_previous_word">previous word</string>
+    <string name="deck_next_word">next word</string>
+    <string name="deck_delete_previous_word">delete previous word</string>
+</resources>

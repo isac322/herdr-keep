@@ -29,6 +29,10 @@ internal fun threadMark(s: Session): ThreadMark {
     }
 }
 
+/** What a row's age counts from: when the thread began to wait for the user, otherwise its last activity. */
+internal fun ageStart(s: Session): Long =
+    s.primaryAttention?.sinceMs?.takeIf { threadMark(s).needsYou } ?: s.lastActivityAt
+
 /** Desktop's order inside a list: most urgent first, then most recent. Ties keep the workspace order. */
 private fun <T> activeOrder(sortByCreated: Boolean, sessionOf: (T) -> Session): Comparator<T> =
     compareByDescending<T> {
@@ -94,7 +98,6 @@ internal const val ListHoldMs = 420L
 internal const val RailWidthDp = 56
 internal const val SidebarToolbarDp = 48
 internal const val WideMinDp = 600
-internal const val CompactBarDp = 48
 
 internal fun clampSidebarWidth(width: Float, compactLimit: Float = 360f): Float {
     val maxWidth = compactLimit.coerceIn(0f, 360f)

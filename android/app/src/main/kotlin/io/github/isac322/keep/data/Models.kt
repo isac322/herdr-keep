@@ -68,6 +68,8 @@ data class PrimaryAttention(
     val elevatesInActive: Boolean,
     val sinceMs: Long?,
     val source: String?,
+    /** The helper that asks, as in [ChildAgent.address]. Null when the thread itself asks, and on older daemons. */
+    val childAddress: String? = null,
 )
 
 data class WakeSignal(val sequence: Long, val origin: String?, val atMs: Long?)
@@ -344,6 +346,7 @@ fun parseSession(
                 pa["elevatesInActive"].bool() == true,
                 pa["sinceMs"].long(),
                 pa["source"].str(),
+                pa["childAddress"].str(),
             )
         },
         ownActivity = own,
