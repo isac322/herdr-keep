@@ -46,6 +46,18 @@ For readability, layout and accessibility reviews, use [mobile-hci-audit](../mob
 - **Tier 2 (emulator):** sections 2 to 5, on the flows the change touches and their neighbors.
 - **Tier 3 (instrumented):** `device.sh instrumented`, never Gradle directly. It refuses an emulator that has Herdr Keep installed, because Gradle uninstalls the app afterwards and that deletes its SSH key and settings. Use a second `KEEP_QA_DIR` with its own emulator. `DeviceKeyTest` needs a screen lock and must run more than 5 minutes after the last unlock.
 
+### See and drive the app without a device
+
+`preview.sh` runs the real UI on the JVM, performs each step as a touch, and saves a screenshot (`.png`) and the labels on the screen (`.txt`) after each one. Use it while you work on UI: look at the images, change the code, and run it again.
+
+```bash
+q=.agents/skills/herdr-keep-android-qa/scripts
+$q/preview.sh   # the first screen: wide and cover, light and dark, English and Korean
+$q/preview.sh --cover --dark --en 'swipe right' 'tap Explain the cache' 'type ls' 'tap @ss_thread_actions'
+```
+
+The header of the script lists all options and steps. Every run starts from a fresh app with the fake threads in `PreviewTest`; add a thread there to see another state. The terminal shows filler text, and actions that need a daemon have no effect. Motion, SSH, fingerprint, notifications and real keyboards still need Tier 2.
+
 ## 2. Toolchain and emulator
 
 The emulator needs an Apple silicon Mac: the APK contains only `arm64-v8a`, and Google publishes no arm64 emulator for other hosts. Tier 1 also runs on x86-64 Linux.
