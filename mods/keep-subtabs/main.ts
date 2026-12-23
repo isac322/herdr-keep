@@ -436,7 +436,7 @@ export default class KeepSubtabs extends View {
         showRightFileZone || this._availSlotWidth <= 0
           ? 138
           : fairTextWidth(
-              // One size up, which covers the semibold of the active tab.
+              // One size up, which covers the medium face.
               tabTexts.map(({ label }) => estimateTextW(label, UI.fsControl)),
               tabTexts.reduce(
                 (room, { context }) => room - 37 - (context ? 20 + Math.min(96, estimateTextW(context)) : 0),
@@ -469,7 +469,7 @@ export default class KeepSubtabs extends View {
           .child(
             flexTruncateText(t("subtabs.parentTab"), {
               size: UI.fsSub,
-              weight: mainActive ? "semibold" : "medium",
+              weight: "medium",
               flex: false,
               maxW: 120,
             })
@@ -875,7 +875,7 @@ export default class KeepSubtabs extends View {
                                 .child(
                                   flexTruncateText(label, {
                                     size: UI.fsSub,
-                                    weight: active ? "semibold" : "medium",
+                                    weight: "medium",
                                     flex: false,
                                     maxW: nameMaxW,
                                   })

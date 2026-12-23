@@ -1513,7 +1513,6 @@ export default class KeepNewThread extends View {
                               .child(
                                 flexTruncateText(label, {
                                   size: UI.fsControl,
-                                  weight: "medium",
                                   color: c.fg,
                                 })
                               )
@@ -1559,13 +1558,7 @@ export default class KeepNewThread extends View {
                         .gap(8)
                         .hover((sh) => sh.bg(c.hover))
                         .child(svg(I("plus")).size(UI.icon).flex_none().text_color(c.muted))
-                        .child(
-                          div()
-                            .text_size(UI.fsControl)
-                            .font_medium()
-                            .text_color(c.muted)
-                            .child(t("newThread.addProjectRow"))
-                        ),
+                        .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("newThread.addProjectRow"))),
                       {
                         id: "nt-add-proj-link",
                         role: "button",

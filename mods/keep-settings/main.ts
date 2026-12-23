@@ -651,7 +651,8 @@ function lcAllValues(v: LcVals): string {
  * font size or the dialog width changes it. A chip on a line is a move between places; a chip inside a box
  * is a rule for the threads kept there. Sleep is such a rule: a sleeping thread stays Settled or Snoozed.
  */
-const LC_NODE_H = 34;
+/** Room for a title over its second line, with air between them for Hangul. */
+const LC_NODE_H = 40;
 const LC_CHIP_H = 22;
 /** From one stacked chip to the next. */
 const LC_CHIP_STEP = 26;
@@ -900,6 +901,8 @@ const LC_KEEP_SHORT: Record<string, string> = {
   never: "settings.lcKeepNeverTitle",
 };
 
+/** Between settings sections. At the usual window sizes it leaves the bottom edge clear of a line of text. */
+const SECTION_GAP = 20;
 const SETTINGS_TAB_H = 30;
 const SETTINGS_CHROME_FALLBACK_H = UI.dlgHeadH + SETTINGS_TAB_H + 1;
 
@@ -1916,7 +1919,7 @@ export default class KeepSettings extends View {
 
   /** A label between the rows of a card: the row line above it and no fill, so it is not a table head. */
   cardSubhead(c: ThemePalette, spec: Omit<Parameters<typeof zedSectionHead>[1], "bg">): Element {
-    return zedSectionHead(c, { ...spec, bg: null })
+    return zedSectionHead(c, { ...spec, asRow: true, bg: null })
       .relative()
       .child(topRule(c));
   }
@@ -2024,7 +2027,7 @@ export default class KeepSettings extends View {
       .gap(6)
       .items_center()
       .flex_wrap()
-      .child(div().text_size(UI.fsControl).font_medium().text_color(titleColor).child(title))
+      .child(div().text_size(UI.fsControl).text_color(titleColor).child(title))
       .children(badgeItems);
 
     // The 2px rail takes part of the left inset, so text and controls both sit 12px from the card edge.
@@ -2491,7 +2494,7 @@ export default class KeepSettings extends View {
                       .child(
                         flexTruncateText(t(p.titleKey), {
                           size: UI.fsControl,
-                          weight: "semibold",
+                          weight: on ? "semibold" : "medium",
                           color: on ? c.accentText : c.fg,
                         })
                       )
@@ -3110,7 +3113,7 @@ export default class KeepSettings extends View {
     const active = this.getActivePolicyPreset(ms);
     const cur = this.lcScopeVals(ms);
     const line = (text: string) =>
-      div().w_full().text_size(UI.fsMeta).line_height("16px").text_color(c.muted).child(text);
+      div().w_full().text_size(UI.fsSub).line_height("18px").text_color(c.muted).child(text);
     const lines = (id: string, sentence: string, values: LcVals) => {
       const [settle, sleep, gone] = lcPresetParts(values);
       return v_flex()
@@ -3128,7 +3131,7 @@ export default class KeepSettings extends View {
         v_flex()
           .flex_1()
           .min_w(0)
-          .p(8)
+          .p(UI.inset)
           .gap(4)
           .child(
             h_flex()
@@ -3140,7 +3143,7 @@ export default class KeepSettings extends View {
               .child(
                 flexTruncateText(t(p.titleKey), {
                   size: UI.fsControl,
-                  weight: "semibold",
+                  weight: on ? "semibold" : "medium",
                   color: on ? c.accentText : c.fg,
                 })
               )
@@ -3163,8 +3166,13 @@ export default class KeepSettings extends View {
       );
     });
     // Allow for the padding of the card and a line of about 36 letters.
-    const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 20) / 3 < 18 + 18 * UI.fsMeta;
-    return (narrow ? v_flex() : h_flex().items_stretch()).id("set-preset-cards").w_full().mb(8).gap(10).children(cards);
+    const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 20) / 3 < 2 * UI.inset + 2 + 18 * UI.fsSub;
+    return (narrow ? v_flex() : h_flex().items_stretch())
+      .id("set-preset-cards")
+      .w_full()
+      .mb(SECTION_GAP)
+      .gap(10)
+      .children(cards);
   }
 
   /** The first title of the tab: the machine it applies to, and the nearest preset while none applies. */
@@ -3411,9 +3419,7 @@ export default class KeepSettings extends View {
         // Only a capped chip may shrink its value; the probe (no cap) must report the full text width, or
         // the layout reserves too little room and the real chip is cut off.
         .child(
-          maxW != null
-            ? div().min_w(0).overflow_hidden().text_ellipsis().font_medium().child(value)
-            : div().flex_none().font_medium().child(value)
+          maxW != null ? div().min_w(0).overflow_hidden().text_ellipsis().child(value) : div().flex_none().child(value)
         )
     );
   }
@@ -3441,7 +3447,7 @@ export default class KeepSettings extends View {
         .filter((k) => LC_WIDTH_OF[k] === group)
         .flatMap((k) => {
           const m = LC_NODE_META[k];
-          const out = [div().text_size(UI.fsControl).font_semibold().whitespace_nowrap().child(t(m.key))];
+          const out = [div().text_size(UI.fsControl).font_medium().whitespace_nowrap().child(t(m.key))];
           if (m.sub) out.push(div().text_size(UI.fsMeta).whitespace_nowrap().child(t(m.sub)));
           return out;
         });
@@ -3515,7 +3521,7 @@ export default class KeepSettings extends View {
                 .flex_none()
                 .text_color(c.muted)
             )
-            .child(flexTruncateText(title, { size: UI.fsControl, weight: "medium", color: c.fg }))
+            .child(flexTruncateText(title, { size: UI.fsControl, color: c.fg }))
             .child(body);
     return zedInteractive(el, {
       id: `set-lc-chip-${slot}`,
@@ -3621,11 +3627,12 @@ export default class KeepSettings extends View {
               .child(
                 v_flex()
                   .min_w(0)
+                  .gap(2)
                   .child(
                     div()
                       .text_size(UI.fsControl)
                       .line_height("16px")
-                      .font_semibold()
+                      .font_medium()
                       .text_color(c.fg)
                       .whitespace_nowrap()
                       .child(t(meta.key))
@@ -3773,7 +3780,7 @@ export default class KeepSettings extends View {
           el.child(
             v_flex()
               .w_full()
-              .mb(8)
+              .mb(SECTION_GAP)
               .p(UI.inset)
               .bg(c.popover)
               .child(this.renderLcGraph(c, v, peekVals, g!))
@@ -3931,7 +3938,6 @@ export default class KeepSettings extends View {
               .child(
                 div()
                   .text_size(UI.fsControl)
-                  .font_semibold()
                   .text_color(!enabled ? c.disabled : danger ? c.blocked : c.fg)
                   .child(t(titleKey))
               )
@@ -5054,7 +5060,7 @@ export default class KeepSettings extends View {
       .relative()
       .child(topRule(c))
       .items_center()
-      .child(flexTruncateText(t("common.project"), { size: UI.fsSub, weight: "semibold", color: c.muted }))
+      .child(flexTruncateText(t("common.project"), { size: UI.fsSub, color: c.muted }))
       .children(
         ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"].map((key, i) =>
           div()
@@ -5063,7 +5069,7 @@ export default class KeepSettings extends View {
             .pl(8)
             .flex()
             .justify_end()
-            .child(flexTruncateText(t(key), { size: UI.fsSub, weight: "semibold", color: c.muted, flex: false }))
+            .child(flexTruncateText(t(key), { size: UI.fsSub, color: c.muted, flex: false }))
         )
       );
     // An inherited cell names the value in force and stays quiet; an override of the project stands out.
@@ -5082,7 +5088,6 @@ export default class KeepSettings extends View {
               .child(
                 flexTruncateText(own || pcNarrow ? value : t("settings.pcInherited", { value }), {
                   size: own ? UI.fsControl : UI.fsSub,
-                  weight: own ? "medium" : null,
                   color: own ? c.fg : c.dim,
                   flex: false,
                 })
@@ -5207,9 +5212,7 @@ export default class KeepSettings extends View {
                                       .gap(6)
                                       .items_center()
                                       .flex_wrap()
-                                      .child(
-                                        div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(proj.name)
-                                      )
+                                      .child(div().text_size(UI.fsControl).text_color(c.fg).child(proj.name))
                                       .when(severalScopes, (el) =>
                                         el.child(zedPill(c, { label: proj.machineLabel, tone: "neutral", size: "xs" }))
                                       )
@@ -5637,7 +5640,7 @@ export default class KeepSettings extends View {
                       .gap(6)
                       .items_center()
                       .flex_wrap()
-                      .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).child(localRowTitle))
+                      .child(div().text_size(UI.fsControl).text_color(c.fg).child(localRowTitle))
                       .child(zedPill(c, { label: localPillLabel, tone: daemonTone, size: "xs", dot: true }))
                       .when(multiHost && localOvCount > 0, (el) =>
                         el.child(
@@ -5771,7 +5774,7 @@ export default class KeepSettings extends View {
                             .gap(6)
                             .items_center()
                             .flex_wrap()
-                            .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).child(`@${m.name}`))
+                            .child(div().text_size(UI.fsControl).text_color(c.fg).child(`@${m.name}`))
                             .child(zedPill(c, { label: pillLabel, tone, size: "xs", dot: true }))
                             .when(multiHost && ovCnt > 0, (el) =>
                               el.child(
@@ -6145,7 +6148,6 @@ export default class KeepSettings extends View {
                               .child(
                                 flexTruncateText(entry.name, {
                                   size: UI.fsSub,
-                                  weight: "medium",
                                   color: isReady ? c.fg : c.dim,
                                 })
                               )
@@ -6669,7 +6671,7 @@ export default class KeepSettings extends View {
               .flex_1()
               .min_w(0)
               .gap(2)
-              .child(flexTruncateText(title, { size: UI.fsControl, weight: "medium", color: c.fg, flex: false }))
+              .child(flexTruncateText(title, { size: UI.fsControl, color: c.fg, flex: false }))
               .child(flexTruncateText(this.searchPlace(e), { size: UI.fsSub, color: c.dim, flex: false }))
           )
           .child(svg(I("chevron-right")).size(UI.iconSm).flex_none().text_color(c.dim)),
@@ -6860,8 +6862,7 @@ export default class KeepSettings extends View {
                 : this.systemSections(c);
           // Cards are the scroll list's own items, so a search result can scroll one into view.
           bodyRegion = zedScrollRegion(
-            // At the usual window sizes this leaves the bottom edge between rows, not through a line of text.
-            v_flex().px(UI.inset).gap(20),
+            v_flex().px(UI.inset).gap(SECTION_GAP),
             `set-body-scroll-${this._tab}`,
             this.tabScrolls[this._tab],
             {
@@ -7003,7 +7004,7 @@ export default class KeepSettings extends View {
                                   .gap(6)
                                   .items_center()
                                   .text_size(UI.fsControl)
-                                  .font_weight(on ? 600 : 500)
+                                  .font_medium()
                                   .when(!compact, (el) =>
                                     el.child(
                                       svg(I(item.icon))

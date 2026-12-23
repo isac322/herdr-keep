@@ -1881,7 +1881,6 @@ export default class KeepProjectHome extends View {
           .pr(12)
           .flex_none()
           .text_size(UI.fsSub)
-          .font_medium()
           .text_color(isOnline ? c.dim : c.disabled)
           .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"));
 

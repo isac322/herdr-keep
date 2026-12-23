@@ -113,6 +113,12 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             # Default install must NEVER ship keep_ui_bridge.js and must prune stale copies
             self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install must omit keep_ui_bridge.js in {mod_name}")
 
+        # Herdr embeds only regular Geist; the mods bring the medium and semibold faces.
+        fonts = self.app_home / "mods" / "keep-sidebar" / "fonts"
+        self.assertEqual(
+            sorted(p.name for p in fonts.iterdir()), ["Geist-Medium.ttf", "Geist-SemiBold.ttf", "OFL.txt"]
+        )
+
         # Layout preview SVG is installed and recorded in the ledger
         self.assertTrue((self.app_home / "layouts" / "keep.svg").is_file())
         ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))

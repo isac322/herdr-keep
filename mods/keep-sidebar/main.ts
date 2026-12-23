@@ -162,6 +162,12 @@ import type { UnifiedProject } from "../../src/keep_core.ts";
 
 /** The hover actions: how far their last button reaches past the content, so its glyph sits near the status edge. */
 const TRAY_OUT = 4;
+/** What stands in the place of a project's tile on a shelf head. */
+const SHELF_ICON: Record<string, string> = {
+  attn: "alert-circle",
+  snoozed: ACTION_ICON.snooze,
+  settled: ACTION_ICON.settle,
+};
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
 // Upper rows and bottom shelves have independent densities. Pins keep full cards in a compact inbox.
@@ -186,8 +192,11 @@ const MIN_HOVER_TITLE_W = 80;
 const TITLE_GAP = 10;
 const CARD_PADDING = 6;
 const CARD_LINE_GAP = 2;
-/** How much wider a semibold title runs than the medium one `estimateTextW` measures. */
-const SEMIBOLD_W = 1.03;
+/** How much wider medium and semibold run than the regular weight `estimateTextW` measures. */
+const MEDIUM_W = 1.025;
+const SEMIBOLD_W = 1.05;
+/** How far a card's title may run into the right inset, which the lines around it keep. */
+const TITLE_OUT = 4;
 /** The selection rail, and the side padding after it that puts row content on the sidebar's inset. */
 const RAIL_W = 3;
 const ROW_PAD = UI.inset - RAIL_W;
@@ -1031,6 +1040,7 @@ export default class KeepSidebar extends View {
       onToggle?: () => void;
     }
   ): Element {
+    const icon = SHELF_ICON[key];
     return div()
       .id(`sec-head-${key}`)
       .relative()
@@ -1045,8 +1055,8 @@ export default class KeepSidebar extends View {
           trailing: opts.trailing,
           expanded: opts.expanded,
           bg: opts.holdsActive ? c.selected : opts.bg,
-          // By project all chevrons share the column of the project heads' arrows.
-          chevronX: getSettings().boringSidebarEnabled ? RAIL_W + (UI.iconXs - UI.iconSm) / 2 : null,
+          // By project a shelf has the columns of the project heads: arrow, icon, name.
+          lead: icon && getSettings().boringSidebarEnabled ? { x: RAIL_W, icon } : null,
           onToggle: opts.onToggle ?? (() => this.toggleSection(key)),
         })
       )
@@ -1829,6 +1839,8 @@ export default class KeepSidebar extends View {
       : null;
 
     const textRoom = (this.viewW || 312) - CARD_TEXT_INSET;
+    // As if medium, so a title keeps its lines when its result is read.
+    const titleW = estimateTextW(item.title, UI.fsBody) * MEDIUM_W;
     const titleColor = rowTitleColor(c, item, isSel || isHov || hasMenu || item.tabId === this._cursorTab, isRecessive);
     const title = div()
       .id(innerId(`ra-title-${item.tabId}`))
@@ -1839,15 +1851,12 @@ export default class KeepSidebar extends View {
       .line_height(`${this.titleLineHeight}px`)
       .text_size(UI.fsBody)
       // The weight follows the thread's state alone: under the pointer it would make the title wrap differently.
-      .when(inAttn, (el) => el.font_semibold())
-      .when(!inAttn && isLiveRow(item), (el) => el.font_medium())
-      .when(!inAttn && !isLiveRow(item), (el) => el.font_normal())
+      .when(isLiveRow(item), (el) => el.font_medium())
       .text_color(titleColor)
       .child(
         // The marked text is one line, so a title that wraps stays plain.
-        (estimateTextW(item.title, UI.fsBody) <= textRoom
-          ? matchedText(c, item.title, this._query, UI.fsBody, titleColor)
-          : null) ?? item.title
+        (titleW <= textRoom + TITLE_OUT ? matchedText(c, item.title, this._query, UI.fsBody, titleColor) : null) ??
+          item.title
       );
     const branchPrEl = branchPr
       ? div()
@@ -2067,15 +2076,14 @@ export default class KeepSidebar extends View {
               )
               .child(
                 div()
-                  .w_full()
                   .flex_none()
                   .my(CARD_LINE_GAP)
+                  .mr(-TITLE_OUT)
                   .max_h(titleH)
                   .overflow_hidden()
                   // It would open over the actions below, so only a title that may be cut has one.
-                  .when(
-                    estimateTextW(item.title, UI.fsBody) > textRoom * Math.max(1, this.cardTitleLines - 0.1),
-                    (el) => el.tooltip(item.title)
+                  .when(titleW > (textRoom + TITLE_OUT) * Math.max(1, this.cardTitleLines - 0.1), (el) =>
+                    el.tooltip(item.title)
                   )
                   .child(title)
               )
@@ -2241,7 +2249,14 @@ export default class KeepSidebar extends View {
         tooltip: iconOnly || (hideAge && !item.unread) ? age || t("badge.shortDone") : null,
       });
     if (item.isUnloaded) return status(ACTION_ICON.sleep, c.dim, t("badge.sleeping"));
-    return div().h(20).flex().items_center().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(age);
+    return div()
+      .h(20)
+      .flex()
+      .items_center()
+      .text_size(UI.fsMeta)
+      .line_height(UI.metaLine)
+      .text_color(c.dim)
+      .child(hideAge ? "" : age);
   }
 
   slimRow(
@@ -2348,7 +2363,7 @@ export default class KeepSidebar extends View {
       (isHov ? trayWidth(item) + 4 : 0) -
       (showMachine ? (compact ? Math.min(60, estimateTextW(machine)) : estimateTextW(machine) + 10) + 8 : 0) -
       (showLocal ? UI.iconXs + 8 : 0);
-    const titleW = estimateTextW(item.title, UI.fsControl);
+    const titleW = estimateTextW(item.title, UI.fsControl) * (isLiveRow(item) ? MEDIUM_W : 1);
     const spare = room - titleW;
     const attention =
       item.badge?.id && Object.hasOwn(ATTENTION_PILL, item.badge.id)
@@ -2357,12 +2372,10 @@ export default class KeepSidebar extends View {
     const waitAge = attention ? formatStatusAge(item.statusSince, now) : "";
     // The wait time gives way to a whole title. The word stays until the title would get too short.
     const pillW = attention ? estimateTextW(t(attention.short)) * SEMIBOLD_W + 10 : 0;
-    // By project the age of a read result gives way too; the tooltip has it.
+    // By project a read row has its age in the tooltip alone, so its column shows only what is running or new.
     const hideAge =
       isHov ||
-      (attention !== null
-        ? spare < pillW + (waitAge ? estimateTextW(` · ${waitAge}`) : 0)
-        : inGroup && !item.unread && spare < UI.iconXs + 4 + estimateTextW(age));
+      (attention !== null ? spare < pillW + (waitAge ? estimateTextW(` · ${waitAge}`) : 0) : inGroup && !item.unread);
     const iconOnly =
       attention !== null
         ? !hostLine && room - pillW < Math.min(titleW, isHov ? MIN_HOVER_TITLE_W : MIN_TITLE_W)
@@ -3295,9 +3308,9 @@ export default class KeepSidebar extends View {
       // Every card has the same height: two title lines while a listed title needs them, else one.
       const listCards = !s.uxCompactRows && !s.boringSidebarEnabled;
       this._wrapBelow = 0;
-      const fitTitles = (rows: ResolvedSession[], weight = 1) => {
+      const fitTitles = (rows: ResolvedSession[]) => {
         for (const row of rows) {
-          const w = (titleEms.get(row.tabId) || 0) * UI.fsBody * weight + CARD_TEXT_INSET;
+          const w = (titleEms.get(row.tabId) || 0) * UI.fsBody * MEDIUM_W + CARD_TEXT_INSET - TITLE_OUT;
           if (w > this._wrapBelow) this._wrapBelow = w;
         }
       };
@@ -3307,7 +3320,7 @@ export default class KeepSidebar extends View {
       if (q) {
         fitTitles(cardsOf(searchMatches));
       } else {
-        if (!secCollapsed("attn")) fitTitles(cardsOf(attnRows), SEMIBOLD_W);
+        if (!secCollapsed("attn")) fitTitles(cardsOf(attnRows));
         fitTitles(cardsOf(pinnedRows));
         fitTitles(cardsOf(activeRows));
         if (s.uxCompactShelfRows === false) {

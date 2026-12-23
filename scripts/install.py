@@ -61,6 +61,10 @@ def load_json(path: Path, fallback):
         return json.load(f)
 
 
+# The heavier faces of Herdr's interface font, with their license.
+UI_FONT_FILES = ("Geist-Medium.ttf", "Geist-SemiBold.ttf", "OFL.txt")
+
+
 def ensure_owner_writable(path: Path) -> None:
     mode = path.stat().st_mode
     if not (mode & stat.S_IWUSR):
@@ -1326,6 +1330,9 @@ def preflight_install(
                     errors.append(f"missing required helper file: {src_f}")
             if not (root / "src" / "icons").is_dir():
                 errors.append(f"missing icons directory: {root / 'src' / 'icons'}")
+            for font_name in UI_FONT_FILES:
+                if not (root / "src" / "fonts" / font_name).is_file():
+                    errors.append(f"missing font file: {root / 'src' / 'fonts' / font_name}")
             for entry in mods:
                 if not isinstance(entry, dict) or not entry.get("name") or not isinstance(entry.get("manifest"), dict):
                     errors.append(f"invalid mod entry in manifest.json: {entry!r}")
@@ -1843,6 +1850,13 @@ def main() -> int:
                     if existing_icon.name not in desired_icons:
                         rollback.snapshot_file(existing_icon)
                         existing_icon.unlink(missing_ok=True)
+
+            # Herdr loads a mod's fonts/ folder. Its own Geist has only the regular face.
+            fonts_dest = mods_dir / "keep-sidebar" / "fonts"
+            rollback.track_dir(fonts_dest)
+            fonts_dest.mkdir(parents=True, exist_ok=True)
+            for font_name in UI_FONT_FILES:
+                copy_file_tracked(root / "src" / "fonts" / font_name, fonts_dest / font_name, rollback)
 
             # 2. All mods: link handler files (link.js, keep_links.js) before mod.json publishes their rules, then mod.json, then SDK/helpers (incl keep_ui.js), main.js LAST, plus set-diff prune stale *.js
             js_root = resolve_js_root(root)

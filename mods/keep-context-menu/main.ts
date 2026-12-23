@@ -102,7 +102,7 @@ type MenuItem = { sep: true } | MenuActionItem;
 
 /** The caption of a group of controls inside the project menu. */
 function groupLabel(c: ThemePalette, text: string): Element {
-  return div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(text);
+  return div().text_size(UI.fsSub).font_semibold().text_color(c.muted).child(text);
 }
 
 export default class KeepContextMenu extends View {

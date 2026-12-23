@@ -146,4 +146,4 @@ rm -rf "$tmp"
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The bundled Geist font files in `src/fonts` are under the [SIL Open Font License 1.1](src/fonts/OFL.txt).

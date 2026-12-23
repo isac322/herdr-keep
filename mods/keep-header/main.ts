@@ -145,7 +145,7 @@ const PILL_TONE: Record<string, string> = {
   plan_ready: "violet",
 };
 
-/** Width to reserve for a tab's label: 5% over the estimate covers its error and the semibold of an active tab. */
+/** Width to reserve for a medium label: 5% over the estimate covers its error and the heavier face. */
 function labelWidth(text: string): number {
   return Math.ceil(estimateTextW(text, UI.fsSub) * 1.05);
 }
@@ -992,7 +992,7 @@ export default class KeepHeader extends View {
             .child(
               flexTruncateText(ft.name, {
                 size: UI.fsSub,
-                weight: isActiveFile ? "semibold" : "medium",
+                weight: "medium",
                 flex: false,
                 maxW: 136,
               })
@@ -1241,7 +1241,7 @@ export default class KeepHeader extends View {
               .child(
                 flexTruncateText(info.title, {
                   size: UI.fsSub,
-                  weight: mainTabActive ? "semibold" : "medium",
+                  weight: "medium",
                   flex: false,
                 })
               ),
@@ -1407,7 +1407,7 @@ export default class KeepHeader extends View {
                                     .child(
                                       flexTruncateText(ch.name || ch.address, {
                                         size: UI.fsSub,
-                                        weight: active ? "semibold" : "medium",
+                                        weight: "medium",
                                         flex: false,
                                         maxW: subTextW,
                                       })
@@ -1626,7 +1626,7 @@ export default class KeepHeader extends View {
                       row.child(
                         zedIconBtn(c, {
                           id: "hdr-pin",
-                          icon: info.pinned ? ACTION_ICON.unpin : ACTION_ICON.pin,
+                          icon: ACTION_ICON.pin,
                           tip: tipWithKey(
                             info.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
                             "keep-header.toggle_pin"

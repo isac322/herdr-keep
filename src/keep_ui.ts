@@ -890,6 +890,31 @@ export function hostCodeFont(): { family: string | null; size: number } {
   };
 }
 
+/** How the terminal beside a mod sets its text, for a view that stands in for one. */
+export function hostTerminalLook(): {
+  family: string | null;
+  size: number;
+  weight: number;
+  lineH: number;
+  cellScale: number;
+  padX: number;
+  padY: number;
+} {
+  const hs = frameHostSettings();
+  const num = (v: unknown, fallback: number): number => (Number.isFinite(Number(v ?? NaN)) ? Number(v) : fallback);
+  const { family, size } = hostCodeFont();
+  const pad = Array.isArray(hs?.terminal_padding) ? hs.terminal_padding : [];
+  return {
+    family,
+    size,
+    weight: num(hs?.font_weight, 500),
+    lineH: Math.round(size * 1.32 * num(hs?.terminal_line_height, 1)),
+    cellScale: num(hs?.terminal_cell_width, 1),
+    padX: num(pad[0], UI.inset),
+    padY: num(pad[1], UI.inset),
+  };
+}
+
 /** Line pitch of monospace text at `size`, the same in every code view: 18px at 12-13px. */
 export function codeLineH(size: number): number {
   return Math.max(18, Math.round(size * 1.35));
@@ -3183,7 +3208,7 @@ export function zedMenuRow(
     const color = disabled ? c.disabled : iconColor || (danger ? c.error : c.muted);
     row = row.child(svg(I(icon)).size(UI.icon).flex_none().text_color(color));
   } else if (icon) row = row.child(icon);
-  row = row.child(flexTruncateText(label, { size: UI.fsControl, weight: "medium", color: fg }));
+  row = row.child(flexTruncateText(label, { size: UI.fsControl, color: fg }));
   const check = current ? svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText) : null;
   if (typeof trailing === "string" || typeof trailing === "number") {
     if (trailing !== "") row = row.child(zedKbd(c, String(trailing), disabled ? c.disabled : c.dim));
@@ -3873,8 +3898,9 @@ export function zedSectionHead(
     count = null,
     trailing = null,
     strong = false,
+    asRow = false,
     expanded = true,
-    chevronX = null,
+    lead = null,
     onToggle = null,
     bg = c.raised,
     tooltip = null,
@@ -3887,9 +3913,11 @@ export function zedSectionHead(
     trailing?: Element | null;
     /** Heads a group of labels and values, which would outweigh a quiet head. */
     strong?: boolean;
+    /** Folds a part of a card, among its rows: the label has their weight. */
+    asRow?: boolean;
     expanded?: boolean;
-    /** The chevron's left edge, where it lines up with other chevrons. The label keeps its place. */
-    chevronX?: number | null;
+    /** Puts the head on the columns of a project head: from `x` a small chevron, `icon`, then the label. */
+    lead?: { x: number; icon: string } | null;
     onToggle?: ((cx: Context) => void) | null;
     bg?: Color | null;
     tooltip?: string | null;
@@ -3905,23 +3933,27 @@ export function zedSectionHead(
     .px(UI.inset)
     .gap(folds ? 8 : 6)
     .items_center();
-  if (folds && chevronX != null) el = el.pl(chevronX);
+  if (folds && lead) el = el.pl(lead.x).gap(6);
   if (bg) el = el.bg(bg);
   if (tooltip && id) el = el.tooltip(tooltip);
   if (folds) {
+    const chevron = (size: number): Element =>
+      svg(I(expanded ? "chevron-down" : "chevron-right"))
+        .size(size)
+        .flex_none()
+        .text_color(c.dim);
     el = el
       .hover((sh) => sh.bg(c.hover))
       .child(
-        // As wide as a row's icon, so the label starts where the row names do.
-        h_flex()
-          .w(UI.icon + (chevronX == null ? 0 : UI.inset - chevronX))
-          .flex_none()
-          .when(chevronX == null, (x) => x.justify_center())
-          .child(
-            svg(I(expanded ? "chevron-down" : "chevron-right"))
-              .size(UI.iconSm)
-              .text_color(c.dim)
-          )
+        lead
+          ? h_flex()
+              .flex_none()
+              .gap(2)
+              .items_center()
+              .child(chevron(UI.iconXs))
+              .child(svg(I(lead.icon)).size(UI.icon).flex_none().text_color(c.dim))
+          : // As wide as a row's icon, so the label starts where the row names do.
+            h_flex().w(UI.icon).flex_none().justify_center().child(chevron(UI.iconSm))
       );
   }
   let title = h_flex()
@@ -3933,7 +3965,7 @@ export function zedSectionHead(
       flexTruncateText(label, {
         size: strong ? UI.fsControl : UI.fsSub,
         color: strong ? c.fg : c.muted,
-        weight: "semibold",
+        weight: asRow ? null : "semibold",
         flex: false,
       })
     );
@@ -4660,7 +4692,8 @@ export function zedSeg<T extends string = string>(
         if (opt.tooltip) cell = cell.tooltip(opt.tooltip);
         if (opt.dot) cell = cell.gap(5).child(div().size(6).flex_none().rounded_full().bg(opt.dot));
         cell = cell.child(opt.label);
-        cell = on ? cell.font_semibold() : cell.font_medium();
+        // One weight for every segment, so the control keeps its width when the choice changes.
+        cell = cell.font_medium();
         if (!enabled || !idPrefix) return cell;
         return withFocusStop(cell, cellId, (c2) => void cellPrim.invoke("click", {}, { cx: c2, source: "user" }));
       })

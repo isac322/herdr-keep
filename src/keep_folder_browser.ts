@@ -738,7 +738,7 @@ export class FolderBrowserController {
                     .flex_none()
                     .text_color(c.dim)
                 )
-                .child(flexTruncateText(hostLabel, { size: UI.fsSub, weight: "semibold", color: c.muted }))
+                .child(flexTruncateText(hostLabel, { size: UI.fsSub, color: c.muted }))
             )
             .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(rightCount))
         )
@@ -837,7 +837,7 @@ export class FolderBrowserController {
                           .justify_center()
                           .cursor_pointer()
                           .hover((sh) => sh.bg(c.hover))
-                          .child(div().text_size(UI.fsControl).font_medium().text_color(c.accentText).child(d.name));
+                          .child(div().text_size(UI.fsControl).text_color(c.accentText).child(d.name));
                       }
                       return h_flex()
                         .w_full()

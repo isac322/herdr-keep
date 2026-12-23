@@ -9,6 +9,27 @@ afterEach(() => {
 });
 
 describe("Banner, details & AgentInfo.since timing", () => {
+  test("a sleeping thread wraps its last output on the terminal grid and loses no text", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { mountView, findById, collectText } = drv;
+    drv.seedWorkspace();
+    const long = `Done. ${"x".repeat(40)} 한글 end`;
+    const { view, cx } = mountView("keep-dormant", {
+      overlay: "self-keep-dormant-wrap",
+      tabId: "tb-none",
+      snapshot: { agent: "codex", title: "Wrapped", cwd: "/tmp/alpha", previewLines: ["Older step", "Read", long] },
+    });
+    const rows = () => nodeChildren(findById(view.render(cx), "dormant-snapshot").node);
+    const text = () => rows().map((row) => collectText(row).join(""));
+    view._paneW = 600;
+    assert.deepEqual(text(), ["Olderstep", "Read", long.replaceAll(" ", "")]);
+    view._paneW = 20;
+    const wrapped = text();
+    assert.ok(wrapped.length > 4, "the long line takes several rows");
+    assert.equal(wrapped.slice(2).join(""), long.replaceAll(" ", ""), "no character is cut");
+  });
+
   test("3-(5): keep-banner single-bar suppression, system alerts & snooze countdown", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

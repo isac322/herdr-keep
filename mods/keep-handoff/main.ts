@@ -84,6 +84,9 @@ interface HarnessRow {
 }
 
 const POPUP_WIDTH = 304;
+/** Right insets that center a bare icon and a small icon button under Close in the head. */
+const ICON_INSET = Math.round((UI.dlgHeadH - UI.iconSm) / 2);
+const ICON_BTN_INSET = (UI.dlgHeadH - UI.btnSmH) / 2;
 const PEER_LIST_H = 168;
 
 /** The command that settles a check, run on the target machine. */
@@ -513,54 +516,57 @@ export default class KeepHandoff extends View {
     }: { title: string; hint: string; blocking?: boolean; detail?: string | null; command?: string | null }
   ): Element {
     const copied = command != null && this.copied === command;
-    return h_flex()
-      .w_full()
-      .min_w(0)
-      .gap(8)
-      .items_start()
-      .when(Boolean(detail), (x) => x.tooltip(detail!))
-      .child(
-        div()
-          .flex_none()
-          .pt(2)
-          .child(
-            svg(I(blocking ? "alert-circle" : "alert-triangle"))
-              .size(UI.icon)
-              .text_color(blocking ? c.error : c.blocked)
-          )
-      )
-      .child(
-        v_flex()
-          .flex_1()
-          .min_w(0)
-          .child(
-            div()
-              .text_size(UI.fsSub)
-              .font_medium()
-              .text_color(blocking ? c.error : c.blocked)
-              .child(title)
-          )
-          .when(Boolean(hint), (x) => x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint)))
-      )
-      .when(command != null, (x) =>
-        x.child(
-          zedIconBtn(c, {
-            id: `ho-copy-${command!.split(" ")[0]}`,
-            icon: copied ? "check" : "copy",
-            tip: copied ? t("common.copied") : t("handoff.copyCommand", { command }),
-            size: "sm",
-            onClick: (_e, c2) => {
-              copyToClipboard(command!, c2);
-              this.copied = command;
-              c2.notify();
-            },
-          })
+    return (
+      h_flex()
+        .w_full()
+        .min_w(0)
+        .gap(8)
+        .items_start()
+        // Text keeps the popup's inset; only the copy button goes past it.
+        .when(command == null, (x) => x.pr(UI.inset - ICON_BTN_INSET))
+        .when(Boolean(detail), (x) => x.tooltip(detail!))
+        .child(
+          div()
+            .flex_none()
+            .pt(2)
+            .child(
+              svg(I(blocking ? "alert-circle" : "alert-triangle"))
+                .size(UI.icon)
+                .text_color(blocking ? c.error : c.blocked)
+            )
         )
-      );
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .child(
+              div()
+                .text_size(UI.fsSub)
+                .text_color(blocking ? c.error : c.blocked)
+                .child(title)
+            )
+            .when(Boolean(hint), (x) => x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint)))
+        )
+        .when(command != null, (x) =>
+          x.child(
+            zedIconBtn(c, {
+              id: `ho-copy-${command!.split(" ")[0]}`,
+              icon: copied ? "check" : "copy",
+              tip: copied ? t("common.copied") : t("handoff.copyCommand", { command }),
+              size: "sm",
+              onClick: (_e, c2) => {
+                copyToClipboard(command!, c2);
+                this.copied = command;
+                c2.notify();
+              },
+            })
+          )
+        )
+    );
   }
 
   private notice(rows: Element[]): Element {
-    return v_flex().w_full().min_w(0).flex_none().px(UI.inset).py(8).gap(8).children(rows);
+    return v_flex().w_full().min_w(0).flex_none().pl(UI.inset).pr(ICON_BTN_INSET).py(8).gap(8).children(rows);
   }
 
   /** A folding row under the machines. Its icon, label and value share their columns. */
@@ -589,12 +595,13 @@ export default class KeepHandoff extends View {
         .w_full()
         .h(UI.listRowH)
         .flex_none()
-        .px(UI.inset)
+        .pl(UI.inset)
+        .pr(ICON_INSET)
         .gap(8)
         .items_center()
         .hover((sh) => sh.bg(c.hover))
         .child(icon)
-        .child(div().flex_none().text_size(UI.fsControl).font_medium().text_color(c.fg).child(label))
+        .child(div().flex_none().text_size(UI.fsControl).text_color(c.fg).child(label))
         .child(
           h_flex()
             .flex_1()
@@ -749,7 +756,7 @@ export default class KeepHandoff extends View {
                   .text_color(c[machineTone(cand.state)])
                   .child(t(STATE_LABEL_KEYS[cand.state] || "handoff.offlineBadge")),
           onClick: (_e, c2) => this.selectMachine(cand.key, c2),
-        });
+        }).pr(ICON_INSET);
       };
 
       const columnH = Number(this.liveProps().columnH) || 0;
@@ -899,7 +906,7 @@ export default class KeepHandoff extends View {
                                   selectable: true,
                                   disabled: !enabled,
                                   onClick: (_e, c2) => this.pickHarness(row, c2),
-                                });
+                                }).pr(ICON_INSET);
                               })
                             ).bg(c.chrome)
                           )
@@ -957,13 +964,7 @@ export default class KeepHandoff extends View {
                                   .justify_center()
                                   .child(div().flex_none().size(6).rounded_full().bg(c.working))
                               )
-                              .child(
-                                div()
-                                  .text_size(UI.fsSub)
-                                  .font_medium()
-                                  .text_color(c.working)
-                                  .child(t("handoff.busyShort"))
-                              )
+                              .child(div().text_size(UI.fsSub).text_color(c.working).child(t("handoff.busyShort")))
                           )
                           .child(
                             zedSeg(

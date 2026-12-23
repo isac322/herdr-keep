@@ -2278,7 +2278,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
             path.every((el) => nodeProps(el).opacity !== 0),
             `${id} is visible`
           );
-          assert.ok(Object.hasOwn(nodeProps(node), "font_semibold"), `${id} is selected`);
+          assert.equal(nodeProps(node).aria_selected, true, `${id} is selected`);
         };
         const clickProjectMode = (id, expected) => {
           clickElement(render(), id);
@@ -2900,14 +2900,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const done = { badge: { id: "completed" }, title: "Fix it", lastActivityAt: Date.now() - 5_400_000 };
       const age = core.formatRelativeAge(done.lastActivityAt);
       assert.deepEqual(drv.collectText(row({ ...done, unread: true })), ["Fix it", age]);
-      assert.ok(
-        drv.collectText(row({ ...done, unread: false })).includes(age),
-        "A short title leaves room for the age"
-      );
-      const wide = { ...done, unread: false, title: "Track down the flaky checkout test in the" };
-      assert.deepEqual(drv.collectText(row(wide)), [wide.title], "A long title comes before the age of a read result");
-      assert.ok(tipsOf(wide).includes(age));
-      assert.ok(tipsOf({ ...done, unread: false }).includes(age));
+      for (const id of ["completed", "idle"]) {
+        const read = { ...done, badge: { id }, unread: false };
+        assert.ok(!drv.collectText(row(read)).includes(age), "A read row never shows its age");
+        assert.ok(tipsOf(read).includes(age));
+      }
     } finally {
       view.close();
     }

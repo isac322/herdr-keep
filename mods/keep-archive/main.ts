@@ -363,7 +363,7 @@ export default class KeepArchive extends View {
             onToggle: (_next, cx) => this.toggleSelected(row.id, cx),
           })
         )
-        .child(flexTruncateText(row.title, { size: UI.fsControl, weight: "medium", color: c.fg }))
+        .child(flexTruncateText(row.title, { size: UI.fsControl, color: c.fg }))
         .child(flexTruncateText(meta, { size: UI.fsMeta, color: c.dim, flex: false, maxW: 340 }))
         .when(health != null && !health.online, (el) =>
           el.child(zedPill(c, { label: t("projectHome.offline"), size: "xs", tone: machineTone(health) }))

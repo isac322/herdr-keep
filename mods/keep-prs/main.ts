@@ -371,7 +371,7 @@ export default class KeepPullRequests extends View {
       return zedParentScope(rowId, () =>
         row
           .child(svg(I(vis.icon)).size(UI.icon).flex_none().text_color(vis.color))
-          .child(div().w(numberW).flex_none().text_size(UI.fsMeta).font_semibold().text_color(c.muted).child(vis.label))
+          .child(div().w(numberW).flex_none().text_size(UI.fsMeta).text_color(c.muted).child(vis.label))
           .child(
             h_flex()
               .flex_1()
@@ -381,7 +381,6 @@ export default class KeepPullRequests extends View {
               .child(
                 flexTruncateText(pr.title, {
                   size: UI.fsControl,
-                  weight: "medium",
                   color: pr.state === "OPEN" && !draft ? c.fg : c.muted,
                   flex: false,
                 })

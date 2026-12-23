@@ -164,7 +164,6 @@ export default class KeepFilePicker extends View {
                         .flex_none()
                         .overflow_hidden()
                         .text_size(UI.fsMeta)
-                        .font_semibold()
                         .text_color(fileExtensionColor(c, ext))
                         .child(ext),
                       trailing: h_flex()

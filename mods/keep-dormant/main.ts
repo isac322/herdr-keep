@@ -8,7 +8,7 @@ import {
   I,
   UI,
   hostCodeFont,
-  codeLineH,
+  hostTerminalLook,
   mixHex,
   t,
   createViewScope,
@@ -46,60 +46,89 @@ import {
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
-/** Symbols that a code font often lacks: a fallback font would draw them wider than one cell. */
-const FALLBACK_GLYPH = /([\u2190-\u24ff\u25a0-\u2bff])/;
+/** Characters that a terminal draws over two cells. */
+const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\u{1f300}-\u{1faff}]/u;
+const ZERO_WIDTH = /[\p{Mn}\p{Me}\p{Cf}]/u;
 const DIFF_LINE = /^\s*\d+\s+([+-])(?:\s|$)/;
 
-const SNAP_PAD_Y = 16;
-
-function snapshotFont(): { family: string | null; size: number; lineH: number } {
-  const cf = hostCodeFont();
-  const size = Math.min(cf.size, UI.fsBody);
-  return { family: cf.family, size, lineH: codeLineH(size) };
+/** Cells a character takes on a terminal's grid. */
+function cellSpan(chr: string): number {
+  return ZERO_WIDTH.test(chr) ? 0 : WIDE.test(chr) ? 2 : 1;
 }
 
-/** The last stored lines that fit, from the first one that begins a step rather than inside one. */
-function snapshotLines(stored: string[], fit: number): string[] {
-  let last = stored.slice(-fit);
+/** The last stored lines that fit in `fit` rows of `cols` cells, from the first one that begins a step. */
+function snapshotLines(stored: string[], fit: number, cols: number): string[] {
+  let from = stored.length;
+  for (let rows = 0; from > 0; from--) {
+    let width = 0;
+    for (const chr of stored[from - 1]) width += cellSpan(chr);
+    rows += Math.max(1, Math.ceil(width / cols));
+    if (rows > fit && from < stored.length) break;
+  }
+  let last = stored.slice(from);
   if (last[0]?.trim() === "") last = last.slice(1);
   const start = last.findIndex((line) => /^\S/.test(line));
   return start > 0 && start * 2 <= last.length ? last.slice(start) : last;
 }
 
-/** The last lines of a terminal at its pitch, with every symbol held to one cell of the grid. */
-function renderSnapshot(c: ThemePalette, lines: string[]): Element {
-  const { family, size, lineH } = snapshotFont();
+/** The last lines of a terminal on its own grid, one cell per character, so that nothing moves on resume. */
+function renderSnapshot(c: ThemePalette, lines: string[], cellW: number, cols: number): Element {
+  const { family, size, weight, lineH } = hostTerminalLook();
   const added = mixHex(c.muted, c.diffAdd, 0.7);
   const removed = mixHex(c.muted, c.diffDel, 0.7);
   return v_flex()
+    .id("dormant-snapshot")
     .w_full()
     .min_w(0)
     .overflow_hidden()
     .text_size(size)
     .line_height(`${lineH}px`)
+    .font_weight(weight)
     .text_color(c.muted)
     .when(Boolean(family), (el) => el.font_family(family!))
     .children(
-      lines.map((line) => {
+      lines.flatMap((line) => {
         const sign = DIFF_LINE.exec(line)?.[1];
-        const parts = line.split(FALLBACK_GLYPH);
-        const row = h_flex()
-          .w_full()
-          .min_w(0)
-          .flex_none()
-          .h(lineH)
-          .overflow_hidden()
-          .when(Boolean(sign), (el) => el.text_color(sign === "+" ? added : removed));
-        return row.children(
-          parts.flatMap((part, i) => {
-            if (!part) return [];
-            // A space of the code font sets the width; the symbol lies over it.
-            if (i % 2 === 1) {
-              return [div().relative().flex_none().child("\u00a0").child(div().absolute().top(0).left(0).child(part))];
-            }
-            return [i === parts.length - 1 ? div().min_w(0).truncate().child(part) : div().flex_none().child(part)];
-          })
-        );
+        const row = (cells: Element[]): Element =>
+          h_flex()
+            .h(lineH)
+            .flex_none()
+            .when(Boolean(sign), (el) => el.text_color(sign === "+" ? added : removed))
+            .children(cells);
+        const rows: Element[] = [];
+        let cells: Element[] = [];
+        let col = 0;
+        let blank = 0;
+        for (const chr of line) {
+          const span = cellSpan(chr);
+          if (!span) continue;
+          if (col + span > cols) {
+            rows.push(row(cells));
+            cells = [];
+            col = 0;
+            blank = 0;
+          }
+          col += span;
+          if (chr === " ") {
+            blank++;
+            continue;
+          }
+          if (blank)
+            cells.push(
+              div()
+                .w(blank * cellW)
+                .flex_none()
+            );
+          blank = 0;
+          cells.push(
+            div()
+              .w(span * cellW)
+              .flex_none()
+              .child(chr)
+          );
+        }
+        rows.push(row(cells));
+        return rows;
       })
     );
 }
@@ -123,6 +152,8 @@ export default class KeepDormant extends View {
   _paneW!: number;
   /** Logical height, for how many snapshot lines fit; 0 until the first layout. */
   _paneH!: number;
+  /** Width of one character of the terminal's font, by family and size; the host tells it only by layout. */
+  _advance!: { key: string; w: number } | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-dormant" });
@@ -141,6 +172,7 @@ export default class KeepDormant extends View {
     this._closed = false;
     this._paneW = 0;
     this._paneH = 0;
+    this._advance = null;
     if (!checking()) {
       this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
         while (!isClosed()) {
@@ -343,11 +375,17 @@ export default class KeepDormant extends View {
         : snap.capturedAt
           ? formatRelativeAge(snap.capturedAt, s.timestampFormat, now)
           : t("common.justNow");
-      const snapFont = snapshotFont();
-      const snapRoom = this._paneH - UI.dlgHeadH - 2 * SNAP_PAD_Y - UI.btnSmH - 8;
+      const look = hostTerminalLook();
+      const fontKey = `${look.family}/${look.size}/${look.weight}`;
+      const advance = this._advance?.key === fontKey ? this._advance.w : look.size * 0.6;
+      // The terminal's cells are whole pixels.
+      const cellW = (Math.max(1, Math.round(advance * hostZoom())) / hostZoom()) * look.cellScale;
+      const cols = this._paneW > 0 ? Math.max(20, Math.floor((this._paneW - 2 * look.padX) / cellW)) : 200;
+      const snapRoom = this._paneH - UI.dlgHeadH - 2 * look.padY;
       const lines = snapshotLines(
         snap.previewLines,
-        this._paneH > 0 ? Math.max(1, Math.floor(snapRoom / snapFont.lineH)) : snap.previewLines.length
+        this._paneH > 0 ? Math.max(1, Math.floor(snapRoom / look.lineH)) : Number.POSITIVE_INFINITY,
+        cols
       );
       const snoozedDetail =
         snoozed && sess?.snoozedUntil && sess.snoozedUntil > now
@@ -385,7 +423,12 @@ export default class KeepDormant extends View {
       // A settled thread's label already says when.
       const stripAge =
         archived && sess?.archivedAt ? formatRelativeAge(sess.archivedAt, s.timestampFormat, now) : unloadedAge;
-      const stripText = [stripDetail, settled && !backup && sess?.settledAt ? null : stripAge]
+      const stripText = [
+        stripDetail,
+        // A settled label says when it settled, a snoozed one when it wakes.
+        (settled && !backup && sess?.settledAt) || snoozedDetail ? null : stripAge,
+        lines.length > 0 && !narrow ? t("dormant.lastOutput", { agent: am.name }) : null,
+      ]
         .filter(Boolean)
         .map((part) => `· ${part}`)
         .join(" ");
@@ -443,8 +486,8 @@ export default class KeepDormant extends View {
       };
       const primaryLabel = archived
         ? t("common.restore")
-        : // Two full labels need about 440px; the tooltip names the outcome below that.
-          !(settled || snoozed) || (this._paneW > 0 && this._paneW < 440)
+        : // Two full labels and the status need about 560px; the tooltip names the outcome below that.
+          !(settled || snoozed) || (this._paneW > 0 && this._paneW < 560)
           ? t("common.resume")
           : t(settled ? "dormant.resumeUnsettle" : "dormant.resumeWake");
       const renderSpecRow = (label: string, valueEl: Element): Element =>
@@ -715,14 +758,14 @@ export default class KeepDormant extends View {
                     )
                   )
               )
-              .when(lines.length > 0, (x) => x.child(renderSnapshot(c, lines)))
+              .when(lines.length > 0, (x) => x.child(renderSnapshot(c, lines, cellW, cols)))
           );
       }
       const copyIdBtn = snap.transcriptId
         ? zedIconBtn(c, {
             id: "dormant-copy-sid",
             icon: this.copied ? "check" : "copy",
-            tip: this.copied ? t("common.copied") : t("dormant.copyId"),
+            tip: this.copied ? t("common.copied") : `${t("dormant.copyId")} · ${snap.transcriptId.slice(0, 8)}…`,
             size: "sm",
             onClick: (_e, cx) => {
               copyToClipboard(snap.transcriptId, cx);
@@ -741,6 +784,24 @@ export default class KeepDormant extends View {
           cursorPointer: false,
           onKeyDown: (ev) => onPaneKey(ev),
         })
+          .when(this._advance?.key !== fontKey, (el) =>
+            el.child(
+              div()
+                .absolute()
+                .opacity(0)
+                .whitespace_nowrap()
+                .text_size(look.size)
+                .font_weight(look.weight)
+                .when(Boolean(look.family), (x) => x.font_family(look.family!))
+                .on_size_change((sz: Size, c2: Context) => {
+                  const w = (Number(sz?.width) || 0) / hostZoom() / 100;
+                  if (w <= 0) return;
+                  this._advance = { key: fontKey, w };
+                  c2.notify();
+                })
+                .child("0".repeat(100))
+            )
+          )
           // The status bar joins the tab above it, on the terminal's own surface.
           .child(
             h_flex()
@@ -756,6 +817,8 @@ export default class KeepDormant extends View {
               .gap(8)
               .child(
                 h_flex()
+                  .id("dormant-status")
+                  .tooltip(cwd)
                   .flex_1()
                   .min_w(0)
                   .overflow_hidden()
@@ -795,6 +858,7 @@ export default class KeepDormant extends View {
                   .flex_none()
                   .gap(8)
                   .items_center()
+                  .when(lines.length > 0 && Boolean(copyIdBtn), (el) => el.child(copyIdBtn!))
                   .when(Boolean(backup), (el) =>
                     el
                       .child(
@@ -858,41 +922,10 @@ export default class KeepDormant extends View {
               .flex_1()
               .min_h(0)
               .w_full()
-              .px(UI.inset)
-              .py(SNAP_PAD_Y)
+              .px(lines.length > 0 ? look.padX : UI.inset)
+              .py(lines.length > 0 ? look.padY : 16)
               .overflow_hidden()
-              .when(lines.length > 0, (el) =>
-                el
-                  .child(
-                    h_flex()
-                      .id("dormant-caption")
-                      .items_center()
-                      .min_w(0)
-                      .h(UI.btnSmH)
-                      .gap(8)
-                      .mb(8)
-                      .tooltip(cwd)
-                      .child(renderAgentIcon(am, 14, { c }))
-                      .child(
-                        flexTruncateText(`${t("dormant.lastSnapshot")} · ${am.name} · ${unloadedAge}`, {
-                          size: UI.fsSub,
-                          weight: "medium",
-                          color: c.dim,
-                        })
-                      )
-                      .when(!narrow && Boolean(snap.transcriptId), (x) =>
-                        x.child(
-                          withMonoFont(div())
-                            .flex_none()
-                            .text_size(UI.fsMeta)
-                            .text_color(c.dim)
-                            .child(`${snap.transcriptId.slice(0, 8)}…`)
-                        )
-                      )
-                      .when(Boolean(copyIdBtn), (x) => x.child(copyIdBtn!))
-                  )
-                  .child(renderSnapshot(c, lines))
-              )
+              .when(lines.length > 0, (el) => el.child(renderSnapshot(c, lines, cellW, cols)))
               .when(lines.length === 0, (el) =>
                 el.child(
                   v_flex()

@@ -124,6 +124,7 @@ import {
   I,
   hostUiFontSize,
   hostCodeFont,
+  hostTerminalLook,
   UI,
   getHerdrHostLanguage,
   getLanguageSetting,
@@ -301,6 +302,7 @@ export {
   I,
   hostUiFontSize,
   hostCodeFont,
+  hostTerminalLook,
   UI,
   getHerdrHostLanguage,
   getLanguageSetting,
@@ -1584,8 +1586,8 @@ export function renderAgentMenu(
 
 /** One-click agent chips in a launch bar, at most. */
 const LAUNCH_CHIP_LIMIT = 5;
-/** A chip around its name, with the gap after it: 8 + 14px icon + 6 + name + 8 + 4. */
-const LAUNCH_CHIP_PAD_W = 40;
+/** A chip around its name: 8 + 14px icon + 6 + name + 8. */
+const LAUNCH_CHIP_PAD_W = 36;
 const LAUNCH_START_W = 88;
 /** What the menu button grows by when it names the chosen agent. */
 const LAUNCH_NAMED_MENU_W = 115;
@@ -1603,10 +1605,10 @@ export function splitLaunchAgents(
   current: string,
   width: number
 ): { chips: readonly AgentDef[]; menu: readonly AgentDef[]; complete: boolean } {
-  const chipW = (a: AgentDef): number => LAUNCH_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.03;
+  const chipW = (a: AgentDef): number => LAUNCH_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.05;
   if (agents.length <= LAUNCH_CHIP_LIMIT) {
     const every = [...agents, shellAgentDef(C())];
-    // Clear of Start by 16px; the last chip's own gap is 4 of them.
+    // Clear of Start by 12px.
     const room = width - LAUNCH_START_W - 12;
     if (every.reduce((w, a) => w + chipW(a), 0) <= room) return { chips: every, menu: [], complete: true };
   }
@@ -1694,7 +1696,7 @@ export function renderLaunchBar(
         .relative()
         .when(on, (el) => chosenLook(c, el, enabled))
         .hover((sh) => {
-          if (!on && enabled) sh.bg(c.hover);
+          if (!on && enabled) sh.bg(c.segHover);
         })
         .tooltip(key ? t("common.withKey", { name: def.name, key }) : def.name)
         .child(
@@ -1735,7 +1737,7 @@ export function renderLaunchBar(
         .when(named && !menuOpen, (el) => chosenLook(c, el, enabled))
         .when(menuOpen, (el) => el.bg(c.hover))
         .hover((sh) => {
-          if (enabled && !menuOpen && !named) sh.bg(c.hover);
+          if (enabled && !menuOpen && !named) sh.bg(c.segHover);
         })
         .tooltip(menuHint)
         .when(!named, (el) =>
@@ -1824,29 +1826,37 @@ export function renderLaunchBar(
         .w_full()
         .min_w(0)
         .h(UI.ctlH)
-        .gap(4)
         .items_center()
-        .when(chips.length > 0, (row) =>
-          row.child(
-            h_flex()
-              .id(`${id}-chips`)
-              .flex_initial()
-              .min_w(0)
-              .h_full()
-              .gap(4)
-              .items_center()
-              .overflow_hidden()
-              .children(chips.map(chip))
-          )
-        )
-        // Outside the clipping chip row, so it is always in view.
-        .when(!complete, (row) =>
-          row.child(
-            Popup.new(`${id}-agent-pop`, menuButton())
-              .flex_none()
-              .anchor(menuAnchor)
-              .when(menu !== null, (p) => p.content(menu!))
-          )
+        // One track under all the agents, like the checkout choice above.
+        .child(
+          h_flex()
+            .id(`${id}-agents`)
+            .flex_initial()
+            .min_w(0)
+            .h_full()
+            .items_center()
+            .bg(c.segTrack)
+            .when(chips.length > 0, (row) =>
+              row.child(
+                h_flex()
+                  .id(`${id}-chips`)
+                  .flex_initial()
+                  .min_w(0)
+                  .h_full()
+                  .items_center()
+                  .overflow_hidden()
+                  .children(chips.map(chip))
+              )
+            )
+            // Outside the clipping chips, so it is always in view.
+            .when(!complete, (row) =>
+              row.child(
+                Popup.new(`${id}-agent-pop`, menuButton())
+                  .flex_none()
+                  .anchor(menuAnchor)
+                  .when(menu !== null, (p) => p.content(menu!))
+              )
+            )
         )
         .child(div().flex_1())
         .child(

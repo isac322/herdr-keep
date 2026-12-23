@@ -994,7 +994,6 @@ export default class KeepNewProject extends View {
                         .child(
                           flexTruncateText(item.name, {
                             size: UI.fsControl,
-                            weight: "medium",
                             color: c.fg,
                             flex: false,
                           })
@@ -1061,7 +1060,6 @@ export default class KeepNewProject extends View {
                   .child(
                     div()
                       .text_size(UI.fsControl)
-                      .font_medium()
                       .text_color(this.openTabNow ? c.fg : c.muted)
                       .child(t("newProject.openHomeAfterAdd"))
                   ),
