@@ -198,6 +198,11 @@ describe("Settings thread lifecycle (round 2)", () => {
           const card = findById(tree, `set-preset-policy-${id}`).node;
           assert.equal(nodeChildren(card).length, 2, `${id} is a title over its values`);
           assert.ok(!collectText(card).some((text) => /undefined|settings\./.test(text)), `${id} names its values`);
+          const fields = collectText(card)
+            .at(-1)
+            .split(" · ")
+            .map((field) => field.split(" ")[0]);
+          assert.deepEqual(fields, ["Settle", "Sleep", "Cleanup"], `${id} compares with the others`);
         }
         assert.equal(collectIds(tree).includes("set-preset-custom"), choice === "custom", `${choice}: custom line`);
         assert.equal(collectIds(tree).includes("set-preset-policy-revert"), choice === "custom", `${choice}: revert`);

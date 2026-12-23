@@ -655,9 +655,9 @@ const t0 = 1_700_000_000_000;
   assert.equal(agentOnly.workingSince, t0 - 50_000, "AgentInfo.since fills a missing run start");
   assert.equal(core.threadStateSince(agentOnly), t0 - 50_000, "a working badge is dated by its run start");
 
-  // Sidebar wait age: nothing under a minute or without a time, minutes after that.
+  // Sidebar wait age: nothing without a time, and one form under a minute.
   assert.equal(core.formatStatusAge(null, t0), "");
-  assert.equal(core.formatStatusAge(t0 - 59_000, t0), "");
+  assert.equal(core.formatStatusAge(t0 - 59_000, t0), "<1m");
   assert.equal(core.formatStatusAge(t0 - 240_000, t0), "4m");
   assert.equal(core.formatStatusAge(t0 - 2 * 3_600_000, t0), "2h");
 
@@ -2810,7 +2810,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     // Korean formatters & badges + preserved "No project" sentinel
     const now = Date.now();
-    assert.equal(core.formatDurationCompact(45000), "<1분");
+    assert.equal(core.formatDurationCompact(45000), "1분 미만");
+    assert.equal(core.formatRelativeAge(now - 45000, "relative", now), "1분 미만");
     assert.equal(core.formatDurationCompact(125000), "2분");
     assert.equal(core.formatDurationCompact(3725000), "1시간 2분");
     assert.equal(core.formatRelativeAge(now - 3600000, "relative", now), "1시간");

@@ -74,6 +74,7 @@ import {
   estimateTextW,
   renderPinMark,
   renderThreadStatus,
+  resolveThreadStatus,
   renderCompletion,
   workingLabel,
   toastMessage,
@@ -2193,29 +2194,21 @@ export default class KeepSidebar extends View {
       iconOnly: boolean;
       /** Attention pills without their icon, for one-line rows. */
       bare?: boolean;
+      /** The row stands in the Snoozed or Settled shelf. */
+      grouped?: boolean;
     }
   ): Element {
-    const { inAttn, inert, short, hideAge, iconOnly, bare = false } = opts;
-    const badge = item.badge?.id;
-    const statusId = innerId(`ra-status-${item.tabId}`);
-    const status = (icon: string, color: Color, label: string, labelColor = color, tooltip: string | null = null) =>
-      renderThreadStatus(c, {
-        id: statusId,
-        icon,
-        color,
-        label: iconOnly ? null : label,
-        labelColor,
-        tooltip: iconOnly ? label : tooltip,
-      });
-    if (badge && Object.hasOwn(ATTENTION_PILL, badge)) {
-      const kind = badge as keyof typeof ATTENTION_PILL;
-      const look = ATTENTION_PILL[kind];
-      const waited = formatStatusAge(item.statusSince, now);
+    const { inAttn, inert, short, hideAge, iconOnly, bare = false, grouped = false } = opts;
+    const id = innerId(`ra-status-${item.tabId}`);
+    const status = resolveThreadStatus(item, { now, age, grouped });
+    if (status.kind === "attention") {
+      const look = ATTENTION_PILL[status.attention];
+      const { waited } = status;
       if (!inert && waited) this._waitingRows.push(item);
       const tooltip = waited ? `${t(look.label)} · ${waited}` : t(look.label);
       if (iconOnly) {
         return h_flex()
-          .id(statusId)
+          .id(id)
           .size(18)
           .flex_none()
           .items_center()
@@ -2226,10 +2219,10 @@ export default class KeepSidebar extends View {
           .child(svg(I(look.icon)).size(UI.iconXs).flex_none().text_color(c[look.tone]));
       }
       const suffix = hideAge ? null : waited;
-      if (!bare) return attentionPill(c, kind, { short, suffix });
+      if (!bare) return attentionPill(c, status.attention, { short, suffix });
       const word = t(look.short);
       return zedPill(c, {
-        id: statusId,
+        id,
         label: suffix ? `${word} · ${suffix}` : word,
         tone: look.tone,
         size: "xs",
@@ -2237,26 +2230,21 @@ export default class KeepSidebar extends View {
         tooltip,
       });
     }
-    if (!item.isOwnBlocked && item.children?.attention)
-      return status("alert-circle", c.blocked, t("sidebar.childWaitingBadge"));
-    if (item.children?.failed || item.recentFailedChildren?.length)
-      return status("x", c.error, t("sidebar.childFailedBadge"));
-    if (badge === "working") return status("spinner", c.working, workingLabel(item.workingSince, now));
-    if (item.children?.working)
-      return status("spinner", c.working, t("sidebar.childWorkingBadge", { n: item.children.working }));
-    if (this.isWokeAttention(item) && iconOnly && !inert)
-      return zedIconBtn(c, {
-        id: innerId(`ra-woke-${item.tabId}`),
-        icon: "bell",
-        tip: t("sidebar.dismissWokeTip"),
-        bg: c.blockedSurface,
-        color: c.blocked,
-        size: "xs",
-        onClick: () => dismissWoke(item.tabId),
-      });
-    if (this.isWokeAttention(item))
+    if (status.kind === "woke") {
+      const wokeId = innerId(`ra-woke-${item.tabId}`);
+      if (iconOnly && !inert) {
+        return zedIconBtn(c, {
+          id: wokeId,
+          icon: "bell",
+          tip: t("sidebar.dismissWokeTip"),
+          bg: c.blockedSurface,
+          color: c.blocked,
+          size: "xs",
+          onClick: () => dismissWoke(item.tabId),
+        });
+      }
       return zedPill(c, {
-        id: innerId(`ra-woke-${item.tabId}`),
+        id: wokeId,
         label: t("badge.shortWoke"),
         icon: "bell",
         tone: "blocked",
@@ -2264,37 +2252,37 @@ export default class KeepSidebar extends View {
         tooltip: inert ? null : t("sidebar.dismissWokeTip"),
         onClick: inert ? null : () => dismissWoke(item.tabId),
       });
-    if (canShowUnreadSettlePill(item, inAttn)) {
-      return zedPill(c, {
-        id: innerId(`ra-attn-stl-${item.tabId}`),
-        label: t("common.settle"),
-        icon: ACTION_ICON.settle,
-        tone: "done",
-        size: "xs",
-        fontWeight: "semibold",
-        tooltip: inert ? null : t("sidebar.settleUnreadTip"),
-        onClick: inert ? null : () => requestSettleThread(item.tabId, true, "manual"),
+    }
+    if (status.kind === "mark") {
+      return renderThreadStatus(c, {
+        id,
+        icon: status.icon,
+        color: c[status.color],
+        label: iconOnly ? null : status.label,
+        tooltip: iconOnly ? status.label : status.tooltip,
       });
     }
-    // The shelf says more than the memory state: opening the thread leads to a decision about it.
-    const asleep = item.isUnloaded ? t("badge.sleeping") : null;
-    if (item.snoozedActive)
-      return status(
-        ACTION_ICON.snooze,
-        c.dim,
-        item.snoozedUntil ? formatWakeIn(item.snoozedUntil - now) : t("shelf.titleSnoozed"),
-        c.dim,
-        asleep
-      );
-    if (item.settled) return status(ACTION_ICON.settle, c.dim, t("shelf.titleSettled"), c.dim, asleep);
-    if (badge && badge !== "sleeping")
+    if (status.kind === "done") {
+      if (canShowUnreadSettlePill(item, inAttn)) {
+        return zedPill(c, {
+          id: innerId(`ra-attn-stl-${item.tabId}`),
+          label: t("common.settle"),
+          icon: ACTION_ICON.settle,
+          tone: "done",
+          size: "xs",
+          fontWeight: "semibold",
+          tooltip: inert ? null : t("sidebar.settleUnreadTip"),
+          onClick: inert ? null : () => requestSettleThread(item.tabId, true, "manual"),
+        });
+      }
+      const alone = iconOnly || (hideAge && !item.unread);
       return renderCompletion(c, {
-        id: statusId,
-        unread: Boolean(item.unread),
-        label: iconOnly || (hideAge && !item.unread) ? null : age || t("badge.shortDone"),
-        tooltip: iconOnly || (hideAge && !item.unread) ? age || t("badge.shortDone") : null,
+        id,
+        unread: status.unread,
+        label: alone ? null : status.label,
+        tooltip: alone ? status.label : null,
       });
-    if (item.isUnloaded) return status(ACTION_ICON.sleep, c.dim, t("badge.sleeping"));
+    }
     return div()
       .h(20)
       .flex()
@@ -2302,7 +2290,7 @@ export default class KeepSidebar extends View {
       .text_size(UI.fsMeta)
       .line_height(UI.metaLine)
       .text_color(c.dim)
-      .child(hideAge ? "" : age);
+      .child(hideAge ? "" : status.label);
   }
 
   slimRow(
@@ -2380,21 +2368,6 @@ export default class KeepSidebar extends View {
                 })
           );
     const keepStatus = !dormant && this.keepsStatusOnHover(item);
-    // A settled thread that still runs says so; asleep, the moon does. The icon leads, so every time ends at the same edge.
-    const shelfIcon = item.isUnloaded
-      ? { icon: ACTION_ICON.sleep, tip: t("badge.sleeping") }
-      : mode === "settled"
-        ? { icon: ACTION_ICON.settle, tip: t("shelf.titleSettled") }
-        : null;
-    const shelfTime = (text: string) =>
-      h_flex()
-        .flex_none()
-        .gap(4)
-        .items_center()
-        .when(shelfIcon !== null, (el) =>
-          el.child(withTip(svg(I(shelfIcon!.icon)).size(UI.iconXs).text_color(c.dim), shelfIcon!.tip))
-        )
-        .child(div().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(text));
     const compact = onShelf || s.uxCompactRows;
     const hostLine = compact && (onShelf || dormant);
     const inGroup = mode === "folder";
@@ -2433,20 +2406,20 @@ export default class KeepSidebar extends View {
         : isHov && (inGroup || (this.viewW > 0 && this.viewW < 300));
     if (isHov && !keepStatus && !fullShelf) {
       rightSlot = buildSlimHoverSlot().mr(-TRAY_OUT);
-    } else if (!dormant || !onShelf) {
+    } else {
+      const grouped = dormant && onShelf;
       rightSlot = this.rowStatus(c, item, now, age, innerId, {
         inAttn: mode === "attn",
         inert,
         short: true,
-        hideAge,
-        iconOnly,
+        hideAge: hideAge && !grouped,
+        iconOnly: iconOnly && !grouped,
         bare: !hostLine,
+        grouped,
       });
-      if (isHov && !fullShelf) {
+      if (isHov && !grouped) {
         rightSlot = h_flex().items_center().gap(4).child(buildSlimHoverSlot()).child(rightSlot);
       }
-    } else {
-      rightSlot = shelfTime(mode === "snoozed" && item.snoozedUntil ? formatWakeIn(item.snoozedUntil - now) : age);
     }
     if (!isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
@@ -2586,9 +2559,7 @@ export default class KeepSidebar extends View {
             : t("shelf.titleSettled");
       const rightW = isHov
         ? (dormant ? 1 : 3) * UI.iconBtn + 4
-        : estimateTextW(restText) +
-          (!dormant || !onShelf || shelfIcon ? 16 : 0) +
-          (settledVis ? estimateTextW(settledVis.label) + 20 : 0);
+        : estimateTextW(restText) + 16 + (settledVis ? estimateTextW(settledVis.label) + 20 : 0);
       const placeRoom =
         (this.viewW || 312) -
         CARD_TEXT_INSET -

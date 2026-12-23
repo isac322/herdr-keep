@@ -286,13 +286,14 @@ export default class KeepPullRequests extends View {
       const agentId = thread?.liveAgent || thread?.lastKnownAgent || thread?.snapshot?.agent;
       const agent = agentId ? agentMeta(agentId, c) : null;
       const canSettle = threadId != null && thread?.shelf !== "settled";
-      const showSettle = canSettle && (this.hovered === rowId || idx === this.at);
+      const inUse = this.hovered === rowId || idx === this.at;
+      const showSettle = canSettle && inUse;
       const place = places.get(pr) ?? "";
       const draft = pr.state === "OPEN" && Boolean(pr.isDraft);
       // The other filters already name the state of their rows.
       const showState = draft || (this.filter === "ALL" && pr.state !== "OPEN");
       const age = formatRelativeAge(Date.parse(pr.updatedAt));
-      const updated = age && t(age === t("time.now") ? "time.updatedNow" : "time.updatedAgo", { age });
+      const updated = age && t(age === t("time.underMin") ? "time.updatedNow" : "time.updatedAgo", { age });
       const row = zedListRow(
         v_flex()
           .flex_none()
@@ -310,7 +311,10 @@ export default class KeepPullRequests extends View {
               pr.title,
               place,
               updated,
-              threadId != null && [t("prs.openThread"), threadTitle, agent?.name].filter(Boolean).join(" · "),
+              // What a press on the row does.
+              threadId != null
+                ? [t("prs.openThread"), threadTitle, agent?.name].filter(Boolean).join(" · ")
+                : t("prs.openPr"),
             ]
               .filter(Boolean)
               .join("\n")
@@ -319,8 +323,6 @@ export default class KeepPullRequests extends View {
           id: rowId,
           label: threadId != null ? `${pr.title} · ${t("prs.openThread")}: ${threadTitle}` : pr.title,
           focused: idx === this.at,
-          // Without a thread, the open button is the Tab stop of the same action.
-          tabStop: threadId != null,
           onHover: (hovered, c2) => {
             const next = hovered ? rowId : this.hovered === rowId ? null : this.hovered;
             if (next === this.hovered) return;
@@ -405,14 +407,17 @@ export default class KeepPullRequests extends View {
                     )
                   )
               )
+              // Its slot stays, so the ages keep one edge.
               .child(
-                zedIconBtn(c, {
-                  id: `pr-open-${idSuffix}`,
-                  icon: "external-link",
-                  tip: t("prs.openPr"),
-                  size: "sm",
-                  onClick: (_e, c2) => openExternalUrl(pr.url, c2),
-                })
+                zedInertRegion(!inUse, () =>
+                  zedIconBtn(c, {
+                    id: `pr-open-${idSuffix}`,
+                    icon: "external-link",
+                    tip: t("prs.openPr"),
+                    size: "sm",
+                    onClick: (_e, c2) => openExternalUrl(pr.url, c2),
+                  }).when(!inUse, (el) => el.invisible())
+                )
               )
           )
           .when(threadId != null, (el) =>

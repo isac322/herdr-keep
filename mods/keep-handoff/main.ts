@@ -86,8 +86,9 @@ interface HarnessRow {
 }
 
 const POPUP_WIDTH = 304;
-/** Right insets that center a bare icon and a small icon button under Close in the head. */
-const ICON_INSET = Math.round((UI.dlgHeadH - UI.iconSm) / 2);
+/** Right insets that center the check of a row, a chevron and a small icon button under Close in the head. */
+const CHECK_INSET = Math.round((UI.dlgHeadH - UI.iconSm) / 2);
+const CHEVRON_INSET = (UI.dlgHeadH - UI.icon) / 2;
 const ICON_BTN_INSET = (UI.dlgHeadH - UI.btnSmH) / 2;
 const PEER_LIST_H = 168;
 
@@ -96,6 +97,8 @@ const ISSUE_COMMANDS: Record<string, string> = {
   linux_linger_disabled: "loginctl enable-linger",
   gh_auth_missing: "gh auth login",
 };
+/** Caveats that go away once something is set up on the target machine; the others only inform. */
+const SETUP_ISSUES = new Set([...Object.keys(ISSUE_COMMANDS), "used_mcp_missing", "codex_provider_mismatch"]);
 /** What the switch does to the thread it leaves behind. */
 const SOURCE_FATES: Record<string, string> = {
   settle_unload: "handoff.sourceSettle",
@@ -150,6 +153,7 @@ export default class KeepHandoff extends View {
   preflightLoading!: boolean;
   preflightErr!: string | null;
   showOptions!: boolean;
+  showCaveats!: boolean;
   cleanHandoff!: boolean;
   gitignoredSelected!: Record<string, boolean>;
   waitForIdle!: boolean;
@@ -182,6 +186,7 @@ export default class KeepHandoff extends View {
     this.preflightLoading = false;
     this.preflightErr = null;
     this.showOptions = false;
+    this.showCaveats = false;
     this.cleanHandoff = false;
     this.gitignoredSelected = {};
     this.waitForIdle = true;
@@ -503,104 +508,96 @@ export default class KeepHandoff extends View {
     this.refreshPreflight(cx);
   }
 
-  /**
-   * One line of the notice above the action: what happens, then why or what to do about it. Only a
-   * problem that stops the switch is red and filled; `command` can be copied to run on the other machine.
-   */
-  private issueRow(
-    c: ThemePalette,
-    {
-      title,
-      hint,
-      blocking = false,
-      detail = null,
-      command = null,
-    }: { title: string; hint: string; blocking?: boolean; detail?: string | null; command?: string | null }
-  ): Element {
-    const copied = command != null && this.copied === command;
-    return (
-      h_flex()
-        .w_full()
-        .min_w(0)
-        .gap(8)
-        .items_start()
-        // Text keeps the popup's inset; only the copy button goes past it.
-        .when(command == null, (x) => x.pr(UI.inset - ICON_BTN_INSET))
-        .when(Boolean(detail), (x) => x.tooltip(detail!))
-        .child(
-          div()
-            .flex_none()
-            .pt(2)
-            .child(
-              svg(I(blocking ? "alert-circle" : "alert-triangle"))
-                .size(UI.icon)
-                .text_color(blocking ? c.error : c.blocked)
-            )
-        )
-        .child(
-          v_flex()
-            .flex_1()
-            .min_w(0)
-            .child(
-              div()
-                .text_size(UI.fsSub)
-                .text_color(blocking ? c.error : c.blocked)
-                .child(title)
-            )
-            .when(command != null, (x) =>
-              x.child(
-                h_flex()
-                  .w_full()
-                  .min_w(0)
-                  .h(UI.btnSmH)
-                  .gap(6)
-                  .items_center()
-                  .child(div().flex_none().text_size(UI.fsSub).text_color(c.muted).child(hint))
-                  // The box is as wide as its command; Copy sits in the icon column of the popup.
-                  .child(
-                    h_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .child(
-                        div()
-                          .min_w(0)
-                          .px(6)
-                          .py(2)
-                          .bg(c.raised)
-                          .child(
-                            flexTruncateText(command, {
-                              size: UI.fsMeta,
-                              color: c.fg,
-                              fontFamily: hostCodeFont().family,
-                              flex: false,
-                            })
-                          )
-                      )
-                  )
-                  .child(
-                    zedIconBtn(c, {
-                      id: `ho-copy-${command!.split(" ")[0]}`,
-                      icon: copied ? "check" : "copy",
-                      tip: copied ? t("common.copied") : t("handoff.copyCommand", { command }),
-                      size: "sm",
-                      onClick: (_e, c2) => {
-                        copyToClipboard(command!, c2);
-                        this.copied = command;
-                        c2.notify();
-                      },
-                    })
-                  )
-              )
-            )
-            .when(command == null && Boolean(hint), (x) =>
-              x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint))
-            )
-        )
-    );
+  /** A problem that stops the switch: what it is, then what to do about it. */
+  private blockRow(c: ThemePalette, title: string, hint = "", detail: string | null = null): Element {
+    return h_flex()
+      .w_full()
+      .min_w(0)
+      .gap(8)
+      .items_start()
+      .when(Boolean(detail), (x) => x.tooltip(detail!))
+      .child(
+        div()
+          .flex_none()
+          .pt(2)
+          .child(svg(I("alert-circle")).size(UI.icon).text_color(c.error))
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .child(div().text_size(UI.fsSub).text_color(c.error).child(title))
+          .when(Boolean(hint), (x) => x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint)))
+      );
   }
 
-  private notice(rows: Element[]): Element {
-    return v_flex().w_full().min_w(0).flex_none().pl(UI.inset).pr(ICON_BTN_INSET).py(8).gap(8).children(rows);
+  /** One caveat of the switch, in the label column. `command` settles it, run on the other machine. */
+  private caveatRow(c: ThemePalette, title: string, hint: string, command: string | null): Element {
+    const copied = command != null && this.copied === command;
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .child(
+        div()
+          .pr(UI.inset - ICON_BTN_INSET)
+          .text_size(UI.fsSub)
+          .text_color(c.fg)
+          .child(title)
+      )
+      .when(command == null && Boolean(hint), (x) =>
+        x.child(
+          div()
+            .pr(UI.inset - ICON_BTN_INSET)
+            .text_size(UI.fsSub)
+            .text_color(c.muted)
+            .child(hint)
+        )
+      )
+      .when(command != null, (x) =>
+        x.child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .h(UI.btnSmH)
+            .gap(6)
+            .items_center()
+            .child(div().flex_none().text_size(UI.fsSub).text_color(c.muted).child(hint))
+            // The box is as wide as its command; Copy sits in the icon column of the popup.
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .child(
+                  div()
+                    .min_w(0)
+                    .px(6)
+                    .py(2)
+                    .bg(c.raised)
+                    .child(
+                      flexTruncateText(command, {
+                        size: UI.fsMeta,
+                        color: c.fg,
+                        fontFamily: hostCodeFont().family,
+                        flex: false,
+                      })
+                    )
+                )
+            )
+            .child(
+              zedIconBtn(c, {
+                id: `ho-copy-${command!.split(" ")[0]}`,
+                icon: copied ? "check" : "copy",
+                tip: copied ? t("common.copied") : t("handoff.copyCommand", { command }),
+                size: "sm",
+                onClick: (_e, c2) => {
+                  copyToClipboard(command!, c2);
+                  this.copied = command;
+                  c2.notify();
+                },
+              })
+            )
+        )
+      );
   }
 
   /** A folding row under the machines. Its icon, label and value share their columns. */
@@ -610,7 +607,8 @@ export default class KeepHandoff extends View {
       id,
       icon,
       label,
-      value,
+      caveat = false,
+      value = "",
       note = null,
       expanded,
       onToggle,
@@ -618,7 +616,9 @@ export default class KeepHandoff extends View {
       id: string;
       icon: Element;
       label: string;
-      value: string;
+      /** A notice that folds, and has no value. */
+      caveat?: boolean;
+      value?: string;
       note?: string | null;
       expanded: boolean;
       onToggle: (cx: Context) => void;
@@ -630,33 +630,39 @@ export default class KeepHandoff extends View {
         .h(UI.listRowH)
         .flex_none()
         .pl(UI.inset)
-        .pr(ICON_INSET)
+        .pr(CHEVRON_INSET)
         .gap(8)
         .items_center()
         .hover((sh) => sh.bg(c.hover))
         .child(icon)
-        .child(div().flex_none().text_size(UI.fsControl).text_color(c.fg).child(label))
         .child(
-          h_flex()
-            .flex_1()
-            .min_w(0)
-            .gap(4)
-            .items_center()
-            .justify_end()
-            .child(flexTruncateText(value, { size: UI.fsMeta, color: c.muted, flex: false }))
-            .when(note != null, (el) =>
-              el
-                .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child("·"))
-                .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(note!))
-            )
+          caveat
+            ? flexTruncateText(label, { size: UI.fsSub, color: c.blocked })
+            : div().flex_none().text_size(UI.fsControl).text_color(c.fg).child(label)
+        )
+        .when(!caveat, (row) =>
+          row.child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(4)
+              .items_center()
+              .justify_end()
+              .child(flexTruncateText(value, { size: UI.fsMeta, color: c.muted, flex: false }))
+              .when(note != null, (el) =>
+                el
+                  .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child("·"))
+                  .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(note!))
+              )
+          )
         )
         .child(
           svg(I(expanded ? "chevron-up" : "chevron-down"))
-            .size(UI.iconSm)
+            .size(UI.icon)
             .flex_none()
             .text_color(c.dim)
         ),
-      { id, label: `${label}: ${value}`, expanded, stopProp: true, onToggle }
+      { id, label: value ? `${label}: ${value}` : label, expanded, stopProp: true, onToggle }
     );
   }
 
@@ -735,14 +741,11 @@ export default class KeepHandoff extends View {
       const warnings = dedupedIssues.filter((iss) => iss.severity !== "block");
 
       const target = this.targetMachine || "local";
-      const blockRows = blockers.map((issue) =>
-        this.issueRow(c, { ...handoffIssueText(issue, target), blocking: true, detail: issue.detail })
-      );
-      if (this.preflightErr)
-        blockRows.unshift(this.issueRow(c, { title: this.preflightErr, hint: "", blocking: true }));
-      const warnRows = warnings.map((issue) =>
-        this.issueRow(c, { ...handoffIssueText(issue, target), command: ISSUE_COMMANDS[issue.code] ?? null })
-      );
+      const blockRows = blockers.map((issue) => {
+        const { title, hint } = handoffIssueText(issue, target);
+        return this.blockRow(c, title, hint, issue.detail);
+      });
+      if (this.preflightErr) blockRows.unshift(this.blockRow(c, this.preflightErr));
       const extraFiles = this.selectedGitignored().length;
       const optionsValue =
         [
@@ -789,7 +792,7 @@ export default class KeepHandoff extends View {
                   .text_color(c[machineTone(cand.state)])
                   .child(t(STATE_LABEL_KEYS[cand.state] || "handoff.offlineBadge")),
           onClick: (_e, c2) => this.selectMachine(cand.key, c2),
-        }).pr(ICON_INSET);
+        }).pr(CHECK_INSET);
       };
 
       const columnH = Number(this.liveProps().columnH) || 0;
@@ -939,7 +942,7 @@ export default class KeepHandoff extends View {
                                   selectable: true,
                                   disabled: !enabled,
                                   onClick: (_e, c2) => this.pickHarness(row, c2),
-                                }).pr(ICON_INSET);
+                                }).pr(CHECK_INSET);
                               })
                             ).bg(c.chrome)
                           )
@@ -1156,7 +1159,60 @@ export default class KeepHandoff extends View {
                           )
                         )
                     )
-                    // A fact about the thread left behind, in the label column.
+                    // Only what stops the switch is open and filled; the rest folds into one line.
+                    .when(blockRows.length > 0, (x) =>
+                      x.child(
+                        v_flex()
+                          .w_full()
+                          .min_w(0)
+                          .flex_none()
+                          .px(UI.inset)
+                          .py(8)
+                          .gap(8)
+                          .bg(c.errorSurface)
+                          .children(blockRows)
+                      )
+                    )
+                    .when(warnings.length > 0, (x) =>
+                      x
+                        .child(
+                          this.settingRow(c, {
+                            id: "ho-caveats",
+                            icon: svg(I("alert-triangle")).size(UI.icon).flex_none().text_color(c.blocked),
+                            label: t(
+                              warnings.every(({ code }) => SETUP_ISSUES.has(code))
+                                ? "handoff.caveatsSetUp"
+                                : "handoff.caveats",
+                              { n: warnings.length, target: formatHostLabel(target) }
+                            ),
+                            caveat: true,
+                            expanded: this.showCaveats,
+                            onToggle: (c2) => {
+                              this.showCaveats = !this.showCaveats;
+                              c2.notify();
+                            },
+                          })
+                        )
+                        .when(this.showCaveats, (el) =>
+                          el.child(
+                            v_flex()
+                              .w_full()
+                              .min_w(0)
+                              .flex_none()
+                              .pl(UI.inset + UI.icon + 8)
+                              .pr(ICON_BTN_INSET)
+                              .pb(4)
+                              .gap(8)
+                              .children(
+                                warnings.map((issue) => {
+                                  const { title, hint } = handoffIssueText(issue, target);
+                                  return this.caveatRow(c, title, hint, ISSUE_COMMANDS[issue.code] ?? null);
+                                })
+                              )
+                          )
+                        )
+                    )
+                    // What becomes of the thread left behind, right above the buttons.
                     .child(
                       div()
                         .id("ho-source")
@@ -1170,8 +1226,6 @@ export default class KeepHandoff extends View {
                         .text_color(c.muted)
                         .child(fate)
                     )
-                    .when(blockRows.length > 0, (x) => x.child(this.notice(blockRows).bg(c.errorSurface)))
-                    .when(warnRows.length > 0, (x) => x.child(this.notice(warnRows)))
                 )
             )
           )

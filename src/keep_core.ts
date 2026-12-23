@@ -2811,6 +2811,90 @@ export function renderCompletion(
   });
 }
 
+/** What a thread's row says at its right end; see `resolveThreadStatus`. */
+export type ThreadStatus =
+  | { kind: "attention"; attention: keyof typeof ATTENTION_PILL; waited: string }
+  | { kind: "woke" }
+  | {
+      kind: "mark";
+      icon: string;
+      color: "blocked" | "error" | "working" | "dim";
+      label: string;
+      tooltip: string | null;
+    }
+  | { kind: "done"; unread: boolean; label: string }
+  | { kind: "age"; label: string };
+
+/**
+ * The one state a thread's row shows, for every list of threads. In a list titled Snoozed or Settled
+ * (`grouped`) the title says the shelf, so the row says whether the thread sleeps, and its time.
+ */
+export function resolveThreadStatus(
+  item: ResolvedSession,
+  { now, age, grouped }: { now: number; age: string; grouped: boolean }
+): ThreadStatus {
+  const mark = (
+    icon: string,
+    color: "blocked" | "error" | "working" | "dim",
+    label: string,
+    tooltip: string | null = null
+  ): ThreadStatus => ({ kind: "mark", icon, color, label, tooltip });
+  const shelf = item.snoozedActive
+    ? { icon: ACTION_ICON.snooze, title: t("shelf.titleSnoozed") }
+    : item.settled
+      ? { icon: ACTION_ICON.settle, title: t("shelf.titleSettled") }
+      : null;
+  const wakes = item.snoozedActive && item.snoozedUntil ? formatWakeIn(item.snoozedUntil - now) : null;
+  if (grouped && shelf) {
+    return item.isUnloaded
+      ? mark(ACTION_ICON.sleep, "dim", wakes ?? age, t("badge.sleeping"))
+      : mark(shelf.icon, "dim", wakes ?? age, shelf.title);
+  }
+  const badge = item.badge?.id;
+  if (badge && Object.hasOwn(ATTENTION_PILL, badge)) {
+    const waited = formatStatusAge(item.statusSince, now);
+    return { kind: "attention", attention: badge as keyof typeof ATTENTION_PILL, waited };
+  }
+  if (!item.isOwnBlocked && item.children?.attention) {
+    return mark("alert-circle", "blocked", t("sidebar.childWaitingBadge"));
+  }
+  if (item.children?.failed || item.recentFailedChildren?.length) {
+    return mark("x", "error", t("sidebar.childFailedBadge"));
+  }
+  if (badge === "working") return mark("spinner", "working", workingLabel(item.workingSince, now));
+  if (item.children?.working) {
+    return mark("spinner", "working", t("sidebar.childWorkingBadge", { n: item.children.working }));
+  }
+  if (item.primaryAttention?.kind === "woke") return { kind: "woke" };
+  // The shelf says more than the memory state: opening the thread leads to a decision about it.
+  if (shelf) return mark(shelf.icon, "dim", wakes ?? shelf.title, item.isUnloaded ? t("badge.sleeping") : null);
+  if (badge === "completed") return { kind: "done", unread: Boolean(item.unread), label: age || t("badge.shortDone") };
+  if (item.isUnloaded) return mark(ACTION_ICON.sleep, "dim", t("badge.sleeping"));
+  return { kind: "age", label: age };
+}
+
+/** `resolveThreadStatus` drawn in full, where nothing in it takes a click. */
+export function renderThreadRowStatus(
+  c: ThemePalette,
+  item: ResolvedSession,
+  opts: { now: number; age: string; grouped: boolean }
+): Element {
+  const id = `row-status-${item.tabId}`;
+  const status = resolveThreadStatus(item, opts);
+  switch (status.kind) {
+    case "attention":
+      return attentionPill(c, status.attention, { id, suffix: status.waited });
+    case "woke":
+      return zedPill(c, { label: t("badge.shortWoke"), icon: "bell", tone: "blocked", size: "xs" });
+    case "mark":
+      return renderThreadStatus(c, { ...status, id, color: c[status.color] });
+    case "done":
+      return renderCompletion(c, { id, unread: status.unread, label: status.label });
+    default:
+      return div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(status.label);
+  }
+}
+
 /** How long a thread has been working, as every list says it. */
 export function workingLabel(workingSince: number | null | undefined, now: number): string {
   return workingSince ? formatDurationCompact(Math.max(0, now - workingSince)) : t("badge.shortWork");
@@ -9827,7 +9911,7 @@ export function formatRelativeAge(ts: number | null | undefined, fmt = "relative
     return formatTimeClock(ts, fmt === "locale" ? "12h" : fmt);
   }
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (diffSec < 60) return t("time.now");
+  if (diffSec < 60) return t("time.underMin");
   const mins = Math.floor(diffSec / 60);
   if (mins < 60) return t("time.min", { n: mins });
   const hrs = Math.floor(mins / 60);
@@ -9841,13 +9925,12 @@ export function formatRelativeAge(ts: number | null | undefined, fmt = "relative
 export function formatSinceAge(ts: number | null | undefined, fmt = "relative", nowMs = Date.now()): string {
   const age = formatRelativeAge(ts, fmt, nowMs);
   if (!age || fmt === "12h" || fmt === "24h" || fmt === "locale") return age;
-  return age === t("time.now") ? t("common.justNow") : t("time.ago", { age });
+  return age === t("time.underMin") ? t("common.justNow") : t("time.ago", { age });
 }
 
-/** How long a thread has waited in its state, for a badge that ticks once a minute: "" under a minute
- *  or when the host gives no start time (herdr-app before 0.1.19). */
+/** How long a thread has waited in its state, for a badge that ticks once a minute: "" when the
+ *  host gives no start time (herdr-app before 0.1.19). */
 export function formatStatusAge(since: number | null | undefined, nowMs = Date.now()): string {
-  if (!since || nowMs - since < 60000) return "";
   return formatRelativeAge(since, "relative", nowMs);
 }
 

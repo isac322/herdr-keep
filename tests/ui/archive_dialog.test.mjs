@@ -236,6 +236,8 @@ describe("Archived threads", () => {
     m.render();
     await click(m, "archive-select-all");
     assert.equal(m.render().has("archive-bulk-restore"), false, "clearing drops picks the search hid");
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: "alpha" })).ok, true);
+    assert.equal(m.render().has("archive-select-all"), false, "one row needs no select all");
   });
 
   test("requires a second action before single or bulk deletion, and cancel does not delete", async () => {

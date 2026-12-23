@@ -244,14 +244,14 @@ export default class KeepSnooze extends View {
               input: this.input,
               cx,
               h: UI.dlgHeadH,
-              flush: true,
+              // The columns of the rows below.
+              px: UI.inset,
+              gap: 8,
               invalid: this.invalid,
               label: t("common.snooze"),
               placeholderIcon: ACTION_ICON.snooze,
-              inputPadX: UI.inset,
               trailing: h_flex()
                 .flex_none()
-                .pr(4)
                 .gap(8)
                 .items_center()
                 .when(until != null, (el) =>
@@ -272,7 +272,7 @@ export default class KeepSnooze extends View {
                     onClick: (_e, c2) => this.applyCustom(c2),
                   })
                 ),
-            })
+            }).pr(4)
           )
           .when(this.invalid, (el) =>
             el.child(

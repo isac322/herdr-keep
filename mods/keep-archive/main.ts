@@ -62,7 +62,7 @@ type SortMode = "recent" | "project";
 
 /** Room for the message of an empty list. */
 const EMPTY_H = 104;
-const TOOLBAR_H = UI.ctlH + 12;
+const TOOLBAR_H = UI.ctlH + 16;
 
 type ArchiveRow = {
   id: string;
@@ -323,7 +323,7 @@ export default class KeepArchive extends View {
     const meta = [
       this.sort === "project" ? null : row.project,
       remote ? formatHostLabel(remote) : null,
-      age ? t(age === t("time.now") ? "archive.ageNow" : "archive.age", { age }) : null,
+      age ? t(age === t("time.underMin") ? "archive.ageNow" : "archive.age", { age }) : null,
       worktree != null ? t(worktree ? "archive.worktreePresent" : "archive.worktreeRemoved") : null,
     ]
       .filter(Boolean)
@@ -510,8 +510,9 @@ export default class KeepArchive extends View {
     }
     const picked = this.selected.size ? rows.filter(({ id }) => this.selected.has(id)) : [];
     const toast = this.toast;
+    const showSelectAll = visible.length > 1 || (visible.length === 1 && picked.length > 0);
     const listH =
-      UI.listRowH +
+      (showSelectAll ? UI.listRowH : 0) +
       visible.length * UI.listRowH +
       groups * UI.sectionHeadH +
       Math.max(0, groups - 1) * UI.groupGap +
@@ -538,16 +539,15 @@ export default class KeepArchive extends View {
         h_flex()
           .flex_none()
           .w_full()
-          .pr(UI.inset)
-          .gap(UI.inset)
-          .bg(c.chrome)
+          .h(TOOLBAR_H + 1)
+          .px(UI.inset)
+          .gap(8)
           .border_b(1)
-          .border_color(c.borderSubtle)
+          .border_color(c.ruleOnPopover)
           .items_center()
           .child(
             zedSearchBar(c, {
               id: "archive-search",
-              onChrome: true,
               input: this.search,
               label: search,
               placeholder: search,
@@ -556,8 +556,7 @@ export default class KeepArchive extends View {
               minW: 172,
               onClear: (c2) => this.clearSearch(c2),
             })
-              // From the edge of the dialog, so its text starts where the titles below do.
-              .h(TOOLBAR_H)
+              .h(UI.ctlH)
               .tooltip(search)
           )
           .child(
@@ -576,7 +575,7 @@ export default class KeepArchive extends View {
             ).tooltip(t("archive.sort"))
           )
       )
-      .when(items.length > 0, (el) => el.child(this.renderSelectAll(c, picked.length, visible)))
+      .when(showSelectAll, (el) => el.child(this.renderSelectAll(c, picked.length, visible)))
       .child(
         items.length
           ? zedScrollRegion(v_flex(), "archive-list", this.scroll, {

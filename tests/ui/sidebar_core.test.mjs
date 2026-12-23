@@ -2891,7 +2891,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         walkTree(findById(view.render(cx), `th-item-${id}`).node, (n) => {
           const p = nodeProps(n);
           if (p?.w === 6 && p?.h === 6 && "rounded_full" in p) dot = true;
-          const icon = /(spinner|moon|tray-down)\.svg$/.exec(p?.src || "")?.[1];
+          const icon = /(spinner|moon|tray-down|alarm-clock)\.svg$/.exec(p?.src || "")?.[1];
           const text = nodeChildren(n).find((ch) => typeof ch === "string");
           if (icon) marks.push([icon, p.text_color]);
           else if (p?.text_size === core.UI.fsMeta && /\d/.test(text || "")) marks.push(["time", p.text_color]);
@@ -2907,7 +2907,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       ]);
       assert.equal(working.title, c.muted, "Only the title recedes");
       assert.ok(!working.dot);
-      assert.deepEqual(read("tb4").marks, [["time", c.dim]]);
+      assert.deepEqual(read("tb4").marks, [
+        ["alarm-clock", c.dim],
+        ["time", c.dim],
+      ]);
       patch("tb4", { residency: "unloaded", unloadedAt: now - 30_000 });
       const asleep = read("tb4");
       assert.deepEqual(asleep.marks, [
@@ -2925,6 +2928,28 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     } finally {
       view.close();
     }
+  });
+
+  test("A shelved thread shows its sleep under the shelf's title and the shelf anywhere else", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core } = drv;
+    const now = drv.now();
+    const icon = (item, grouped) => {
+      const status = core.resolveThreadStatus({ tabId: "tx", ...item }, { now, age: "3m", grouped });
+      return [status.icon, status.label];
+    };
+    const { settle, snooze, sleep } = core.ACTION_ICON;
+    const settled = { settled: true };
+    const snoozed = { snoozedActive: true, snoozedUntil: now + 3_600_000 };
+    const asleep = { isUnloaded: true, badge: { id: "sleeping" } };
+    const wakes = core.formatWakeIn(3_600_000);
+    assert.deepEqual(icon(settled, true), [settle, "3m"]);
+    assert.deepEqual(icon({ ...settled, ...asleep }, true), [sleep, "3m"]);
+    assert.deepEqual(icon({ ...settled, ...asleep }, false), [settle, core.t("shelf.titleSettled")]);
+    assert.deepEqual(icon(snoozed, true), [snooze, wakes]);
+    assert.deepEqual(icon({ ...snoozed, ...asleep }, true), [sleep, wakes]);
+    assert.deepEqual(icon(asleep, false), [sleep, core.t("badge.sleeping")]);
   });
 
   test("Search tells shelved threads, the open thread and the picked result apart and marks the match", () => {

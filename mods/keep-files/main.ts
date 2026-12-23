@@ -666,6 +666,28 @@ export default class KeepFiles extends View {
                 .items_center()
                 .justify_between()
                 .gap(8)
+                .when(Boolean(this.cwd), (el) =>
+                  el.child(
+                    // Leads the path it climbs. Its icon stands on the entries' icon column, the path on their names.
+                    div()
+                      .flex_none()
+                      .mx(-(UI.iconBtn - UI.icon) / 2)
+                      .child(
+                        zedIconBtn(c, {
+                          id: "files-up",
+                          icon: "arrow-up",
+                          tip: t("files.parentFolder"),
+                          disabled: this.cwd === "/" || isWindowsDriveRoot(this.cwd),
+                          onClick: (_e, c2) => {
+                            c2.spawn(async (c3) => {
+                              await this.loadFiles(parentDir(this.cwd), c3);
+                              c3.notify();
+                            });
+                          },
+                        })
+                      )
+                  )
+                )
                 .child(
                   h_flex()
                     .id("files-crumb")
@@ -674,7 +696,6 @@ export default class KeepFiles extends View {
                     .gap(8)
                     .items_center()
                     .when(Boolean(this.cwd), (el) => el.tooltip(this.cwd || ""))
-                    .child(svg(I("folder")).size(UI.icon).flex_none().text_color(c.muted))
                     .when(Boolean(this.machine), (el) =>
                       el.child(
                         renderHostPill(c, {
@@ -708,21 +729,6 @@ export default class KeepFiles extends View {
                   h_flex()
                     .flex_none()
                     .gap(4)
-                    .when(Boolean(this.cwd && this.cwd !== "/" && !isWindowsDriveRoot(this.cwd)), (el) =>
-                      el.child(
-                        zedIconBtn(c, {
-                          id: "files-up",
-                          icon: "arrow-up",
-                          tip: t("files.parentFolder"),
-                          onClick: (_e, c2) => {
-                            c2.spawn(async (c3) => {
-                              await this.loadFiles(parentDir(this.cwd), c3);
-                              c3.notify();
-                            });
-                          },
-                        })
-                      )
-                    )
                     .when(awayFromRoot, (el) =>
                       el.child(
                         zedIconBtn(c, {

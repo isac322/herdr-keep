@@ -59,7 +59,6 @@ import {
   zedRailRow,
   zedKbd,
   formatRelativeAge,
-  formatStatusAge,
   copyToClipboard,
   showToast,
   getState,
@@ -70,15 +69,10 @@ import {
   splitLaunchAgents,
   renderLaunchBar,
   LAUNCH_BAR_H,
-  renderThreadStatus,
-  renderCompletion,
   renderPinMark,
-  workingLabel,
-  formatWakeIn,
+  renderThreadRowStatus,
   isWindowVisible,
-  ACTION_ICON,
   activeUrgency,
-  attentionPill,
   machineIcon,
   zedNotice,
   getMachineHealth,
@@ -1308,53 +1302,6 @@ export default class KeepProjectHome extends View {
     );
   }
 
-  /** What the thread is doing and since when, with the sidebar's signals. */
-  private threadStatus(c: ThemePalette, { view, updatedAt, attentionKind }: ThreadRow): Element {
-    const quiet = (text: string) => div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(text);
-    if (attentionKind === "woke") {
-      return zedPill(c, {
-        label: t("badge.shortWoke"),
-        icon: "bell",
-        tone: "blocked",
-        size: "xs",
-        fontWeight: "semibold",
-      });
-    }
-    if (attentionKind) return attentionPill(c, attentionKind, { suffix: formatStatusAge(view.statusSince) });
-    const now = Date.now();
-    const age = formatRelativeAge(updatedAt);
-    if (view.snoozedActive && view.snoozedUntil) {
-      return renderThreadStatus(c, {
-        icon: ACTION_ICON.snooze,
-        color: c.dim,
-        label: formatWakeIn(view.snoozedUntil - now),
-      });
-    }
-    if (view.settled) return renderThreadStatus(c, { icon: ACTION_ICON.settle, color: c.dim, label: age });
-    if (!view.isOwnBlocked && view.children?.attention) {
-      return renderThreadStatus(c, { icon: "alert-circle", color: c.blocked, label: t("sidebar.childWaitingBadge") });
-    }
-    if (view.children?.failed || view.recentFailedChildren?.length) {
-      return renderThreadStatus(c, { icon: "x", color: c.error, label: t("sidebar.childFailedBadge") });
-    }
-    if (view.badge?.id === "working") {
-      return renderThreadStatus(c, {
-        icon: "spinner",
-        color: c.working,
-        label: workingLabel(view.workingSince, now),
-      });
-    }
-    if (view.children?.working) {
-      const label = t("sidebar.childWorkingBadge", { n: view.children.working });
-      return renderThreadStatus(c, { icon: "spinner", color: c.working, label });
-    }
-    if (view.badge?.id === "completed") return renderCompletion(c, { unread: Boolean(view.unread), label: age });
-    if (view.isUnloaded) {
-      return renderThreadStatus(c, { icon: ACTION_ICON.sleep, color: c.dim, label: t("badge.sleeping") });
-    }
-    return quiet(age);
-  }
-
   /**
    * One line, and a second one only for what differs from the page: another branch or another machine.
    * Every state sits in one column at the right end of the first line.
@@ -1397,7 +1344,13 @@ export default class KeepProjectHome extends View {
           .gap(6)
           .items_center()
           .when(Boolean(row.view.pinned), (el) => el.child(renderPinMark(c).id(`ph-th-pin-${row.tabId}`)))
-          .child(this.threadStatus(c, row))
+          .child(
+            renderThreadRowStatus(c, row.view, {
+              now: Date.now(),
+              age: formatRelativeAge(row.updatedAt),
+              grouped: dormant,
+            })
+          )
       );
     let lines = v_flex().w_full().min_w(0).child(titleLine);
     if (twoLines) {

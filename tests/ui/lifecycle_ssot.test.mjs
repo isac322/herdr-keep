@@ -4114,6 +4114,24 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         "28a: deduplicates session_busy issue banner when Busy strip is shown"
       );
       assert.ok(khText1.includes("Queue switch"), "28a: default busy CTA is Queue switch");
+
+      // Caveats fold into one line; a problem that stops the switch stays open
+      const issuesBefore = kh28.view.preflight.issues;
+      const issue = (severity, code) => ({ severity, code, title: code, detail: "" });
+      const khTextWith = (issues) => {
+        kh28.view.preflight.issues = issues;
+        return collectText(kh28.view.render(kh28.cx)).join(" ");
+      };
+      const setUp = [issue("warn", "linux_linger_disabled"), issue("warn", "gh_auth_missing")];
+      const folded = khTextWith(setUp);
+      assert.ok(folded.includes("2 things to set up on") && !folded.includes("gh auth login"), "28a: caveats fold");
+      clickElement(kh28.view.render(kh28.cx), "ho-caveats");
+      assert.ok(khTextWith(setUp).includes("gh auth login"), "28a: the line opens to the commands");
+      clickElement(kh28.view.render(kh28.cx), "ho-caveats");
+      const mixed = khTextWith([issue("warn", "claude_cross_os_strip"), issue("block", "git_in_progress")]);
+      assert.ok(mixed.includes("1 thing to know about"), "28a: nothing to set up for this one");
+      assert.ok(mixed.includes(core.t("handoff.issue.git_in_progress")), "28a: a blocking problem shows open");
+      kh28.view.preflight.issues = issuesBefore;
       clickElement(khTree1, "ho-busy-now");
       const khTreeNow = kh28.view.render(kh28.cx);
       assert.ok(

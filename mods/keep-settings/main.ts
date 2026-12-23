@@ -462,82 +462,63 @@ function lcPresetValue(patch: Record<string, any>, key: string): any {
 }
 
 const lcCleanupOn = (v: LcVals): boolean => v.wcOn && (v.wcSettledDays != null || v.wcOnMerge || v.wcUnchanged);
-/** What cleanup does with a matching thread, for a preset card. */
-function lcCleanupName(action: string): string {
-  return action === "archive_thread"
-    ? t("settings.lcChipCleanupArchive")
-    : action === "worktree_only"
-      ? t("settings.lcChipCleanupWorktree")
-      : t("settings.lcChipCleanupDelete");
-}
-
-/** What a preset does, value by value: settle · sleep · removal. A card names two, its tooltip all. */
-function lcPresetParts(v: LcVals) {
-  const settle =
-    v.settleDays != null
-      ? t("settings.lcPillSettleDays", { n: v.settleDays })
-      : v.settleOnMerge
-        ? t("settings.lcPillSettlePr")
-        : t("settings.lcPillSettleOff");
-  const sleep = v.unloadSettled ? t("settings.lcPillSleepSecs", { n: v.grace }) : t("settings.lcPillSleepOff");
-  const rules = lcCleanupOn(v);
-  const act = t(
-    v.action === "archive_thread"
-      ? "settings.lcActArchive"
-      : v.action === "worktree_only"
-        ? "settings.lcActWorktree"
-        : "settings.lcActDelete"
-  );
-  const gone = rules
-    ? v.wcSettledDays != null
-      ? t("settings.lcPillGoneDays", { n: v.wcSettledDays, act })
-      : t("settings.lcPillGoneRules", { act })
-    : t("settings.lcPillGoneOff");
+/** The line of a preset card: Settle · Sleep · Cleanup, the same on every card so they compare. */
+function lcPresetLine(v: LcVals): string {
+  const off = t("settings.lcValOff");
+  const settle = v.settleDays != null ? t("settings.lcValDays", { n: v.settleDays }) : v.settleOnMerge ? "PR" : off;
+  const sleep = v.unloadSettled ? t("settings.lcSecs", { n: v.grace }) : off;
+  const cleanup = !v.wcOn
+    ? off
+    : v.wcSettledDays != null
+      ? t("settings.lcValDays", { n: v.wcSettledDays })
+      : v.wcOnMerge
+        ? "PR"
+        : v.wcOnDelete || v.wcOnClose
+          ? t("settings.lcValOnClose")
+          : off;
   return [
-    {
-      label: t("settings.lcPillSettleShort", {
-        value:
-          v.settleDays != null
-            ? t("settings.lcValDays", { n: v.settleDays })
-            : v.settleOnMerge
-              ? "PR"
-              : t("settings.lcValOff"),
-      }),
-      tooltip: settle,
-    },
-    {
-      label: t("settings.lcPillSleepShort", {
-        value: v.unloadSettled ? t("settings.lcSecs", { n: v.grace }) : t("settings.lcValOff"),
-      }),
-      tooltip: sleep,
-    },
-    {
-      label:
-        v.wcSettledDays != null
-          ? t("settings.lcPillGoneShort", { act: lcCleanupName(v.action), n: v.wcSettledDays })
-          : lcCleanupName(v.action),
-      tooltip: gone,
-    },
-  ];
-}
-
-/** What happens to worktrees, after the values that speak of threads. */
-function lcWorktreeLine(v: LcVals): string {
-  const cleanup = lcCleanupOn(v);
-  const del = v.wcOn && v.wcOnDelete;
-  const close = v.wcOn && v.wcOnClose;
-  // Archive and delete are both cleanup, so a cleanup rule covers the delete trigger in this short line.
-  if (cleanup) return t(close ? "settings.lcWtOnCleanupOrClose" : "settings.lcWtOnCleanup");
-  if (del) return t(close ? "settings.lcWtOnDeleteOrClose" : "settings.lcWtOnDelete");
-  return t(close ? "settings.lcWtOnClose" : "settings.lcWtKept");
+    t("settings.lcPillSettleShort", { value: settle }),
+    t("settings.lcPillSleepShort", { value: sleep }),
+    t("settings.lcPillCleanupShort", { value: cleanup }),
+  ].join(" · ");
 }
 
 // The worktree "settled for" steppers can show "0 days (now)", wider than the default value well.
 const WC_DAYS_STEPPER_W = 96;
 
-/** Every value of a preset in words, for a tooltip. */
+/** Every effect of these values in words, one per line, for a tooltip. */
 function lcAllValues(v: LcVals): string {
-  return [...lcPresetParts(v).map((p) => p.tooltip), lcWorktreeLine(v)].join(" · ");
+  const out: string[] = [];
+  if (v.settleDays != null) out.push(t("settings.lcPillSettleDays", { n: v.settleDays }));
+  if (v.settleOnMerge) out.push(t("settings.lcPillSettlePr"));
+  if (out.length === 0) out.push(t("settings.lcPillSettleOff"));
+  if (v.settleDays != null && v.keepPr) out.push(t("settings.lcKeepPrTitle"));
+  out.push(v.unloadSettled ? t("settings.lcPillSleepSecs", { n: v.grace }) : t("settings.lcPillSleepOff"));
+  if (v.unloadSnoozed) out.push(t("settings.lcSnzSleepTitle"));
+  if (lcCleanupOn(v)) {
+    const act =
+      v.action === "archive_thread"
+        ? "settings.lcActArchive"
+        : v.action === "worktree_only"
+          ? "settings.lcActWorktree"
+          : "settings.lcActDelete";
+    const when = [
+      v.wcSettledDays != null && t("settings.lcWhenDays", { n: v.wcSettledDays }),
+      v.wcOnMerge && t("settings.lcWhenMerged"),
+      // Behind a wait it reaches only archived threads earlier than the days do.
+      v.wcUnchanged && t(v.wcSettledDays ? "settings.lcWhenArchivedUnchanged" : "settings.lcWhenUnchanged"),
+    ];
+    out.push(`${t(act)}: ${when.filter(Boolean).join(", ")}`);
+  } else out.push(t("settings.lcPillGoneOff"));
+  const del = v.wcOn && v.wcOnDelete;
+  const close = v.wcOn && v.wcOnClose;
+  if (del || close) {
+    out.push(t(del && close ? "settings.lcWtOnDeleteOrClose" : del ? "settings.lcWtOnDelete" : "settings.lcWtOnClose"));
+  }
+  if (del || close || lcCleanupOn(v)) {
+    out.push(t("settings.lcPillProtect", { value: t(LC_KEEP_SHORT[v.keepWhen] || "settings.lcKeepUncommShort") }));
+  } else out.push(t("settings.lcWtKept"));
+  return out.join("\n");
 }
 
 /** What cleanup can do with a settled thread: its short label and what it means. */
@@ -736,9 +717,9 @@ function searchEntries(): SearchEntry[] {
     sy(HO, "set-ho-cross-agent", "handoffCrossAgent", "handoffCrossAgentDesc", "aliasAgents", HO_ADV),
     sy(HO, "set-ho-gitignored", "handoffGitignoredPolicy", "handoffGitignoredDesc", "aliasHandoff", HO_ADV),
     sy("set-card-agents", null, "cardAgentsTitle", "cardAgentsSub", "aliasAgents"),
-    sy("set-host-utility-bar", null, "cardHostTitle", null, "aliasHost"),
-    sy("set-host-utility-bar", null, "herdrLook", null, "aliasHost"),
-    sy("set-host-utility-bar", null, "herdrAlerts", null, "aliasHost"),
+    sy("set-host-utility-bar", "set-host", "cardHostTitle", "herdrHostDesc", "aliasHost"),
+    sy("set-host-utility-bar", "set-host", "herdrLook", null, "aliasHost"),
+    sy("set-host-utility-bar", "set-host", "herdrAlerts", null, "aliasHost"),
   ];
 }
 
@@ -2755,20 +2736,20 @@ export default class KeepSettings extends View {
     ];
   }
 
-  /** Lifecycle presets: three cards, each a sentence and two values. */
+  /** Lifecycle presets: three cards, each a sentence and the same three values. */
   renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
     const active = this.getActivePolicyPreset(ms);
     const line = (text: string) =>
       div().w_full().text_size(UI.fsSub).line_height("18px").text_color(c.muted).child(text);
-    const lines = (id: string, sentence: string, values: LcVals) => {
-      const [settle, sleep, gone] = lcPresetParts(values);
-      return v_flex()
+    const lines = (id: string, sentence: string, values: LcVals) =>
+      v_flex()
         .id(`set-preset-${id}-values`)
         .w_full()
+        .flex_1()
+        .justify_between()
         .tooltip(lcAllValues(values))
         .child(line(sentence))
-        .child(line([settle, lcCleanupOn(values) ? gone : sleep].map((p) => p.label).join(" · ")));
-    };
+        .child(line(lcPresetLine(values)));
     const cards = POLICY_PRESETS.map((p) => {
       const on = active === p.id;
       const pv = lcVals(lcWithPatch(ms, p.patch));
@@ -5504,21 +5485,31 @@ export default class KeepSettings extends View {
           run("app.settings", section);
         },
       });
-    const hostCard = this.section(c, {
-      id: "set-host-utility-bar",
-      title: t("settings.cardHostTitle"),
-      rightEl: h_flex()
-        .gap(8)
-        .child(hostBtn("set-host-look", t("settings.herdrLook"), { section: "appearance" }))
-        .child(hostBtn("set-host-alerts", t("settings.herdrAlerts"), { section: "notifications" }))
-        .child(
-          hostBtn(
-            "set-m-manage-native",
-            appKey ? t("settings.herdrAllWithKey", { key: appKey }) : t("settings.herdrAll"),
-            {}
+    const hostCard = v_flex()
+      .id("set-host-utility-bar")
+      .w_full()
+      .child(
+        card(
+          c,
+          this.row(
+            c,
+            "set-host",
+            t("settings.cardHostTitle"),
+            t("settings.herdrHostDesc"),
+            h_flex()
+              .gap(8)
+              .child(hostBtn("set-host-look", t("settings.herdrLook"), { section: "appearance" }))
+              .child(hostBtn("set-host-alerts", t("settings.herdrAlerts"), { section: "notifications" }))
+              .child(
+                hostBtn(
+                  "set-m-manage-native",
+                  appKey ? t("settings.herdrAllWithKey", { key: appKey }) : t("settings.herdrAll"),
+                  {}
+                )
+              )
           )
-        ),
-    });
+        )
+      );
 
     return [
       ["set-card-machines", machinesCard],
