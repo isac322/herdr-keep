@@ -392,11 +392,10 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
           const expected = bottom ? 42 : 73;
           assert.equal(nodeProps(findById(tree, `th-item-${id}`).node).h, expected);
           assert.equal(view._motionPrev.get(id).h, expected);
-          assert.equal(nodeProps(findById(tree, `sb-shelf-body-${sec}`).node).h, expected);
-          nodeHandler(findById(tree, `sb-shelf-content-${sec}`).node, "size_change")(
-            { width: 312, height: expected },
-            cx
-          );
+          // The last shelf keeps 6px free under its last row.
+          const bodyH = sec === "settled" ? expected + 6 : expected;
+          assert.equal(nodeProps(findById(tree, `sb-shelf-body-${sec}`).node).h, bodyH);
+          nodeHandler(findById(tree, `sb-shelf-content-${sec}`).node, "size_change")({ width: 312, height: bodyH }, cx);
         }
         assert.equal(view._moves.size, 0);
       }

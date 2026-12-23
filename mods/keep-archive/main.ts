@@ -62,6 +62,7 @@ type SortMode = "recent" | "project";
 
 /** Room for the message of an empty list. */
 const EMPTY_H = 104;
+const TOOLBAR_H = UI.ctlH + 12;
 
 type ArchiveRow = {
   id: string;
@@ -384,7 +385,6 @@ export default class KeepArchive extends View {
             icon: ACTION_ICON.delete,
             tip: t("archive.deleteThread", { title: row.title }),
             size: "sm",
-            quiet: true,
             disabled: this.busy,
             onClick: (_ev, cx) => this.confirmDelete([row], cx),
           })
@@ -503,16 +503,21 @@ export default class KeepArchive extends View {
         items.push(
           v_flex()
             .flex_none()
-            .child(zedSectionHead(c, { id: `archive-group-${row.projectKey}`, label: row.project }))
+            .child(zedSectionHead(c, { id: `archive-group-${row.projectKey}`, label: row.project, spaced: groups > 1 }))
             .child(item)
         );
       } else items.push(item);
     }
     const picked = this.selected.size ? rows.filter(({ id }) => this.selected.has(id)) : [];
     const toast = this.toast;
-    const listH = UI.listRowH + visible.length * UI.listRowH + groups * UI.sectionHeadH + UI.menuPadY * 2;
+    const listH =
+      UI.listRowH +
+      visible.length * UI.listRowH +
+      groups * UI.sectionHeadH +
+      Math.max(0, groups - 1) * UI.groupGap +
+      UI.menuPadY * 2;
     const footH = ((picked.length ? 1 : 0) + (toast ? 1 : 0)) * UI.dlgActionH;
-    this.fitH = UI.dlgHeadH + UI.inputH + 17 + (items.length ? listH : EMPTY_H) + footH + 2;
+    this.fitH = UI.dlgHeadH + TOOLBAR_H + 1 + (items.length ? listH : EMPTY_H) + footH + 2;
     const undo = t("common.undo");
     const search = t("archive.search");
 
@@ -533,10 +538,8 @@ export default class KeepArchive extends View {
         h_flex()
           .flex_none()
           .w_full()
-          .flex_wrap()
-          .px(UI.inset)
-          .py(8)
-          .gap(8)
+          .pr(UI.inset)
+          .gap(UI.inset)
           .bg(c.chrome)
           .border_b(1)
           .border_color(c.borderSubtle)
@@ -552,7 +555,10 @@ export default class KeepArchive extends View {
               flex: true,
               minW: 172,
               onClear: (c2) => this.clearSearch(c2),
-            }).tooltip(search)
+            })
+              // From the edge of the dialog, so its text starts where the titles below do.
+              .h(TOOLBAR_H)
+              .tooltip(search)
           )
           .child(
             zedSeg(
@@ -566,8 +572,7 @@ export default class KeepArchive extends View {
               (mode, c2) => {
                 this.sort = mode;
                 this.resetScroll(c2);
-              },
-              { h: UI.inputH }
+              }
             ).tooltip(t("archive.sort"))
           )
       )

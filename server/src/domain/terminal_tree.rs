@@ -61,9 +61,7 @@ fn pane_observation_from_core(
     let status_msg = term.and_then(|t| t.status_msg.as_deref());
     let status_progress = term.and_then(|t| t.status_progress);
     let working_since = term.and_then(|t| t.working_since).unwrap_or(now_ms);
-    let since_ms = term
-        .and_then(|t| t.working_since.or(t.changed_at))
-        .or(Some(now_ms));
+    let since_ms = term.and_then(|t| t.working_since.or(t.status_since));
 
     let mut activity = ActivityState::from_wire(
         &norm,
@@ -590,7 +588,7 @@ impl LiveTerminalForest {
                 exit_code: term.exit_code,
                 reason: term.reason.clone(),
                 working_since: term.working_since,
-                changed_at: term.changed_at,
+                changed_at: term.status_since,
                 created_ms: term.created_ms,
                 is_cross_project,
                 is_cross_worktree,
@@ -1012,6 +1010,78 @@ mod tests {
         assert_eq!(attn.source, "child");
         assert!(!view.guards.can_archive);
         assert!(view.guards.settle_needs_cascade_confirm);
+    }
+
+    #[test]
+    fn waiting_time_starts_with_the_status_and_never_moves_with_the_clock() {
+        let agg = SessionAggregate::new_default("tb1", 100);
+        let sessions = BTreeMap::from([("tb1".into(), agg.clone())]);
+        let since = |snap: &CoreSnapshot, now: i64| {
+            let mut forest = LiveTerminalForest::default();
+            forest.rebuild(snap, &sessions, &BTreeMap::new(), &BTreeMap::new(), now);
+            let attention = forest.project_session(&agg, None, now).primary_attention;
+            let attention = attention.expect("attention");
+            (attention.source, attention.since_ms)
+        };
+        let wait = |snap: &mut CoreSnapshot, addr: &str, status_ms: serde_json::Value| {
+            let parent = snap.terminals[addr].parent.clone();
+            let term = crate::core_client::parse_terminal(&serde_json::json!({
+                "address": addr, "parent": parent, "state": "live", "cwd": "/tmp/repo",
+                "foreground": { "name": "claude", "argv": ["claude"] },
+                "status": { "app": "claude", "state": "blocked", "kind": "permission" },
+                "status_ms": status_ms,
+            }));
+            snap.terminals
+                .insert(addr.into(), term.expect("parse terminal"));
+        };
+
+        let mut snap = mk_snap();
+        wait(&mut snap, "t-sub-2", 300.into());
+        assert_eq!(since(&snap, 5_000), ("child".into(), Some(300)));
+
+        snap.terminals.remove("t-sub-1");
+        snap.terminals.remove("t-sub-2");
+        wait(&mut snap, "t-lead", 200.into());
+        assert_eq!(since(&snap, 5_000), ("self".into(), Some(200)));
+        assert_eq!(since(&snap, 65_000), ("self".into(), Some(200)));
+
+        wait(&mut snap, "t-lead", serde_json::Value::Null);
+        assert_eq!(since(&snap, 5_000), ("self".into(), None));
+    }
+
+    #[test]
+    fn idle_pane_time_does_not_backdate_work_in_another_pane() {
+        let mut snap = mk_snap();
+        snap.panes.push(CorePane {
+            pane: "p2".into(),
+            tab: "tb1".into(),
+            space: "sp1".into(),
+            terminal: Some("t-idle".into()),
+            cwd: "/tmp/repo".into(),
+            ..Default::default()
+        });
+        let lead = snap.terminals.get_mut("t-lead").unwrap();
+        lead.status = "working".into();
+        lead.working_since = Some(400);
+        snap.terminals.insert(
+            "t-idle".into(),
+            CoreTerminal {
+                address: "t-idle".into(),
+                status: "idle".into(),
+                status_since: Some(100),
+                term_state: "live".into(),
+                program: "claude".into(),
+                ..Default::default()
+            },
+        );
+        let agg = SessionAggregate::new_default("tb1", 50);
+        let sessions = BTreeMap::from([("tb1".into(), agg.clone())]);
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(&snap, &sessions, &BTreeMap::new(), &BTreeMap::new(), 500);
+        assert_eq!(
+            forest.project_session(&agg, None, 500).working_since,
+            Some(400)
+        );
     }
 
     #[test]

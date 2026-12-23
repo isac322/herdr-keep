@@ -373,6 +373,43 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
+  test("The pin stands just before the status in cards and one-line rows", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, open } = mountList(drv, 2, 900);
+    try {
+      core.mutateState((d) => {
+        d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
+          shelf: "pinned",
+          pinnedAt: drv.now(),
+          ownActivity: "working",
+          effectiveActivity: "working",
+          isWorkingEffective: true,
+          workingSince: drv.now(),
+        });
+      });
+      for (const boringSidebarEnabled of [false, true]) {
+        core.updateSettings({ boringSidebarEnabled });
+        const marks = [];
+        walkTree(findById(open("r0"), "th-item-r1").node, (n) => {
+          const icon = path.basename(nodeProps(n)?.src || "");
+          const text = nodeChildren(n).find((ch) => typeof ch === "string");
+          if (icon === "pin.svg") marks.push("pin");
+          else if (icon === "spinner.svg") marks.push("status");
+          else if (text === "r1") marks.push("title");
+          else if (text === "alpha") marks.push("project");
+        });
+        assert.deepEqual(
+          marks,
+          boringSidebarEnabled ? ["title", "pin", "status"] : ["project", "pin", "status", "title"]
+        );
+      }
+    } finally {
+      view.close();
+    }
+  });
+
   test("Pinned cards scrolled away leave a row that brings them back", async () => {
     const drv = createUiDriver({ virtualClock: true });
     activeDrv = drv;
@@ -430,13 +467,13 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const shut = open("r0");
       assert.deepEqual([shelfRows(shut), bodyH(shut)], [[], 0]);
       const held = open("r2");
-      assert.deepEqual([shelfRows(held), bodyH(held)], [["th-item-r2"], 42]);
+      assert.deepEqual([shelfRows(held), bodyH(held)], [["th-item-r2"], 48], "6px stay free under the last row");
       const heldHead = drv.collectText(drv.findById(held, "sec-hdr-settled").node);
       assert.ok(heldHead.includes("2") && heldHead.includes(drv.core.t("sidebar.showMore", { n: 1 })));
       assert.equal(drv.findById(held, "sb-dock-sash").node, null, "One held row needs no sash");
       drv.clickElement(held, "sb-more-settled");
       const opened = open("r2");
-      assert.deepEqual([shelfRows(opened).length, bodyH(opened)], [2, 84]);
+      assert.deepEqual([shelfRows(opened).length, bodyH(opened)], [2, 90]);
       const chevron = (tree) => {
         const srcs = [];
         walkTree(drv.findById(tree, "sec-hdr-settled").node, (n) => {
@@ -1668,7 +1705,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         if (method === "session.resume") {
           return {
             resumed: true,
-            session: mkSessionView({ id: "tb3", spaceId: "sp1", shelf: "active", residency: "live" }),
+            session: params.unsettle
+              ? mkSessionView({ id: "tb3", spaceId: "sp1", shelf: "active", residency: "live" })
+              : core.getState().sessions.tb3,
           };
         }
         return { ok: true };
@@ -1698,11 +1737,23 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(
         !dmIds.includes("dormant-delete") &&
           dmIds.includes("dormant-resume-primary") &&
-          dmIds.includes("dormant-resume-keep"),
-        "keep-dormant settled status strip renders both resume choices; Delete is in the thread menu"
+          dmIds.includes("dormant-resume-more"),
+        "keep-dormant settled status strip renders one split Resume button; Delete is in the thread menu"
       );
       assert.ok(dmTxt.includes(core.t("dormant.promptHintActive")), "keep-dormant renders shortcut resume hint");
-      clickElement(dmTree, "dormant-resume-primary");
+      drv.pressKey(dmTree, "keep-dormant-pane", "down");
+      drv.pressKey(dmView.render(dmCx), "keep-dormant-pane", "enter");
+      await flushAsync();
+      await flushAsync();
+      const keepCall = dmResumeRpc.find((c) => c.method === "session.resume");
+      assert.ok(keepCall && !keepCall.params.unsettle, "Enter in the arrow's menu resumes and leaves it settled");
+      assert.ok(!collectIds(dmView.render(dmCx)).includes("dormant-resume-keep"), "the menu closes with its action");
+      // The mock starts no agent, so end this resume by hand before the next one.
+      host.shared.set("keep.rpcActionFlight", []);
+      core.mutateState((d) => {
+        delete d.sessions.tb3.resuming;
+      });
+      clickElement(dmView.render(dmCx), "dormant-resume-primary");
       await flushAsync();
       await flushAsync();
       assert.ok(
@@ -2840,7 +2891,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         walkTree(findById(view.render(cx), `th-item-${id}`).node, (n) => {
           const p = nodeProps(n);
           if (p?.w === 6 && p?.h === 6 && "rounded_full" in p) dot = true;
-          const icon = /(spinner|moon)\.svg$/.exec(p?.src || "")?.[1];
+          const icon = /(spinner|moon|tray-down)\.svg$/.exec(p?.src || "")?.[1];
           const text = nodeChildren(n).find((ch) => typeof ch === "string");
           if (icon) marks.push([icon, p.text_color]);
           else if (p?.text_size === core.UI.fsMeta && /\d/.test(text || "")) marks.push(["time", p.text_color]);
@@ -2866,8 +2917,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(!asleep.dot);
       assert.deepEqual(
         read("tb3").marks.map(([kind]) => kind),
-        ["time"],
-        "A row awake holds no room for a moon"
+        ["tray-down", "time"],
+        "A settled row awake says that it is settled"
       );
       core.updateSettings({ uxCompactShelfRows: false });
       assert.deepEqual(read("tb4").marks, asleep.marks, "Full shelf cards use the same order and tones");
@@ -3049,7 +3100,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         nodeHandler(findById(open("r0"), "keep-sidebar-root").node, "size_change")({ width: 312, height }, cx);
         return nodeProps(findById(view.render(cx), "sb-shelf-body-working").node);
       };
-      assert.equal(body(900).h, 84);
+      assert.equal(body(900).h, 90);
       core.mutateState((d) => {
         d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
           shelf: "pinned",
@@ -3064,7 +3115,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(headText().includes(`3 · ${core.t("sidebar.pinnedAbove", { n: 1 })}`));
       const hover = (on) => nodeHandler(findById(view.render(cx), "sb-top-region").node, "hover")(on, cx);
       hover(true);
-      assert.equal(body(560).h, 84, "The shelf does not move under the pointer");
+      assert.equal(body(560).h, 90, "The shelf does not move under the pointer");
       hover(false);
       assert.equal(body(560).h, 0, "A pinned card that scrolls away leaves a row, which takes the shelf's last one");
       const shown = () => drv.collectIds(view.render(cx)).filter((id) => ["th-item-r6", "th-item-r7"].includes(id));
@@ -3078,7 +3129,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       drv.clickElement(view.render(cx), "sec-hdr-working");
       assert.equal(shown().length, 0);
       drv.clickElement(view.render(cx), "sec-hdr-working");
-      assert.equal(body(900).h, 84);
+      assert.equal(body(900).h, 90);
       core.mutateState((d) => {
         d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
           shelf: "active",
@@ -3090,7 +3141,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         });
       });
       const capped = body(560);
-      assert.equal(capped.h, 42);
+      assert.equal(capped.h, 48);
       assert.ok(!("overflow_y_scroll" in capped), "No scrollbar of its own");
       assert.equal(shown().length, 1);
       assert.ok(more(1));

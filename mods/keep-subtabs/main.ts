@@ -612,7 +612,6 @@ export default class KeepSubtabs extends View {
                                   icon: "x",
                                   tip: t("common.close"),
                                   size: "sm",
-                                  quiet: true,
                                   onMouseDown: (_e, c2) => c2.stop_propagation(),
                                   onClick: (_e, c2) => {
                                     c2.stop_propagation();
@@ -945,7 +944,6 @@ export default class KeepSubtabs extends View {
                                             icon: isSubAgentRunning(child) ? "circle-stop" : "x",
                                             tip: t(isSubAgentRunning(child) ? "subtabs.killTip" : "subtabs.closeTip"),
                                             size: "xs",
-                                            iconSize: isSubAgentRunning(child) ? 14 : undefined,
                                             confirmRequired: true,
                                             onClick: () => {
                                               if (this._hoveredChildAddr === child.address) stopSubAgent(tab.id, child);

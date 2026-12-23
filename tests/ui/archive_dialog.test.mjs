@@ -372,6 +372,95 @@ describe("delete confirmation", () => {
 });
 
 describe("pull request list", () => {
+  test("counts and links only pull requests that a thread is behind", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host } = drv;
+    const url = (repo, n) => `https://github.com/acme/${repo}/pull/${n}`;
+    const thread = (id, extra) =>
+      drv.mkSessionView({ id, title: id, snapshot: { agent: "claude", cwd: "/w/app", branch: "fix/a" }, ...extra });
+    core.mutateState((d) => {
+      d.gitCache = { "local::/w/app": { isGit: true, root: "/w/app", repoIdentity: "github.com/acme/app" } };
+      d.sessions = {
+        old: thread("old", { shelf: "settled", lastActivityAt: 9 }),
+        live: thread("live", { shelf: "active", lastActivityAt: 1 }),
+        pushed: thread("pushed", {
+          shelf: "settled",
+          snapshot: { agent: "claude", cwd: "/w/app", branch: "main" },
+          trackedPrs: [{ repo: "acme/app", branch: "fix/b", number: 2, state: "OPEN", url: url("app", 2) }],
+        }),
+      };
+      const cached = (branch, number, repo) => ({
+        state: "OPEN",
+        root: "/w/app",
+        branch,
+        number,
+        url: url(repo, number),
+      });
+      d.prCache = { a: cached("fix/a", 1, "app"), orphan: cached("fix/z", 3, "app"), other: cached("fix/a", 1, "web") };
+    });
+    host.spaces = [];
+    const st = core.getState();
+    assert.equal(core.openThreadPrCount(st, []), 2, "neither an orphan branch nor another repository counts");
+    const match = core.threadPrMatcher(st, []);
+    assert.equal(
+      match({ url: url("app", 1), branch: "fix/a" }),
+      "live",
+      "an unsettled thread comes before a settled one"
+    );
+    assert.equal(match({ url: url("app", 2), branch: "fix/b" }), "pushed", "the thread that pushed it");
+    assert.equal(match({ url: url("web", 1), branch: "fix/a" }), null);
+  });
+
+  test("names the open thread on the branch, then the latest unsettled one, then a settled one", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host } = drv;
+    // A live thread has no snapshot: its terminal says which branch it is on.
+    const live = (id, lastActivityAt) =>
+      drv.mkSessionView({ id, title: id, shelf: "active", lastActivityAt, snapshot: null });
+    const pr = { url: "https://github.com/acme/app/pull/1", branch: "fix/a" };
+    core.mutateState((d) => {
+      d.gitCache = { "local::/w/app": { isGit: true, root: "/w/app", repoIdentity: "github.com/acme/app" } };
+      d.sessions = {
+        settled: drv.mkSessionView({
+          id: "settled",
+          shelf: "settled",
+          lastActivityAt: 99,
+          snapshot: { agent: "claude", cwd: "/w/app", branch: "fix/a" },
+          trackedPrs: [{ repo: "acme/app", branch: "fix/a", number: 1, state: "OPEN", url: pr.url }],
+        }),
+        older: live("older", 1),
+        latest: live("latest", 5),
+        elsewhere: live("elsewhere", 50),
+      };
+    });
+    const ids = ["older", "latest", "elsewhere"];
+    host.spaces = [
+      { id: "s", name: "app", folder: "/w/app", machine: null, tabs: ids.map((id) => ({ id, name: id })) },
+    ];
+    host.panes = ids.map((id) => ({
+      pane: `p-${id}`,
+      tab: id,
+      terminal: `t-${id}`,
+      cwd: "/w/app",
+      branch: id === "elsewhere" ? "main" : "fix/a",
+    }));
+    const winner = (tab) => {
+      host.focused = { space: "s", tab, pane: `p-${tab}` };
+      return core.threadPrMatcher(core.getState(), host.spaces)(pr);
+    };
+    assert.equal(winner("older"), "older", "the open thread");
+    assert.equal(winner("elsewhere"), "latest", "the open thread is on another branch");
+    core.mutateState((d) => {
+      delete d.sessions.older;
+      delete d.sessions.latest;
+    });
+    assert.equal(winner("elsewhere"), "settled");
+  });
+
   test("lists pull requests of open threads first and fits its height to the filter", async () => {
     const drv = createUiDriver({ virtualClock: true });
     activeDrv = drv;
@@ -393,10 +482,17 @@ describe("pull request list", () => {
     });
     const list = [pr(1, "MERGED", "a", 2), pr(2, "OPEN", "b", 3), pr(3, "OPEN", "fix/mine", 1)];
     for (let n = 4; n < 10; n++) list.push(pr(n, "CLOSED", `x${n}`, 1));
-    assert.deepEqual(
-      Array.from(view.sortPrs(list).slice(0, 3), ({ number }) => number),
-      [3, 2, 1]
-    );
+    const rowNumbers = () =>
+      drv
+        .collectIds(view.render(drv.makeCx()))
+        .filter((id) => id.startsWith("pr-row-"))
+        .map((id) => Number(id.split("-").pop()));
+    view.loading = false;
+    view.filter = "ALL";
+    view.prs = [...list].reverse();
+    assert.equal(rowNumbers()[0], 3, "the pull request of a thread leads, whatever its age");
+    const heads = drv.collectText(view.render(drv.makeCx()));
+    assert.ok(heads.includes("From your threads") && heads.includes("Other pull requests"));
     view.loading = false;
     view.prs = [{ ...list[0], state: "OPEN", isDraft: true }];
     assert.ok(drv.collectText(view.render(drv.makeCx())).includes("Draft"), "a draft says so in its row");
@@ -412,6 +508,10 @@ describe("pull request list", () => {
       return nodeProps(drv.findById(view.render(drv.makeCx()), "keep-prs-card").node)?.h;
     };
     assert.equal(height("ALL") - height("OPEN"), 7 * drv.core.UI.listRowH);
+    const openTexts = drv.collectText(view.render(drv.makeCx()));
+    view.filter = "MERGED";
+    assert.ok(!drv.collectText(view.render(drv.makeCx())).includes("From your threads"), "no head without a thread");
+    assert.ok(openTexts.includes("From your threads"));
     assert.ok(height("OPEN") > 2 * drv.core.UI.listRowH);
     view.close();
   });

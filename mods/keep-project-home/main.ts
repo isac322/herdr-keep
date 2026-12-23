@@ -72,6 +72,7 @@ import {
   LAUNCH_BAR_H,
   renderThreadStatus,
   renderCompletion,
+  renderPinMark,
   workingLabel,
   formatWakeIn,
   isWindowVisible,
@@ -1041,7 +1042,7 @@ export default class KeepProjectHome extends View {
       elevation: "popup",
       child: v_flex()
         .w_full()
-        .child(zedSectionHead(c, { label: t("projectHome.grpMachines"), count: proj.bindings.length }))
+        .child(zedSectionHead(c, { label: t("projectHome.grpMachines"), count: proj.bindings.length, inMenu: true }))
         .child(
           zedScrollRegion(
             v_flex()
@@ -1128,7 +1129,7 @@ export default class KeepProjectHome extends View {
     const scrollMap: number[] = [];
     const items: Element[] = [];
     for (const g of groups) {
-      items.push(zedSectionHead(c, { label: g.label }));
+      items.push(zedSectionHead(c, { label: g.label, inMenu: true, spaced: items.length > 0 }));
       for (const row of g.rows) {
         const rowIdx = scrollMap.length;
         scrollMap.push(items.length);
@@ -1165,6 +1166,7 @@ export default class KeepProjectHome extends View {
           .child(t("projectHome.moreBranches", { n: moreOtherCount }))
       );
     }
+    const listH = items.length * UI.listRowH + Math.max(0, groups.length - 1) * UI.groupGap + 2 * UI.menuPadY;
     this._popScrollIndexMap = scrollMap;
     this.revealPopCursor();
 
@@ -1178,7 +1180,7 @@ export default class KeepProjectHome extends View {
           zedScrollRegion(
             v_flex()
               .w_full()
-              .when(items.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) => el.h(scrollMaxH)),
+              .when(listH > scrollMaxH, (el) => el.h(scrollMaxH)),
             "ph-pop-base-scroll",
             this.popScroll,
             { trackScroll: true, bar: "fit", padY: UI.menuPadY, children: items }
@@ -1269,6 +1271,7 @@ export default class KeepProjectHome extends View {
           zedSectionHead(c, {
             label: `${t("projectHome.worktreesCount", { n: wts.length })} · ${formatBindingLabel(binding, proj.bindings)}`,
             trailing: zedKbd(c, "↑↓ · ↵"),
+            inMenu: true,
           })
         )
         .child(
@@ -1375,31 +1378,20 @@ export default class KeepProjectHome extends View {
       .items_center()
       .child(renderAgentIcon(def, UI.icon, { c, opacity: dormant ? 0.65 : 1 }))
       .child(
+        flexTruncateText(row.title, {
+          size: UI.fsControl,
+          weight: live ? "medium" : "normal",
+          color: unnamed ? c.muted : live ? c.fg : c.dim,
+        })
+      )
+      .child(
         h_flex()
-          .flex_1()
-          .min_w(0)
+          .flex_none()
           .gap(6)
           .items_center()
-          .child(
-            flexTruncateText(row.title, {
-              size: UI.fsControl,
-              weight: live ? "medium" : "normal",
-              color: unnamed ? c.muted : live ? c.fg : c.dim,
-              flex: false,
-            })
-          )
-          .when(Boolean(row.view.pinned), (el) =>
-            el.child(
-              svg(I("pin"))
-                .id(`ph-th-pin-${row.tabId}`)
-                .size(UI.iconXs)
-                .flex_none()
-                .text_color(c.muted)
-                .tooltip(t("sidebar.pinned"))
-            )
-          )
-      )
-      .child(this.threadStatus(c, row));
+          .when(Boolean(row.view.pinned), (el) => el.child(renderPinMark(c).id(`ph-th-pin-${row.tabId}`)))
+          .child(this.threadStatus(c, row))
+      );
     let lines = v_flex().w_full().min_w(0).child(titleLine);
     if (twoLines) {
       let subLine = h_flex()
@@ -1815,7 +1807,7 @@ export default class KeepProjectHome extends View {
             el.child(
               zedBtn(c, {
                 id: "ph-link-machine",
-                icon: "server",
+                icon: "plus",
                 label: t("projectHome.addMachine"),
                 tooltip: t("projectHome.addAnotherMachine"),
                 onClick: () => openNewProjectDialog({ linkProjectKey: proj.projectId }),

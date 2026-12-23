@@ -13,9 +13,7 @@ import {
   killChild,
   removeProject,
   removeUnifiedProject,
-  getScopeSettings,
-  updateScopeSettings,
-  DEFAULT_WORKTREE_CLEANUP,
+  applyScopeEdit,
   zedConfirm,
   zedDialogFrame,
   safeCloseOverlay,
@@ -98,11 +96,8 @@ export default class KeepConfirm extends View {
       void killChild(action.tabId, action.address);
       return;
     }
-    if (action.type === "worktreeKeepNever") {
-      // Settings asked before turning worktree protection off: write it to the scope it was edited in.
-      const scope = typeof action.scope === "string" ? action.scope : null;
-      const wc = getScopeSettings(scope).worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-      updateScopeSettings(scope, { worktreeCleanup: { ...wc, worktreeKeepWhen: "never" } });
+    if (action.type === "scopeEdit") {
+      applyScopeEdit(action.scope, action.edit);
       return;
     }
     if (action.type === "unpin" && action.tabId) unpinThread(action.tabId, true);

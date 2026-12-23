@@ -244,7 +244,6 @@ export default class KeepProjectFilter extends View {
                                 icon: "home",
                                 tip: t("projectHome.openTip"),
                                 size: "sm",
-                                quiet: true,
                                 onClick: () => {
                                   openProjectHome(pid);
                                   closePopupAction(this.liveProps());
@@ -257,7 +256,6 @@ export default class KeepProjectFilter extends View {
                                 icon: "more-vertical",
                                 tip: t("sidebar.projectMenuTip"),
                                 size: "sm",
-                                quiet: true,
                                 onMouseDown: (ev) => {
                                   this._menuBounds = captureAnchorBounds(ev);
                                 },

@@ -59,7 +59,7 @@ import {
   renderKeepLayoutRequiredDialog,
   t,
   zedInteractive,
-  zedTab,
+  zedTabStrip,
   zedListRow,
   zedScrollRegion,
   setQaScopeMeta,
@@ -818,68 +818,27 @@ export default class KeepNewProject extends View {
             })
           )
           .child(
-            h_flex()
-              .flex_none()
-              .w_full()
-              .h(UI.dlgHeadH)
-              .items_stretch()
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .h_full()
-                  .overflow_hidden()
-                  .items_center()
-                  .children(
-                    machineOpts.map((m) => {
-                      const on = (this.machine ?? null) === m.name;
-                      const h = getMachineHealth(m.name);
-                      const mId = `np-m-${m.name || "local"}`;
-                      return zedTab(
-                        h_flex()
-                          .h_full()
-                          .px(UI.inset)
-                          .gap(6)
-                          .items_center()
-                          .child(
-                            svg(I(machineIcon(m.name)))
-                              .size(UI.icon)
-                              .flex_none()
-                              .text_color(on ? c.accentText : c.muted)
-                          )
-                          .child(div().text_size(UI.fsControl).font_medium().child(formatHostLabel(m.name)))
-                          .when(Boolean(m.name), (el) =>
-                            el.child(div().size(6).flex_none().rounded_full().bg(c[machineTone(h)]))
-                          ),
-                        {
-                          variant: "section",
-                          id: mId,
-                          label: formatHostLabel(m.name),
-                          selected: on,
-                          onClick: (_e, c2) => this.selectMachine(m.name, c2),
-                        }
-                      );
-                    })
-                  )
-              )
-              .child(
-                h_flex()
-                  .flex_none()
-                  .px(UI.inset)
-                  .items_center()
-                  .child(
-                    zedBtn(c, {
-                      id: "np-m-add",
-                      label: t("projectHome.addMachine"),
-                      icon: "server",
-                      size: "xs",
-                      onClick: () => {
-                        safeCloseOverlay(this.liveProps().overlay);
-                        run("mod.open", { name: "machine-add" });
-                      },
-                    })
-                  )
-              )
+            zedTabStrip(c, {
+              tabs: machineOpts.map((m) => ({
+                value: m.name ?? "",
+                id: `np-m-${m.name || "local"}`,
+                label: formatHostLabel(m.name),
+                icon: machineIcon(m.name),
+                dot: m.name ? c[machineTone(getMachineHealth(m.name))] : null,
+              })),
+              current: this.machine ?? "",
+              onSelect: (name, c2) => this.selectMachine(name || null, c2),
+              trailing: zedBtn(c, {
+                id: "np-m-add",
+                label: t("projectHome.addMachine"),
+                icon: "plus",
+                size: "xs",
+                onClick: () => {
+                  safeCloseOverlay(this.liveProps().overlay);
+                  run("mod.open", { name: "machine-add" });
+                },
+              }),
+            })
           )
           .child(
             h_flex()

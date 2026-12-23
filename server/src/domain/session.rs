@@ -764,7 +764,7 @@ impl LiveRuntime {
     pub fn highest_working_since(&self) -> Option<i64> {
         self.panes
             .iter()
-            .filter_map(|p| p.activity.working_since().or(p.since_ms))
+            .filter_map(|p| p.activity.working_since())
             .min()
     }
 }
@@ -1636,9 +1636,7 @@ impl SessionAggregate {
             let since_ms = if attention_source == "child" {
                 best_child.and_then(|c| c.changed_at)
             } else {
-                own_obs_opt
-                    .and_then(|p| p.since_ms)
-                    .or(Some(self.last_activity_at))
+                own_obs_opt.map_or(Some(self.last_activity_at), |p| p.since_ms)
             };
             Some(SessionAttention {
                 kind: resolved_effective_kind.as_wire().to_string(),

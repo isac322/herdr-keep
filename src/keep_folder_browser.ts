@@ -618,7 +618,6 @@ export class FolderBrowserController {
                 tip: t("browser.homeTip"),
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 onClick: (_e, c2) => this._triggerNavigate("~", c2),
               })
             )
@@ -629,7 +628,6 @@ export class FolderBrowserController {
                 tip: t("browser.upTip"),
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 disabled: this.cwd === "/",
                 onClick: (_e, c2) => {
                   const up = parentDir(this.cwd);
@@ -667,7 +665,6 @@ export class FolderBrowserController {
                 active: this.showHidden,
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 onClick: (_e, c2) => {
                   this.showHidden = !this.showHidden;
                   this._triggerNavigate(this.cwd, c2, { resetFilter: false });
@@ -681,7 +678,6 @@ export class FolderBrowserController {
                 tip: t("common.refresh"),
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 onClick: (_e, c2) => this._triggerNavigate(this.cwd, c2, { resetFilter: false, forceRefresh: true }),
               })
             )
@@ -692,7 +688,6 @@ export class FolderBrowserController {
                 tip: t("browser.closeTip"),
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 onClick: (_e, c2) => {
                   this.commitRememberedPath();
                   onCancel?.(c2);

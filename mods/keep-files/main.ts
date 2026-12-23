@@ -816,7 +816,7 @@ export default class KeepFiles extends View {
                           id: "files-reveal-active",
                           icon: "locate",
                           tip: t("files.revealActive"),
-                          size: "sm",
+                          size: "tray",
                           onClick: (_e, c2) => {
                             c2.spawn(async (c3) => {
                               await this.revealPath(af.path, af.machine, c3);
@@ -830,7 +830,7 @@ export default class KeepFiles extends View {
                           id: "files-view-diff",
                           icon: "plus-minus",
                           tip: t("files.viewDiff"),
-                          size: "sm",
+                          size: "tray",
                           onClick: (_e, c2) => this.showDiffFor(af.path, af.machine, c2),
                         })
                       )

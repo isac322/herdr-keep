@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeProps } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeHandler, nodeProps } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -28,6 +28,31 @@ describe("Banner, details & AgentInfo.since timing", () => {
     const wrapped = text();
     assert.ok(wrapped.length > 4, "the long line takes several rows");
     assert.equal(wrapped.slice(2).join(""), long.replaceAll(" ", ""), "no character is cut");
+  });
+
+  test("the arrow of the Resume button opens a menu that works by mouse and by keyboard", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { mountView, core, collectIds, clickElement, pressKey, findById } = drv;
+    drv.seedWorkspace();
+    core.settleThread("tb3", "manual");
+    const { view, cx } = mountView("keep-dormant", { tabId: "tb3" });
+    const tree = () => view.render(cx);
+    const open = () => collectIds(tree()).includes("dormant-resume-keep");
+    const press = (key) => pressKey(tree(), "keep-dormant-pane", key);
+
+    clickElement(tree(), "dormant-resume-more");
+    assert.ok(open(), "a click on the arrow opens the menu");
+    // A press on the arrow is outside the menu: it closes the menu, and the click that follows keeps it closed.
+    nodeHandler(findById(tree(), "dormant-resume-pop").node, "mousedown_out")({}, cx);
+    nodeHandler(findById(tree(), "dormant-resume-more").node, "mousedown_left")({}, cx);
+    clickElement(tree(), "dormant-resume-more");
+    assert.ok(!open(), "a second click closes it");
+
+    press("down");
+    assert.ok(open(), "Down opens it");
+    press("escape");
+    assert.ok(!open(), "Escape closes it");
   });
 
   test("3-(5): keep-banner single-bar suppression, system alerts & snooze countdown", async () => {
@@ -105,12 +130,11 @@ describe("Banner, details & AgentInfo.since timing", () => {
         const dmSnzTree = dmSnzView.render(dmSnzCx);
         const dmSnzIds = collectIds(dmSnzTree);
         const dmSnzTxt = collectText(dmSnzTree).join(" ");
-        assert.ok(dmSnzIds.includes("dormant-resume-keep"), "Dormant snoozed bar offers to resume in Snoozed");
+        assert.ok(dmSnzIds.includes("dormant-resume-more"), "Dormant snoozed bar offers other ways to resume");
+        assert.ok(!dmSnzIds.includes("dormant-resume-keep"), "They stay in the closed menu");
         assert.ok(
-          collectText(findById(dmSnzTree, "dormant-resume-primary").node)
-            .join(" ")
-            .includes(core.t("dormant.resumeWake")),
-          "Dormant snoozed primary button says that it wakes the thread"
+          collectText(findById(dmSnzTree, "dormant-resume-primary").node).join(" ").includes(core.t("common.resume")),
+          "Dormant snoozed primary button resumes"
         );
         assert.ok(
           dmSnzTxt.includes(core.t("dormant.statusSnoozed")),
@@ -292,7 +316,7 @@ describe("Banner, details & AgentInfo.since timing", () => {
     activeDrv = drv;
     const { host, clock, resetLayout, patchSessionView, mountView, core, findById, collectTooltips, collectText } = drv;
     drv.seedWorkspace();
-    // --- (6b) AgentInfo.since (herdr-app 0.1.19+): sidebar wait age, details "Since" row, header pill tooltip ---
+    // --- (6b) AgentInfo.since (herdr-app 0.1.19+): sidebar wait age, details status age, header pill tooltip ---
     {
       const prev = {
         panes: host.panes,
@@ -333,7 +357,12 @@ describe("Banner, details & AgentInfo.since timing", () => {
         const sb = mountView("keep-sidebar");
         const dt = mountView("keep-details");
         const hd = mountView("keep-header");
-        const sinceRow = core.t("details.since");
+        const statusRow = `dt-row-${core.t("details.badge")}`;
+        // The status row's text and tooltip.
+        const status = () => {
+          const tree = dt.view.render(dt.cx);
+          return [collectText(findById(tree, statusRow).node).at(-1), collectTooltips(tree).get(statusRow)];
+        };
 
         // Only waiting rows: one tick at the next whole minute of the wait age.
         block(blockedSince, { othersIdle: true });
@@ -354,8 +383,14 @@ describe("Banner, details & AgentInfo.since timing", () => {
           "a working row ticks by its next whole minute"
         );
 
-        assert.ok(collectText(dt.view.render(dt.cx)).includes(sinceRow), "details shows when the state began");
-        assert.notEqual(dt.view._cancelSinceTick, null, "a visible Since row ticks its age");
+        const [waiting, exact] = status();
+        assert.equal(
+          waiting,
+          `${core.t("badge.pendingApproval")} · 5m`,
+          "a waiting state shows how long it has waited"
+        );
+        assert.match(exact, /^Since \d/, "the exact start is in the tooltip");
+        assert.notEqual(dt.view._cancelSinceTick, null, "a visible status age ticks");
         assert.equal((dt.view._sinceTickAt - 25 - blockedSince) % 60_000, 0, "the tick lands on the age's next minute");
         const pendingTick = dt.view._cancelSinceTick;
         dt.view.render(dt.cx);
@@ -368,6 +403,14 @@ describe("Banner, details & AgentInfo.since timing", () => {
         assert.equal(dt.view._sinceTickAt, aheadSince + 60_025, "a future since ticks one minute after it");
         dt.view.render(dt.cx);
         assert.equal(dt.view._cancelSinceTick, aheadTick, "a future since keeps the pending tick across renders");
+        // The same time on a finished turn is a past moment.
+        block(blockedSince);
+        core.mutateState((d) => {
+          const { primaryAttention: _wait, ...session } = d.sessions.tb1;
+          d.sessions.tb1 = { ...session, ownActivity: "completed", effectiveActivity: "completed" };
+        });
+        host.agents = host.agents.map((a) => (a.address === "term1" ? { ...a, status: "done" } : a));
+        assert.equal(status()[0], `${core.t("badge.completed")} · 5m ago`);
         block(blockedSince);
         const tip = collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill");
         assert.ok(
@@ -382,8 +425,8 @@ describe("Banner, details & AgentInfo.since timing", () => {
           legacyText.includes(core.t("badge.pendingApproval")),
           `legacy host shows the badge without a wait age: ${legacyText}`
         );
-        assert.ok(!collectText(dt.view.render(dt.cx)).includes(sinceRow), "legacy host omits the Since row");
-        assert.equal(dt.view._cancelSinceTick, null, "no Since row, no details tick");
+        assert.deepEqual(status(), [core.t("badge.pendingApproval"), undefined], "legacy host shows an undated status");
+        assert.equal(dt.view._cancelSinceTick, null, "no age, no details tick");
         assert.equal(
           collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill"),
           undefined,

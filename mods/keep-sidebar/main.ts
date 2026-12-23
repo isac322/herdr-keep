@@ -38,6 +38,7 @@ import {
   getUnifiedProjects,
   findUnifiedProjectByKey,
   openProjectHome,
+  openThreadPrCount,
   formatBindingCountLabel,
   formatHostLabel,
   isProjectCollapsedLocal,
@@ -71,6 +72,7 @@ import {
   dismissWoke,
   awaitChildrenThread,
   estimateTextW,
+  renderPinMark,
   renderThreadStatus,
   renderCompletion,
   workingLabel,
@@ -178,6 +180,8 @@ const PROJECT_ROW_H = 58;
 const PROJECT_HEAD_H = UI.sectionHeadH;
 /** Space above each shelf head, in place of a line. */
 const SHELF_GAP = 4;
+/** Space under the last row of the shelves, which end at the footer. */
+const SHELF_END_PAD = 6;
 /** An xs button's own padding, taken back so its label ends at the inset. */
 const MORE_PAD = 8;
 /** Room an empty top list asks for: a title and two small buttons. */
@@ -2111,11 +2115,11 @@ export default class KeepSidebar extends View {
               .child(
                 line(metaH + 2, [
                   leading([
-                    item.pinned ? svg(I("pin")).size(UI.iconXs).flex_none().text_color(c.muted) : null,
                     metaText(projectLabel, titleColor === c.dim ? c.dim : c.muted),
                     openTag,
                     tier === "narrow" ? null : machineEl,
                   ]),
+                  item.pinned ? renderPinMark(c) : null,
                   status,
                 ])
               )
@@ -2376,14 +2380,19 @@ export default class KeepSidebar extends View {
                 })
           );
     const keepStatus = !dormant && this.keepsStatusOnHover(item);
-    // The moon leads, so every time ends at the same edge.
+    // A settled thread that still runs says so; asleep, the moon does. The icon leads, so every time ends at the same edge.
+    const shelfIcon = item.isUnloaded
+      ? { icon: ACTION_ICON.sleep, tip: t("badge.sleeping") }
+      : mode === "settled"
+        ? { icon: ACTION_ICON.settle, tip: t("shelf.titleSettled") }
+        : null;
     const shelfTime = (text: string) =>
       h_flex()
         .flex_none()
         .gap(4)
         .items_center()
-        .when(Boolean(item.isUnloaded), (el) =>
-          el.child(withTip(svg(I(ACTION_ICON.sleep)).size(UI.iconXs).text_color(c.dim), t("badge.sleeping")))
+        .when(shelfIcon !== null, (el) =>
+          el.child(withTip(svg(I(shelfIcon!.icon)).size(UI.iconXs).text_color(c.dim), shelfIcon!.tip))
         )
         .child(div().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(text));
     const compact = onShelf || s.uxCompactRows;
@@ -2578,7 +2587,7 @@ export default class KeepSidebar extends View {
       const rightW = isHov
         ? (dormant ? 1 : 3) * UI.iconBtn + 4
         : estimateTextW(restText) +
-          (!dormant || !onShelf || item.isUnloaded ? 16 : 0) +
+          (!dormant || !onShelf || shelfIcon ? 16 : 0) +
           (settledVis ? estimateTextW(settledVis.label) + 20 : 0);
       const placeRoom =
         (this.viewW || 312) -
@@ -2704,9 +2713,7 @@ export default class KeepSidebar extends View {
               .justify_end()
               .items_center()
               .gap(6)
-              .when(Boolean(item.pinned) && !isHov, (el) =>
-                el.child(withTip(svg(I(ACTION_ICON.pin)).size(UI.iconXs).text_color(c.dim), t("sidebar.pinned")))
-              )
+              .when(Boolean(item.pinned) && !isHov, (el) => el.child(renderPinMark(c)))
               .when(Boolean(rightSlot), (el) => el.child(rightSlot!))
           ),
         ...(multiline
@@ -3049,16 +3056,7 @@ export default class KeepSidebar extends View {
             if (title.toLowerCase().includes(q)) archivedMatches++;
           }
         }
-        const openPrUrls = new Set<string>();
-        for (const p of Object.values(st.prCache || {}) as any[]) {
-          if (!p || p.none || p.state !== "OPEN") continue;
-          const k = String(p.url || `${p.root || ""}#${p.number || ""}`)
-            .trim()
-            .replace(/\/+$/, "")
-            .toLowerCase();
-          if (k) openPrUrls.add(k);
-        }
-        const openPrCount = openPrUrls.size;
+        const openPrCount = openThreadPrCount(st, allSpaces);
 
         const resolvedFilterKey =
           projFilter && projFilter !== SCRATCH_PROJECT_KEY
@@ -3463,8 +3461,10 @@ export default class KeepSidebar extends View {
           }
         }
         if (searchMatches.length > 0) {
-          pushFlow(topFlow, UI.sectionHeadH, () =>
+          const spaced = topFlow.length > 0;
+          pushFlow(topFlow, UI.sectionHeadH + (spaced ? UI.groupGap : 0), () =>
             zedSectionHead(c, {
+              spaced,
               label: t("sidebar.results"),
               count: searchMatches.length,
               trailing: zedKbd(c, t("sidebar.searchNavigate")),
@@ -3978,6 +3978,9 @@ export default class KeepSidebar extends View {
         }
       }
 
+      const lastShelf = bottomShelves.at(-1);
+      if (lastShelf && !lastShelf.collapsed) lastShelf.contentH += SHELF_END_PAD;
+
       topRowEntries.sort((a, b) => a.tabId.localeCompare(b.tabId));
 
       const topContentH = topCursorY;
@@ -4043,7 +4046,7 @@ export default class KeepSidebar extends View {
       const isShort =
         activeDockRatio === null &&
         working !== undefined &&
-        working.contentH > shelfRowH &&
+        workingRows.length > 1 &&
         availH - fixedHeadersH - bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0) < inboxNeedH;
       if (!isShort && activeDockRatio === null) this._workingAll = false;
       // Pinned cards that scroll away leave a row over the list, which takes the shelf's last one.
@@ -4055,9 +4058,10 @@ export default class KeepSidebar extends View {
       const capChanged = this._workingLimit !== null && !capHeld && wanted !== this._workingLimit;
       if (!capHeld) this._workingLimit = wanted;
       this._capPending = wanted !== this._workingLimit;
-      if (this._workingLimit !== Infinity && working && activeDockRatio === null && working.contentH > shelfRowH) {
+      if (this._workingLimit !== Infinity && working && activeDockRatio === null && workingRows.length > 1) {
         const kept = this._workingLimit === 0 ? null : (workingRows.find(isActiveRow) ?? workingRows[0]);
         const capped = layoutShelf(workingRows, (item) => item === kept);
+        if (kept && working === lastShelf) capped.contentH += SHELF_END_PAD;
         Object.assign(working, capped, {
           collapsed: capped.contentH === 0,
           allocH: capped.contentH,
@@ -4712,6 +4716,8 @@ export default class KeepSidebar extends View {
                 zedSearchBar(c, {
                   id: "sb-search-wrap",
                   onChrome: true,
+                  // The text starts where the cards' titles do.
+                  px: UI.inset - 3,
                   input: this.search,
                   cx,
                   flex: true,
@@ -4952,9 +4958,12 @@ export default class KeepSidebar extends View {
                                     () => Boolean(this._closed) || !isOpen
                                   )
                                     .pb(
-                                      isOpen && sh.needsScroll
-                                        ? Math.max(0, (this._revealEnd[sh.key] || 0) - sh.contentH)
-                                        : 0
+                                      !isOpen
+                                        ? 0
+                                        : Math.max(
+                                            0,
+                                            (sh.needsScroll ? this._revealEnd[sh.key] || 0 : 0) - sh.contentH
+                                          ) + (sh === lastShelf ? SHELF_END_PAD : 0)
                                     )
                                     .opacity(isOpen ? 1 : 0)
                                     .transition("opacity", { duration: fadeMs, easing: "ease-out" })
@@ -5114,7 +5123,7 @@ export default class KeepSidebar extends View {
               const footerW = this.viewW > 0 ? this.viewW : 312;
               const narrowFooter = footerW < 280;
               const modeTabs = [
-                { value: "inbox", label: t("sidebar.modeInbox"), icon: "inbox" },
+                { value: "inbox", label: t("sidebar.modeInbox"), icon: "list" },
                 { value: "projects", label: t("sidebar.modeByProject"), icon: "folder" },
               ];
               const mode = s.boringSidebarEnabled ? "projects" : "inbox";

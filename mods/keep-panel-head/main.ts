@@ -1,14 +1,13 @@
-import { View, div, svg, type AsyncContext, type Context, type Element, type Size } from "gpui-kit";
+import { View, div, type AsyncContext, type Context, type Element, type Size } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { layout } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
   ACTION_ICON,
   C,
-  I,
   UI,
   t,
-  flexTruncateText,
+  estimateTextW,
   getState,
   openRightPanel,
   closeRightPanel,
@@ -18,7 +17,7 @@ import {
   getRememberedRightPanelTab,
   zedIconBtn,
   createViewScope,
-  zedTab,
+  zedTabStrip,
   setQaScopeMeta,
   withFrameSnapshot,
   hostZoom,
@@ -33,10 +32,13 @@ const TABS = [
 export default class KeepPanelHead extends View {
   _scope!: ViewScope | null;
   compact!: boolean;
+  /** Width in authored px; 0 until the first layout. */
+  _headW!: number;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-panel-head" });
     this.compact = false;
+    this._headW = 0;
   }
 
   close(): void {
@@ -57,15 +59,19 @@ export default class KeepPanelHead extends View {
       const stackActive = findLayoutNode(lTree?.root || lTree, "panel-body")?.active;
       const activeTab = stackActive || getRememberedRightPanelTab() || getState().ui.rightPanelTab || "diff";
       const panelOut = getPanelAnim() !== "open";
+      const tabs = TABS.map(({ id, labelKey, icon }) => ({ value: id, id: `ph-tab-${id}`, label: t(labelKey), icon }));
+      // The labels, with the padding and icon of each tab, the gaps, the insets and the close button.
+      const fullW =
+        tabs.reduce((w, tab) => w + estimateTextW(tab.label, UI.fsControl) * 1.05 + UI.icon + 26, 0) +
+        16 +
+        UI.inset * 2 +
+        UI.iconBtn;
+      const fits = (): boolean => this._headW === 0 || this._headW >= fullW;
+      this.compact = !fits();
       const onHeadSize = (sz: Size, c2: Context): void => {
         if (!sz || sz.width <= 0) return;
-        const zoom = hostZoom();
-        const wLog = sz.width / zoom;
-        const nextCompact = wLog < 270;
-        if (nextCompact !== this.compact) {
-          this.compact = nextCompact;
-          c2?.notify?.();
-        }
+        this._headW = sz.width / hostZoom();
+        if (fits() === this.compact) c2?.notify?.();
       };
 
       return div()
@@ -85,67 +91,18 @@ export default class KeepPanelHead extends View {
             .opacity(panelOut ? 0 : 1)
             .spring("left", { response: 200, damping: 0.92 })
             .transition("opacity", { duration: 140, easing: "ease-out" })
-            .p(0)
-            .gap(0)
-            .bg(c.chrome)
-            .items_center()
-            // The close icon stands in one column with the header menu above and refresh below.
-            .pr(UI.inset)
             .child(
-              h_flex()
-                .id("ph-tabs")
-                .flex_1()
-                .min_w(0)
-                .h_full()
-                .items_stretch()
-                .children(
-                  TABS.map((tItem) => {
-                    const on = activeTab === tItem.id;
-                    const tabId = `ph-tab-${tItem.id}`;
-                    return zedTab(
-                      h_flex()
-                        .relative()
-                        .flex_1()
-                        .min_w(0)
-                        .overflow_hidden()
-                        .h_full()
-                        .px(this.compact ? 4 : 8)
-                        .gap(this.compact ? 0 : 8)
-                        .items_center()
-                        .justify_center()
-                        .when(this.compact, (el) => el.tooltip(t(tItem.labelKey)))
-                        .child(
-                          svg(I(tItem.icon))
-                            .size(UI.icon)
-                            .flex_none()
-                            .text_color(on ? c.fg : c.muted)
-                        )
-                        .when(!this.compact, (el) =>
-                          el.child(
-                            flexTruncateText(t(tItem.labelKey), {
-                              size: UI.fsControl,
-                              weight: "medium",
-                              flex: false,
-                            })
-                          )
-                        ),
-                      {
-                        id: tabId,
-                        label: t(tItem.labelKey),
-                        selected: on,
-                        variant: "section",
-                        onClick: (_e, cx) => openRightPanel(tItem.id, cx),
-                      }
-                    );
-                  })
-                )
-            )
-            .child(
-              zedIconBtn(c, {
-                id: "ph-close",
-                icon: "x",
-                tip: t("panelHead.closePanel"),
-                onClick: (_e, cx) => closeRightPanel(cx),
+              zedTabStrip(c, {
+                tabs,
+                current: activeTab,
+                onSelect: openRightPanel,
+                iconOnly: this.compact,
+                trailing: zedIconBtn(c, {
+                  id: "ph-close",
+                  icon: "x",
+                  tip: t("panelHead.closePanel"),
+                  onClick: (_e, cx) => closeRightPanel(cx),
+                }),
               })
             )
         );

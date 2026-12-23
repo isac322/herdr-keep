@@ -964,6 +964,8 @@ export const UI = {
   /** Foot of a dialog or popup: 28px buttons with 8px above and below. */
   dlgActionH: 44,
   sectionHeadH: 28,
+  /** Space above every group head after the first, so that it reads with its own rows. */
+  groupGap: 12,
   /** Controls inside rows: segments, steppers, inline inputs. */
   ctlH: 28,
   /** A standalone input bar (search fields over lists). */
@@ -1963,9 +1965,9 @@ export function C(): ThemePalette {
   const disabled = resolveColor(tTok.disabled, popover, mixHex(popover, dim, isDark ? 0.58 : 0.7));
 
   const accent = resolveColor(tTok.accent, surface, isDark ? "#2563eb" : "#1d4ed8");
-  // On light the track is dark enough to hold together on `chrome`, and the chosen segment a step deeper.
-  const segTrack = isDark ? mixHex(raised, popover, 0.5) : mixHex(raised, fg, 0.02);
-  const segOn = isDark ? selected : mixHex(selected, accent, 0.14);
+  // The track shows as well as a button does, and the chosen segment stands a step apart from it.
+  const segTrack = isDark ? raised : mixHex(raised, fg, 0.02);
+  const segOn = mixHex(selected, accent, isDark ? 0.1 : 0.14);
   const accentTextFallback = isDark ? (tTok.accent ? accent : "#60a5fa") : accent;
   const accentText = pickContrastColor(
     [tTok.accent_text, accentTextFallback, isDark ? mixHex(accent, "#ffffff", 0.45) : mixHex(accent, "#000000", 0.25)],
@@ -2441,6 +2443,78 @@ export function zedTab(
   return zedInteractive(themed, { ...spec, role: "tab", cursorPointer: spec.cursorPointer ?? true });
 }
 
+/**
+ * The tabs of a panel or a dialog, in a bar over its content: the line under the current tab starts at the
+ * content margin, and an icon has the color of its label.
+ */
+export function zedTabStrip(
+  c: ThemePalette,
+  {
+    tabs,
+    current,
+    onSelect,
+    h = UI.dlgHeadH,
+    iconOnly = false,
+    trailing = null,
+  }: {
+    tabs: ReadonlyArray<{ value: string; id: string; label: string; icon?: string | null; dot?: Color | null }>;
+    current: string;
+    onSelect: (value: string, cx: Context) => void;
+    h?: number;
+    /** Too narrow for labels: they move to tooltips. */
+    iconOnly?: boolean;
+    trailing?: Element | null;
+  }
+): Element {
+  return h_flex()
+    .flex_none()
+    .w_full()
+    .min_w(0)
+    .h(h)
+    .px(UI.inset)
+    .gap(8)
+    .items_stretch()
+    .border_b(1)
+    .border_color(c.border)
+    .child(
+      h_flex()
+        .flex_1()
+        .min_w(0)
+        .gap(4)
+        .items_stretch()
+        .overflow_hidden()
+        .children(
+          tabs.map(({ value, id, label, icon, dot }) => {
+            const on = value === current;
+            return zedTab(
+              h_flex()
+                .relative()
+                .flex_initial()
+                .min_w(0)
+                .px(iconOnly ? 8 : 10)
+                .gap(6)
+                .items_center()
+                .when(iconOnly, (el) => el.tooltip(label))
+                .when(Boolean(icon), (el) =>
+                  el.child(
+                    svg(I(icon!))
+                      .size(UI.icon)
+                      .flex_none()
+                      .text_color(on ? c.fg : c.muted)
+                  )
+                )
+                .when(!iconOnly, (el) =>
+                  el.child(flexTruncateText(label, { size: UI.fsControl, weight: "medium", flex: false }))
+                )
+                .when(Boolean(dot), (el) => el.child(div().size(6).flex_none().rounded_full().bg(dot!))),
+              { variant: "section", id, label, selected: on, onClick: (_e, cx) => onSelect(value, cx) }
+            );
+          })
+        )
+    )
+    .when(trailing !== null, (el) => el.child(h_flex().flex_none().items_center().child(trailing!)));
+}
+
 export function zedListRow(el: Element, spec: Omit<ZedInteractiveSpec, "role"> & { hoverParent?: boolean }): Element {
   return zedInteractive(el, {
     ...spec,
@@ -2740,8 +2814,8 @@ export function zedMarkdownView({
 /** Box and glyph per icon button size. "tray" is for the actions a list row shows on hover. */
 const ICON_BTN_SIZES = {
   md: { box: UI.iconBtn, icon: UI.icon },
-  tray: { box: UI.iconBtn, h: UI.btnSmH, icon: 16 },
-  sm: { box: UI.btnSmH, icon: UI.iconSm },
+  tray: { box: UI.iconBtn, h: UI.btnSmH, icon: UI.icon },
+  sm: { box: UI.btnSmH, icon: UI.icon },
   xs: { box: 18, icon: UI.iconXs },
 } as const;
 
@@ -2785,7 +2859,6 @@ export function zedIconBtn(
     onMouseDown = null,
     activeColor = null,
     size = "md",
-    iconSize,
     quiet = false,
     disabled = false,
     open = false,
@@ -2808,7 +2881,7 @@ export function zedIconBtn(
     activeColor?: Color | null;
     /** A number is only for buttons that fill a bar (`flush`). */
     size?: keyof typeof ICON_BTN_SIZES | number;
-    iconSize?: number;
+    /** Dimmed until hovered: only for the "Quiet icons" setting. */
     quiet?: boolean;
     disabled?: boolean;
     /** Its popup is open: the hover fill stays and the tooltip does not cover the popup. */
@@ -2830,7 +2903,7 @@ export function zedIconBtn(
       : null,
   });
   const box = typeof size === "number" ? size : ICON_BTN_SIZES[size].box;
-  const glyph = iconSize ?? (typeof size === "number" ? UI.icon : ICON_BTN_SIZES[size].icon);
+  const glyph = typeof size === "number" ? UI.icon : ICON_BTN_SIZES[size].icon;
   const fg = disabled ? c.disabled : active ? activeColor || c.accentText : open ? c.fg : color || c.muted;
   const hovBg: Color = active ? activeBg || c.active : hoverBg || c.hover;
   const idleBg: Color = open ? hovBg : active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
@@ -3415,7 +3488,7 @@ export function zedInputBar(
         .h_full()
         .items_center()
         .cursor_text()
-        .when(flush, (x) => x.pl(inputPadX ?? 8).pr(8))
+        .when(flush, (x) => x.pl(inputPadX ?? 8).pr(6))
         .on_mouse_down("left", (_e, c2) => {
           // A focusable ancestor would take the focus back as the press bubbles.
           c2.stop_propagation();
@@ -3451,6 +3524,7 @@ export function zedSearchBar(
     input,
     cx = null,
     size = "bar",
+    px = UI.inset,
     onChrome = false,
     label = null,
     placeholder = null,
@@ -3468,6 +3542,8 @@ export function zedSearchBar(
     input: InputState;
     cx?: KeepCx | Context | null;
     size?: "bar" | "compact";
+    /** Side padding, when the field does not share its left edge with the list below. */
+    px?: number;
     /** The field sits on `chrome`, where the usual fill would not show. */
     onChrome?: boolean;
     label?: string | null;
@@ -3493,8 +3569,9 @@ export function zedSearchBar(
     label,
     placeholder,
     h: compact ? UI.btnSmH : UI.inputH,
-    px: UI.inset,
-    gap: 8,
+    px,
+    // The field insets its text by 2px: with them the text starts where the labels of a list below do.
+    gap: 6,
     flex,
     minW,
     maxW,
@@ -3892,6 +3969,8 @@ export function zedSectionHead(
     trailing = null,
     strong = false,
     asRow = false,
+    inMenu = false,
+    spaced = false,
     expanded = true,
     lead = null,
     onToggle = null,
@@ -3904,10 +3983,15 @@ export function zedSectionHead(
     label: string;
     count?: string | number | null;
     trailing?: Element | null;
-    /** Heads a group of labels and values, which would outweigh a quiet head. */
+    /** Heads a group of labels and values, which would outweigh a quiet head. It shares their left edge, and
+     *  its chevron stands at the end, over their actions. */
     strong?: boolean;
     /** Folds a part of a card, among its rows: the label has their weight. */
     asRow?: boolean;
+    /** Heads a group of menu rows, in a small label that does not compete with them. */
+    inMenu?: boolean;
+    /** Every group after the first: `UI.groupGap` above, as part of the head. */
+    spaced?: boolean;
     expanded?: boolean;
     /** Puts the head on the columns of a project head: from `x` a small chevron, `icon`, then the label. */
     lead?: { x: number; icon: string } | null;
@@ -3922,22 +4006,23 @@ export function zedSectionHead(
     .flex_none()
     .w_full()
     .min_w(0)
-    .h(UI.sectionHeadH)
+    .h(UI.sectionHeadH + (spaced ? UI.groupGap : 0))
+    .pt(spaced ? UI.groupGap : 0)
     .px(UI.inset)
     .gap(folds ? 8 : 6)
     .items_center();
   if (folds && lead) el = el.pl(lead.x).gap(6);
   if (bg) el = el.bg(bg);
   if (tooltip && id) el = el.tooltip(tooltip);
+  const chevron = (size: number): Element =>
+    svg(I(expanded ? "chevron-down" : "chevron-right"))
+      .size(size)
+      .flex_none()
+      .text_color(c.dim);
   if (folds) {
-    const chevron = (size: number): Element =>
-      svg(I(expanded ? "chevron-down" : "chevron-right"))
-        .size(size)
-        .flex_none()
-        .text_color(c.dim);
-    el = el
-      .hover((sh) => sh.bg(c.hover))
-      .child(
+    el = el.hover((sh) => sh.bg(c.hover));
+    if (!strong) {
+      el = el.child(
         lead
           ? h_flex()
               .flex_none()
@@ -3948,6 +4033,7 @@ export function zedSectionHead(
           : // As wide as a row's icon, so the label starts where the row names do.
             h_flex().w(UI.icon).flex_none().justify_center().child(chevron(UI.iconSm))
       );
+    }
   }
   let title = h_flex()
     .flex_1()
@@ -3956,9 +4042,9 @@ export function zedSectionHead(
     .items_center()
     .child(
       flexTruncateText(label, {
-        size: strong ? UI.fsControl : UI.fsSub,
-        color: strong ? c.fg : c.muted,
-        weight: asRow ? null : "semibold",
+        size: strong ? UI.fsControl : inMenu ? UI.fsMeta : UI.fsSub,
+        color: strong ? c.fg : inMenu ? c.dim : c.muted,
+        weight: asRow ? null : inMenu ? "medium" : "semibold",
         flex: false,
       })
     );
@@ -3967,6 +4053,7 @@ export function zedSectionHead(
   }
   el = el.child(title);
   if (trailing) el = el.child(trailing);
+  if (folds && strong) el = el.child(h_flex().w(UI.iconBtn).flex_none().justify_center().child(chevron(UI.iconSm)));
   if (!folds) return id ? el.id(id) : el;
   return zedDisclosureHeader(el, {
     id: id!,
@@ -4159,7 +4246,6 @@ export function zedDlgHead(
               icon: "x",
               tip: t("common.close"),
               size: UI.dlgHeadH,
-              iconSize: 14,
               flush: true,
               onClick: onClose!,
             })

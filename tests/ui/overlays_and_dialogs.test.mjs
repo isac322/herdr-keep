@@ -897,7 +897,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "keep-prs matches unsettled live space git branch and renders pr-stl-7"
       );
       assert.ok(collectText(prTree).includes(`${core.t("prs.filterOpen")} 1`), "the filter counts its rows");
-      assert.ok(collectIds(prTree).includes("pr-thread-7"), "a linked thread can be opened from its pull request");
+      const runsBefore = host.runs.length;
+      clickElement(prTree, "pr-row-7");
+      assert.ok(
+        host.runs.slice(runsBefore).some((run) => run.cmd === "tab.select"),
+        "a press on a linked row opens its thread"
+      );
       assert.equal(
         collectTooltips(prTree).get("prs-close"),
         "Close",
@@ -1613,7 +1618,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       core.settleThread("tb3", "manual");
       const { view: dmView, cx: dmCx } = mountView("keep-dormant", { tabId: "tb3" });
       const dmTree = dmView.render(dmCx);
-      for (const id of ["dormant-copy-sid", "dormant-resume-primary", "dormant-resume-keep"]) {
+      for (const id of ["dormant-copy-sid", "dormant-resume-primary", "dormant-resume-more"]) {
         clickElement(dmTree, id);
       }
     }
@@ -2636,7 +2641,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           tab: "automation",
           overlay: "ov-set-clean",
         });
-        setCleanView._lcSel = "cleanup";
         await flushAsync();
         let cleanupMachineUsed = "unset";
         host.rpcHandler = async (method, params) => {

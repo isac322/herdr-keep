@@ -1003,7 +1003,6 @@ export default class KeepHeader extends View {
                 icon: "x",
                 tip: t("common.close"),
                 size: "sm",
-                color: c.dim,
                 onClick: (_e, c2) => {
                   closeFileTab(tab.id, ft.path, ft.machine);
                   c2?.notify?.();
@@ -1091,7 +1090,6 @@ export default class KeepHeader extends View {
             icon: `chevron-${dir}`,
             tip: t(dir === "left" ? "subtabs.scrollLeftTip" : "subtabs.scrollRightTip"),
             size: "sm",
-            quiet: true,
             disabled: target < 0,
             onClick: () => {
               this._tabScroll?.scroll_to_item(target);
@@ -1430,7 +1428,6 @@ export default class KeepHeader extends View {
                                               icon: running ? "circle-stop" : "x",
                                               tip: t(running ? "subtabs.killTip" : "subtabs.closeTip"),
                                               size: "sm",
-                                              iconSize: running ? 15 : undefined,
                                               confirmRequired: true,
                                               onClick: (_e, c2) => {
                                                 stopSubAgent(tab.id, ch);

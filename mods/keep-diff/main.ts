@@ -144,8 +144,6 @@ const FILE_HEAD_H = 28;
 /** Space above every file head. */
 const FILE_GAP = 8;
 const HUNK_H = 24;
-/** Puts the last glyph of a row's tray over the right inset, where the counts end. */
-const TRAY_RIGHT = 6;
 /** Space between the old and the new line number. */
 const NUM_GAP = 6;
 /** Space between the gutter and the code. */
@@ -1332,7 +1330,7 @@ export default class KeepDiff extends View {
                                       .absolute()
                                       .top(0)
                                       .bottom(0)
-                                      .right(TRAY_RIGHT)
+                                      .right(UI.inset)
                                       .pl(8)
                                       .items_center()
                                       .bg(on ? c.selected : c.hover)

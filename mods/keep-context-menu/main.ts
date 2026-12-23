@@ -14,7 +14,8 @@ import {
   lookupSessionView,
   canSessionAwaitChildren,
   isSessionAwaitingChildren,
-  updateMachineSettings,
+  changeScopeSettings,
+  LOCAL_SCOPE_ID,
   projectOverrideKeyForProject,
   pinThread,
   unpinThread,
@@ -485,7 +486,9 @@ export default class KeepContextMenu extends View {
         mode: "custom",
       };
       const rule = mode === "custom" ? clampedCustom : { mode };
-      updateMachineSettings(targetMachine, { projectCleanupOverrides: { [ovKey]: rule } });
+      const edit = { patch: { projectCleanupOverrides: { [ovKey]: rule } } };
+      // The menu gives way to the question it raises.
+      if (!changeScopeSettings(targetMachine || LOCAL_SCOPE_ID, edit)) safeCloseOverlay(this.liveProps().overlay);
       c2?.notify?.();
     };
     const actions: MenuItem[] = [

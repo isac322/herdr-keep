@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle, Size } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Popup, ScrollHandle } from "gpui-base";
 import { checking, focused, nextCommand, props, spaces } from "herdr";
 import type { HandoffTransferView, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -43,6 +43,9 @@ import {
   zedIconBtn,
   zedPill,
   zedInteractive,
+  zedFloatCard,
+  zedMenuList,
+  zedMenuRow,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -138,6 +141,11 @@ export default class KeepDormant extends View {
   handle!: FocusHandle;
   logScroll!: ScrollHandle | null;
   copied!: boolean;
+  /** The menu on the arrow of the Resume button is open. */
+  resumeMenu!: boolean;
+  /** When a press outside closed that menu: a press on the arrow does so too, and must not open it again. */
+  _menuClosedAt!: number;
+  _pressClosedMenu!: boolean;
   _copiedContext!: boolean;
   showLogDrawer!: boolean;
   _lastLogCount!: number;
@@ -158,6 +166,9 @@ export default class KeepDormant extends View {
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-dormant" });
     this.handle = cx.focus_handle();
+    this.resumeMenu = false;
+    this._menuClosedAt = 0;
+    this._pressClosedMenu = false;
     this.logScroll = ScrollHandle.new();
     this.copied = false;
     this._copiedContext = false;
@@ -403,7 +414,7 @@ export default class KeepDormant extends View {
             ? t("banner.settled", {
                 age: formatSinceAge(sess.settledAt, s.timestampFormat, now),
                 // The moon beside it says that it sleeps.
-                suffix: narrow ? "" : t("banner.settledSuffixUnloaded"),
+                suffix: t("banner.settledSuffixUnloaded"),
               })
             : t("dormant.statusSettled")
           : snoozed
@@ -427,8 +438,8 @@ export default class KeepDormant extends View {
         stripDetail,
         // A settled label says when it settled, a snoozed one when it wakes.
         (settled && !backup && sess?.settledAt) || snoozedDetail ? null : stripAge,
-        // Beside two buttons it has room from about 680px.
-        lines.length > 0 && !(this._paneW > 0 && this._paneW < 680)
+        // Beside the buttons it has room from about 600px.
+        lines.length > 0 && !(this._paneW > 0 && this._paneW < 600)
           ? t("dormant.lastOutput", { agent: am.name })
           : null,
       ]
@@ -485,14 +496,51 @@ export default class KeepDormant extends View {
             : snoozed || woke
               ? { wake: true }
               : null;
+        this.resumeMenu = false;
         resumeThread(tabId, snap, keepShelf ? null : leaveShelf);
       };
-      const primaryLabel = archived
-        ? t("common.restore")
-        : // Two full labels and the status need about 560px; the tooltip names the outcome below that.
-          !(settled || snoozed) || (this._paneW > 0 && this._paneW < 560)
-          ? t("common.resume")
-          : t(settled ? "dormant.resumeUnsettle" : "dormant.resumeWake");
+      // Resuming moves the thread to Active; from a shelf the arrow offers to leave it there.
+      const canKeepShelf = !backup && (settled || snoozed);
+      const menuOpen = this.resumeMenu && canKeepShelf && !isResuming;
+      const resumeMenu = (): Element =>
+        zedInteractive(
+          div()
+            .pt(4)
+            .child(
+              zedFloatCard(c, {
+                id: "dormant-resume-menu",
+                width: 280,
+                elevation: "popup",
+                child: zedMenuList([
+                  zedMenuRow(c, {
+                    id: "dormant-resume-keep",
+                    label: t(settled ? "dormant.resumeKeepSettled" : "dormant.resumeKeepSnoozed"),
+                    icon: settled ? ACTION_ICON.settle : ACTION_ICON.snooze,
+                    cursor: true,
+                    onClick: () => triggerResume(true),
+                  }),
+                  div()
+                    .pl(UI.inset + UI.icon + 8)
+                    .pr(UI.inset)
+                    .pb(6)
+                    .text_size(UI.fsSub)
+                    .text_color(c.dim)
+                    .child(t(settled ? "dormant.resumeKeepSettledTip" : "dormant.resumeKeepSnoozedTip")),
+                ]),
+              })
+            ),
+          {
+            id: "dormant-resume-pop",
+            role: "region",
+            label: t("dormant.resumeMore"),
+            cursorPointer: false,
+            onMouseDownOut: (_ev, cx) => {
+              this.resumeMenu = false;
+              this._menuClosedAt = Date.now();
+              cx.notify();
+            },
+          }
+        );
       const renderSpecRow = (label: string, valueEl: Element): Element =>
         h_flex()
           .w_full()
@@ -501,11 +549,14 @@ export default class KeepDormant extends View {
           .child(div().w(72).flex_none().text_size(UI.fsSub).text_color(c.dim).child(label))
           .child(div().flex_1().min_w(0).overflow_hidden().child(valueEl));
 
-      const onPaneKey = (ev: any): void => {
+      const onPaneKey = (ev: any, cx: Context): void => {
         const nk = normalizeKey(ev);
-        if (nk.unmodified && (nk.key === "enter" || nk.key === "r") && tabId && !isResuming && !isFrozen) {
-          triggerResume(false);
-        }
+        if (!nk.unmodified) return;
+        if (menuOpen ? nk.key === "escape" || nk.key === "up" : canKeepShelf && nk.key === "down") {
+          this.resumeMenu = !menuOpen;
+          cx.notify();
+        } else if (menuOpen && nk.key === "enter") triggerResume(true);
+        else if (nk.key === "enter" || nk.key === "r") triggerResume(false);
       };
 
       if (isFrozen && activeHandoff) {
@@ -527,7 +578,7 @@ export default class KeepDormant extends View {
           focusHandle: this.handle,
           cx: _cx,
           cursorPointer: false,
-          onKeyDown: (ev) => onPaneKey(ev),
+          onKeyDown: onPaneKey,
         })
           .child(
             v_flex()
@@ -785,7 +836,7 @@ export default class KeepDormant extends View {
           focusHandle: this.handle,
           cx: _cx,
           cursorPointer: false,
-          onKeyDown: (ev) => onPaneKey(ev),
+          onKeyDown: onPaneKey,
         })
           .when(this._advance?.key !== fontKey, (el) =>
             el.child(
@@ -893,31 +944,52 @@ export default class KeepDormant extends View {
                         )
                       )
                   )
-                  .when(!backup && (settled || snoozed), (el) =>
-                    el.child(
-                      zedBtn(c, {
-                        id: "dormant-resume-keep",
-                        label: settled ? t("dormant.resumeKeepSettled") : t("dormant.resumeKeepSnoozed"),
-                        tooltip: settled ? t("dormant.resumeKeepSettledTip") : t("dormant.resumeKeepSnoozedTip"),
-                        size: "xs",
-                        disabled: isResuming,
-                        onClick: () => triggerResume(true),
-                      })
-                    )
-                  )
                   .when(!backup, (el) =>
                     el.child(
-                      zedBtn(c, {
-                        id: "dormant-resume-primary",
-                        label: primaryLabel,
-                        tooltip: resumeHint,
-                        kbd: "↵",
-                        icon: archived ? ACTION_ICON.restore : "play",
-                        variant: "primary",
-                        size: "xs",
-                        busy: isResuming,
-                        onClick: () => triggerResume(false),
-                      })
+                      h_flex()
+                        .flex_none()
+                        .gap(1)
+                        .child(
+                          zedBtn(c, {
+                            id: "dormant-resume-primary",
+                            label: archived ? t("common.restore") : t("common.resume"),
+                            tooltip: resumeHint,
+                            kbd: "↵",
+                            icon: archived ? ACTION_ICON.restore : "play",
+                            variant: "primary",
+                            size: "xs",
+                            busy: isResuming,
+                            onClick: () => triggerResume(false),
+                          })
+                        )
+                        .when(canKeepShelf, (split) =>
+                          split.child(
+                            Popup.new(
+                              "dormant-resume-dd",
+                              zedBtn(c, {
+                                id: "dormant-resume-more",
+                                icon: menuOpen ? "chevron-up" : "chevron-down",
+                                tooltip: t("common.withKey", { name: t("dormant.resumeMore"), key: "↓" }),
+                                variant: "primary",
+                                size: "xs",
+                                open: menuOpen,
+                                disabled: isResuming,
+                                onMouseDown: () => {
+                                  this._pressClosedMenu = Date.now() - this._menuClosedAt < 100;
+                                },
+                                onClick: (_e, cx) => {
+                                  this.resumeMenu = !menuOpen && !this._pressClosedMenu;
+                                  this._pressClosedMenu = false;
+                                  this.handle.focus();
+                                  cx.notify();
+                                },
+                              })
+                            )
+                              .flex_none()
+                              .anchor("top_right")
+                              .when(menuOpen, (p) => p.content(resumeMenu()))
+                          )
+                        )
                     )
                   )
               )

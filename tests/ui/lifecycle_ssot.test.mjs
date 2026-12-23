@@ -71,7 +71,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
 
       // F-19 (#3A), F-21, F-22: per-project cleanup overrides, read-only "never", set-delete-now disabled, & @peer baseline isolation
       const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "automation", machine: "local" });
-      setView._lcSel = "cleanup";
       core.updateSettings({
         unloadGraceSeconds: 33,
         worktreeCleanup: {
@@ -99,7 +98,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           worktreeKeepWhen: "never",
         },
       });
-      setView._lcSel = "worktree";
       const setStIds = collectIds(setView.render(setCx));
       assert.ok(
         setStIds.includes("set-wc-keep-never") && setStIds.includes("set-wc-keep-uncommitted-changes"),
@@ -115,7 +113,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       // @peer settings baseline compares against DEFAULT_SETTINGS (10), never local (33)
       setView.targetMachine = "gpu-box";
       setView.tab = "memory";
-      setView._lcSel = "sleep";
       const setRemMemTree = setView.render(setCx);
       assert.ok(
         collectIds(setRemMemTree).includes("set-mem-unload"),
@@ -256,16 +253,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       host.wsMockActive = false;
       host.rpcHandler = async () => ({});
 
-      // F-30 & F-31 & F-36: keep-panel-head compact mode + keys.linux/windows/macos.json + np-open-tab + context menu inline rename
-      resetLayout({ panelHidden: false });
-      const { view: phView, cx: phCx } = mountView("keep-panel-head");
-      const phRoot = phView.render(phCx);
-      assert.equal(typeof nodeHandler(phRoot, "size_change"), "function", "F-30: keep-panel-head wires on_size_change");
-      nodeHandler(phRoot, "size_change")({ width: 220, height: 42 }, phCx);
-      assert.equal(phView.compact, true, "F-30: panel width < 270 enables compact tab icons");
-      phView.close?.();
-      resetLayout();
-
+      // F-31 & F-36: keys.linux/windows/macos.json + np-open-tab + context menu inline rename
       const keysLinux = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.linux.json"), "utf8"));
       const keysMac = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.macos.json"), "utf8"));
       assert.equal(

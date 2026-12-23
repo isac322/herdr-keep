@@ -159,6 +159,7 @@ import {
   zedScrollThumb,
   zedInteractive,
   zedTab,
+  zedTabStrip,
   zedListRow,
   zedDisclosureHeader,
   zedVirtualList,
@@ -332,6 +333,7 @@ export {
   zedScrollThumb,
   zedInteractive,
   zedTab,
+  zedTabStrip,
   zedListRow,
   zedDisclosureHeader,
   zedVirtualList,
@@ -2747,6 +2749,15 @@ for (const [chars, em] of [
   for (const chr of chars) NARROW_WIDTHS[chr] = em;
 }
 
+/** Marks a pinned thread: in every row it stands in the right cluster, just before the status. */
+export function renderPinMark(c: ThemePalette): Element {
+  // Host icons take no tooltip, so the box around them carries it.
+  return div()
+    .flex_none()
+    .tooltip(t("sidebar.pinned"))
+    .child(svg(I("pin")).size(UI.iconXs).text_color(c.dim));
+}
+
 /** A thread's state at the right of its row: icon, then label, wherever threads are listed. */
 export function renderThreadStatus(
   c: ThemePalette,
@@ -4019,6 +4030,14 @@ export function countScopeOverrides(
   return count;
 }
 
+/** Other machines a setting can apply to: the known ones, and any that still has settings of its own. */
+function remoteScopeNames(): string[] {
+  const names = [...getMachineOptions().map((m) => m?.name), ...Object.keys(getSettings().machineSettings || {})];
+  const seen = new Set(names.map((name) => String(name || "").trim()));
+  for (const skip of ["", LOCAL_SCOPE_ID, "local"]) seen.delete(skip);
+  return [...seen];
+}
+
 export function getKeyScopeOverridesMap(
   keys: readonly string[]
 ): Record<string, Array<{ scope: string; machineName: string | null; label: string; value: any }>> {
@@ -4030,19 +4049,11 @@ export function getKeyScopeOverridesMap(
   const localOv = getLocalMachineOverrides();
   const fullSettings = getSettings();
   const machineSettingsMap = fullSettings.machineSettings || {};
-  const remoteScopes: Array<{ scope: string; mk: string; label: string }> = [];
-  const seen = new Set<string>([LOCAL_SCOPE_ID, "local"]);
-  for (const m of getMachineOptions()) {
-    const mName = String(m?.name || "").trim();
-    if (!mName || seen.has(mName)) continue;
-    seen.add(mName);
-    remoteScopes.push({ scope: mName, mk: normalizeMachineKey(mName), label: `@${mName}` });
-  }
-  for (const mName of Object.keys(machineSettingsMap)) {
-    if (!mName || seen.has(mName)) continue;
-    seen.add(mName);
-    remoteScopes.push({ scope: mName, mk: normalizeMachineKey(mName), label: `@${mName}` });
-  }
+  const remoteScopes = remoteScopeNames().map((scope) => ({
+    scope,
+    mk: normalizeMachineKey(scope),
+    label: `@${scope}`,
+  }));
   const cachedRemoteSettings = new Map<string, ResolvedKeepSettings>();
   const readVal = (s: ResolvedKeepSettings, key: string): any => {
     if (key.startsWith("worktreeCleanup.")) {
@@ -11199,6 +11210,82 @@ export async function listMachinePrs(
   return Object.assign(found, { errors });
 }
 
+interface PrRef {
+  url?: string | null;
+  branch?: string | null;
+  machine?: string | null;
+  root?: string | null;
+  repoIdentity?: string | null;
+}
+
+/**
+ * Finds the thread behind a pull request: one that pushed it, or one on its branch in the same
+ * repository. The open thread comes first, then those not settled, then the most recently active.
+ */
+export function threadPrMatcher(st: KeepState, allSpaces: SpaceInfo[]): (pr: PrRef) => string | null {
+  const openTab = st.ui?.projectHomeKey ? null : focused()?.tab;
+  const panesByTab = new Map<string, ReturnType<typeof panes>>();
+  for (const p of panes()) {
+    const list = panesByTab.get(p.tab);
+    if (list) list.push(p);
+    else panesByTab.set(p.tab, [p]);
+  }
+  const places = new Map<string, { space: SpaceInfo; tabId: string }>();
+  for (const space of allSpaces) {
+    for (const tab of space.tabs || []) {
+      const m = lookupSessionView(st.sessions, tab.id);
+      if (m) places.set(m.id, { space, tabId: tab.id });
+    }
+  }
+  const threads = Object.values(st.sessions || {})
+    .filter((m) => m.shelf !== "archived" && m.archivedAt == null && !isTabPendingDeletion(m.id))
+    .map((m) => {
+      const place = places.get(m.id);
+      const tabId = place?.tabId ?? m.id;
+      // Only a sleeping thread has a snapshot; a live one is where its terminal is.
+      const at = resolveSessionLocation(place?.space, m, panesByTab.get(tabId) || [], st);
+      return { m, tabId, at, pushed: new Set((m.trackedPrs || []).map((pr) => normalizePrUrlKey(pr.url))) };
+    })
+    .sort(
+      (a, b) =>
+        Number(b.tabId === openTab) - Number(a.tabId === openTab) ||
+        Number(a.m.shelf === "settled") - Number(b.m.shelf === "settled") ||
+        (b.m.lastActivityAt || 0) - (a.m.lastActivityAt || 0)
+    );
+  return (pr) => {
+    const url = normalizePrUrlKey(pr.url);
+    const repo = pr.repoIdentity || repoIdentityFromPrUrl(pr.url);
+    const hit = threads.find(({ at, pushed }) => {
+      if (url && pushed.has(url)) return true;
+      if (!pr.branch || at.branch !== pr.branch) return false;
+      const own =
+        at.gitInfo?.repoIdentity ||
+        findUnifiedProjectByKey(projectStorageKey(at.machine, at.cwd), st, allSpaces)?.repoIdentity;
+      if (repo && own) return own === repo;
+      return !pr.root || (at.machine === (pr.machine ?? null) && (at.gitInfo?.root || at.cwd) === pr.root);
+    });
+    return hit?.tabId ?? null;
+  };
+}
+
+/** Open pull requests that a thread is behind, each counted once. */
+export function openThreadPrCount(st: KeepState, allSpaces: SpaceInfo[]): number {
+  const open = new Map<string, PrRef>();
+  const add = (pr: PrRef & { state?: string | null }): void => {
+    const key = normalizePrUrlKey(pr.url);
+    if (key && pr.state === "OPEN") open.set(key, pr);
+  };
+  for (const pr of Object.values(st.prCache || {})) if (pr && !pr.none) add(pr);
+  for (const m of Object.values(st.sessions || {})) {
+    for (const pr of m?.trackedPrs || []) add({ url: pr.url, state: pr.state });
+  }
+  if (open.size === 0) return 0;
+  const match = threadPrMatcher(st, allSpaces);
+  let n = 0;
+  for (const pr of open.values()) if (match(pr) != null) n++;
+  return n;
+}
+
 export async function listUnifiedRepoPrs(projects: UnifiedProject[] = []): Promise<MachinePrListResult> {
   const targets: Array<{ dir: string; machine: string | null; repoIdentity: string | null }> = [];
   const seenRepos = new Set<string>();
@@ -13771,8 +13858,8 @@ export function resolveCleanupRule(settings: KeepSettings | null | undefined, pr
   const overrides = settings?.projectCleanupOverrides || {};
   const ck = projectOverrideKeyForProject(projectKey);
   const ov = overrides[projectKey] || (ck ? overrides[ck] : null);
-  if (!ov || ov.mode === "inherit") return globalRule;
-  if (ov.mode === "off") return { ...OFF_WORKTREE_CLEANUP_DEFAULTS };
+  if (!ov || !ov.mode || ov.mode === "inherit") return globalRule;
+  if (ov.mode !== "custom") return { ...OFF_WORKTREE_CLEANUP_DEFAULTS };
   const base = globalRule.mode !== "custom" ? OFF_WORKTREE_CLEANUP_DEFAULTS : globalRule;
   return { ...base, ...ov, mode: "custom" };
 }
@@ -13866,6 +13953,13 @@ export function isCleanupRuleActive(rule: WorktreeCleanupRule | null | undefined
   return Boolean(rule.worktreeOnMerge || rule.worktreeSettledAfterDays != null || rule.worktreeUnchanged);
 }
 
+/** Whether a rule removes anything: settled threads, or worktrees on delete and on close. */
+export function cleanupRuleActs(rule: WorktreeCleanupRule): boolean {
+  return (
+    isCleanupRuleActive(rule) || (rule.mode === "custom" && Boolean(rule.worktreeOnDelete || rule.worktreeOnClose))
+  );
+}
+
 export function anyCleanupRuleActive(settings: KeepSettings | null | undefined): boolean {
   if (!settings) return false;
   if (isCleanupRuleActive(settings.worktreeCleanup)) return true;
@@ -13876,6 +13970,255 @@ export function anyCleanupRuleActive(settings: KeepSettings | null | undefined):
       if (isCleanupRuleActive(resolveCleanupRule(settings, key))) return true;
     }
   }
+  return false;
+}
+
+type CleanupSettings = Pick<KeepSettings, "worktreeCleanup" | "settledThreadCleanupAction" | "projectCleanupOverrides">;
+
+/** One edit of a scope's settings: values to write, or a key to reset (null: everything of its own). */
+export type ScopeEdit = { patch: Record<string, any> } | { reset: string | null };
+
+/** `edit` as the cleanup values it writes, or null when it touches none. */
+function cleanupPatch(scope: string | null, edit: ScopeEdit): Record<string, any> | null {
+  if ("patch" in edit) {
+    const { worktreeCleanup, settledThreadCleanupAction, projectCleanupOverrides } = edit.patch;
+    return worktreeCleanup || settledThreadCleanupAction || projectCleanupOverrides ? edit.patch : null;
+  }
+  const base = scope ? getFleetSettings() : DEFAULT_SETTINGS;
+  const rule: Record<string, any> = base.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+  const { worktreeCleanup: _rule, settledThreadCleanupAction } = base;
+  switch (edit.reset) {
+    case null: {
+      const own = getScopeSettings(scope).projectCleanupOverrides || {};
+      const projectCleanupOverrides = Object.fromEntries(Object.keys(own).map((key) => [key, null]));
+      return { worktreeCleanup: rule, settledThreadCleanupAction, projectCleanupOverrides };
+    }
+    case "worktreeCleanup":
+      return { worktreeCleanup: rule };
+    case "settledThreadCleanupAction":
+      return { settledThreadCleanupAction };
+    default: {
+      if (!edit.reset.startsWith("worktreeCleanup.")) return null;
+      const sub = edit.reset.slice("worktreeCleanup.".length);
+      return { worktreeCleanup: { [sub]: rule[sub] } };
+    }
+  }
+}
+
+/** A resolved rule and what it does with settled threads: all that decides what may be removed. */
+interface Removal {
+  rule: WorktreeCleanupRule;
+  action: string | undefined;
+}
+
+/** Worktree protection from strongest to weakest; an unknown value counts as the default, as in the daemon. */
+const KEEP_WHEN_RANK: Record<string, number> = {
+  "any-local-files": 0,
+  "uncommitted-changes": 1,
+  "tracked-changes": 2,
+  never: 3,
+};
+
+const keepWhenRank = (rule: WorktreeCleanupRule): number => KEEP_WHEN_RANK[rule.worktreeKeepWhen || ""] ?? 1;
+
+/** Days each trigger waits before it removes something; null while it is off. */
+function removalTriggers(rule: WorktreeCleanupRule) {
+  const days = rule.worktreeSettledAfterDays ?? null;
+  const when = (on: unknown, wait = 0): number | null => (rule.mode === "custom" && on ? wait : null);
+  return {
+    settled: when(days !== null, days ?? 0),
+    merged: when(rule.worktreeOnMerge),
+    // An unchanged worktree also waits for the settled days, when there are any.
+    unchanged: when(rule.worktreeUnchanged, days ?? 0),
+    onDelete: when(rule.worktreeOnDelete),
+    onClose: when(rule.worktreeOnClose),
+  };
+}
+
+/**
+ * Whether `now` may remove anything `was` would keep: a trigger turned on or waits less, protection got
+ * weaker, or settled threads are deleted instead of only losing their worktree (Archive removes it too).
+ */
+function widensRemoval(was: Removal, now: Removal): { threads: boolean; worktrees: boolean } {
+  const before = removalTriggers(was.rule);
+  const after = removalTriggers(now.rule);
+  const weaker = keepWhenRank(now.rule) > keepWhenRank(was.rule);
+  const deletes = (r: Removal) => (r.action ?? "delete_thread") === "delete_thread";
+  const out = { threads: false, worktrees: false };
+  for (const [name, wait] of Object.entries(after)) {
+    if (wait === null) continue;
+    const prev = before[name as keyof typeof before];
+    const more = weaker || prev === null || wait < prev;
+    const cleansThreads = name !== "onDelete" && name !== "onClose" && deletes(now);
+    if (more) out.worktrees = true;
+    if (cleansThreads && (more || !deletes(was))) out.threads = true;
+  }
+  return out;
+}
+
+/** A scope in which an edit lets Keep remove more than before. */
+export interface WidenedScope {
+  /** Name for the question. */
+  place: string;
+  /** The rule the edit was made on, as opposed to one that follows it. */
+  edited: boolean;
+  /** Settled threads are deleted that were kept. Otherwise only worktrees go. */
+  threads: boolean;
+  /** The rule removes worktrees whatever they hold. */
+  unprotected: boolean;
+}
+
+/** Every scope whose resolved rule may remove more after `edit`: Fleet Common, machines, their projects. */
+export function widenedCleanup(scope: string | null, edit: ScopeEdit): WidenedScope[] {
+  const out: WidenedScope[] = [];
+  const patch = cleanupPatch(scope, edit);
+  if (!patch) return out;
+  const hintOf = (target: string | null) => (!target || target === LOCAL_SCOPE_ID ? "local" : target);
+  const ruleOf = (s: CleanupSettings) => (s.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP) as WorktreeCleanupRule;
+  const projectsOf = (s: CleanupSettings, target: string | null): Record<string, any> =>
+    Object.fromEntries(
+      Object.entries(s.projectCleanupOverrides || {}).map(([key, rule]) => [
+        canonicalProjectOverrideKey(key, hintOf(target)),
+        rule,
+      ])
+    );
+  const editedProjects = new Set(
+    Object.keys(patch.projectCleanupOverrides || {}).map((key) => canonicalProjectOverrideKey(key, hintOf(scope)))
+  );
+
+  const add = (place: string, edited: boolean, pairs: Array<[Removal, Removal]>) => {
+    const more = pairs.filter(([was, now]) => {
+      const { threads, worktrees } = widensRemoval(was, now);
+      return threads || worktrees;
+    });
+    if (more.length === 0) return;
+    out.push({
+      place,
+      edited,
+      threads: more.some(([was, now]) => widensRemoval(was, now).threads),
+      unprotected: more.some(([, now]) => now.rule.worktreeKeepWhen === "never"),
+    });
+  };
+  const checkRule = (was: CleanupSettings, now: CleanupSettings, place: string, edited: boolean) =>
+    add(place, edited, [
+      [
+        { rule: ruleOf(was), action: was.settledThreadCleanupAction },
+        { rule: ruleOf(now), action: now.settledThreadCleanupAction },
+      ],
+    ]);
+  /**
+   * The daemon takes the first project rule it finds for a thread: its folder, worktree, main repository,
+   * then space. Which rules one thread can meet, and in which order, is not known here, nor are threads yet
+   * to come. So where a rule goes, any other one or the rule of the machine may take over; where a rule
+   * comes, it may take over from any of them.
+   */
+  const checkProjects = (was: CleanupSettings, now: CleanupSettings, target: string) => {
+    const wasRules = was.projectCleanupOverrides || {};
+    const nowRules = now.projectCleanupOverrides || {};
+    const removal = (s: CleanupSettings, key: string | null): Removal => ({
+      rule: key === null ? ruleOf(s) : resolveCleanupRule(s as KeepSettings, key),
+      action: s.settledThreadCleanupAction,
+    });
+    const follows = (rule: Record<string, any>) => !rule.mode || rule.mode === "inherit";
+    for (const key of new Set([...Object.keys(wasRules), ...Object.keys(nowRules)])) {
+      const own = wasRules[key];
+      const next = nowRules[key];
+      let pairs: Array<[Removal, Removal]>;
+      if (own && next) {
+        if (follows(own) && follows(next)) continue;
+        pairs = [[removal(was, key), removal(now, key)]];
+      } else if (own) {
+        pairs = [...Object.keys(nowRules), null].map((other) => [removal(was, key), removal(now, other)]);
+      } else {
+        pairs = [...Object.keys(wasRules), null].map((other) => [removal(was, other), removal(now, key)]);
+      }
+      const name = key.split(/[/\\]/).filter(Boolean).pop() || key;
+      add(target === LOCAL_SCOPE_ID ? name : `${name} (@${target})`, editedProjects.has(key), pairs);
+    }
+  };
+  const machineName = (target: string) => (target === LOCAL_SCOPE_ID ? formatLocalMachineScope() : `@${target}`);
+
+  const stored = getScopeSettings(scope);
+  const before: CleanupSettings = { ...stored, projectCleanupOverrides: projectsOf(stored, scope) };
+  const after: CleanupSettings = {
+    worktreeCleanup: { ...ruleOf(before), ...patch.worktreeCleanup },
+    settledThreadCleanupAction: patch.settledThreadCleanupAction ?? before.settledThreadCleanupAction,
+    projectCleanupOverrides: patch.projectCleanupOverrides
+      ? mergeProjectOverrideMap(
+          "projectCleanupOverrides",
+          stored.projectCleanupOverrides,
+          patch.projectCleanupOverrides,
+          hintOf(scope)
+        )
+      : before.projectCleanupOverrides,
+  };
+  checkRule(before, after, scope ? machineName(scope) : t("settings.scopeAll"), editedProjects.size === 0);
+  if (scope) {
+    checkProjects(before, after, scope);
+    return out;
+  }
+  // Fleet Common reaches every machine, under the fields that machine sets itself.
+  for (const target of [LOCAL_SCOPE_ID, ...remoteScopeNames()]) {
+    const own = getScopeSettings(target);
+    const was: CleanupSettings = { ...own, projectCleanupOverrides: projectsOf(own, target) };
+    const kept = Object.keys(ruleOf(after)).filter((sub) => hasScopeOverride(target, `worktreeCleanup.${sub}`));
+    const ownAction = hasScopeOverride(target, "settledThreadCleanupAction");
+    const now: CleanupSettings = {
+      worktreeCleanup: {
+        ...ruleOf(after),
+        ...Object.fromEntries(kept.map((sub) => [sub, ruleOf(was)[sub]])),
+      },
+      settledThreadCleanupAction: ownAction ? was.settledThreadCleanupAction : after.settledThreadCleanupAction,
+      projectCleanupOverrides: was.projectCleanupOverrides,
+    };
+    // A machine without values of its own is part of "All machines".
+    if (kept.length > 0 || ownAction) checkRule(was, now, machineName(target), false);
+    checkProjects(was, now, target);
+  }
+  return out;
+}
+
+/** Writes an edit without asking. Only `changeScopeSettings` and the dialog it opens call this. */
+export function applyScopeEdit(scope: string | null, edit: ScopeEdit): void {
+  if ("patch" in edit) updateScopeSettings(scope, edit.patch);
+  else resetScopeSettings(scope, edit.reset);
+}
+
+/**
+ * The one way a control changes the settings of a scope. An edit after which Keep may remove a thread or a
+ * worktree that it keeps today asks first, and is written whole or not at all. False while it waits.
+ *
+ * `direct`: a switch or a condition with its outcome and protection shown beside it. It asks only when it
+ * reaches a rule other than its own. `always`: asks in any case.
+ */
+export function changeScopeSettings(
+  scope: string | null,
+  edit: ScopeEdit,
+  { direct = false, always = false }: { direct?: boolean; always?: boolean } = {}
+): boolean {
+  const widened = widenedCleanup(scope, edit);
+  if (!always && (widened.length === 0 || (direct && widened.every((w) => w.edited)))) {
+    applyScopeEdit(scope, edit);
+    return true;
+  }
+  const threads = widened.some((w) => w.threads);
+  const unprotected = always || widened.some((w) => w.unprotected);
+  const [title, message, confirmLabel] = threads
+    ? ["settings.lcDeleteConfirmTitle", "settings.lcDeleteConfirmMsg", "settings.lcDeleteConfirmYes"]
+    : unprotected
+      ? ["settings.lcNeverConfirmTitle", "settings.lcNeverConfirmMsg", "settings.lcNeverConfirmYes"]
+      : ["settings.lcRemoveConfirmTitle", "settings.lcRemoveConfirmMsg", "settings.lcRemoveConfirmYes"];
+  const shown = widened.slice(0, 3).map((w) => w.place);
+  if (widened.length > shown.length) shown.push(t("settings.lcConfirmMore", { count: widened.length - shown.length }));
+  openConfirmDialog({
+    title: t(title),
+    message: threads && unprotected ? `${t(message)} ${t("settings.lcNeverConfirmMsg")}` : t(message),
+    note: shown.length > 0 ? { text: t("settings.lcConfirmPlaces", { places: shown.join(", ") }) } : null,
+    confirmLabel: t(confirmLabel),
+    cancelLabel: unprotected && !threads ? t("settings.lcNeverConfirmNo") : null,
+    destructive: true,
+    action: { type: "scopeEdit", scope, edit },
+  });
   return false;
 }
 

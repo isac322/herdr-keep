@@ -28,6 +28,7 @@ import {
   unloadThread,
   resumeThread,
   formatSinceAge,
+  formatStatusAge,
   formatTimeClock,
   threadStateSince,
   copyToClipboard,
@@ -73,7 +74,7 @@ export default class KeepDetails extends View {
   _scope!: ViewScope | null;
   _closed!: boolean;
   collapsed!: { state: boolean; workspace: boolean };
-  /** The Since row's start time while it is on screen, so its age can tick. */
+  /** When the shown state began while its age is on screen, so the age can tick. */
   _shownSince!: number | null;
   _cancelSinceTick!: (() => void) | null;
   _sinceTickAt!: number;
@@ -110,7 +111,7 @@ export default class KeepDetails extends View {
     this._cancelSinceTick = null;
   }
 
-  /** Herdr redraws a mod only when its inputs change, so a visible Since age re-renders at each whole minute.
+  /** Herdr redraws a mod only when its inputs change, so a visible status age re-renders at each whole minute.
    *  The deadline comes from the clock the age was drawn with, and a pending tick for the same deadline stays. */
   syncSinceTick(now: number, cx: Context): void {
     const since = this._shownSince;
@@ -138,6 +139,7 @@ export default class KeepDetails extends View {
     return zedSectionHead(c, {
       bg: null,
       strong: true,
+      spaced: key === "workspace",
       id: `dt-hdr-${key}`,
       label,
       expanded: !this.collapsed[key],
@@ -159,6 +161,7 @@ export default class KeepDetails extends View {
     {
       valColor = null,
       mark = null,
+      tooltip = null,
       link = null,
       tail = [],
       action = null,
@@ -167,6 +170,7 @@ export default class KeepDetails extends View {
     }: {
       valColor?: Color | null;
       mark?: Element | null;
+      tooltip?: string | null;
       link?: { id: string; open: (cx: Context) => void } | null;
       tail?: Array<{ text: string; color: Color }>;
       action?: Element | null;
@@ -212,6 +216,7 @@ export default class KeepDetails extends View {
           flexTruncateText(text, { size: UI.fsControl, color, flex: i === tail.length - 1 }).pl(4)
         )
       );
+    if (tooltip) return row.tooltip(tooltip);
     if (action) return row.child(h_flex().flex_none().pl(8).items_center().child(action));
     if (!icons && !rest) return row;
     const hot = this._hoverRow === id;
@@ -232,13 +237,7 @@ export default class KeepDetails extends View {
                 )
               )
             )
-            .when(Boolean(rest), (el) =>
-              el.child(
-                div()
-                  .opacity(hot ? 1 : 0.72)
-                  .child(zedParentScope(id, rest!))
-              )
-            )
+            .when(Boolean(rest), (el) => el.child(zedParentScope(id, rest!)))
         ),
       {
         id,
@@ -325,25 +324,16 @@ export default class KeepDetails extends View {
     const stateRows: Array<() => Element> = [];
     // A sleeping thread has no agent state; the Terminal row says it sleeps.
     if (info.badge?.label && info.badge.id !== "sleeping") {
+      const since = threadStateSince(info);
+      if (since && !this.collapsed.state) this._shownSince = since;
+      // A finished turn lies in the past; any other state still runs, so its time is a duration.
+      const age = info.badge.id === "completed" ? formatSinceAge(since, "relative", now) : formatStatusAge(since, now);
       stateRows.push(() =>
-        this.kv(c, t("details.badge"), info.badge.label, {
+        this.kv(c, t("details.badge"), [info.badge.label, age].filter(Boolean).join(" · "), {
           mark: activityGlyph(c, info.badge.id, { unread: Boolean(info.unread) }),
+          tooltip: since ? t("header.statusSinceTip", { time: formatTimeClock(since, s.timestampFormat) }) : null,
         })
       );
-      const since = threadStateSince(info);
-      if (since) {
-        if (!this.collapsed.state) this._shownSince = since;
-        stateRows.push(() =>
-          this.kv(
-            c,
-            t("details.since"),
-            t("details.sinceValue", {
-              time: formatTimeClock(since, s.timestampFormat),
-              age: formatSinceAge(since, "relative", now),
-            })
-          )
-        );
-      }
     }
     if (info.settled) {
       stateRows.push(() =>
@@ -664,11 +654,7 @@ export default class KeepDetails extends View {
                       Boolean(this._closed)
                     ).children(renderedState)
                   ),
-                div()
-                  .w_full()
-                  .flex_none()
-                  .pt(8)
-                  .child(this.sectionHead(c, "workspace", t("details.agentWorkspace"))),
+                this.sectionHead(c, "workspace", t("details.agentWorkspace")),
                 v_flex()
                   .id("dt-sec-ws")
                   .w_full()

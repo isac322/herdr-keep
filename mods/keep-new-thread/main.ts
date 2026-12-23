@@ -1441,7 +1441,6 @@ export default class KeepNewThread extends View {
                       tip: t("common.close"),
                       flush: true,
                       size: UI.dlgHeadH,
-                      iconSize: 14,
                       onClick: () => safeCloseOverlay(this.liveProps().overlay),
                     }),
                   ],
