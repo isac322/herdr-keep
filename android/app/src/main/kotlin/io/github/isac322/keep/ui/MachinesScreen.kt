@@ -69,7 +69,7 @@ import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.ConnSnapshot
 import io.github.isac322.keep.data.ConnStatus
-import io.github.isac322.keep.data.CoreRoute
+import io.github.isac322.keep.core.CoreRoute
 import io.github.isac322.keep.data.DeviceKeyInfo
 import io.github.isac322.keep.data.DeviceKeySecurity
 import io.github.isac322.keep.data.KeySwitchIssue

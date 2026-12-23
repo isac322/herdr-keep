@@ -1,6 +1,11 @@
 package io.github.isac322.keep.ui.sidebar
 
-import android.content.Context
+import io.github.isac322.keep.core.ThreadMark
+import io.github.isac322.keep.core.knownAgents
+import io.github.isac322.keep.core.ListWording
+import io.github.isac322.keep.core.ProjectFavicon
+import io.github.isac322.keep.core.UnifiedProject
+import io.github.isac322.keep.core.Shelf
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -58,8 +63,11 @@ import io.github.isac322.keep.ui.Mono
 import io.github.isac322.keep.ui.keepClickable
 import kotlinx.coroutines.CancellationException
 
-internal data class SidebarAssets(val agents: SidebarAgents, private val files: Set<String>) {
-    fun icon(key: String?): String? = key?.let { name ->
+internal class SidebarAssets(private val files: Set<String>) {
+    private val agentIcons = knownAgents().associate { it.id to it.icon }
+
+    /** The asset of an agent's icon. */
+    fun agentIcon(id: String?): String? = agentIcons[id]?.let { name ->
         when {
             name in files -> name
             "$name.svg" in files -> "$name.svg"
@@ -69,36 +77,14 @@ internal data class SidebarAssets(val agents: SidebarAgents, private val files: 
     }
 }
 
-private fun loadAssets(context: Context): SidebarAssets {
-    val files = context.assets.list("").orEmpty().toHashSet()
-    val registry = context.assets.open("agents.json").bufferedReader().use { json.parseToJsonElement(it.readText()) }
-    val entries = buildMap {
-        for (entry in registry["agents"].arr().orEmpty()) {
-            val id = entry["id"].str() ?: continue
-            val name = entry["name"].str() ?: continue
-            val title = entry["title"]
-            put(id, SidebarAgent(
-                name, entry["icon"].str(),
-                transcriptFirst = title["priority"].str() == "transcript-over-osc",
-                prefixes = title["prefixes"].arr().orEmpty().mapNotNull { it.str() },
-                genericTokens = title["genericTokens"].arr().orEmpty().mapNotNull { it.str() },
-                marks = title["marks"].arr().orEmpty().mapNotNull { it.str() },
-                spinnerClasses = title["spinnerClasses"].arr().orEmpty().mapNotNull { it.str() },
-                configurableSpinner = title["configurableSpinner"].bool() == true,
-            ))
-        }
-    }
-    return SidebarAssets(SidebarAgents(entries), files)
-}
-
 @Composable
 internal fun rememberSidebarAssets(): SidebarAssets {
     val context = LocalContext.current.applicationContext
-    return remember(context) { loadAssets(context) }
+    return remember(context) { SidebarAssets(context.assets.list("").orEmpty().toHashSet()) }
 }
 
 @Composable
-internal fun rememberSidebarWording(): SidebarWording {
+internal fun rememberListWording(): ListWording {
     val resources = androidx.compose.ui.platform.LocalResources.current
     val noProject = stringResource(R.string.sb_no_project)
     val project = stringResource(R.string.sb_project)
@@ -106,7 +92,7 @@ internal fun rememberSidebarWording(): SidebarWording {
     val untitled = stringResource(R.string.sb_untitled)
     val newShell = stringResource(R.string.sb_new_shell)
     return remember(resources, noProject, project, shell, untitled, newShell) {
-        SidebarWording(noProject, project, shell, untitled, newShell) { resources.getString(R.string.sb_new_agent_session, it) }
+        ListWording(noProject, project, shell, untitled, newShell, resources.getString(R.string.sb_new_agent_session, "{agent}"))
     }
 }
 
@@ -133,7 +119,7 @@ private fun AssetIcon(path: String, size: Dp, title: String?, tint: Color? = nul
     )
 }
 
-private fun projectColor(project: UnifiedProject?, name: String): Color = project?.color?.let { Color(it) }
+private fun projectColor(project: UnifiedProject?, name: String): Color = project?.color?.let { Color(it.toInt()) }
     ?: when (Math.floorMod((project?.key ?: name).hashCode(), 6)) {
         0 -> K.accentText
         1 -> K.working
@@ -189,7 +175,7 @@ internal fun ProjectMark(
 
 @Composable
 internal fun ThreadAgentMark(row: SidebarRow, assets: SidebarAssets, modifier: Modifier = Modifier, size: Dp = 16.dp) {
-    val icon = assets.icon(assets.agents.get(row.session.agent)?.icon)
+    val icon = assets.agentIcon(row.session.agent)
     if (icon == null) Icon(Icons.Default.Terminal, null, tint = K.muted, modifier = modifier.size(size))
     else AssetIcon(icon, size, null, K.muted, modifier)
 }
@@ -231,11 +217,11 @@ internal fun SidebarThreadRow(
     titleMaxLines: Int = 1,
 ) {
     val session = row.session
-    val mark = threadMark(session)
-    val working = !session.unloaded && (mark == ThreadMark.Working || session.shelf == Shelf.Pinned && session.working)
+    val mark = session.mark
+    val working = !session.unloaded && (mark == ThreadMark.WORKING || session.shelf == Shelf.PINNED && session.working)
     val status = mark.attentionWord() ?: when {
-        mark == ThreadMark.Working -> workingLabel ?: stringResource(R.string.j_working)
-        mark == ThreadMark.Done -> stringResource(R.string.sb_status_done)
+        mark == ThreadMark.WORKING -> workingLabel ?: stringResource(R.string.j_working)
+        mark == ThreadMark.DONE -> stringResource(R.string.sb_status_done)
         else -> null
     }
     var preview by remember { mutableStateOf(false) }
@@ -283,9 +269,9 @@ internal fun SidebarThreadRow(
                 }
             ), contentAlignment = Alignment.Center) {
                 val opacity = when {
-                    mark == ThreadMark.Dormant -> 0.42f
+                    mark == ThreadMark.DORMANT -> 0.42f
                     working -> 0.60f
-                    mark == ThreadMark.Idle && !active -> 0.80f
+                    mark == ThreadMark.IDLE && !active -> 0.80f
                     else -> 1f
                 }
                 ProjectMark(row.project, row.projectName, settings, hub, activeCores, Modifier.graphicsLayer { alpha = opacity },
@@ -294,7 +280,7 @@ internal fun SidebarThreadRow(
                 Box(Modifier.align(Alignment.BottomStart).size(14.dp).background(surface, CircleShape), contentAlignment = Alignment.Center) {
                     ThreadAgentMark(row, assets, size = 11.dp)
                 }
-                if (mark != ThreadMark.Idle && mark != ThreadMark.Dormant && mark != ThreadMark.Working) {
+                if (mark != ThreadMark.IDLE && mark != ThreadMark.DORMANT && mark != ThreadMark.WORKING) {
                     Box(Modifier.align(Alignment.TopEnd).size(14.dp).background(surface, CircleShape), contentAlignment = Alignment.Center) {
                         ThreadStateMark(mark)
                     }
@@ -341,7 +327,7 @@ internal fun SidebarThreadRow(
             }
             Row(Modifier.fillMaxWidth().graphicsLayer { alpha = smoothstep(0.22f, 0.55f, presentation?.fraction ?: 1f) },
                 horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (session.shelf == Shelf.Pinned) Icon(Icons.Default.PushPin, null, tint = K.muted, modifier = Modifier.size(12.dp))
+                if (session.shelf == Shelf.PINNED) Icon(Icons.Default.PushPin, null, tint = K.muted, modifier = Modifier.size(12.dp))
                 SidebarText(row.title, size = 14.sp,
                     weight = if (active || session.unread) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = titleMaxLines, overflow = overflow)
@@ -361,21 +347,21 @@ private object ThreadNamePosition : PopupPositionProvider {
 
 @Composable
 internal fun ThreadMark.attentionWord(): String? = when (this) {
-    ThreadMark.Approval -> stringResource(R.string.j_approval)
-    ThreadMark.Input -> stringResource(R.string.j_input)
-    ThreadMark.Plan -> stringResource(R.string.j_plan)
-    ThreadMark.Failed -> stringResource(R.string.j_failed)
-    ThreadMark.Woke -> stringResource(R.string.j_woke)
+    ThreadMark.APPROVAL -> stringResource(R.string.j_approval)
+    ThreadMark.INPUT -> stringResource(R.string.j_input)
+    ThreadMark.PLAN -> stringResource(R.string.j_plan)
+    ThreadMark.FAILED -> stringResource(R.string.j_failed)
+    ThreadMark.WOKE -> stringResource(R.string.j_woke)
     else -> null
 }
 
 internal fun ThreadMark.wordColor(): Color = when (this) {
-    ThreadMark.Approval, ThreadMark.Woke -> K.attentionWord
-    ThreadMark.Input -> if (K.isLight) Color(0xff4446a8) else Color(0xffaeb3ff)
-    ThreadMark.Failed -> K.error
-    ThreadMark.Plan -> K.violet
-    ThreadMark.Working -> K.working
-    ThreadMark.Done -> K.done
+    ThreadMark.APPROVAL, ThreadMark.WOKE -> K.attentionWord
+    ThreadMark.INPUT -> if (K.isLight) Color(0xff4446a8) else Color(0xffaeb3ff)
+    ThreadMark.FAILED -> K.error
+    ThreadMark.PLAN -> K.violet
+    ThreadMark.WORKING -> K.working
+    ThreadMark.DONE -> K.done
     else -> K.muted
 }
 
@@ -383,24 +369,24 @@ internal fun ThreadMark.wordColor(): Color = when (this) {
 internal fun ThreadStateMark(mark: ThreadMark) {
     val color = mark.wordColor()
     val icon = when (mark) {
-        ThreadMark.Approval -> Icons.Default.GppMaybe
-        ThreadMark.Input -> Icons.AutoMirrored.Filled.Help
-        ThreadMark.Woke -> Icons.Default.Notifications
+        ThreadMark.APPROVAL -> Icons.Default.GppMaybe
+        ThreadMark.INPUT -> Icons.AutoMirrored.Filled.Help
+        ThreadMark.WOKE -> Icons.Default.Notifications
         else -> null
     }
     if (icon != null) Icon(icon, null, tint = color, modifier = Modifier.size(12.dp))
     else when (mark) {
-        ThreadMark.Idle, ThreadMark.Dormant -> Unit
-        ThreadMark.Done -> Box(Modifier.size(6.dp).background(color, CircleShape))
-        ThreadMark.Working -> Canvas(Modifier.size(10.dp)) {
+        ThreadMark.IDLE, ThreadMark.DORMANT -> Unit
+        ThreadMark.DONE -> Box(Modifier.size(6.dp).background(color, CircleShape))
+        ThreadMark.WORKING -> Canvas(Modifier.size(10.dp)) {
             drawArc(color, -90f, 240f, false, style = Stroke(1.4.dp.toPx()))
         }
-        ThreadMark.Failed, ThreadMark.Plan -> Canvas(Modifier.size(12.dp)) {
+        ThreadMark.FAILED, ThreadMark.PLAN -> Canvas(Modifier.size(12.dp)) {
             val w = size.width
             val h = size.height
             val path = Path().apply {
                 moveTo(w / 2f, 0f)
-                if (mark == ThreadMark.Failed) {
+                if (mark == ThreadMark.FAILED) {
                     lineTo(w, h)
                     lineTo(0f, h)
                 } else {
@@ -411,7 +397,7 @@ internal fun ThreadStateMark(mark: ThreadMark) {
                 close()
             }
             drawPath(path, color)
-            if (mark == ThreadMark.Failed) {
+            if (mark == ThreadMark.FAILED) {
                 drawLine(K.chrome, Offset(w * .36f, h * .49f), Offset(w * .64f, h * .80f), 1.2.dp.toPx())
                 drawLine(K.chrome, Offset(w * .64f, h * .49f), Offset(w * .36f, h * .80f), 1.2.dp.toPx())
             }

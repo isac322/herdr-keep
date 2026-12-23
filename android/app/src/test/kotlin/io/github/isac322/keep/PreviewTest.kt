@@ -42,7 +42,7 @@ import java.util.concurrent.TimeUnit
  * KEEP_PREVIEW_REQUEST. Its first line lists the variants; each other line is a step.
  */
 @RunWith(ParameterizedRobolectricTestRunner::class)
-@Config(application = KeepApp::class, shadows = [ShadowCore::class])
+@Config(application = KeepApp::class)
 class PreviewTest(private val variant: String?) {
     @get:Rule val rule = createEmptyComposeRule()
     private lateinit var keep: KeepAppHarness

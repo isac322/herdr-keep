@@ -1,5 +1,7 @@
 package io.github.isac322.keep.notify
 
+import io.github.isac322.keep.core.AlertKind
+import io.github.isac322.keep.core.AlertTracker
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
@@ -80,8 +82,7 @@ class WatchService : Service() {
                     unlockNotice = notice
                 }
                 val online = s.machines.count { it.snap.status is ConnStatus.Online }
-                val need = s.sessions.count { it.needsYou }
-                val working = s.sessions.count { it.working && it.shelf.ordinal <= 1 }
+                val (need, working) = s.view.counts()
                 buildString {
                     append(strings.getString(R.string.nf_online_count, online, s.machines.size))
                     if (need > 0) append(" · ").append(strings.resources.getQuantityString(R.plurals.nf_need_count, need, need))
@@ -187,34 +188,19 @@ class WatchService : Service() {
 
 /** Turns session transitions into notifications. */
 class Alerts(private val ctx: Context) {
-    private val seen = HashMap<String, Pair<Boolean, Long>>()
-    /**
-     * core id → connection of each machine whose threads were listed before. What a machine
-     * already had when it was first listed is no news; a new thread there is.
-     */
-    private val known = HashMap<String, String>()
+    private val tracker = AlertTracker()
 
     fun update(state: HubState, alertOnDone: Boolean, visible: String?, strings: Context = ctx) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         val allowed = nm.areNotificationsEnabled()
-        // A machine that is removed and added again starts over.
-        known.values.retainAll(state.machines.mapTo(hashSetOf()) { it.entry.id })
-        for (s in state.sessions) {
-            val prev = seen[s.key]
-            val now = s.needsYou to s.lastTurn
-            seen[s.key] = now
-            if (s.coreId !in known || !allowed) continue
-            if (s.key == visible) {
-                nm.cancel(s.key.hashCode())
+        val sessions = state.sessions.associateBy { it.key }
+        for ((key, kind) in tracker.update(state.view, alertOnDone, visible, allowed)) {
+            if (kind == AlertKind.CLEAR) {
+                nm.cancel(key.hashCode())
                 continue
             }
-            val becameNeedy = now.first && prev?.first != true
-            val finished = alertOnDone && prev != null && !s.working && now.second > prev.second && !s.needsYou &&
-                s.shelf.ordinal <= 1
-            if (!becameNeedy && !finished) {
-                if (!now.first && prev?.first == true) nm.cancel(s.key.hashCode())
-                continue
-            }
+            val s = sessions.getValue(key)
+            val becameNeedy = kind == AlertKind.NEEDS_YOU
             val status = strings.getString(if (becameNeedy) s.attention.labelRes else R.string.st_status_done)
             val title = strings.getString(R.string.nf_alert_title, status, s.title)
             val channel = if (becameNeedy) WatchService.CH_ALERT else WatchService.CH_DONE
@@ -234,8 +220,7 @@ class Alerts(private val ctx: Context) {
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setContentIntent(WatchService.openIntent(ctx, s.key))
                 .build()
-            nm.notify(s.key.hashCode(), n)
+            nm.notify(key.hashCode(), n)
         }
-        for (route in state.cores) known[route.coreId] = route.connId
     }
 }

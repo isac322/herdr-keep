@@ -13,7 +13,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.isac322.keep.ui.K
-import io.github.isac322.keep.ui.sidebar.ThreadMark
+import io.github.isac322.keep.core.ThreadMark
 import io.github.isac322.keep.ui.sidebar.ThreadStateMark
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -37,7 +37,7 @@ class ThreadMarkTest {
     /** Idle and dormant threads have no mark. */
     private fun marksDiffer(theme: String) {
         K.applyAppearance(theme, theme == "dark")
-        val marks = ThreadMark.entries - ThreadMark.Dormant
+        val marks = ThreadMark.entries - ThreadMark.DORMANT
         rule.setContent {
             Row {
                 for (mark in marks) Box(Modifier.size(16.dp).background(K.chrome).testTag(mark.name)) { ThreadStateMark(mark) }

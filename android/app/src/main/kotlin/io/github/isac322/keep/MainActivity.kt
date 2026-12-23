@@ -1,5 +1,7 @@
 package io.github.isac322.keep
 
+import io.github.isac322.keep.core.ThreadAction
+import io.github.isac322.keep.core.Shelf
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -63,7 +65,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import io.github.isac322.keep.data.ConnStatus
-import io.github.isac322.keep.data.Project
+import io.github.isac322.keep.core.Project
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.ui.EmphasizedAccelerate
 import io.github.isac322.keep.ui.EmphasizedDecelerate
@@ -162,28 +164,22 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val motion = rememberKeepMotion()
     val context = LocalContext.current
     val assets = rememberSidebarAssets()
-    val data = rememberThreadListData(state, settings, assets)
+    val data = rememberThreadListData(state, settings)
     val machineTags = rememberMachineTags(state, settings)
-    val buckets = remember(data.live, pendingDeletes, settings.sidebarThreadSortOrder) {
-        bucketThreads(data.live, pendingDeletes, settings.sidebarThreadSortOrder == "created_at", SidebarRow::session)
+    val buckets = remember(data, pendingDeletes, settings.sidebarThreadSortOrder) {
+        data.buckets(pendingDeletes, settings.sidebarThreadSortOrder == "created_at")
     }
     val available = remember(state.cores) { state.cores.filter { it.available }.mapTo(hashSetOf()) { it.coreId } }
-    // Working threads whose helper needs an answer.
-    val asking = remember(buckets) { buckets.working.count { threadMark(it.session).needsYou } }
-    val attentionCount = remember(buckets) {
-        asking > 0 || buckets.pinned.any { threadMark(it.session).needsYou || it.session.unread && !it.session.working } ||
-            buckets.active.any { threadMark(it.session).needsYou || it.session.unread }
-    }
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    var undo by remember { mutableStateOf<Pair<io.github.isac322.keep.data.Session, ThreadAction>?>(null) }
+    var undo by remember { mutableStateOf<Pair<io.github.isac322.keep.core.Session, ThreadAction>?>(null) }
     val dispatch = rememberThreadActions(app, settings, onDeleting = { pendingDeletes = pendingDeletes + it.key }) { s, action, error ->
         // The selected thread already shows the reason and the Resume action in place.
-        if (action == ThreadAction.Unload && error == null && selected == s.key && !settingsOpen) {
+        if (action == ThreadAction.UNLOAD && error == null && selected == s.key && !settingsOpen) {
             return@rememberThreadActions
         }
         val result = threadResult(context, s, action, error)
-        if (action == ThreadAction.Delete && error != null) pendingDeletes = pendingDeletes - s.key
-        if ((action == ThreadAction.Archive || action == ThreadAction.Delete) && error == null && selected == s.key) selected = null
+        if (action == ThreadAction.DELETE && error != null) pendingDeletes = pendingDeletes - s.key
+        if ((action == ThreadAction.ARCHIVE || action == ThreadAction.DELETE) && error == null && selected == s.key) selected = null
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
             val response = snackbar.showSnackbar(
@@ -256,21 +252,21 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                 }.then(if (settingsOpen) Modifier.semantics { hideFromAccessibility() } else Modifier),
             ) {
                 Box(Modifier.fillMaxSize()) {
-                    val row = data.live.firstOrNull { it.session.key == selected }
+                    val row = data.row(selected)?.takeIf { it.session.shelf != Shelf.ARCHIVED }
                     val session = row?.session
                     val machine = state.machines.firstOrNull { it.entry.id == session?.connId }?.snap?.status
                     fun newThread(project: Project? = null) {
                         if (machines.isEmpty()) openSettings(SettingsCategory.Machines)
                         else { newThreadProject = project; newThread = true }
                     }
-                    fun openActions(s: io.github.isac322.keep.data.Session) {
+                    fun openActions(s: io.github.isac322.keep.core.Session) {
                         focus.clearFocus(force = true)
                         keyboard?.hide()
                         actionKey = s.key
                     }
                     val header: @Composable (@Composable () -> Unit, Boolean) -> Unit = { tabs, showTabs ->
                         SessionChrome(wide, row, assets, machine, session?.coreId in available,
-                            buckets.needsFocus + asking, attentionCount, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
+                            buckets.focusCount, buckets.needsAttention, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
                             { action -> if (session != null) dispatch(session, action) }, { if (session != null) openActions(session) },
                             onReconnect = { session?.let {
                                 if (machine == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
@@ -329,8 +325,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                         },
                     )
                     if (!settingsOpen && actionKey != null) {
-                        val actionRow = data.live.firstOrNull { it.session.key == actionKey }
-                            ?: data.archived.firstOrNull { it.session.key == actionKey }
+                        val actionRow = data.row(actionKey)
                         if (actionRow != null) ThreadActionsSheet(app, actionRow, settings, controls, scope, onDismiss = { actionKey = null },
                             onOpenChild = { target, child -> openThread(target.key, child.address) },
                             onAction = dispatch, toast = toast)

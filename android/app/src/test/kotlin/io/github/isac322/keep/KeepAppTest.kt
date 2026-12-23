@@ -20,7 +20,7 @@ import org.robolectric.annotation.Config
 
 /** Drives the real app, unfolded and folded. */
 @RunWith(ParameterizedRobolectricTestRunner::class)
-@Config(application = KeepApp::class, shadows = [ShadowCore::class])
+@Config(application = KeepApp::class)
 abstract class KeepAppTest(private val qualifiers: String) {
     @get:Rule val rule = createEmptyComposeRule()
     protected lateinit var keep: KeepAppHarness

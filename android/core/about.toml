@@ -5,4 +5,4 @@ ignore-build-dependencies = true
 ignore-dev-dependencies = true
 private = { ignore = true }
 # In order of preference for crates that offer a choice.
-accepted = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "MPL-2.0"]
+accepted = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "MPL-2.0", "Zlib"]

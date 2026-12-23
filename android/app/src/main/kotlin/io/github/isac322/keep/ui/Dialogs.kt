@@ -1,5 +1,9 @@
 package io.github.isac322.keep.ui
 
+import io.github.isac322.keep.core.ThreadAction
+import io.github.isac322.keep.core.customSnooze
+import io.github.isac322.keep.core.SnoozePreset
+import io.github.isac322.keep.core.SessionCommand
 import androidx.compose.foundation.background
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -69,111 +73,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
-import io.github.isac322.keep.data.Session
+import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.data.Settings
-import io.github.isac322.keep.data.Shelf
-import io.github.isac322.keep.data.get
-import io.github.isac322.keep.data.long
-import io.github.isac322.keep.data.str
 import io.github.isac322.keep.ui.sidebar.formatClock
 import java.time.DayOfWeek
 import java.time.Instant
-import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.TextStyle as JavaTextStyle
 import java.time.temporal.ChronoUnit
-import java.time.temporal.TemporalAdjusters
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonArray
-
-internal data class SnoozePreset(val untilMs: Long, val afterMinutes: Long? = null)
-
-private val weekdays = DayOfWeek.values().associateBy { it.name.lowercase() }
-
-private fun parseClock(text: String): LocalTime? {
-    val fields = text.split(':', limit = 3)
-    if (fields.size != 2) return null
-    val hours = fields[0].toIntOrNull()?.takeIf { it in 0..23 } ?: return null
-    val minutes = fields[1].toIntOrNull()?.takeIf { it in 0..59 } ?: return null
-    return LocalTime.of(hours, minutes)
-}
-
-/** An empty daemon list is intentional. A missing list uses the daemon defaults. */
-internal fun snoozePresets(
-    presets: JsonArray?,
-    nowMs: Long,
-    zone: ZoneId = ZoneId.systemDefault(),
-): List<SnoozePreset> {
-    val now = Instant.ofEpochMilli(nowMs).atZone(zone)
-    val today = now.toLocalDate()
-    val cutoff = nowMs + 30_000
-    fun after(minutes: Long) = SnoozePreset(nowMs + minutes * 60_000, minutes)
-    fun at(day: String, time: LocalTime): SnoozePreset? {
-        val date = when (day) {
-            "today" -> today
-            "tomorrow" -> today.plusDays(1)
-            else -> {
-                val weekday = day.toIntOrNull()?.takeIf { it in 0..6 }?.let { DayOfWeek.of(if (it == 0) 7 else it) }
-                    ?: weekdays[day] ?: DayOfWeek.MONDAY
-                today.with(TemporalAdjusters.nextOrSame(weekday))
-            }
-        }
-        val candidate = date.atTime(time).atZone(zone).toInstant().toEpochMilli()
-        return when {
-            day == "today" && candidate <= cutoff -> null
-            day != "today" && day != "tomorrow" && candidate <= cutoff ->
-                SnoozePreset(date.plusWeeks(1).atTime(time).atZone(zone).toInstant().toEpochMilli())
-            else -> SnoozePreset(candidate)
-        }
-    }
-
-    val options = if (presets == null) listOfNotNull(
-        after(60), after(180), at("today", LocalTime.of(18, 0)),
-        at("tomorrow", LocalTime.of(9, 0)), at("monday", LocalTime.of(9, 0)),
-    ) else presets.take(8).mapNotNull { spec ->
-        when (spec["kind"].str()) {
-            "after" -> after((spec["minutes"].long()?.takeUnless { it == 0L } ?: 60L).coerceIn(1, 43_200))
-            "at" -> {
-                val time = parseClock(spec["time"].str().orEmpty().ifBlank { "09:00" }) ?: return@mapNotNull null
-                at(spec["day"].str()?.lowercase() ?: spec["day"].long()?.toString() ?: "monday", time)
-            }
-            else -> null
-        }
-    }
-    return options.distinctBy { Math.floorDiv(it.untilMs, 60_000L) }.sortedBy { it.untilMs }
-}
-
-private val customDuration = Regex("""(\d+(?:\.\d+)?)\s*(m|min|mins|분|h|hr|hrs|시간|d|day|days|일)?""")
-private val customClock = Regex("""\d{1,2}:\d{2}""")
-
-internal fun customSnooze(text: String, now: ZonedDateTime): Long? {
-    val value = text.trim().lowercase()
-    customDuration.matchEntire(value)?.let { match ->
-        val n = match.groupValues[1].toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 } ?: return null
-        val minutes = when (match.groupValues[2]) {
-            "d", "day", "days", "일" -> n * 1_440
-            "h", "hr", "hrs", "시간" -> n * 60
-            else -> n
-        }
-        return now.toInstant().toEpochMilli() + (minutes.coerceIn(1.0, 43_200.0) * 60_000).toLong()
-    }
-    val time = parseClock(value.takeIf(customClock::matches) ?: return null) ?: return null
-    val date = now.toLocalDate()
-    val today = date.atTime(time).atZone(now.zone)
-    val target = when {
-        today.isAfter(now) -> today
-        today.withLaterOffsetAtOverlap().isAfter(now) -> today.withLaterOffsetAtOverlap()
-        else -> date.plusDays(1).atTime(time).atZone(now.zone)
-    }
-    return target.toInstant().toEpochMilli()
-}
 
 @Composable
 fun SnoozeSheet(
     onDismiss: () -> Unit,
-    presets: JsonArray?,
+    presets: (nowMs: Long, zone: String) -> List<SnoozePreset>,
     timestampFormat: String,
     onPick: (Long) -> Unit,
 ) {
@@ -181,7 +96,7 @@ fun SnoozeSheet(
     val zone = ZoneId.systemDefault()
     val now = remember(nowMs, zone) { Instant.ofEpochMilli(nowMs).atZone(zone) }
     val (after, at) = remember(presets, nowMs, zone) {
-        snoozePresets(presets, nowMs, zone).partition { it.afterMinutes != null }
+        presets(nowMs, zone.id).partition { it.afterMinutes != null }
     }
     val context = LocalContext.current
     val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
@@ -189,7 +104,7 @@ fun SnoozeSheet(
     val value = field.text.toString()
     var invalidFor by remember { mutableStateOf<String?>(null) }
     val invalid = invalidFor == value
-    val preview = remember(value, now) { customSnooze(value, now) }
+    val preview = remember(value, now) { customSnooze(value, nowMs, zone.id) }
     ThreadSheet(onDismiss, stringResource(R.string.sb_snooze_until), form = true) {
         val presetRows: @Composable (List<SnoozePreset>) -> Unit = { options ->
             options.forEach { option ->
@@ -246,7 +161,7 @@ fun SnoozeSheet(
                     )
                     KButton(stringResource(R.string.sb_snooze_set), {
                         val input = field.text.toString()
-                        val until = customSnooze(input, ZonedDateTime.now())
+                        val until = customSnooze(input, System.currentTimeMillis(), ZoneId.systemDefault().id)
                         if (until != null) onPick(until) else invalidFor = input
                     }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), tone = Tone.Primary,
                         icon = Icons.Default.Alarm, enabled = value.isNotBlank())
@@ -325,48 +240,37 @@ private fun ConfirmThreadSheet(
     }
 }
 
-enum class ThreadAction(@StringRes val label: Int, @StringRes internal val result: Int, val icon: ImageVector) {
-    Pin(R.string.sb_pin_thread, R.string.sb_pinned, Icons.Filled.PushPin),
-    Unpin(R.string.sb_unpin_thread, R.string.sb_unpinned, Icons.Outlined.PushPin),
-    Snooze(R.string.sb_snooze_thread, R.string.sb_snoozed, Icons.Filled.Snooze),
-    Wake(R.string.sb_wake_thread, R.string.sb_woken, Icons.Filled.Alarm),
-    Settle(R.string.sb_settle_thread, R.string.sb_settled, Icons.Filled.DoneAll),
-    Unsettle(R.string.sb_unsettle_thread, R.string.sb_unsettled, Icons.AutoMirrored.Filled.Undo),
-    Archive(R.string.sb_archive, R.string.sb_archived, Icons.Filled.Archive),
-    Restore(R.string.sb_restore, R.string.sb_restored, Icons.Filled.Unarchive),
-    Delete(R.string.sb_delete, R.string.sb_deleted, Icons.Filled.Delete),
-    Rename(R.string.sb_rename_thread, R.string.sb_renamed, Icons.Filled.Edit),
-    DismissWoke(R.string.sb_dismiss_woke, R.string.sb_woke_dismissed, Icons.Filled.NotificationsOff),
-    AwaitChildren(R.string.sb_await_children, R.string.sb_awaiting_children, Icons.Filled.HourglassTop),
-    StopAwaiting(R.string.sb_stop_awaiting, R.string.sb_stopped_awaiting, Icons.Filled.HourglassDisabled),
-    MarkRead(R.string.sb_mark_read, R.string.sb_marked_read, Icons.Filled.MarkEmailRead),
-    MarkUnread(R.string.sb_mark_unread, R.string.sb_marked_unread, Icons.Filled.MarkEmailUnread),
-    Unload(R.string.sb_unload, R.string.sb_unloaded, Icons.Filled.PowerSettingsNew),
+/** How an action is written and drawn. */
+internal class ThreadActionLook(@StringRes val label: Int, @StringRes val result: Int, val icon: ImageVector)
+
+private val actionLooks = ThreadAction.entries.associateWith {
+    when (it) {
+        ThreadAction.PIN -> ThreadActionLook(R.string.sb_pin_thread, R.string.sb_pinned, Icons.Filled.PushPin)
+        ThreadAction.UNPIN -> ThreadActionLook(R.string.sb_unpin_thread, R.string.sb_unpinned, Icons.Outlined.PushPin)
+        ThreadAction.SNOOZE -> ThreadActionLook(R.string.sb_snooze_thread, R.string.sb_snoozed, Icons.Filled.Snooze)
+        ThreadAction.WAKE -> ThreadActionLook(R.string.sb_wake_thread, R.string.sb_woken, Icons.Filled.Alarm)
+        ThreadAction.SETTLE -> ThreadActionLook(R.string.sb_settle_thread, R.string.sb_settled, Icons.Filled.DoneAll)
+        ThreadAction.UNSETTLE -> ThreadActionLook(R.string.sb_unsettle_thread, R.string.sb_unsettled, Icons.AutoMirrored.Filled.Undo)
+        ThreadAction.ARCHIVE -> ThreadActionLook(R.string.sb_archive, R.string.sb_archived, Icons.Filled.Archive)
+        ThreadAction.RESTORE -> ThreadActionLook(R.string.sb_restore, R.string.sb_restored, Icons.Filled.Unarchive)
+        ThreadAction.DELETE -> ThreadActionLook(R.string.sb_delete, R.string.sb_deleted, Icons.Filled.Delete)
+        ThreadAction.RENAME -> ThreadActionLook(R.string.sb_rename_thread, R.string.sb_renamed, Icons.Filled.Edit)
+        ThreadAction.DISMISS_WOKE -> ThreadActionLook(R.string.sb_dismiss_woke, R.string.sb_woke_dismissed, Icons.Filled.NotificationsOff)
+        ThreadAction.AWAIT_CHILDREN -> ThreadActionLook(R.string.sb_await_children, R.string.sb_awaiting_children, Icons.Filled.HourglassTop)
+        ThreadAction.STOP_AWAITING -> ThreadActionLook(R.string.sb_stop_awaiting, R.string.sb_stopped_awaiting, Icons.Filled.HourglassDisabled)
+        ThreadAction.MARK_READ -> ThreadActionLook(R.string.sb_mark_read, R.string.sb_marked_read, Icons.Filled.MarkEmailRead)
+        ThreadAction.MARK_UNREAD -> ThreadActionLook(R.string.sb_mark_unread, R.string.sb_marked_unread, Icons.Filled.MarkEmailUnread)
+        ThreadAction.UNLOAD -> ThreadActionLook(R.string.sb_unload, R.string.sb_unloaded, Icons.Filled.PowerSettingsNew)
+    }
 }
+private val ThreadAction.look get() = actionLooks.getValue(this)
+internal val ThreadAction.label get() = look.label
+internal val ThreadAction.result get() = look.result
+internal val ThreadAction.icon get() = look.icon
 
 @Composable
 internal fun MenuIcon(icon: ImageVector, tint: Color = K.muted) {
     Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = tint)
-}
-
-private val blockedOwnActivities = setOf("working", "pending_approval", "awaiting_input", "failed", "plan_ready")
-
-internal fun threadListActions(s: Session): List<ThreadAction> = buildList {
-    add(if (s.shelf == Shelf.Pinned) ThreadAction.Unpin else ThreadAction.Pin)
-    add(if (s.shelf == Shelf.Snoozed) ThreadAction.Wake else ThreadAction.Snooze)
-    add(if (s.shelf == Shelf.Settled) ThreadAction.Unsettle else ThreadAction.Settle)
-    if (s.wake != null) add(ThreadAction.DismissWoke)
-    add(if (s.unread) ThreadAction.MarkRead else ThreadAction.MarkUnread)
-    add(ThreadAction.Rename)
-}
-
-internal fun threadAwaitAction(s: Session): ThreadAction? = when {
-    s.shelf != Shelf.Active -> null
-    s.awaitingChildrenSince != null && s.working -> ThreadAction.StopAwaiting
-    !s.unloaded && !s.working && s.ownActivity !in blockedOwnActivities && s.workingLeftAt == null &&
-        s.childrenWorking > 0 && s.childrenAttention == 0 && s.childrenFailed == 0 && !s.recentChildFailure ->
-        ThreadAction.AwaitChildren
-    else -> null
 }
 
 /** Shared by sidebar rows, the session header, and Archive. */
@@ -387,27 +291,27 @@ fun rememberThreadActions(
     fun invoke(s: Session, action: ThreadAction, until: Long? = null, title: String? = null, kill: Boolean? = null) {
         pending = null
         if (!inFlight.add(s.key)) return
-        if (action == ThreadAction.Delete) deleting(s)
+        if (action == ThreadAction.DELETE) deleting(s)
         scope.launch {
             try {
-                when (action) {
-                    ThreadAction.Pin -> hub.pin(s, true)
-                    ThreadAction.Unpin -> hub.pin(s, false)
-                    ThreadAction.Snooze -> hub.snooze(s, requireNotNull(until))
-                    ThreadAction.Wake -> hub.wake(s)
-                    ThreadAction.Settle -> hub.settle(s, kill)
-                    ThreadAction.Unsettle -> hub.unsettle(s)
-                    ThreadAction.Archive -> hub.archive(s)
-                    ThreadAction.Restore -> hub.restore(s)
-                    ThreadAction.Delete -> hub.delete(s)
-                    ThreadAction.Rename -> hub.rename(s, title)
-                    ThreadAction.DismissWoke -> hub.dismissWoke(s)
-                    ThreadAction.AwaitChildren -> hub.awaitChildren(s, true)
-                    ThreadAction.StopAwaiting -> hub.awaitChildren(s, false)
-                    ThreadAction.MarkRead -> hub.markSeen(s)
-                    ThreadAction.MarkUnread -> hub.markUnread(s)
-                    ThreadAction.Unload -> hub.unload(s)
-                }
+                hub.run(s, when (action) {
+                    ThreadAction.PIN -> SessionCommand.Pin
+                    ThreadAction.UNPIN -> SessionCommand.Unpin
+                    ThreadAction.SNOOZE -> SessionCommand.Snooze(requireNotNull(until))
+                    ThreadAction.WAKE -> SessionCommand.Wake
+                    ThreadAction.SETTLE -> SessionCommand.Settle(kill)
+                    ThreadAction.UNSETTLE -> SessionCommand.Unsettle
+                    ThreadAction.ARCHIVE -> SessionCommand.Archive
+                    ThreadAction.RESTORE -> SessionCommand.Restore
+                    ThreadAction.DELETE -> SessionCommand.Delete
+                    ThreadAction.RENAME -> SessionCommand.Rename(title)
+                    ThreadAction.DISMISS_WOKE -> SessionCommand.DismissWoke
+                    ThreadAction.AWAIT_CHILDREN -> SessionCommand.AwaitChildren(true)
+                    ThreadAction.STOP_AWAITING -> SessionCommand.AwaitChildren(false)
+                    ThreadAction.MARK_READ -> SessionCommand.MarkSeen
+                    ThreadAction.MARK_UNREAD -> SessionCommand.MarkUnread
+                    ThreadAction.UNLOAD -> SessionCommand.Unload
+                })
                 result(s, action, null)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -423,7 +327,7 @@ fun rememberThreadActions(
         val session = latest(request)
         val dismiss = { pending = null }
         when {
-            action == ThreadAction.Archive && !session.canArchive -> ThreadSheet(dismiss, stringResource(R.string.sb_archive_blocked)) {
+            action == ThreadAction.ARCHIVE && !session.canArchive -> ThreadSheet(dismiss, stringResource(R.string.sb_archive_blocked)) {
                 Text(stringResource(if (session.archiveBlockedReason == "self_busy") R.string.sb_archive_blocked_working
                     else R.string.sb_archive_blocked_children), color = K.muted, modifier = Modifier.padding(horizontal = 16.dp))
                 ThreadSheetDivider()
@@ -431,14 +335,16 @@ fun rememberThreadActions(
                     dismiss()
                 }
             }
-            action == ThreadAction.Snooze -> SnoozeSheet(dismiss, hub.snoozePresets(session), settings.timestampFormat) {
+            action == ThreadAction.SNOOZE -> SnoozeSheet(
+                dismiss, { now, zone -> hub.state.value.view.snoozePresets(session.coreId, now, zone) }, settings.timestampFormat,
+            ) {
                 invoke(latest(session), action, until = it)
             }
-            action == ThreadAction.Rename -> RenameDialog(session.raw["title"].str().orEmpty(), dismiss) { title ->
+            action == ThreadAction.RENAME -> RenameDialog(session.storedTitle.orEmpty(), dismiss) { title ->
                 invoke(latest(session), action, title = title)
             }
-            action == ThreadAction.Settle -> {
-                val count = session.activeChildCount.takeIf { it > 0 } ?: (session.childrenWorking + session.childrenAttention)
+            action == ThreadAction.SETTLE -> {
+                val count = session.activeChildCount
                 ConfirmThreadSheet(
                     title = stringResource(R.string.sb_confirm_cascade_title),
                     body = pluralStringResource(R.plurals.sb_confirm_cascade_body, count, count),
@@ -452,12 +358,12 @@ fun rememberThreadActions(
             }
             else -> {
                 val (title, body) = when (action) {
-                    ThreadAction.Unpin -> R.string.sb_confirm_unpin_title to R.string.sb_confirm_unpin_body
-                    ThreadAction.Archive -> R.string.sb_confirm_archive_title to R.string.sb_confirm_archive_body
+                    ThreadAction.UNPIN -> R.string.sb_confirm_unpin_title to R.string.sb_confirm_unpin_body
+                    ThreadAction.ARCHIVE -> R.string.sb_confirm_archive_title to R.string.sb_confirm_archive_body
                     else -> R.string.sb_confirm_delete_title to R.string.sb_confirm_delete_body
                 }
                 ConfirmThreadSheet(stringResource(title), stringResource(body), stringResource(action.label), action.icon, dismiss,
-                    danger = action == ThreadAction.Delete, onConfirm = { invoke(latest(session), action) })
+                    danger = action == ThreadAction.DELETE, onConfirm = { invoke(latest(session), action) })
             }
         }
     }
@@ -465,11 +371,11 @@ fun rememberThreadActions(
     return { request, action ->
         val session = latest(request)
         val confirm = when (action) {
-            ThreadAction.Unpin -> settings.confirmThreadUnpin
-            ThreadAction.Archive -> settings.confirmThreadArchive || !session.canArchive
-            ThreadAction.Delete -> settings.confirmThreadDelete
-            ThreadAction.Settle -> session.settleNeedsConfirm || session.activeChildCount > 0
-            ThreadAction.Snooze, ThreadAction.Rename -> true
+            ThreadAction.UNPIN -> settings.confirmThreadUnpin
+            ThreadAction.ARCHIVE -> settings.confirmThreadArchive || !session.canArchive
+            ThreadAction.DELETE -> settings.confirmThreadDelete
+            ThreadAction.SETTLE -> session.settleNeedsConfirm
+            ThreadAction.SNOOZE, ThreadAction.RENAME -> true
             else -> false
         }
         if (confirm) pending = session to action else invoke(session, action)

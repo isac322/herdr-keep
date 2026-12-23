@@ -12,10 +12,10 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 use regex::Regex;
-use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::hc::{self, Hc, StreamMsg};
+use crate::model::Json;
 
 const HISTORY: usize = 5000;
 /// Far beyond any real terminal; the grid is allocated from sizes the server sends.
@@ -104,8 +104,34 @@ pub trait TerminalListener: Send + Sync {
     fn on_frame(&self);
     fn on_title(&self, title: String);
     fn on_bell(&self);
-    /// The stream ended (`reason` is the core's JSON, e.g. `{"reason":"exited","exit_code":0}`).
-    fn on_closed(&self, reason: String);
+    /// The stream ended.
+    fn on_closed(&self, end: TerminalEnd);
+}
+
+/// Why a terminal's stream ended.
+#[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
+pub enum TerminalEnd {
+    /// The program is gone; `reason` is exited, killed or finished.
+    Program {
+        reason: String,
+        exit_code: Option<i64>,
+    },
+    /// Only the stream is gone: attach again.
+    Detached,
+}
+
+impl TerminalEnd {
+    /// herdr-core's reason, e.g. `{"reason":"exited","exit_code":0}`.
+    fn parse(text: &str) -> Self {
+        let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        match v.at("reason").as_str() {
+            Some(reason @ ("exited" | "killed" | "finished")) => Self::Program {
+                reason: reason.to_owned(),
+                exit_code: v.int("exit_code"),
+            },
+            _ => Self::Detached,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -753,11 +779,7 @@ impl TerminalSession {
             }
             StreamMsg::Close(reason) => {
                 self.closed.store(true, Ordering::SeqCst);
-                self.listener.on_closed(if reason.is_empty() {
-                    json!({"reason":"detached"}).to_string()
-                } else {
-                    reason
-                });
+                self.listener.on_closed(TerminalEnd::parse(&reason));
                 false
             }
         }

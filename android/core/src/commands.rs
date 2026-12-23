@@ -1,0 +1,601 @@
+//! What the user asks a machine to do.
+
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+
+use crate::CoreError;
+use crate::hub::HubView;
+use crate::machine::{Machine, on_rt};
+use crate::model::{Json, Thread};
+use crate::projects::folder_leaf;
+
+#[derive(uniffi::Enum, Clone, Debug)]
+pub enum SessionCommand {
+    Pin,
+    Unpin,
+    Snooze {
+        until_ms: i64,
+    },
+    Wake,
+    /// `kill_children`: end or keep the helpers; None when the user was not asked.
+    Settle {
+        kill_children: Option<bool>,
+    },
+    Unsettle,
+    Archive,
+    Restore,
+    Delete,
+    Rename {
+        title: Option<String>,
+    },
+    DismissWoke,
+    AwaitChildren {
+        awaiting: bool,
+    },
+    MarkSeen,
+    MarkUnread,
+    Unload,
+    Resume,
+    KillChild {
+        address: String,
+    },
+}
+
+impl SessionCommand {
+    /// The daemon's method and its parameters.
+    fn request(self, t: &Thread) -> (&'static str, Value) {
+        let shown = t.resume_when_shown;
+        let (method, mut params, resume) = match self {
+            Self::Pin => ("session.pin", json!({"pinned": true}), shown),
+            Self::Unpin => ("session.pin", json!({"pinned": false}), false),
+            Self::Snooze { until_ms } => ("session.snooze", json!({"until_ms": until_ms}), false),
+            Self::Wake => ("session.wake", json!({}), shown),
+            Self::Settle { kill_children } => {
+                let mut params = json!({"settled": true, "reason": "manual"});
+                if let Some(kill) = kill_children {
+                    params["cascade"] = json!(if kill {
+                        "kill_children"
+                    } else {
+                        "keep_children"
+                    });
+                }
+                ("session.settle", params, false)
+            }
+            Self::Unsettle => ("session.settle", json!({"settled": false}), shown),
+            Self::Archive => ("session.archive", json!({"archived": true}), false),
+            Self::Restore => (
+                "session.archive",
+                json!({"archived": false}),
+                t.resume_when_restored,
+            ),
+            Self::Delete => ("session.delete", json!({}), false),
+            Self::Rename { title } => ("session.rename", json!({"title": title}), false),
+            Self::DismissWoke => ("session.dismiss_woke", json!({}), false),
+            Self::AwaitChildren { awaiting } => (
+                "session.await_children",
+                json!({"awaiting": awaiting}),
+                false,
+            ),
+            Self::MarkSeen => {
+                let turn = t.session.seen_turn.max(t.session.last_turn);
+                ("session.mark_seen", json!({"seen_turn": turn}), false)
+            }
+            Self::MarkUnread => ("session.mark_unread", json!({}), false),
+            Self::Unload => ("session.unload", json!({}), false),
+            Self::Resume => (
+                "session.resume",
+                json!({"unsettle": true, "wake": true}),
+                false,
+            ),
+            Self::KillChild { address } => {
+                ("session.kill_child", json!({"address": address}), false)
+            }
+        };
+        params["target_core"] = json!(t.session.core_id);
+        params["tab_id"] = json!(t.session.tab_id);
+        if resume {
+            params["resume_if_unloaded"] = json!(true);
+        }
+        (method, params)
+    }
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub name: String,
+    pub path: String,
+    pub is_git: bool,
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct FolderPage {
+    pub cwd: String,
+    pub entries: Vec<FolderEntry>,
+    pub has_more: bool,
+}
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadMode {
+    Worktree,
+    Local,
+    /// Without a project.
+    Scratch,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct NewThread {
+    pub core_id: String,
+    pub mode: ThreadMode,
+    /// Ignored for `Scratch`.
+    pub folder: String,
+    pub project_name: Option<String>,
+    pub agent: String,
+    /// Blank lets the daemon name it.
+    pub branch: String,
+}
+
+/// The step of starting a thread that gave no usable answer.
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadStep {
+    Prepare,
+    Folder,
+    Terminal,
+}
+
+fn random_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the system's random source");
+    bytes
+        .iter()
+        .fold(prefix.to_owned(), |id, b| id + &format!("{b:02x}"))
+}
+
+struct NewTab<'a> {
+    id: &'a str,
+    terminal: &'a str,
+    folder: &'a str,
+    space_name: &'a str,
+    /// Join the space that already shows this folder.
+    reuse_space: bool,
+}
+
+/// Add a tab to a herdr-app document and make it the active one. Returns its space's id.
+fn add_tab(doc: &mut Value, tab: &NewTab) -> String {
+    if !doc.is_object() {
+        *doc = Value::Object(Map::new());
+    }
+    if !doc.at("spaces").is_array() {
+        doc["spaces"] = json!([]);
+    }
+    let view = json!({
+        "id": tab.id, "name": "", "active": true,
+        "root": {"id": random_id("p"), "type": "row", "children": [{
+            "id": random_id("p"), "type": "block", "size": {"weight": 1.0},
+            "content": {"terminal": tab.terminal},
+        }]},
+    });
+    let spaces = doc["spaces"].as_array_mut().expect("just ensured");
+    for space in spaces.iter_mut().filter(|s| s.is_object()) {
+        space["active"] = json!(false);
+        let tabs = space.get_mut("tabs").and_then(Value::as_array_mut);
+        for t in tabs.into_iter().flatten().filter(|t| t.is_object()) {
+            t["active"] = json!(false);
+        }
+    }
+    let known = spaces.iter_mut().find(|s| {
+        tab.reuse_space
+            && s.at("folder").as_str() == Some(tab.folder)
+            && s.at("machine").is_null()
+            && s.at("id").is_string()
+    });
+    if let Some(space) = known {
+        space["active"] = json!(true);
+        match space.get_mut("tabs").and_then(Value::as_array_mut) {
+            Some(tabs) => tabs.push(view),
+            None => space["tabs"] = json!([view]),
+        }
+        return space.text("id").expect("just checked");
+    }
+    let id = random_id("sp");
+    spaces.push(json!({
+        "id": id, "name": tab.space_name, "folder": tab.folder, "machine": null,
+        "active": true, "tabs": [view],
+    }));
+    id
+}
+
+fn on(alias: Option<&str>, mut params: Value) -> Value {
+    if let Some(alias) = alias {
+        params["on"] = json!(alias);
+    }
+    params
+}
+
+/// The agents a new thread can run, `shell` last.
+fn agent_choices(probe: Option<&Value>) -> Vec<String> {
+    let known: Vec<(String, bool)> = match probe {
+        Some(Value::Object(map)) if !map.get("agents").is_some_and(Value::is_array) => map
+            .iter()
+            .map(|(id, v)| {
+                let found = v.as_bool().or(v.flag("available")).or(v.flag("installed"));
+                (id.clone(), found.unwrap_or(true))
+            })
+            .collect(),
+        Some(v) => v
+            .as_array()
+            .map_or(v.list("agents"), Vec::as_slice)
+            .iter()
+            .filter_map(|a| {
+                let id = a
+                    .text("id")
+                    .or(a.text("agent"))
+                    .or(a.as_str().map(str::to_owned))?;
+                let found = a.flag("available").or(a.flag("installed"));
+                Some((id, found.unwrap_or(true)))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    // Older or temporarily unavailable daemons may not answer. Keep manual choices then.
+    if known.is_empty() {
+        return ["shell", "claude", "codex"].map(String::from).into();
+    }
+    let mut ids: Vec<String> = Vec::new();
+    let found = known
+        .into_iter()
+        .filter(|(_, found)| *found)
+        .map(|(id, _)| id);
+    for id in found.chain(["shell".into()]) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+impl Machine {
+    /// The alias of a core on this machine; None for the machine itself.
+    fn alias_of(&self, core: &str) -> Result<Option<String>, CoreError> {
+        let snap = self.state.snapshot();
+        let alias = snap.alias(core).ok_or_else(|| CoreError::Unavailable {
+            detail: "this machine is not reachable".into(),
+        })?;
+        Ok(alias.map(str::to_owned))
+    }
+
+    async fn create_thread(&self, new: NewThread) -> Result<String, CoreError> {
+        let step = |step| CoreError::NewThread { step };
+        let alias = self.alias_of(&new.core_id)?;
+        let alias = alias.as_deref();
+        let scratch = new.mode == ThreadMode::Scratch;
+        let mut params = json!({
+            "target_core": new.core_id, "folder": if scratch { "" } else { &new.folder },
+            "is_scratch": scratch, "agent": new.agent, "name": "",
+        });
+        match new.mode {
+            ThreadMode::Worktree => params["worktree_mode"] = json!("worktree"),
+            ThreadMode::Local => params["worktree_mode"] = json!("local"),
+            ThreadMode::Scratch => {}
+        }
+        if !new.branch.trim().is_empty() {
+            params["branch_name"] = json!(new.branch.trim());
+        }
+        let prep = self.keep("workspace.prepare_thread", params).await?;
+        if prep.flag("ok") != Some(true) {
+            return Err(prep
+                .text("error")
+                .map_or(step(ThreadStep::Prepare), CoreError::other));
+        }
+        let folder = prep.text("folder").ok_or(step(ThreadStep::Folder))?;
+        let mut run = json!({"cwd": folder, "keep": true, "rm": false});
+        if !prep.list("argv").is_empty() {
+            run["argv"] = prep.at("argv").clone();
+        }
+        let run = self.hc("terminal.run", on(alias, run)).await?;
+        let address = run
+            .text("address")
+            .or_else(|| run.at("terminal").text("address"))
+            .ok_or(step(ThreadStep::Terminal))?;
+        let local = alias
+            .and_then(|a| address.strip_prefix(a)?.strip_prefix('/'))
+            .unwrap_or(&address);
+        let space_name = if scratch {
+            "No project" // Herdr's saved name for it, not UI text.
+        } else {
+            new.project_name
+                .as_deref()
+                .unwrap_or_else(|| folder_leaf(&folder))
+        };
+        let tab_id = random_id("tb");
+        let tab = NewTab {
+            id: &tab_id,
+            terminal: local,
+            folder: &folder,
+            space_name,
+            reuse_space: new.mode == ThreadMode::Local,
+        };
+        // The desktop app may save the document at the same time.
+        let mut attempt = 0;
+        let space_id = loop {
+            let got = self
+                .hc("doc.get", on(alias, json!({"name": "herdr-app"})))
+                .await?;
+            let mut doc = got.at("value").clone();
+            let space_id = add_tab(&mut doc, &tab);
+            let version = got.int("version").unwrap_or(0);
+            let save = json!({"name": "herdr-app", "value": doc, "version": version});
+            match self.hc("doc.set", on(alias, save)).await {
+                Ok(_) => break space_id,
+                Err(e) if attempt == 5 => return Err(e),
+                Err(_) => attempt += 1,
+            }
+        };
+        let labels = json!({
+            "herdr.space": space_id, "herdr.tab": tab_id, "herdr.seen": "1",
+            "where": format!("space:{space_id}"),
+        });
+        let label = json!({"terminal": local, "labels": labels});
+        self.hc("terminal.label", on(alias, label)).await?;
+        self.read_doc(&new.core_id, alias).await;
+        Ok(tab_id)
+    }
+}
+
+#[uniffi::export]
+impl Machine {
+    pub async fn run_session(
+        self: Arc<Self>,
+        view: Arc<HubView>,
+        session_key: String,
+        command: SessionCommand,
+    ) -> Result<(), CoreError> {
+        let (method, params) = command.request(view.thread(&session_key)?);
+        on_rt(async move { self.keep(method, params).await.map(drop) }).await
+    }
+
+    /// The last lines an unloaded thread showed.
+    pub async fn preview(
+        self: Arc<Self>,
+        core_id: String,
+        tab_id: String,
+    ) -> Result<Vec<String>, CoreError> {
+        let params = json!({"target_core": core_id, "tab_id": tab_id});
+        let v = on_rt(async move { self.keep("session.preview", params).await }).await?;
+        let lines = v.list("lines").iter();
+        Ok(lines
+            .filter_map(|l| l.as_str().map(str::to_owned))
+            .collect())
+    }
+
+    pub async fn list_folders(
+        self: Arc<Self>,
+        core_id: String,
+        path: String,
+        query: String,
+        offset: i32,
+    ) -> Result<FolderPage, CoreError> {
+        let params = json!({
+            "target_core": core_id, "path": path, "query": query, "offset": offset, "limit": 60,
+        });
+        let v = on_rt(async move { self.keep("fs.dirs", params).await }).await?;
+        if let Some(error) = v.text("error") {
+            return Err(CoreError::other(error));
+        }
+        let entry = |e: &Value| {
+            let path = e.text("path")?;
+            Some(FolderEntry {
+                name: e
+                    .text("name")
+                    .unwrap_or_else(|| folder_leaf(&path).to_owned()),
+                is_git: e.flag("isGit") == Some(true),
+                path,
+            })
+        };
+        Ok(FolderPage {
+            cwd: v.text("cwd").unwrap_or(path),
+            entries: v.list("dirs").iter().filter_map(entry).collect(),
+            has_more: v.flag("hasMore") == Some(true),
+        })
+    }
+
+    /// False when the daemon does not accept the folder as a project.
+    pub async fn add_project(
+        self: Arc<Self>,
+        core_id: String,
+        folder: String,
+    ) -> Result<bool, CoreError> {
+        let params = json!({"target_core": core_id, "folder": folder, "allow_home_git": true});
+        let v = on_rt(async move { self.keep("project.upsert", params).await }).await?;
+        Ok(v.flag("skipped") != Some(true))
+    }
+
+    pub async fn rename_project(
+        self: Arc<Self>,
+        core_id: String,
+        key: String,
+        name: String,
+    ) -> Result<(), CoreError> {
+        let params = json!({"target_core": core_id, "key": key, "name": name});
+        on_rt(async move { self.keep("project.rename", params).await.map(drop) }).await
+    }
+
+    /// A project's icon; None when it has none or it is larger than 512 KiB.
+    pub async fn read_favicon(
+        self: Arc<Self>,
+        core_id: String,
+        path: String,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        let params = json!({"target_core": core_id, "rel_path": path});
+        let v = on_rt(async move { self.keep("project.read_favicon", params).await }).await?;
+        let hex = v
+            .at("hex")
+            .as_str()
+            .filter(|h| (2..1_048_576).contains(&h.len()));
+        Ok(hex.and_then(decode_hex))
+    }
+
+    /// The agents a new thread on this core can run.
+    pub async fn probe_agents(self: Arc<Self>, core_id: String) -> Vec<String> {
+        let params = json!({"target_core": core_id});
+        let probe = on_rt(async move { self.keep("env.probe_agents", params).await }).await;
+        agent_choices(probe.ok().as_ref())
+    }
+
+    /// Start a thread the way herdr-app does: herdr-keepd prepares the folder and the command,
+    /// then this client runs the terminal and adds its tab to the `herdr-app` document, where
+    /// the daemon picks it up. Returns the new tab's id.
+    pub async fn new_thread(self: Arc<Self>, new: NewThread) -> Result<String, CoreError> {
+        on_rt(async move { self.create_thread(new).await }).await
+    }
+
+    /// Save a file next to a terminal's machine and return its path there.
+    pub async fn put_file(
+        self: Arc<Self>,
+        terminal: String,
+        name: String,
+        data: Vec<u8>,
+    ) -> Result<Option<String>, CoreError> {
+        let data = data_encoding::BASE64.encode(&data);
+        let params = json!({"terminal": terminal, "name": name, "data": data});
+        let v = on_rt(async move { self.hc("terminal.put", params).await }).await?;
+        Ok(v.text("path"))
+    }
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    data_encoding::HEXLOWER_PERMISSIVE
+        .decode(hex.as_bytes())
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::tests::thread;
+
+    fn params(t: &Thread, command: SessionCommand) -> Value {
+        command.request(t).1
+    }
+
+    #[test]
+    fn commands_name_the_thread_and_resume_only_what_was_unloaded() {
+        let mut t = thread(json!({"id": "t", "seenTurn": 3, "lastTurn": 5}));
+        assert_eq!(
+            SessionCommand::MarkSeen.request(&t),
+            (
+                "session.mark_seen",
+                json!({"seen_turn": 5, "target_core": "core", "tab_id": "t"})
+            ),
+        );
+        assert!(
+            params(&t, SessionCommand::Pin)
+                .at("resume_if_unloaded")
+                .is_null()
+        );
+        (t.resume_when_shown, t.resume_when_restored) = (true, true);
+        for c in [
+            SessionCommand::Pin,
+            SessionCommand::Wake,
+            SessionCommand::Unsettle,
+            SessionCommand::Restore,
+        ] {
+            assert_eq!(
+                params(&t, c.clone()).flag("resume_if_unloaded"),
+                Some(true),
+                "{c:?}"
+            );
+        }
+        for c in [SessionCommand::Unpin, SessionCommand::Archive] {
+            assert_eq!(
+                params(&t, c.clone()).flag("resume_if_unloaded"),
+                None,
+                "{c:?}"
+            );
+        }
+        let settle = |kill| {
+            params(
+                &t,
+                SessionCommand::Settle {
+                    kill_children: kill,
+                },
+            )
+            .text("cascade")
+        };
+        assert_eq!(settle(None), None);
+        assert_eq!(settle(Some(true)).as_deref(), Some("kill_children"));
+        assert_eq!(settle(Some(false)).as_deref(), Some("keep_children"));
+    }
+
+    fn tab(reuse_space: bool) -> NewTab<'static> {
+        NewTab {
+            id: "new",
+            terminal: "t9",
+            folder: "/work",
+            space_name: "work",
+            reuse_space,
+        }
+    }
+
+    #[test]
+    fn a_new_tab_is_the_only_active_one_and_the_rest_of_the_document_stays() {
+        let before = json!({"theme": "x", "spaces": [
+            {"id": "far", "folder": "/work", "machine": "box", "active": false, "tabs": []},
+            {"id": "s", "folder": "/work", "active": true, "extra": 1, "tabs": [{"id": "old", "active": true}]},
+        ]});
+        let mut doc = before.clone();
+        assert_eq!(add_tab(&mut doc, &tab(true)), "s");
+        assert_eq!(
+            (doc.text("theme").as_deref(), doc["spaces"][1].int("extra")),
+            (Some("x"), Some(1))
+        );
+        let tabs = doc["spaces"][1].list("tabs");
+        let active: Vec<_> = tabs
+            .iter()
+            .map(|t| (t.text("id").unwrap(), t.flag("active").unwrap()))
+            .collect();
+        assert_eq!(active, [("old".into(), false), ("new".into(), true)]);
+        assert_eq!(crate::model::parse_layouts(&doc)[1].terminals, ["t9"]);
+
+        let mut doc = before;
+        let id = add_tab(&mut doc, &tab(false));
+        let spaces = doc.list("spaces");
+        assert_eq!((spaces.len(), spaces[2].text("id")), (3, Some(id)));
+        let active: Vec<_> = spaces.iter().map(|s| s.flag("active")).collect();
+        assert_eq!(active, [Some(false), Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn the_first_tab_creates_the_document() {
+        let mut doc = Value::Null;
+        add_tab(&mut doc, &tab(true));
+        assert_eq!(crate::model::parse_layouts(&doc).len(), 1);
+    }
+
+    #[test]
+    fn agent_choices_accept_every_answer_a_daemon_gives() {
+        let choices = |v: Value| agent_choices(Some(&v));
+        let found = ["claude", "shell"];
+        assert_eq!(
+            choices(json!({"agents": [{"id": "claude"}, {"id": "codex", "available": false}]})),
+            found
+        );
+        assert_eq!(
+            choices(json!([{"agent": "claude", "installed": true}, "shell"])),
+            found
+        );
+        assert_eq!(
+            choices(json!({"claude": true, "codex": {"installed": false}})),
+            found
+        );
+        assert_eq!(agent_choices(None), ["shell", "claude", "codex"]);
+        assert_eq!(choices(json!({"agents": []})), ["shell", "claude", "codex"]);
+    }
+
+    #[test]
+    fn hex_needs_whole_bytes() {
+        assert_eq!(decode_hex("00fF"), Some(vec![0, 255]));
+        assert_eq!(decode_hex("0"), None);
+        assert_eq!(decode_hex("zz"), None);
+    }
+}
