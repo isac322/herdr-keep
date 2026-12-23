@@ -40,7 +40,7 @@ import org.robolectric.shadows.ShadowNetwork
 import java.lang.ref.WeakReference
 import java.util.concurrent.TimeUnit
 
-/** The JVM has no Android Keystore. */
+/** The JVM has no Android Keystore. Set for all tests in robolectric.properties. */
 @Implements(DeviceKey::class)
 internal class ShadowDeviceKey {
     @Implementation
@@ -70,12 +70,14 @@ private class SlowMachine : Machine(NoHandle) {
     }
 
     override suspend fun disconnect() { disconnected = true }
-    override suspend fun hcCall(method: String, paramsJson: String) = "{}"
+    override suspend fun finish() = disconnect()
+    override fun activate() = Unit
+    override fun retire() = Unit
 }
 
 /** One machine reached over changing networks. */
 @RunWith(RobolectricTestRunner::class)
-@Config(application = KeepApp::class, shadows = [ShadowCore::class, ShadowDeviceKey::class])
+@Config(application = KeepApp::class)
 class ConnectionHandoverTest {
     private val app: KeepApp = ApplicationProvider.getApplicationContext()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -91,7 +93,7 @@ class ConnectionHandoverTest {
 
     private fun connect(newMachine: (MachineListener) -> Machine) = MachineConn(
         MachineEntry("m", "m", "m.test", user = "me", pinnedHostKey = "SHA256:m"), app.store, scope,
-        unlock = { false }, onPinned = {}, network = network, newMachine = { _, listener -> newMachine(listener) },
+        unlock = { false }, onPinned = {}, network = network, newMachine = { _, _, listener -> newMachine(listener) },
     ).also { it.start() }
 
     private fun connect() = connect { SlowMachine().also { machines += it } }

@@ -72,8 +72,7 @@ android {
     sourceSets {
         getByName("main") {
             kotlin.directories += "src/generated/kotlin"
-            // Shared agent catalog and icons (single source of truth with the desktop mods).
-            assets.directories += rootProject.file("../protocol").path
+            // Icons shared with the desktop mods.
             assets.directories += rootProject.file("../src/icons").path
             // License notices of the Rust crates.
             assets.directories += "src/generated/assets"
@@ -102,6 +101,7 @@ val buildCore by tasks.registering(Exec::class) {
     val core = rootProject.file("core")
     inputs.dir(core.resolve("src"))
     inputs.files(listOf("Cargo.toml", "Cargo.lock", "uniffi.toml", "about.toml", "about.hbs").map(core::resolve))
+    inputs.file(rootProject.file("../protocol/agents.json"))
     inputs.file(rootProject.file("scripts/build-core.sh"))
     outputs.dir(file("src/main/jniLibs"))
     outputs.dir(file("src/generated"))
@@ -112,10 +112,25 @@ tasks.named("preBuild") {
     if (!providers.gradleProperty("keep.skipCore").isPresent) dependsOn(buildCore)
 }
 
-// Unit tests read these files directly.
+// Unit tests run the app over the real core, built for this computer.
+val buildHostCore by tasks.registering(Exec::class) {
+    description = "Builds the Rust core for the JVM that runs the unit tests."
+    // Cargo knows best whether anything changed. After buildCore, because both use one target directory.
+    mustRunAfter(buildCore)
+    commandLine(
+        "cargo", "build", "--locked", "--quiet", "--lib",
+        "--manifest-path", rootProject.file("core/Cargo.toml").path, "--target-dir", rootProject.file("core/target").path,
+    )
+}
+
 tasks.withType<Test>().configureEach {
+    dependsOn(buildHostCore)
+    systemProperty("jna.library.path", rootProject.file("core/target/debug").path)
+    // The core's bindings free objects through Android's SystemCleaner, which Robolectric takes from the JDK.
+    jvmArgs("--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED")
+    // Tests also read some of these directly.
     inputs.files(
-        rootProject.file("../protocol/session_list.golden.json"),
+        rootProject.file("../protocol/agents.json"),
         rootProject.file("core/Cargo.lock"),
         fileTree(rootProject.file("core/src")),
         fileTree("src/main") { include("**/*.kt", "**/*.xml") },
@@ -158,6 +173,7 @@ dependencies {
     debugImplementation(libs.compose.ui.test.manifest)
 
     testImplementation(libs.junit)
+    testImplementation(libs.jna) // The Android archive has no native code for this computer.
     testImplementation(libs.robolectric)
     testImplementation(libs.test.ext.junit)
     testImplementation(platform(libs.compose.bom))

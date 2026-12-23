@@ -46,10 +46,12 @@ import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.core.CoreException
-import io.github.isac322.keep.data.Hub.ThreadMode
+import io.github.isac322.keep.core.NewThread
+import io.github.isac322.keep.core.Project
+import io.github.isac322.keep.core.ThreadMode
+import io.github.isac322.keep.core.ThreadStep
+import io.github.isac322.keep.core.sameFolder
 import io.github.isac322.keep.data.HubMachineUnavailable
-import io.github.isac322.keep.data.NewThreadFailure
-import io.github.isac322.keep.data.Project
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -80,14 +82,14 @@ fun NewThreadSheet(
     var projectKey by rememberSaveable(core, initial?.key) { mutableStateOf(initial?.takeUnless { it.isScratch }?.key) }
     val project = projects.firstOrNull { it.key == projectKey }
     var modeOverride by rememberSaveable(initialProject?.key) { mutableStateOf<ThreadMode?>(null) }
-    val mode = modeOverride ?: if (initial?.isScratch == true) ThreadMode.Scratch else ThreadMode.Worktree
+    val mode = modeOverride ?: if (initial?.isScratch == true) ThreadMode.SCRATCH else ThreadMode.WORKTREE
     var adding by rememberSaveable { mutableStateOf(false) }
     var addedCore by rememberSaveable { mutableStateOf<String?>(null) }
     var addedFolder by rememberSaveable { mutableStateOf<String?>(null) }
     var refreshProject by remember(addedCore, addedFolder) { mutableStateOf(0) }
     var projectUpdateDelayed by remember(addedCore, addedFolder) { mutableStateOf(false) }
     val addedProject = if (addedCore == core && addedFolder != null) {
-        projects.firstOrNull { sameProjectFolder(it.folder, addedFolder.orEmpty()) }
+        projects.firstOrNull { sameFolder(it.folder, addedFolder.orEmpty()) }
     } else null
     LaunchedEffect(addedProject) {
         if (addedProject != null) {
@@ -99,7 +101,7 @@ fun NewThreadSheet(
     LaunchedEffect(route, addedFolder, refreshProject) {
         if (route == null || addedCore != route.coreId || addedFolder == null) return@LaunchedEffect
         projectUpdateDelayed = false
-        if (refreshProject > 0) hub.conn(route.connId)?.refreshKeep()
+        if (refreshProject > 0) hub.conn(route.connId)?.machine?.refresh()
         delay(4_000)
         projectUpdateDelayed = true
     }
@@ -113,10 +115,13 @@ fun NewThreadSheet(
 
     LaunchedEffect(route) {
         val target = route ?: return@LaunchedEffect
-        val probed = hub.probeAgents(target.connId, target.coreId)
-        // Older or temporarily unavailable keepd may not answer the probe. Keep manual choices then.
-        agents = (if (probed.isEmpty()) listOf("shell", "claude", "codex")
-            else probed.filter { it.second }.map { it.first } + "shell").distinct()
+        try {
+            agents = hub.probeAgents(target.connId, target.coreId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The machine went offline; the sheet follows its route.
+        }
     }
 
     if (adding) {
@@ -125,7 +130,7 @@ fun NewThreadSheet(
                 addedCore = addedTo
                 addedFolder = folder
                 requestedCore = addedTo
-                if (mode == ThreadMode.Scratch) modeOverride = ThreadMode.Worktree
+                if (mode == ThreadMode.SCRATCH) modeOverride = ThreadMode.WORKTREE
                 adding = false
             })
         return
@@ -137,7 +142,7 @@ fun NewThreadSheet(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             error?.let { FlowError(stringResource(it)) }
             if (route != null) {
-                val ready = !busy && (mode == ThreadMode.Scratch || project != null)
+                val ready = !busy && (mode == ThreadMode.SCRATCH || project != null)
                 KButton(stringResource(if (busy) R.string.nt_starting else R.string.nt_start), {
                     if (busy) return@KButton
                     focus.clearFocus()
@@ -147,18 +152,21 @@ fun NewThreadSheet(
                     error = null
                     scope.launch {
                         try {
-                            val binding = if (mode == ThreadMode.Scratch) null else project
-                            val tab = hub.newThread(route.connId, binding, mode, agent, requestedBranch, coreId = route.coreId)
+                            val tab = hub.newThread(
+                                route.connId,
+                                NewThread(route.coreId, mode, project?.folder.orEmpty(), project?.name, agent, requestedBranch),
+                            )
                             onCreated(route.connId, route.coreId, tab)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
                             error = when (failure) {
                                 is HubMachineUnavailable -> R.string.flow_thread_offline
-                                is NewThreadFailure -> when (failure.step) {
-                                    NewThreadFailure.Step.Prepare -> R.string.flow_thread_prepare
-                                    NewThreadFailure.Step.Folder -> R.string.flow_thread_folder
-                                    NewThreadFailure.Step.Terminal -> R.string.flow_thread_terminal
+                                is CoreException.NewThread -> when (failure.step) {
+                                    ThreadStep.REACH -> R.string.flow_thread_offline
+                                    ThreadStep.PREPARE -> R.string.flow_thread_prepare
+                                    ThreadStep.FOLDER -> R.string.flow_thread_folder
+                                    ThreadStep.TERMINAL -> R.string.flow_thread_terminal
                                 }
                                 is CoreException.Rpc -> if (failure.kind == "spawn_failed") R.string.flow_thread_spawn
                                     else R.string.flow_thread_error
@@ -191,14 +199,14 @@ fun NewThreadSheet(
             Label(stringResource(R.string.nt_where))
             Segmented(
                 listOf(
-                    ThreadMode.Worktree to stringResource(R.string.nt_worktree),
-                    ThreadMode.Local to stringResource(R.string.nt_local),
-                    ThreadMode.Scratch to stringResource(R.string.nt_scratch),
+                    ThreadMode.WORKTREE to stringResource(R.string.nt_worktree),
+                    ThreadMode.LOCAL to stringResource(R.string.nt_local),
+                    ThreadMode.SCRATCH to stringResource(R.string.nt_scratch),
                 ),
                 mode, enabled = !busy,
             ) { modeOverride = it }
             Spacer(Modifier.height(16.dp))
-            if (mode != ThreadMode.Scratch) {
+            if (mode != ThreadMode.SCRATCH) {
                 Label(stringResource(R.string.nt_project))
                 if (projects.isNotEmpty()) {
                     val projectList = rememberLazyListState()
@@ -247,7 +255,7 @@ fun NewThreadSheet(
                 }
                 KButton(stringResource(R.string.sb_add_project), { adding = true },
                     modifier = Modifier.padding(top = 4.dp).heightIn(min = 48.dp), enabled = !busy, icon = Icons.Default.Add)
-                if (mode == ThreadMode.Worktree) {
+                if (mode == ThreadMode.WORKTREE) {
                     Spacer(Modifier.height(12.dp))
                     KField(branch, stringResource(R.string.nt_branch), placeholder = stringResource(R.string.nt_branch_automatic), mono = true)
                 }

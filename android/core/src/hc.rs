@@ -37,6 +37,15 @@ pub enum StreamMsg {
 
 type Pending = oneshot::Sender<Result<Value, CoreError>>;
 
+/// Forgets a request that nobody waits for any more: answered, timed out or given up.
+pub(crate) struct Waiting<'a, K: Eq + std::hash::Hash, V>(pub &'a Mutex<HashMap<K, V>>, pub K);
+
+impl<K: Eq + std::hash::Hash, V> Drop for Waiting<'_, K, V> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
 pub struct Hc {
     out: mpsc::UnboundedSender<Vec<u8>>,
     pending: Mutex<HashMap<u64, Pending>>,
@@ -302,18 +311,16 @@ impl Hc {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        let _waiting = Waiting(&self.pending, id);
         let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         self.send(0, DATA, msg.to_string().as_bytes());
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(CoreError::Closed),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(CoreError::Rpc {
-                    kind: "timeout".into(),
-                    detail: format!("{method} timed out"),
-                })
-            }
+            Err(_) => Err(CoreError::Rpc {
+                kind: "timeout".into(),
+                detail: format!("{method} timed out"),
+            }),
         }
     }
 

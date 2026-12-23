@@ -1,5 +1,7 @@
 package io.github.isac322.keep.ui
 
+import io.github.isac322.keep.core.ThreadMark
+import io.github.isac322.keep.core.ThreadAction
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -42,7 +44,7 @@ import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.ConnStatus
 import io.github.isac322.keep.data.Settings
-import io.github.isac322.keep.data.Shelf
+import io.github.isac322.keep.core.Shelf
 import io.github.isac322.keep.ui.sidebar.*
 
 @Composable
@@ -72,19 +74,19 @@ internal fun SessionChrome(
             return@Column
         }
         val s = row.session
-        val mark = threadMark(s)
+        val mark = s.mark
         val status = mark.attentionWord() ?: when (mark) {
-            ThreadMark.Dormant -> stringResource(when (s.shelf) {
-                Shelf.Snoozed -> R.string.sb_snoozed
-                Shelf.Settled -> R.string.sb_settled
+            ThreadMark.DORMANT -> stringResource(when (s.shelf) {
+                Shelf.SNOOZED -> R.string.sb_snoozed
+                Shelf.SETTLED -> R.string.sb_settled
                 else -> R.string.st_status_dormant
             })
-            else -> if (s.handoffProgress != null) stringResource(R.string.j_handoff) else statusLabel(s)
+            else -> if (s.handingOff) stringResource(R.string.j_handoff) else statusLabel(s)
         }
         val meta = if (wide) listOfNotNull(status, row.projectName, s.branch?.takeUnless(String::isBlank)).joinToString(" · ")
             else row.projectName
-        val renameLabel = stringResource(ThreadAction.Rename.label)
-        val rename = { onAction(ThreadAction.Rename) }
+        val renameLabel = stringResource(ThreadAction.RENAME.label)
+        val rename = { onAction(ThreadAction.RENAME) }
         val renameSemantics = Modifier.semantics { onClick(renameLabel) { rename(); true } }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val width = maxWidth
@@ -122,11 +124,11 @@ internal fun SessionChrome(
                     }
                     if (inlineTabs) Box(Modifier.widthIn(max = tabsWidth)) { tabs() }
                     if (wide) {
-                        val pin = if (s.shelf == Shelf.Pinned) ThreadAction.Unpin else ThreadAction.Pin
-                        ChromeButton(if (s.shelf == Shelf.Pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                        val pin = if (s.shelf == Shelf.PINNED) ThreadAction.UNPIN else ThreadAction.PIN
+                        ChromeButton(if (s.shelf == Shelf.PINNED) Icons.Filled.PushPin else Icons.Outlined.PushPin,
                             stringResource(pin.label), { onAction(pin) }, width = 48.dp, height = 48.dp, ink = 16.dp)
-                        ChromeButton(Icons.Default.Snooze, stringResource(ThreadAction.Snooze.label),
-                            { onAction(ThreadAction.Snooze) }, width = 48.dp, height = 48.dp, ink = 16.dp)
+                        ChromeButton(Icons.Default.Snooze, stringResource(ThreadAction.SNOOZE.label),
+                            { onAction(ThreadAction.SNOOZE) }, width = 48.dp, height = 48.dp, ink = 16.dp)
                     }
                     ChromeButton(Icons.Default.MoreVert, stringResource(R.string.ss_thread_actions), onMenu, width = 48.dp, height = 48.dp)
                     if (!wide) ThreadCount(count, needsYou, listOpen, onList, onSearch)

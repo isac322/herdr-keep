@@ -1,5 +1,6 @@
 package io.github.isac322.keep.term
 
+import io.github.isac322.keep.core.TerminalEnd
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -16,10 +17,6 @@ import io.github.isac322.keep.core.TerminalSession
 import io.github.isac322.keep.data.FitMode
 import io.github.isac322.keep.data.MachineConn
 import io.github.isac322.keep.data.ConnStatus
-import io.github.isac322.keep.data.json
-import io.github.isac322.keep.data.str
-import io.github.isac322.keep.data.get
-import io.github.isac322.keep.data.long
 import io.github.isac322.keep.ui.K
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
@@ -93,7 +90,6 @@ class TerminalController(
     private val coreId: String,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val peerAlias = address.substringBefore('/', missingDelimiterValue = "")
     private var warmMachine: Machine? = null
     private var warmPreview = onlineMachine()?.let { owner ->
         previews.get(conn, owner, address)?.takeIf { previewMatches(it.frame, initialFit) }
@@ -192,8 +188,8 @@ class TerminalController(
 
         override fun onTitle(title: String) {}
         override fun onBell() {}
-        override fun onClosed(reason: String) {
-            main.post { if (attempt === this) onStreamClosed(this, reason) }
+        override fun onClosed(end: TerminalEnd) {
+            main.post { if (attempt === this) onStreamClosed(this, end) }
         }
 
         fun publishFrame(allowEmpty: Boolean = false) {
@@ -245,10 +241,8 @@ class TerminalController(
     }
 
     private fun previewMatches(frame: CachedTerminalFrame, mode: FitMode): Boolean {
-        val snapshot = conn.state.value
         return frame.coreId == coreId && frame.fit == mode && frame.light == K.isLight &&
-            snapshot.terminals.containsKey(address) &&
-            (snapshot.localCoreId == coreId || (peerAlias.isNotEmpty() && snapshot.aliases[coreId] == peerAlias))
+            conn.reported.hasTerminal(coreId, address)
     }
 
     internal fun canDisplayPreview(mode: FitMode): Boolean =
@@ -284,10 +278,10 @@ class TerminalController(
         val a = Attempt(m)
         attempt = a
         scope.launch {
-            val rec = conn.state.value.terminals[address]
+            val rec = conn.reported.terminalSize(address)
             val phone = fit == FitMode.Phone
-            val cols = if (phone) phoneCols else rec?.cols ?: phoneCols
-            val rows = if (phone) phoneRows else rec?.rows ?: phoneRows
+            val cols = if (phone) phoneCols else rec?.cols?.toInt() ?: phoneCols
+            val rows = if (phone) phoneRows else rec?.rows?.toInt() ?: phoneRows
             a.themeLight = K.isLight
             val theme = currentTerminalTheme()
             try {
@@ -326,9 +320,9 @@ class TerminalController(
     private fun followDesktopSize(a: Attempt) {
         followJob?.cancel()
         followJob = scope.launch {
-            conn.state.map { it.terminals[address]?.let { r -> r.cols to r.rows } }.distinctUntilChanged().collect { size ->
+            conn.changes.map { conn.reported.terminalSize(address) }.distinctUntilChanged().collect { size ->
                 if (size != null && a.isCurrent() && fit == FitMode.Desktop) {
-                    a.session?.setLocalSize(size.first.toUShort(), size.second.toUShort())
+                    a.session?.setLocalSize(size.cols, size.rows)
                 }
             }
         }
@@ -361,16 +355,12 @@ class TerminalController(
         _state.value = AttachState.Error(message)
     }
 
-    private fun onStreamClosed(a: Attempt, reason: String) {
+    private fun onStreamClosed(a: Attempt, end: TerminalEnd) {
         disposeAttempt(a)
         clearPreview()
-        val v = runCatching { json.parseToJsonElement(reason) }.getOrNull()
-        val why = v["reason"].str() ?: "closed"
-        when (why) {
-            "exited", "killed", "finished" -> {
-                _state.value = AttachState.Ended(why, v["exit_code"].long())
-            }
-            else -> {
+        when (end) {
+            is TerminalEnd.Program -> _state.value = AttachState.Ended(end.reason, end.exitCode)
+            TerminalEnd.Detached -> {
                 _frame.value = null
                 _state.value = AttachState.Connecting
                 // Back off if an online machine drops the stream; a new connection can go immediately.
@@ -419,7 +409,7 @@ class TerminalController(
             } else {
                 // Desktop follows external sizes; the next phone grid must claim control again.
                 gridReport.reset()
-                conn.state.value.terminals[address]?.let { s.setLocalSize(it.cols.toUShort(), it.rows.toUShort()) }
+                conn.reported.terminalSize(address)?.let { s.setLocalSize(it.cols, it.rows) }
                 attempt?.let(::followDesktopSize)
             }
         }

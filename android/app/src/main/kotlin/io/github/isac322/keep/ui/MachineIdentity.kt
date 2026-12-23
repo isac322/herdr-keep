@@ -1,5 +1,6 @@
 package io.github.isac322.keep.ui
 
+import io.github.isac322.keep.core.machineColorIndices
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -21,7 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.HubState
-import io.github.isac322.keep.data.Session
+import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.ui.sidebar.SidebarText
 
@@ -55,50 +56,17 @@ internal val machinePalette = listOf(
     MachineSwatch(R.string.machine_color_indigo, Color(0xFF4C54AC), Color(0xFF9B9CFC)),
 )
 
-private fun defaultMachineColorIndex(coreId: String): Int =
-    Math.floorMod(coreId.hashCode(), machinePalette.size)
-
-internal fun machineColorIndices(coreIds: Collection<String>, overrides: Map<String, Int>): Map<String, Int> = buildMap {
-    // Reserve explicit choices first. Only automatic assignments probe for an unused color.
-    var used = 0
-    for (coreId in coreIds) {
-        val index = overrides[coreId]?.takeIf { it in machinePalette.indices } ?: continue
-        put(coreId, index)
-        used = used or (1 shl index)
-    }
-    val allUsed = (1 shl machinePalette.size) - 1
-    for (coreId in coreIds.sorted()) {
-        if (coreId in this) continue
-        var index = defaultMachineColorIndex(coreId)
-        if (used != allUsed) {
-            while (used and (1 shl index) != 0) index = (index + 1) % machinePalette.size
-            used = used or (1 shl index)
-        }
-        put(coreId, index)
-    }
-}
-
 @Composable
-private fun rememberMachineNames(state: HubState): Map<String, String> {
-    val routes = state.cores
-    // Hub derives sessions from routes, but a direct connection can know its ID before Keep is ready.
-    val sessions = if (routes.isEmpty()) state.sessions else emptyList()
-    return remember(routes, sessions, state.machines) {
-        buildMap {
-            for (route in routes) put(route.coreId, route.machineName)
-            for (session in sessions) put(session.coreId, session.machineName)
-            // A directly connected machine shows the name the user gave it, not its host address.
-            for ((entry, snap) in state.machines) {
-                snap.localCoreId?.let { coreId -> entry.label.takeIf(String::isNotBlank)?.let { put(coreId, it) } }
-            }
-        }
-    }
-}
+private fun rememberMachineNames(state: HubState): Map<String, String> =
+    remember(state.view) { state.view.machineNames().associate { it.coreId to it.name } }
+
+private fun colorIndices(coreIds: Set<String>, chosen: Map<String, Int>) =
+    machineColorIndices(coreIds.toList(), chosen, machinePalette.size)
 
 @Composable
 internal fun rememberMachineColorIndices(state: HubState, settings: Settings): Map<String, Int> {
     val coreIds = rememberMachineNames(state).keys
-    return remember(coreIds, settings.machineColors) { machineColorIndices(coreIds, settings.machineColors) }
+    return remember(coreIds, settings.machineColors) { colorIndices(coreIds, settings.machineColors) }
 }
 
 @Composable
@@ -109,7 +77,7 @@ fun rememberMachineTags(state: HubState, settings: Settings): MachineTags {
     return remember(names, overrides, isLight) {
         val enabled = names.size > 1
         val tags = if (enabled) {
-            machineColorIndices(names.keys, overrides).mapValues { (coreId, index) ->
+            colorIndices(names.keys, overrides).mapValues { (coreId, index) ->
                 MachineTag(names.getValue(coreId), machinePalette[index].color(isLight))
             }
         } else emptyMap()

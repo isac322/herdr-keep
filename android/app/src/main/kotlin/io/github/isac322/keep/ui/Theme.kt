@@ -1,5 +1,6 @@
 package io.github.isac322.keep.ui
 
+import io.github.isac322.keep.core.Attention
 import android.view.Window
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import io.github.isac322.keep.R
-import io.github.isac322.keep.data.Session
+import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.labelRes
 import io.github.isac322.keep.term.TermFonts
@@ -225,9 +226,9 @@ val TermMono: FontFamily by lazy { FontFamily(androidx.compose.ui.text.font.Type
 fun statusLabel(s: Session): String = stringResource(
     when {
         s.unloaded -> R.string.st_status_dormant
-        s.attention.needsYou -> s.attention.labelRes
+        s.attention != Attention.NONE -> s.attention.labelRes
         s.working -> R.string.st_status_working
-        s.unread || s.activity == "completed" -> R.string.st_status_done
+        s.unread || s.completed -> R.string.st_status_done
         else -> R.string.st_status_idle
     },
 )

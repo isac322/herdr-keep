@@ -1,5 +1,6 @@
 package io.github.isac322.keep.ui
 
+import io.github.isac322.keep.core.ThreadAction
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,7 +43,7 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) 
     val dispatch = rememberThreadActions(app, settings) { session, action, error ->
         result = threadResult(context, session, action, error)
     }
-    val rows = rememberThreadListData(state, settings, assets).archived
+    val rows = rememberThreadListData(state, settings).archived
     Column(Modifier.fillMaxSize().background(K.chrome)) {
         if (!embedded) KeepPageHeader(stringResource(R.string.sb_archived_threads), onBack)
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
@@ -60,9 +61,9 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) 
                                 machineTag = machineTags.of(row.session), titleMaxLines = 2)
                         }
                         KIcon(Icons.Default.Restore, stringResource(R.string.sb_restore_named, row.title),
-                            { dispatch(row.session, ThreadAction.Restore) }, target = 48.dp)
+                            { dispatch(row.session, ThreadAction.RESTORE) }, target = 48.dp)
                         KIcon(Icons.Default.DeleteOutline, stringResource(R.string.sb_delete_named, row.title),
-                            { dispatch(row.session, ThreadAction.Delete) }, tint = K.error, target = 48.dp)
+                            { dispatch(row.session, ThreadAction.DELETE) }, tint = K.error, target = 48.dp)
                     }
                     Divider()
                 }

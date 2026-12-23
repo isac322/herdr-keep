@@ -38,7 +38,7 @@ Start with `preview.sh`. Go to the emulator when the question is in its column, 
 
 | | `preview.sh` | Emulator (Tier 2) | Real phone |
 |---|---|---|---|
-| Runs | The real Kotlin UI on the JVM (Robolectric, Android 16) over a fake machine | The APK on Android 17, over real SSH to an isolated stack | The APK |
+| Runs | The real Kotlin UI and the core's rules on the JVM (Robolectric, Android 16) over a fake connection | The APK on Android 17, over real SSH to an isolated stack | The APK |
 | Cost | About 10 seconds a run, no device | About 5 GB of memory, minutes to boot | Owner's hardware |
 | Layout, themes, languages, font scale, both postures | Yes | Yes | Yes |
 | Taps, long presses, swipes, typing, back, menus, sheets, settings | Yes | Yes | Yes |
@@ -46,7 +46,7 @@ Start with `preview.sh`. Go to the emulator when the question is in its column, 
 | System bars, cutout, the keyboard itself | No: no bars, and only the space a keyboard takes | Yes | Yes |
 | Result of a daemon action (pin, snooze, archive, new thread) | **No**, see below | Yes | Yes |
 | Real agent output, scrollback, attach, reconnect | No | Yes | Yes |
-| Rust core, SSH, host keys, onboarding | No, the core is not loaded | Yes | Yes |
+| SSH, host keys, onboarding, state sync with a daemon | No, the connection is fake | Yes | Yes |
 | Fingerprint, notifications, background, process death | No | Yes | Yes |
 | Motion and speed | No, only settled frames | Partly: software rendering | Yes |
 | R8 and the release APK | No | Yes | Yes |
