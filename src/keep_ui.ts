@@ -1938,12 +1938,13 @@ export function C(): ThemePalette {
   const disabled = resolveColor(tTok.disabled, popover, mixHex(popover, dim, isDark ? 0.58 : 0.7));
 
   const accent = resolveColor(tTok.accent, surface, isDark ? "#2563eb" : "#1d4ed8");
-  // On light the pale `selected` is too close to any gray track, so a chosen segment is a shade deeper.
-  const segOn = isDark ? selected : mixHex(selected, accent, 0.08);
+  // On light the track is dark enough to hold together on `chrome`, and the chosen segment a step deeper.
+  const segTrack = isDark ? mixHex(raised, popover, 0.5) : mixHex(raised, fg, 0.02);
+  const segOn = isDark ? selected : mixHex(selected, accent, 0.14);
   const accentTextFallback = isDark ? (tTok.accent ? accent : "#60a5fa") : accent;
   const accentText = pickContrastColor(
     [tTok.accent_text, accentTextFallback, isDark ? mixHex(accent, "#ffffff", 0.45) : mixHex(accent, "#000000", 0.25)],
-    [surface, chrome, popover, raised, selected, segOn],
+    [surface, chrome, popover, raised, selected],
     isDark ? "#60a5fa" : "#1d4ed8"
   );
   const accentFg = resolveColor(tTok.accent_foreground, accent, "#ffffff");
@@ -1975,8 +1976,16 @@ export function C(): ThemePalette {
     raised,
     hover,
     selected,
-    segTrack: mixHex(raised, popover, isDark ? 0.5 : 0.2),
+    segTrack,
     segOn,
+    segText: isDark
+      ? accentText
+      : pickContrastColor(
+          [accentText, mixHex(accentText, "#000000", 0.1), mixHex(accentText, "#000000", 0.3)],
+          [segOn],
+          fg
+        ),
+    segHover: isDark ? hover : mixHex(segTrack, fg, 0.07),
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
     inputBg,
@@ -3743,21 +3752,32 @@ export function machineIcon(machine: string | null | undefined): "monitor" | "se
 }
 
 /** Color of an agent's own state, for the dot of a thread or sub-agent tab. */
-/** A finished turn is green only until it has been seen (`unread`), as in `renderCompletion`. */
-export function activityColor(c: ThemePalette, status: string | null | undefined, unread = false): Color {
+/**
+ * What an agent is doing, as one small glyph: the sidebar's marks for a place without a label. A
+ * finished turn is green and filled only until it has been seen (`unread`), as in `renderCompletion`.
+ */
+export function activityGlyph(
+  c: ThemePalette,
+  status: string | null | undefined,
+  { unread = false, id = null }: { unread?: boolean; id?: string | null } = {}
+): Element {
+  const box = h_flex().size(UI.iconXs).flex_none().items_center().justify_center();
+  const el = id ? box.id(id) : box;
+  const glyph = (icon: string, color: Color): Element => svg(I(icon)).size(UI.iconXs).flex_none().text_color(color);
+  if (status && Object.hasOwn(ATTENTION_PILL, status)) {
+    const look = ATTENTION_PILL[status as AttentionKind];
+    return el.child(glyph(look.icon, c[look.tone]));
+  }
   switch (status) {
-    case "pending_approval":
-      return c.blocked;
-    case "awaiting_input":
-      return c.indigo;
     case "working":
-      return c.working;
-    case "failed":
-      return c.error;
+    case "awaiting_children":
+      return el.child(glyph("spinner", c.working).spin(900));
     case "completed":
-      return unread ? c.done : c.dim;
+      return el.child(unread ? glyph("circle-check-filled", c.done) : glyph("check", c.dim));
+    case "sleeping":
+      return el.child(glyph(ACTION_ICON.sleep, c.dim));
     default:
-      return c.dim;
+      return el.child(div().size(6).rounded_full().bg(c.dim));
   }
 }
 
@@ -4623,13 +4643,13 @@ export function zedSeg<T extends string = string>(
           .items_center()
           .justify_center()
           .text_size(UI.fsControl)
-          .text_color(enabled ? (on ? c.accentText : c.muted) : on ? c.dim : mixHex(c.disabled, c.dim, 0.4));
+          .text_color(enabled ? (on ? c.segText : c.muted) : on ? c.dim : mixHex(c.disabled, c.dim, 0.4));
         if (on) cell = chosenLook(c, cell, enabled);
         if (enabled) {
           cell = cell
             .cursor_pointer()
             .hover((sh) => {
-              if (!on) sh.bg(c.hover).text_color(c.fg);
+              if (!on) sh.bg(c.segHover).text_color(c.fg);
             })
             .on_click((ev, c2) => cellPrim.invoke("click", {}, { ev, cx: c2, source: "user" }));
         }

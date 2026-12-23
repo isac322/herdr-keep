@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { h_flex, type InputState, ScrollHandle, v_flex } from "gpui-base";
-import { props, spaces } from "herdr";
+import { spaces } from "herdr";
 import {
   ACTION_ICON,
   anyInputFocused,
@@ -54,6 +54,7 @@ import {
   zedSearchBar,
   zedSectionHead,
   zedSeg,
+  overlayProps,
 } from "../../src/keep_core.ts";
 import type { SessionView, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
@@ -139,20 +140,8 @@ export default class KeepArchive extends View {
   private worktrees = new Map<string, boolean | null>();
   private checkingWorktrees = false;
 
-  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(input: { overlay?: string } | undefined, cx: AsyncContext): void {

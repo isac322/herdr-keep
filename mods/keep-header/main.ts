@@ -7,7 +7,7 @@ import {
   I,
   UI,
   ACTION_ICON,
-  activityColor,
+  activityGlyph,
   zedVRule,
   zedHoverGroup,
   branchMark,
@@ -151,31 +151,14 @@ function labelWidth(text: string): number {
 }
 
 /** A sub-agent tab without its name: padding, icon, dot and edge. */
-const SUBTAB_CHROME_W = 58;
+const SUBTAB_CHROME_W = 59;
 /** The mark before the first sub-agent tab. */
 const BRANCH_MARK_W = 26;
 const TAB_ICON = 15;
 
-/** What every thread and sub-agent tab starts with: the agent, and a dot that is larger the more it matters. */
-function agentAndDot(
-  c: ThemePalette,
-  icon: Element,
-  activity: string | undefined,
-  { unread = false, blocked = activity === "pending_approval" || activity === "awaiting_input", dotId = "" } = {}
-): Element {
-  let dot = div()
-    .size(blocked || activity === "failed" ? 10 : activity === "working" ? 8 : 6)
-    .rounded_full()
-    .bg(activityColor(c, activity, unread))
-    .transition("width", { duration: 140, easing: "ease-out" })
-    .transition("height", { duration: 140, easing: "ease-out" });
-  if (dotId) dot = dot.id(dotId);
-  return h_flex()
-    .flex_none()
-    .items_center()
-    .gap(4)
-    .child(icon)
-    .child(div().size(10).flex_none().flex().items_center().justify_center().child(dot));
+/** What every thread and sub-agent tab starts with: the agent, and what it is doing. */
+function agentAndStatus(icon: Element, glyph: Element): Element {
+  return h_flex().flex_none().items_center().gap(4).child(icon).child(glyph);
 }
 const MIN_SUBTAB_TEXT_W = 132;
 const MAX_SUBTAB_TEXT_W = 320;
@@ -1172,7 +1155,7 @@ export default class KeepHeader extends View {
       const fileTabsW =
         leftFileTabs.reduce((sum, ft) => sum + (this._tabWidths[fileTabKey(ft.path, ft.machine)] || 170), 0) +
         Math.min(splitRailMaxW, splitFileTabs.length * 170);
-      const titleNeedW = Math.min(MAX_TITLE_W, 61 + labelWidth(info.title));
+      const titleNeedW = Math.min(MAX_TITLE_W, 62 + labelWidth(info.title));
       const subNameW = subChildren.map((ch) => labelWidth(ch.name || ch.address));
       const subLeadW = subChildren.length > 0 ? BRANCH_MARK_W : 0;
       const subTextW = fairTextWidth(
@@ -1187,7 +1170,7 @@ export default class KeepHeader extends View {
         : tight
           ? 140
           : Math.round(Math.max(230, Math.min(MAX_TITLE_W, room - tabsW)));
-      const titleMinW = Math.min(MIN_TITLE_W, 61 + labelWidth(info.title), Math.max(60, room));
+      const titleMinW = Math.min(MIN_TITLE_W, 62 + labelWidth(info.title), Math.max(60, room));
 
       const mainTabEl = isRenamingCur
         ? zedInputBar(c, {
@@ -1250,12 +1233,9 @@ export default class KeepHeader extends View {
                   .join(" · ")
               )
               .child(
-                agentAndDot(
-                  c,
+                agentAndStatus(
                   renderAgentIcon(info.agent, TAB_ICON, { c }),
-                  // An unread mark can stand over an idle agent.
-                  info.unread && info.ownActivity === "idle" ? "completed" : info.ownActivity,
-                  { unread: Boolean(info.unread), blocked: info.isOwnBlocked, dotId: "hdr-activity-dot" }
+                  activityGlyph(c, info.badge?.id, { unread: Boolean(info.unread), id: "hdr-activity" })
                 ).id("hdr-thread-agent")
               )
               .child(
@@ -1417,12 +1397,11 @@ export default class KeepHeader extends View {
                                     .border_r_1()
                                     .border_color(c.border)
                                     .child(
-                                      agentAndDot(
-                                        c,
+                                      agentAndStatus(
                                         ch.agent
                                           ? renderAgentIcon(agentMeta(ch.agent, c), TAB_ICON, { c })
                                           : renderAgentIcon(info.agent, TAB_ICON, { c, colorOverride: c.muted }),
-                                        ch.status
+                                        activityGlyph(c, ch.status)
                                       )
                                     )
                                     .child(

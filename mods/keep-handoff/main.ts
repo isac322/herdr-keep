@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props, focused, spaces } from "herdr";
+import { focused, spaces } from "herdr";
 import type {
   AgentRuntimeInfo,
   HandoffPreflightReport,
@@ -55,6 +55,7 @@ import {
   formatHostLabel,
   flexTruncateText,
   withFrameSnapshot,
+  overlayProps,
 } from "../../src/keep_core.ts";
 
 interface MachineRow {
@@ -150,20 +151,8 @@ export default class KeepHandoff extends View {
   starting!: boolean;
   private copied: string | null = null;
 
-  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {

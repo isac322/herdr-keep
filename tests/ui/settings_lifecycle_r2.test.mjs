@@ -32,13 +32,14 @@ const nodeBox = (tree, id) => {
 
 const NODES = ["act", "snz", "any", "set", "arc", "del", "wt"];
 const IN_BOX = [
+  ["child", "act"],
   ["sleep", "set"],
   ["resume", "set"],
   ["snzsleep", "snz"],
   ["snzresume", "snz"],
   ["worktree", "any"],
 ];
-const EDGES = ["settle", "sleep", "resume", "snztimes", "wake", "snzsleep", "cleanup", "worktree"];
+const EDGES = ["child", "settle", "sleep", "resume", "snztimes", "wake", "snzsleep", "cleanup", "worktree"];
 
 describe("Settings thread lifecycle (round 2)", () => {
   test("graph layout does not depend on setting values", () => {
@@ -270,17 +271,16 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("child work mode lives in the Active → Settled pane and writes childAwaitMode", () => {
+  test("the sub-agent rule opens from the Active box and writes childAwaitMode", () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
       assert.equal(core.getFleetSettings().childAwaitMode, "auto", "default is auto");
-      view._lcSel = "settle";
+      drv.clickElement(view.render(cx), "set-lc-chip-child");
       const tree = view.render(cx);
-      assert.ok(collectIds(tree).includes("set-child-await-row"), "child row in the settle pane");
       drv.clickElement(tree, "set-child-await-manual");
       assert.equal(core.getFleetSettings().childAwaitMode, "manual");
-      view._lcSel = "sleep";
-      assert.ok(!collectIds(view.render(cx)).includes("set-child-await-row"), "only in the settle pane");
+      view._lcSel = "settle";
+      assert.ok(!collectIds(view.render(cx)).includes("set-child-await-row"), "not a rule about settling");
     } finally {
       view.close?.();
     }
@@ -334,6 +334,30 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
+  test("the cleanup rule keeps its name in the graph and the list, and its pane names every outcome", () => {
+    const { drv, view, cx, core } = mountLifecycle();
+    try {
+      const name = core.t("settings.lcCleanupTitle");
+      const off = core.t("settings.lcValOff");
+      for (const [width, want] of [
+        [1440, [`${name}:`, off]],
+        [900, [name, off]],
+      ]) {
+        drv.host.gpuiWindow = { viewport_size: () => ({ width, height: 900 }) };
+        const chip = findById(view.render(cx), "set-lc-chip-cleanup").node;
+        assert.deepEqual(collectText(chip), want, `at ${width}px`);
+      }
+      view._lcSel = "cleanup";
+      view._lcListOpen = true;
+      const ids = collectIds(view.render(cx));
+      for (const action of ["archive_thread", "delete_thread", "worktree_only"])
+        assert.ok(ids.includes(`wcact-${action}`), action);
+    } finally {
+      drv.host.gpuiWindow = undefined;
+      view.close?.();
+    }
+  });
+
   test("cleanup pane separates what runs the rule from what skips it", () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
@@ -359,15 +383,17 @@ describe("Settings thread lifecycle (round 2)", () => {
         if (choice === "custom") core.updateFleetSettings({ unloadGraceSeconds: 3600 });
         else drv.clickElement(view.render(cx), `set-preset-policy-${choice}`);
         const tree = view.render(cx);
-        for (const id of ["safe", "balanced", "lean", "custom"]) {
+        for (const id of ["safe", "balanced", "lean"]) {
           const card = findById(tree, `set-preset-policy-${id}`).node;
           assert.equal(nodeChildren(card).length, 2, `${id} is a title over its values`);
           assert.ok(!collectText(card).some((text) => /undefined|settings\./.test(text)), `${id} names its values`);
         }
+        assert.equal(collectIds(tree).includes("set-preset-custom"), choice === "custom", `${choice}: custom line`);
+        assert.equal(collectIds(tree).includes("set-preset-policy-revert"), choice === "custom", `${choice}: revert`);
         if (choice === "custom") {
           assert.ok(
             collectTooltips(tree)
-              .get("set-preset-custom-values")
+              .get("set-preset-custom")
               .includes(core.t("settings.lcPillSleepSecs", { n: 3600 }))
           );
         }
@@ -377,10 +403,9 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("preset pairs share a row only when four cards fit at the current font size", () => {
-    const { drv, view, cx, core } = mountLifecycle();
+  test("preset cards share a row only when three fit at the current font size", () => {
+    const { drv, view, cx } = mountLifecycle();
     try {
-      core.updateFleetSettings({ unloadGraceSeconds: 86400, unloadSettledWhenIdle: true });
       for (const [width, font, stacked] of [
         [1440, 13, false],
         [640, 13, true],
@@ -389,9 +414,8 @@ describe("Settings thread lifecycle (round 2)", () => {
         drv.host.gpuiWindow = { viewport_size: () => ({ width, height: 820 }) };
         drv.host.settings.ui_font_size = font;
         const tree = view.render(cx);
-        const path = findById(tree, "set-preset-policy-custom").path;
-        assert.equal(Object.hasOwn(nodeProps(path.at(-2)), "w_full"), stacked, `width ${width}, font ${font}`);
-        assert.ok(collectText(path.at(-1)).some((text) => text.includes("86400")));
+        const cards = nodeProps(findById(tree, "set-preset-cards").node);
+        assert.equal(Object.hasOwn(cards, "items_stretch"), !stacked, `width ${width}, font ${font}`);
       }
     } finally {
       view.close();

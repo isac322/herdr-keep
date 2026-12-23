@@ -416,7 +416,7 @@ export function createUiDriver(opts = {}) {
     watches: [],
     notifications: [],
     checking: false, // false under tests/ui runner; production `herdr-app check` sets true
-    nullPropsDuringAct: Boolean(opts.nullPropsDuringAct),
+    foreignPropsDuringAct: Boolean(opts.foreignPropsDuringAct),
     emitChangeOnSetValue: opts.nonFiringInputs ? false : true,
   };
 
@@ -953,7 +953,8 @@ export function createUiDriver(opts = {}) {
     setBadge: () => {},
     setAgentOrder: () => {},
     checking: () => Boolean(host.checking),
-    props: () => (inUiAct && host.nullPropsDuringAct ? null : host.props),
+    // In a task the host can answer for another mod's copy: here a sleeping pane's props.
+    props: () => (inUiAct && host.foreignPropsDuringAct ? { snapshot: { agent: "claude" } } : host.props),
   };
 
   function loadModuleFile(filePath, extraImports = {}) {
@@ -1450,9 +1451,6 @@ export function createUiDriver(opts = {}) {
     now: nowFn,
     makeCx,
     resetLayout,
-    setNullPropsDuringAct: (enabled) => {
-      host.nullPropsDuringAct = Boolean(enabled);
-    },
     setProps: (nextProps) => {
       host.props = nextProps;
     },

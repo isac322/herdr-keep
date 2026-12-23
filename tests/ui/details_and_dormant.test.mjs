@@ -86,8 +86,10 @@ describe("Banner, details & AgentInfo.since timing", () => {
         const dmSnzTxt = collectText(dmSnzTree).join(" ");
         assert.ok(dmSnzIds.includes("dormant-resume-keep"), "Dormant snoozed bar offers to resume in Snoozed");
         assert.ok(
-          collectText(findById(dmSnzTree, "dormant-resume-primary").node).join(" ").includes(core.t("common.resume")),
-          "Dormant snoozed primary button resumes"
+          collectText(findById(dmSnzTree, "dormant-resume-primary").node)
+            .join(" ")
+            .includes(core.t("dormant.resumeWake")),
+          "Dormant snoozed primary button says that it wakes the thread"
         );
         assert.ok(
           dmSnzTxt.includes(core.t("dormant.statusSnoozed")),

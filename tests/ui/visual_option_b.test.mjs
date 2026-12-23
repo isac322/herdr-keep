@@ -117,6 +117,24 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
     handle.release();
   });
 
+  test("A tab's status glyph is the sidebar's mark for that state", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { core } = drv;
+    const c = core.C();
+    const look = (status, unread) => {
+      const inner = nodeChildren(core.activityGlyph(c, status, { unread }))[0];
+      return [nodeProps(inner).src?.split("/").pop(), nodeProps(inner).text_color];
+    };
+    assert.deepEqual(look("working", false), ["spinner.svg", c.working]);
+    assert.deepEqual(look("completed", true), ["circle-check-filled.svg", c.done], "unseen");
+    assert.deepEqual(look("completed", false), ["check.svg", c.dim], "seen");
+    for (const kind of Object.keys(core.ATTENTION_PILL)) {
+      const { icon, tone } = core.ATTENTION_PILL[kind];
+      assert.deepEqual(look(kind, false), [`${icon}.svg`, c[tone]], kind);
+    }
+  });
+
   test("Sub-agent names share the room that is left", () => {
     const drv = createUiDriver();
     activeDrv = drv;

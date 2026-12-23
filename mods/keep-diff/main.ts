@@ -129,6 +129,9 @@ interface PatchLayout {
 
 const NO_FILES: PatchFile[] = [];
 
+/** A list this short starts folded when the patch below names the same files. */
+const SHORT_LIST_MAX = 3;
+
 /** Hosts older than the virtual-list scroll API lack it; file heads then scroll sideways with the code. */
 const VListScroll = "VirtualListScrollHandle" in gpuiBase ? gpuiBase.VirtualListScrollHandle : null;
 /** How long after the last scroll input the drawn heads are checked against the settled position. */
@@ -482,6 +485,8 @@ export default class KeepDiff extends View {
   pendingReload!: boolean;
   reloadTimer!: object | null;
   filesFolded!: boolean;
+  /** The user folded or unfolded the list, so loads leave it alone. */
+  _foldChosen!: boolean;
   filesScroll!: ScrollHandle | null;
   /** Laid-out height of the changed-files rows (`measureHeight`), so the open section closes around them. */
   _filesBodyH!: Record<string, number>;
@@ -527,6 +532,7 @@ export default class KeepDiff extends View {
     this.pendingReload = false;
     this.reloadTimer = null;
     this.filesFolded = false;
+    this._foldChosen = false;
     this.repoRoot = null;
     this.focusPath = null;
     this._lastFocusReqId = null;
@@ -744,6 +750,17 @@ export default class KeepDiff extends View {
     return true;
   }
 
+  /** Whether a short list only repeats the file heads under it. A file without a patch shows in the list alone. */
+  listRepeatsPatch(dir: string): boolean {
+    return (
+      this.statusLines.length <= SHORT_LIST_MAX &&
+      this.statusLines.every((l) => {
+        const file = parseStatusLine(String(l), dir);
+        return file !== null && this.patchFilesAt(file.path).length > 0;
+      })
+    );
+  }
+
   async refresh(cx: KeepCx | null = null): Promise<void> {
     const { cwd: dir, on } = this.activeLoc();
     const targetLocKey = this.diffLocKey(dir, on);
@@ -766,6 +783,7 @@ export default class KeepDiff extends View {
         const cur = this.activeLoc();
         if (isStale() || this._closed || this.diffLocKey(cur.cwd, cur.on) !== targetLocKey) return null;
         applied = true;
+        const firstRows = this.statusLines.length === 0;
         this.statusLines = Array.isArray(diffRes?.statusLines) ? diffRes.statusLines : [];
         this.files = parsePatch(Array.isArray(diffRes?.diffLines) ? diffRes.diffLines : []);
         this._filesByPath = null;
@@ -773,6 +791,7 @@ export default class KeepDiff extends View {
         repoRoot = diffRes?.repoRoot || null;
         this.repoRoot = repoRoot;
         this.repoPrefix = diffRes?.repoPrefix;
+        if (firstRows && !this._foldChosen) this.filesFolded = this.listRepeatsPatch(dir);
         // A file that still has a patch keeps its scroll spot.
         for (const [key, handle] of this._patchScrolls) {
           if (key === "" || key === this.focusPath || this.patchFilesAt(key).length > 0) continue;
@@ -1129,6 +1148,7 @@ export default class KeepDiff extends View {
                       label: t("diff.changedFiles"),
                       expanded: filesOpen,
                       onToggle: (c2) => {
+                        this._foldChosen = true;
                         this.filesFolded = !this.filesFolded;
                         c2?.notify?.();
                       },

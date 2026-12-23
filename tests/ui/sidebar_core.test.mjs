@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeId, nodeHandler, nodeProps, walkTree } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeId, nodeHandler, nodeProps, nodeTooltip, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -1051,6 +1051,14 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(core.isProjectCollapsedLocal(alphaKey), true, "pg-chevron collapses project group");
       clickElement(getTree(), `pg-chevron-${alphaKey}`);
       assert.equal(core.isProjectCollapsedLocal(alphaKey), false, "pg-chevron expands project group");
+      const iconCount = (id) => {
+        let svgs = 0;
+        walkTree(findById(getTree(), id).node, (n) => {
+          if (nodeProps(n)?.src) svgs++;
+        });
+        return svgs;
+      };
+      assert.equal(iconCount(`pg-chevron-${alphaKey}`), 1, "Only the arrow folds; the tile belongs to the name");
       clickElement(getTree(), `pg-hdr-${alphaKey}`); // project header opens Project Home
       assert.equal(core.isProjectHomeOpen(), true, "pg-hdr opens Project Home in By Project mode");
       core.closeProjectHome();
@@ -2084,24 +2092,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const cmResId = collectIds(cmResTree).find((id) => id.startsWith("cm-mem-"));
       assert.ok(cmResId);
       clickElement(cmResTree, cmResId);
-      assert.equal(
-        host.closedOverlays.includes(cmResProps.overlay),
-        false,
-        "cm-mem-* awaits async resumeThread before closing overlay"
-      );
+      assert.ok(host.closedOverlays.includes(cmResProps.overlay), "cm-mem-* never waits for resumeThread to close");
       await ctxResumeStartedP;
-      assert.equal(
-        host.closedOverlays.includes(cmResProps.overlay),
-        false,
-        "cm-mem-* stays open while thread.resume RPC is in flight"
-      );
       releaseCtxResume?.();
       await flushAsync();
       await flushAsync();
-      assert.ok(
-        host.closedOverlays.includes(cmResProps.overlay),
-        "cm-mem-* closes overlay after resumeThread completes"
-      );
       cmResView.close?.();
       core.stopDaemonSync({ disconnect: true });
 
@@ -2145,7 +2140,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       );
       hdrAsyncView.close?.();
 
-      // 9) Dismissing keep-context-menu while async directAsync item is in-flight prevents delayed closePopupAction + cm-pin awaits autoResume
+      // 9) keep-context-menu closes before a slow item answers, and never closes a newer overlay when it does
       core.stopDaemonSync({ disconnect: true });
       seedWorkspace();
       host.wsMockActive = true;
@@ -2218,21 +2213,14 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(cmPinId);
       clickElement(cmPinTree, cmPinId);
       await pinResumeP;
-      assert.equal(
-        host.closedOverlays.includes(cmPinProps.overlay),
-        false,
-        "cm-pin awaits async resumeThread when autoResumeOnUnsettle=true"
-      );
+      const closes = () => host.closedOverlays.filter((id) => id === cmPinProps.overlay).length;
+      assert.equal(closes(), 1, "cm-pin closes the menu while its request is still out");
       cmPinView.close?.();
       host.props = { overlay: "ov-cm-newer" };
       releasePinResume?.();
       await flushAsync();
       await flushAsync();
-      assert.equal(
-        host.closedOverlays.includes(cmPinProps.overlay),
-        false,
-        "Closed keep-context-menu ignores deferred finally closePopupAction"
-      );
+      assert.equal(closes(), 1, "the answer does not close it again");
       assert.equal(
         host.closedOverlays.includes("ov-cm-newer"),
         false,
@@ -2871,14 +2859,26 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       view.viewW = 312;
       const subs = { badge: { id: "idle" }, children: { total: 2 } };
       const count = core.t("sidebar.subCount", { n: 2 });
-      const long = "Move Terraform state to the bucket";
-      assert.ok(drv.collectText(row({ ...subs, title: "Fix it" })).includes(count));
-      assert.ok(!drv.collectText(row({ ...subs, title: long })).includes(count));
       const running = { ...subs, badge: { id: "working" }, isWorkingNow: true, workingSince: Date.now() };
-      assert.ok(
-        drv.collectText(row({ ...running, title: long })).includes(count),
-        "A running row names its sub-threads"
-      );
+      const tipsOf = (item) => {
+        const found = [];
+        walkTree(row(item), (n) => {
+          if (nodeTooltip(n)) found.push(nodeTooltip(n));
+        });
+        return found.join("\n");
+      };
+      for (const item of [
+        { ...subs, title: "Fix it" },
+        { ...running, title: "Fix it" },
+      ]) {
+        assert.ok(!drv.collectText(row(item)).includes(count), "The title has the room");
+        assert.ok(tipsOf(item).includes(count), "The tooltip counts the sub-threads");
+      }
+      const done = { badge: { id: "completed" }, title: "Fix it", lastActivityAt: Date.now() - 5_400_000 };
+      const age = core.formatRelativeAge(done.lastActivityAt);
+      assert.deepEqual(drv.collectText(row({ ...done, unread: true })), ["Fix it", age]);
+      assert.ok(!drv.collectText(row({ ...done, unread: false })).includes(age), "A read result shows its check alone");
+      assert.ok(tipsOf({ ...done, unread: false }).includes(age));
     } finally {
       view.close();
     }

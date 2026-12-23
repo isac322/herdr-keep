@@ -440,7 +440,12 @@ export default class KeepDormant extends View {
               : null;
         resumeThread(tabId, snap, keepShelf ? null : leaveShelf);
       };
-      const primaryLabel = archived ? t("common.restore") : t("common.resume");
+      const primaryLabel = archived
+        ? t("common.restore")
+        : // Two full labels need about 440px; the tooltip names the outcome below that.
+          !(settled || snoozed) || (this._paneW > 0 && this._paneW < 440)
+          ? t("common.resume")
+          : t(settled ? "dormant.resumeUnsettle" : "dormant.resumeWake");
       const renderSpecRow = (label: string, valueEl: Element): Element =>
         h_flex()
           .w_full()

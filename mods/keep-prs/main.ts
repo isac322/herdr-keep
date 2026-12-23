@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props, spaces } from "herdr";
+import { spaces } from "herdr";
 import type { SpaceInfo } from "herdr";
 import type { KeepCx, KeepState, SessionView, ThemePalette, TrackedPr, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -23,6 +23,7 @@ import {
   openExternalUrl,
   formatHostLabel,
   listCursorIndex,
+  estimateTextW,
   prRepoName,
   prVisual,
   selectThread,
@@ -49,6 +50,7 @@ import {
   setQaScopeMeta,
   safeCloseOverlay,
   withFrameSnapshot,
+  overlayProps,
 } from "../../src/keep_core.ts";
 
 type PrFilter = "OPEN" | "MERGED" | "CLOSED" | "ALL";
@@ -100,20 +102,8 @@ export default class KeepPullRequests extends View {
   private at = -1;
   private hovered: string | null = null;
 
-  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -319,7 +309,7 @@ export default class KeepPullRequests extends View {
       );
   }
 
-  /** State, number, title, repository and branch, age, actions: each column keeps its place on every row. */
+  /** State, number, title, repository and branch, thread, age, link: each column keeps its place on every row. */
   private renderRows(c: ThemePalette, shown: PullRequestItem[], st: KeepState, allSpaces: SpaceInfo[]): Element[] {
     const numberCounts = new Map<number, number>();
     let digits = 0;
@@ -329,18 +319,25 @@ export default class KeepPullRequests extends View {
     }
     const numberW = Math.max(28, digits * 7 + 8);
     const branches = this.indexBranches(st, allSpaces);
-    const threadIds = shown.map((pr) => this.matchThread(pr, st, allSpaces, branches));
-    const hasThreads = threadIds.some((id) => id != null);
+    // Columns are sized from every loaded row, so they stay in place under each filter too.
+    const threadIds = new Map(this.prs.map((pr) => [pr, this.matchThread(pr, st, allSpaces, branches)] as const));
+    const hasThreads = [...threadIds.values()].some((id) => id != null);
+    const places = new Map(
+      this.prs.map((pr) => {
+        const repo = prRepoName({ repo: pr.repoIdentity || pr.repoRoot });
+        const where = [repo, pr.machine ? formatHostLabel(pr.machine) : ""].filter(Boolean).join(" ");
+        return [pr, [where, pr.headRefName].filter(Boolean).join(" · ")] as const;
+      })
+    );
+    const placeW = Math.min(200, Math.ceil(Math.max(0, ...[...places.values()].map((p) => estimateTextW(p)))) + 8);
     return shown.map((pr, idx) => {
       const idSuffix = (numberCounts.get(pr.number) || 0) > 1 ? `${idx}-${pr.number}` : `${pr.number}`;
       const rowId = `pr-row-${idSuffix}`;
       const vis = prVisual(c, pr as Partial<TrackedPr>);
-      const threadId = threadIds[idx];
+      const threadId = threadIds.get(pr) ?? null;
       const showSettle = threadId != null && (this.hovered === rowId || idx === this.at);
-      const repo = prRepoName({ repo: pr.repoIdentity || pr.repoRoot });
-      const place = [[repo, pr.machine ? formatHostLabel(pr.machine) : ""].filter(Boolean).join(" "), pr.headRefName]
-        .filter(Boolean)
-        .join(" · ");
+      const place = places.get(pr) ?? "";
+      const draft = pr.state === "OPEN" && Boolean(pr.isDraft);
       const age = formatRelativeAge(Date.parse(pr.updatedAt));
       const updated = age && t(age === t("time.now") ? "time.updatedNow" : "time.updatedAgo", { age });
       const row = zedListRow(
@@ -376,20 +373,26 @@ export default class KeepPullRequests extends View {
           .child(svg(I(vis.icon)).size(UI.icon).flex_none().text_color(vis.color))
           .child(div().w(numberW).flex_none().text_size(UI.fsMeta).font_semibold().text_color(c.muted).child(vis.label))
           .child(
-            flexTruncateText(pr.title, {
-              size: UI.fsControl,
-              weight: "medium",
-              color: pr.state === "OPEN" && !pr.isDraft ? c.fg : c.muted,
-            })
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(8)
+              .items_center()
+              .child(
+                flexTruncateText(pr.title, {
+                  size: UI.fsControl,
+                  weight: "medium",
+                  color: pr.state === "OPEN" && !draft ? c.fg : c.muted,
+                  flex: false,
+                })
+              )
+              .when(draft, (el) => el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(vis.state)))
           )
           .child(
             div()
-              .max_w(200)
+              .w(placeW)
               .flex_none()
-              .child(flexTruncateText(place, { size: UI.fsMeta, color: c.dim, align: "right", flex: false }))
-          )
-          .when(pr.state === "OPEN" && Boolean(pr.isDraft), (el) =>
-            el.child(div().flex_none().text_size(UI.fsMeta).font_semibold().text_color(c.muted).child(vis.state))
+              .child(flexTruncateText(place, { size: UI.fsMeta, color: c.dim, flex: false }))
           )
           .when(hasThreads, (el) =>
             el.child(

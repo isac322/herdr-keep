@@ -1,6 +1,5 @@
 import { View } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { props } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -21,6 +20,7 @@ import {
   zedDialogFrame,
   safeCloseOverlay,
   withFrameSnapshot,
+  overlayProps,
 } from "../../src/keep_core.ts";
 
 export default class KeepConfirm extends View {
@@ -29,20 +29,8 @@ export default class KeepConfirm extends View {
   _props!: Record<string, any>;
   handle!: FocusHandle;
 
-  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {

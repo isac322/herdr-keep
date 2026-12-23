@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, type InputState, ScrollHandle } from "gpui-base";
-import { props, pickFolder, run, notify, home, checking } from "herdr";
+import { pickFolder, run, notify, home, checking } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -66,6 +66,7 @@ import {
   safeCloseOverlay,
   withFrameSnapshot,
   type UnifiedProject,
+  overlayProps,
 } from "../../src/keep_core.ts";
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
 
@@ -130,20 +131,8 @@ export default class KeepNewProject extends View {
   private rowsSeen = 0;
   handle!: FocusHandle;
 
-  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {

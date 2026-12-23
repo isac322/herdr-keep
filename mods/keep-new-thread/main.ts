@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, type InputState, ScrollHandle } from "gpui-base";
-import { props, spaces, focused, knownAgents, home, checking, nextCommand } from "herdr";
+import { spaces, focused, knownAgents, home, checking, nextCommand } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
   C,
@@ -89,6 +89,7 @@ import {
   withFrameSnapshot,
   type UnifiedBinding,
   type UnifiedProject,
+  overlayProps,
 } from "../../src/keep_core.ts";
 import type {
   AgentDef,
@@ -188,20 +189,8 @@ export default class KeepNewThread extends View {
   hostPopScroll!: ScrollHandle | null;
   handle!: FocusHandle;
 
-  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
@@ -1305,7 +1294,8 @@ export default class KeepNewThread extends View {
       const agentSlots = this.getAgentSlots(agentBuckets);
       const slotKeyById = new Map(agentSlots.map((a, i) => [a.id, formatStroke(`secondary-${i + 1}`)]));
       const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
-      const { chips, menu: menuAgents } = this.launchAgents(agentBuckets);
+      const { chips, menu: menuAgents, complete } = this.launchAgents(agentBuckets);
+      if (complete) this.showAgents = false;
       // The menu opens below the card, clear of the first row, unless the window leaves too little room.
       // The card hangs from the shared dialog top and its foot ends 9px under the button; 12 is the menu's
       // gap and a margin.
@@ -1916,6 +1906,7 @@ export default class KeepNewThread extends View {
                           }),
                       ],
                       chips,
+                      complete,
                       agent: curDef,
                       shortcut: (id) => slotKeyById.get(id) || null,
                       menuHint: t("common.withKey", { name: t("newThread.chooseAgent"), key: formatStroke("tab") }),

@@ -81,7 +81,7 @@ import {
   ATTENTION_PILL,
   formatRelativeAge,
   formatStatusAge,
-  formatTimeLeft,
+  formatWakeIn,
   buildShortcutMap,
   capturePopupTriggerPress,
   toggleAnchoredPopup,
@@ -193,10 +193,13 @@ const RAIL_W = 3;
 const ROW_PAD = UI.inset - RAIL_W;
 /** Bar padding beside an icon button, whose own padding completes the inset. */
 const BAR_PAD = UI.inset - (UI.iconBtn - UI.icon) / 2;
-/** The arrow's column on a project head, before its tile. */
-const PROJECT_ARROW_W = 12;
-/** By Project rows step in past their project's tile, so its name leads them. */
-const GROUP_INDENT = PROJECT_ARROW_W + 12;
+/** Between a project head's arrow and tile. The arrow hangs in the inset, right after the rail: titles need the room. */
+const PROJECT_ARROW_GAP = 2;
+/** Icon and gap before the name on project heads and their rows. */
+const GROUP_ICON = 14;
+const GROUP_ICON_GAP = 6;
+/** By Project rows step in 12px from their project's head. */
+const GROUP_INDENT = RAIL_W + UI.iconXs + PROJECT_ARROW_GAP + 12 - UI.inset;
 /** What a card's text column gives up of the sidebar's width: both insets, the icon column and its gap. */
 const CARD_TEXT_INSET = 55;
 /** Rows this far outside the visible part of a list are drawn, the rest only hold their place. */
@@ -2220,7 +2223,7 @@ export default class KeepSidebar extends View {
       return status(
         ACTION_ICON.snooze,
         c.dim,
-        item.snoozedUntil ? formatTimeLeft(item.snoozedUntil - now) : t("shelf.titleSnoozed"),
+        item.snoozedUntil ? formatWakeIn(item.snoozedUntil - now) : t("shelf.titleSnoozed"),
         c.dim,
         asleep
       );
@@ -2229,8 +2232,8 @@ export default class KeepSidebar extends View {
       return renderCompletion(c, {
         id: statusId,
         unread: Boolean(item.unread),
-        label: iconOnly ? null : age || t("badge.shortDone"),
-        tooltip: iconOnly ? age || t("badge.shortDone") : null,
+        label: iconOnly || (hideAge && !item.unread) ? null : age || t("badge.shortDone"),
+        tooltip: iconOnly || (hideAge && !item.unread) ? age || t("badge.shortDone") : null,
       });
     if (item.isUnloaded) return status(ACTION_ICON.sleep, c.dim, t("badge.sleeping"));
     return div().h(20).flex().items_center().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(age);
@@ -2333,7 +2336,7 @@ export default class KeepSidebar extends View {
       (this.viewW || 312) -
       UI.inset * 2 -
       (inGroup ? GROUP_INDENT : 0) -
-      (compact ? 31 : 24) -
+      (compact ? 31 : inGroup ? GROUP_ICON + GROUP_ICON_GAP : 24) -
       TITLE_GAP -
       (item.pinned && !isHov ? UI.iconXs + 6 : 0) -
       (openTag ? estimateTextW(openTag) + 8 : 0) -
@@ -2349,7 +2352,10 @@ export default class KeepSidebar extends View {
     const waitAge = attention ? formatStatusAge(item.statusSince, now) : "";
     // The wait time gives way to a whole title. The word stays until the title would get too short.
     const pillW = attention ? estimateTextW(t(attention.short)) * SEMIBOLD_W + 10 : 0;
-    const hideAge = isHov || (attention !== null && spare < pillW + (waitAge ? estimateTextW(` · ${waitAge}`) : 0));
+    // By project the age of a read result is in the tooltip, too.
+    const hideAge =
+      isHov ||
+      (attention !== null ? spare < pillW + (waitAge ? estimateTextW(` · ${waitAge}`) : 0) : inGroup && !item.unread);
     const iconOnly =
       attention !== null
         ? !hostLine && room - pillW < Math.min(titleW, isHov ? MIN_HOVER_TITLE_W : MIN_TITLE_W)
@@ -2369,7 +2375,7 @@ export default class KeepSidebar extends View {
         rightSlot = h_flex().items_center().gap(4).child(buildSlimHoverSlot()).child(rightSlot);
       }
     } else {
-      rightSlot = shelfTime(mode === "snoozed" && item.snoozedUntil ? formatTimeLeft(item.snoozedUntil - now) : age);
+      rightSlot = shelfTime(mode === "snoozed" && item.snoozedUntil ? formatWakeIn(item.snoozedUntil - now) : age);
     }
     if (!isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
@@ -2415,10 +2421,11 @@ export default class KeepSidebar extends View {
         ? 18
         : pillW + (hideAge || !waitAge ? 0 : estimateTextW(` · ${waitAge}`))
       : estimateTextW(item.isWorkingNow ? workingLabel(item.workingSince, now) : age) + UI.iconXs + 4;
-    // A running thread names its sub-threads even when that shortens the title.
+    // A running thread names its sub-threads even when that shortens the title; by project the tooltip does.
     const subRoom = room - statusW - TITLE_GAP - estimateTextW(subText);
     const showSub =
       !hostLine &&
+      !inGroup &&
       !isHov &&
       !multiline &&
       sub.length > 0 &&
@@ -2437,7 +2444,7 @@ export default class KeepSidebar extends View {
             icon: item.projectIcon,
             seed: item.projectSeed || item.projectKey,
           })
-        : renderAgentIcon(item.agent, 16, { c });
+        : renderAgentIcon(item.agent, GROUP_ICON, { c });
 
     const titleSize = onShelf ? UI.fsSub : UI.fsControl;
     const titleColor = rowTitleColor(
@@ -2453,7 +2460,9 @@ export default class KeepSidebar extends View {
       weight: live ? "medium" : "normal",
       color: titleColor,
       childEl: (live ? marked?.font_medium() : marked) ?? null,
-    }).tooltip(showSub || !subText ? item.title : `${item.title}\n${subText}`);
+    }).tooltip(
+      [item.title, [showSub ? "" : subText, inGroup ? age : ""].filter(Boolean).join(" · ")].filter(Boolean).join("\n")
+    );
     const cornerDot = (color: Color) => div().absolute().left(-2).top(-2).w(6).h(6).rounded_full().bg(color);
     const attnTone = item.isWorkingNow ? null : resolveSessionAttentionTone(item, { includeUnread: false });
     // A dot and the agent sit on the tile only where the row has no second line or status word for them.
@@ -2500,7 +2509,7 @@ export default class KeepSidebar extends View {
       const restText = !dormant
         ? workingLabel(item.workingSince, now)
         : mode === "snoozed" && item.snoozedUntil
-          ? formatTimeLeft(item.snoozedUntil - now)
+          ? formatWakeIn(item.snoozedUntil - now)
           : onShelf
             ? age
             : t("shelf.titleSettled");
@@ -2599,7 +2608,7 @@ export default class KeepSidebar extends View {
             h_flex()
               .flex_1()
               .min_w(0)
-              .gap(compact ? 9 : 8)
+              .gap(compact ? 9 : inGroup ? GROUP_ICON_GAP : 8)
               .items_center()
               .child(iconEl)
               .child(
@@ -2644,7 +2653,7 @@ export default class KeepSidebar extends View {
                 .w_full()
                 .min_w(0)
                 .overflow_hidden()
-                .pl(24 + (inGroup ? GROUP_INDENT : 0))
+                .pl(inGroup ? GROUP_INDENT + GROUP_ICON + GROUP_ICON_GAP : 24)
                 .pr(RAIL_W)
                 .child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(subText)),
             ]
@@ -3559,8 +3568,7 @@ export default class KeepSidebar extends View {
               .child(
                 zedDisclosureHeader(
                   h_flex()
-                    .w(ROW_PAD + PROJECT_ARROW_W)
-                    .pl(ROW_PAD)
+                    .pr(PROJECT_ARROW_GAP)
                     .h_full()
                     .flex_none()
                     .items_center()
@@ -3587,12 +3595,11 @@ export default class KeepSidebar extends View {
                     .items_center()
                     .min_w(0)
                     .when(!pg.isScratch, (el) => el.tooltip(t("projectHome.openTip")))
-                    .pl(1)
-                    .gap(9)
+                    .gap(GROUP_ICON_GAP)
                     .child(
                       renderProjectIcon(pg.name, {
                         isScratch: Boolean(pg.isScratch),
-                        size: 14,
+                        size: GROUP_ICON,
                         c,
                         showFavicons: s.showRepoFavicons !== false,
                         color: pg.color,
@@ -3672,7 +3679,7 @@ export default class KeepSidebar extends View {
             if (!col && pg.rows.length === 0) {
               pushFlow(entries, UI.listRowH, () =>
                 div()
-                  .pl(UI.inset + GROUP_INDENT + 24)
+                  .pl(UI.inset + GROUP_INDENT + GROUP_ICON + GROUP_ICON_GAP)
                   .pr(UI.inset)
                   .h(UI.listRowH)
                   .flex()
@@ -3811,7 +3818,7 @@ export default class KeepSidebar extends View {
 
         if (snoozedRows.length > 0) {
           const colSnz = secCollapsed("snoozed");
-          const nextWake = snoozedRows[0]?.snoozedUntil ? formatTimeLeft(snoozedRows[0].snoozedUntil - now) : "";
+          const nextWake = snoozedRows[0]?.snoozedUntil ? formatWakeIn(snoozedRows[0].snoozedUntil - now) : "";
           const { rows, contentH } = layoutShelf(snoozedRows, () => !colSnz);
           bottomShelves.push({
             key: "snoozed",
@@ -5109,6 +5116,8 @@ export default class KeepSidebar extends View {
                                 active: tab.value === mode,
                                 activeBg: c.segOn,
                                 activeUnderline: c.selRail,
+                                activeColor: c.segText,
+                                hoverBg: c.segHover,
                                 onClick: () => setMode(tab.value),
                               })
                             )

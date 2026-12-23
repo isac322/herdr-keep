@@ -1,7 +1,6 @@
 import { View, div } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props } from "herdr";
 import {
   C,
   UI,
@@ -32,6 +31,7 @@ import {
   fileExtensionColor,
   zedScrollRegion,
   withFrameSnapshot,
+  overlayProps,
 } from "../../src/keep_core.ts";
 import type { ViewScope } from "../../src/keep_types.ts";
 
@@ -42,20 +42,8 @@ export default class KeepFilePicker extends View {
   scroll!: ScrollHandle | null;
   at!: number;
 
-  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {

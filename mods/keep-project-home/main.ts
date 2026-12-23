@@ -73,7 +73,7 @@ import {
   renderThreadStatus,
   renderCompletion,
   workingLabel,
-  formatTimeLeft,
+  formatWakeIn,
   isWindowVisible,
   ACTION_ICON,
   activeUrgency,
@@ -1307,7 +1307,7 @@ export default class KeepProjectHome extends View {
       return renderThreadStatus(c, {
         icon: ACTION_ICON.snooze,
         color: c.dim,
-        label: formatTimeLeft(view.snoozedUntil - now),
+        label: formatWakeIn(view.snoozedUntil - now),
       });
     }
     if (!view.settled) {
@@ -1486,6 +1486,8 @@ export default class KeepProjectHome extends View {
       const popMaxH = hEff - (padTop + MASTHEAD_H + 16 + UI.inset + UI.inputH + 8 + LAUNCH_BAR_H) - 16;
       const baseSelectable = effIsGit && isWt && !existingWt && !existingLocalRef;
       const machinePopOpen = isMultiMachine && this.popover === "machine";
+      const { chips, complete } = this.launchAgents(binding);
+      if (complete && this.popover === "agent") this.popover = null;
       const agentPopOpen = isOnline && this.popover === "agent";
       const basePopOpen = isOnline && baseSelectable && this.popover === "base";
       const wtPopOpen = effIsGit && worktreeList.length > 0 && this.popover === "worktrees";
@@ -1918,7 +1920,6 @@ export default class KeepProjectHome extends View {
         c2.notify();
       };
 
-      const { chips } = this.launchAgents(binding);
       const launchPanel = (): Element =>
         v_flex()
           .id("ph-hero-box")
@@ -1941,6 +1942,7 @@ export default class KeepProjectHome extends View {
                 isWt ? slotBaseEl() : effIsGit && binding.dirty ? sharedChangesNote(c, "ph-shares-changes") : null,
               ],
               chips,
+              complete,
               agent: curAgent,
               shortcut: (id) => {
                 const slot = agentBuckets.pinned.findIndex((a) => a.id === id);

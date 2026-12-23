@@ -143,9 +143,6 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         ntCompactView.searchInput.set_value("");
         ntCompactView.searchInput.emit("change", {}, ntCompactCx);
         assert.equal(ntCard?.rounded, 0, "keep-new-thread card uses square corners (rounded 0)");
-        ntCompactView.showAgents = true;
-        const ntPopoverCard = findCardProps(ntCompactView.render(ntCompactCx), "nt-agent-popover");
-        assert.equal(ntPopoverCard?.rounded, 0, "nt-agent-popover uses square corners (rounded 0)");
         ntCompactView.close?.();
 
         // 3. keep-confirm compact card: 420 wide, as tall as its content

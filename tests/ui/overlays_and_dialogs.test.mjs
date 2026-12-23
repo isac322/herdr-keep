@@ -31,16 +31,16 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
     drv.seedWorkspace();
     // --- (9) keep-context-menu, keep-snooze, keep-project-filter popups ---
     {
-      const { view: cmView, cx: cmCx } = mountView("keep-context-menu", {
-        tabId: "tb1",
-        spaceId: "sp1",
-        triggerId: "hdr-more",
-      });
-      const cmFlatTree = cmView.render(cmCx);
+      // One pick closes the menu, so each pick opens its own.
+      const openMenu = () => {
+        const { view, cx } = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1", triggerId: "hdr-more" });
+        return view.render(cx);
+      };
+      const cmFlatTree = openMenu();
       clickElement(cmFlatTree, "cm-pin-0");
       // Opening right panel from context menu must transition panelAnim straight to 'open' (not stuck 'entering')
       resetLayout({ panelHidden: true });
-      const cmFlatChgTree = cmView.render(cmCx);
+      const cmFlatChgTree = openMenu();
       const cmChangesId = collectIds(cmFlatChgTree).find((id) => id.startsWith("cm-changes-"));
       assert.ok(cmChangesId, "Flat context menu includes cm-changes-* action");
       clickElement(cmFlatChgTree, cmChangesId);
@@ -50,10 +50,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "Context menu cm-changes sets keep.panelAnim='open' cleanly"
       );
 
-      clickElement(cmView.render(cmCx), "cm-pin-0");
+      clickElement(openMenu(), "cm-pin-0");
       assert.equal(host.shared.get("keep.activePopup")?.reason, "action");
 
-      // cm-mem-* awaits unloadThread before closing popup when daemon is connected
+      // cm-mem-* closes the popup at once, and still sends the request
       const prevWsCm = host.wsMockActive;
       const prevHandlerCm = host.rpcHandler;
       const cmUnloadRpc = [];
@@ -118,20 +118,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       const cmMemId = collectIds(cmMemTree).find((id) => id.startsWith("cm-mem-"));
       assert.ok(cmMemId, "Context menu includes cm-mem-* action");
       clickElement(cmMemTree, cmMemId);
-      assert.equal(
-        host.closedOverlays.includes(cmMemProps.overlay),
-        false,
-        "cm-mem-* awaits unloadThread before closing overlay"
-      );
+      assert.ok(host.closedOverlays.includes(cmMemProps.overlay), "cm-mem-* never waits for unloadThread to close");
       await flushAsync();
       await flushAsync();
       assert.ok(
         cmUnloadRpc.some((c) => c.method === "session.unload" && c.params?.tab_id === "tb1"),
         "cm-mem-* dispatches session.unload RPC"
-      );
-      assert.ok(
-        host.closedOverlays.includes(cmMemProps.overlay),
-        "cm-mem-* closes overlay after unloadThread resolves"
       );
       cmMemView.close?.();
       core.stopDaemonSync({ disconnect: true });
@@ -230,41 +222,16 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const alphaRowId = `nt-pr-${core.getAllProjects().find((p) => !p.isScratch).key}`;
         assert.ok(collectIds(ntTree).includes(alphaRowId));
         assert.ok(collectIds(ntTree).includes("nt-no-project"));
-        assert.ok(collectIds(ntTree).includes("nt-agent-toggle"));
         assert.ok(collectIds(ntTree).includes("nt-start") && collectIds(ntTree).includes("nt-close"));
-        assert.ok(
-          !collectIds(ntTree).includes("nt-ag-omo"),
-          "Agent strip starts collapsed until nt-agent-toggle clicked"
-        );
-
-        const targetBefore = ntView.selectedProjKey;
-        const originalAgent = ntView.agent;
-        const closedBefore = host.closedOverlays.length;
-        clickElement(ntTree, "nt-agent-toggle");
-        pressKey(ntView.render(ntCx), null, "down");
-        assert.equal(ntView.selectedProjKey, targetBefore, "The project behind the menu stays put");
-        assert.equal(ntView.agent, originalAgent);
-        pressKey(ntView.render(ntCx), null, "escape");
-        assert.equal(ntView.agent, originalAgent, "Escape cancels the uncommitted choice");
-        assert.equal(ntView.showAgents, false);
-        clickElement(ntView.render(ntCx), "nt-agent-toggle");
-        assert.equal(pressKey(ntView.render(ntCx), null, "enter")._stopped, true);
-        await flushAsync();
-        assert.equal(ntView.agent, "shell", "Shell is the only row when every agent has a chip");
-        assert.equal(ntView.showAgents, false);
-        assert.equal(host.closedOverlays.length, closedBefore, "Enter picks a harness without launching");
-
-        clickElement(ntView.render(ntCx), "nt-agent-toggle");
-        ntTree = ntView.render(ntCx);
-        assert.ok(collectIds(ntTree).includes("nt-agent-popover"), "nt-agent-toggle opens nt-agent-popover");
         assert.deepEqual(
-          collectIds(ntTree).filter((id) => /^nt-(ag|chip)-/.test(id)),
-          ["nt-chip-claude", "nt-chip-codex", "nt-chip-omo", "nt-ag-shell"],
-          "Each installed agent is a chip or a menu row, never both"
+          collectIds(ntTree).filter((id) => /^nt-(ag-|chip-|agent-toggle)/.test(id)),
+          ["nt-chip-claude", "nt-chip-codex", "nt-chip-omo", "nt-chip-shell"],
+          "With room for every choice Shell is a chip and there is no menu"
         );
-        clickElement(ntTree, "nt-chip-omo");
+        clickElement(ntTree, "nt-chip-shell");
+        assert.equal(ntView.agent, "shell");
+        clickElement(ntView.render(ntCx), "nt-chip-omo");
         assert.equal(ntView.agent, "omo");
-        assert.equal(ntView.showAgents, false, "A chip closes the menu");
 
         // Tab cycles installed agents + shell forward and back
         pressKey(ntView.render(ntCx), null, "tab");
@@ -289,6 +256,33 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           const { view: nt6View, cx: nt6Cx } = mountView("keep-new-thread", {});
           await flushAsync();
           try {
+            const targetBefore = nt6View.selectedProjKey;
+            const originalAgent = nt6View.agent;
+            const closedBefore = host.closedOverlays.length;
+            clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
+            pressKey(nt6View.render(nt6Cx), null, "down");
+            assert.equal(nt6View.selectedProjKey, targetBefore, "The project behind the menu stays put");
+            pressKey(nt6View.render(nt6Cx), null, "escape");
+            assert.equal(nt6View.agent, originalAgent, "Escape cancels the uncommitted choice");
+            assert.equal(nt6View.showAgents, false);
+            clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
+            pressKey(nt6View.render(nt6Cx), null, "end");
+            assert.equal(pressKey(nt6View.render(nt6Cx), null, "enter")._stopped, true);
+            await flushAsync();
+            assert.equal(nt6View.agent, "shell", "End + Enter picks Shell, the last row");
+            assert.equal(nt6View.showAgents, false);
+            assert.equal(host.closedOverlays.length, closedBefore, "Enter picks a harness without launching");
+            assert.ok(
+              collectText(findById(nt6View.render(nt6Cx), "nt-agent-toggle").node)
+                .join(" ")
+                .includes("Shell"),
+              "The menu button names a choice without a chip"
+            );
+            clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
+            assert.ok(collectIds(nt6View.render(nt6Cx)).includes("nt-agent-popover"));
+            clickElement(nt6View.render(nt6Cx), "nt-chip-claude");
+            assert.equal(nt6View.agent, "claude");
+            assert.equal(nt6View.showAgents, false, "A chip closes the menu");
             clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
             const nt6Tree = nt6View.render(nt6Cx);
             const nt6Ids = collectIds(nt6Tree);
@@ -1638,10 +1632,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       const launched = () => host.closedOverlays.length;
       const before = launched();
 
-      // Claude and Codex are one click away without opening any picker; overflow stays behind "All agents".
+      // Claude and Codex are one click away without opening any picker.
       let ids = collectIds(view.render(cx));
       assert.ok(ids.includes("nt-chip-claude") && ids.includes("nt-chip-codex"), "Footer shows Claude and Codex chips");
-      assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "All agents stays collapsed");
       clickElement(view.render(cx), "nt-chip-codex");
       assert.equal(view.agent, "codex", "Chip click selects the agent");
       assert.equal(view.showAgents, false, "Chip click does not open the picker");
@@ -1668,29 +1661,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.ok(!kcx._stopped, `${JSON.stringify(mods)}+${key} is not swallowed by the launcher`);
         assert.equal(view.agent, secondChip, `${JSON.stringify(mods)}+${key} leaves the agent alone`);
       }
-
-      // A non-chip agent shows in the always-visible overflow toggle; every chip stays mounted.
-      clickElement(view.render(cx), "nt-agent-toggle");
-      pressKey(view.render(cx), null, "end");
-      pressKey(view.render(cx), null, "enter");
-      assert.equal(view.agent, "shell", "End + Enter in All agents picks Shell");
-      const ovTree = view.render(cx);
-      ids = collectIds(ovTree);
-      for (const a of view.launchAgents().chips)
-        assert.ok(ids.includes(`nt-chip-${a.id}`), `Chip ${a.id} stays mounted`);
-      assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "Overflow toggle stays mounted");
-      assert.ok(
-        collectText(findById(ovTree, "nt-agent-toggle").node).join(" ").includes("Shell"),
-        "Overflow toggle names the non-chip selection"
-      );
-      assert.equal(launched(), before);
-
-      // A chip click while All agents is open applies the choice and closes the picker.
-      clickElement(view.render(cx), "nt-agent-toggle");
-      assert.equal(view.showAgents, true);
-      clickElement(view.render(cx), "nt-chip-claude");
-      assert.equal(view.agent, "claude");
-      assert.equal(view.showAgents, false, "Chip click closes the All agents picker");
 
       // Worktree mode lives in the context band; base picker filters, navigates and picks without launching.
       view.isGit = true;
@@ -2133,7 +2103,14 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         await flushAsync();
         phTree = phView.render(phCx);
         phView._viewW = 328;
+        const entriesBefore = phView.agentEntries;
+        phView.agentEntries = core.resolveMachineAgentCatalog(
+          null,
+          ["claude", "codex", "omo"].map((name) => ({ name, installed: true })),
+          []
+        );
         const slimIds = collectIds(phView.render(phCx));
+        phView.agentEntries = entriesBefore;
         assert.ok(
           slimIds.includes("ph-start") &&
             slimIds.includes("ph-agent-toggle") &&
@@ -2847,21 +2824,20 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         phView.branchInput.set_value("feat/");
         phView.render(phCx);
         await flushAsync();
-        phView.popover = "agent";
         phTree = phView.render(phCx);
         const phAgentPopIds = collectIds(phTree);
         assert.ok(
           phAgentPopIds.includes("ph-chip-claude") &&
             phAgentPopIds.includes("ph-chip-codex") &&
             phAgentPopIds.includes("ph-chip-omo") &&
-            phAgentPopIds.includes("ph-ag-shell") &&
-            !phAgentPopIds.some((id) => /^ph-(chip|ag)-agy$/.test(id)),
-          "Each installed agent is a chip and the menu adds Shell"
+            phAgentPopIds.includes("ph-chip-shell") &&
+            !phAgentPopIds.some((id) => /^ph-(ag-|chip-agy$|agent-)/.test(id)),
+          "Every choice is a chip, Shell included, and there is no menu"
         );
         const rootKd = nodeHandler(phTree, "keydown");
         assert.equal(typeof rootKd, "function");
         rootKd({ key: "2" }, phCx);
-        assert.equal(phView.agent, "codex", "Number key 2 switches agent even when agent popover is open");
+        assert.equal(phView.agent, "codex", "Number key 2 switches agent");
         const modeBefore = core.getRememberedWorktreeMode(null, "/Users/tester/app");
         rootKd({ key: "w", modifiers: { alt: true } }, phCx);
         assert.notEqual(
@@ -2883,6 +2859,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           { path: "/Users/tester/app/.worktrees/wt-alpha", branch: "feat/wt-alpha" },
         ];
         phView.popover = null;
+        phView._viewW = 328; // the agent control is a dropdown
         const baseWrapTree = phView.render(phCx);
         for (const wrapId of ["ph-pop-wrap-machine", "ph-agent-pop", "ph-pop-wrap-base", "ph-pop-wrap-worktrees"]) {
           const wrapNode = findById(baseWrapTree, wrapId).node;
@@ -2920,6 +2897,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "ArrowDown scrolls to mapped child index rather than raw popIdx"
         );
 
+        phView._viewW = 328;
         // on_mouse_down_out closes same trigger without reopening on click, and switches cleanly to another trigger
         clickElement(phView.render(phCx), "ph-agent-toggle");
         assert.equal(phView.popover, "agent", "Clicking agent trigger opens agent popover");
@@ -2946,7 +2924,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         // A picker opens on the value in use, so Enter changes nothing by itself.
         phView.popover = null;
         phView.agent = "codex";
-        phView._viewW = 328;
         core.setInputFocusTracked(phView.branchInput, false);
         core.setInputFocusTracked(phView.titleInput, false);
         clickElement(phView.render(phCx), "ph-agent-toggle");
@@ -3128,7 +3105,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Project Home shows untitled agent sublabel for promoted branch"
         );
         const agyRowNode = findById(phU2Tree, "ph-th-tb-ph-agy");
-        const agyRowSerialized = JSON.stringify(agyRowNode);
+        const agyRowSerialized = JSON.stringify(agyRowNode.node);
         assert.ok(
           agyRowSerialized.includes("harness-antigravity.png"),
           "Project Home uses cls.agentKind to render Antigravity icon instead of terminal.svg"
@@ -3653,26 +3630,23 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
     }
   });
 
-  test("24: overlay live-first props fallback under null props() during ui act, non-stale reuse & non-firing inputs", async () => {
+  test("24: overlays keep their own props while props() answers for another mod during ui act, non-stale reuse & non-firing inputs", async () => {
     const drv = createUiDriver({
       qaBridge: true,
       enableUiBridge: true,
-      nullPropsDuringAct: true,
+      foreignPropsDuringAct: true,
       nonFiringInputs: true,
     });
     activeDrv = drv;
     drv.seedWorkspace();
 
-    // 1. keep-settings: set-close-btn closes overlay when props() returns null during ui act
+    // 1. keep-settings: set-close-btn closes overlay while props() answers for another mod
     {
       const m = await drv.mountReady("keep-settings", { overlay: "ov-set-null", tab: "display" });
       m.render();
       const closeRes = await m.act({ id: "set-close-btn", action: "click" });
       assert.equal(closeRes.ok, true);
-      assert.ok(
-        drv.host.closedOverlays.includes("ov-set-null"),
-        "keep-settings closes cached overlay when props() === null"
-      );
+      assert.ok(drv.host.closedOverlays.includes("ov-set-null"), "keep-settings closes its own overlay");
     }
 
     // 2. keep-confirm: confirm-ok executes action and closes overlay, and overlay reuse updates cached props
@@ -3684,7 +3658,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         action: { type: "archive", tabId: "tb1" },
       });
       m.render();
-      // Simulate overlay reuse with updated props before act (with props() === null during act)
+      // Simulate overlay reuse with updated props before act (with another mod's props during act)
       drv.setProps({
         overlay: "ov-confirm-2",
         destructive: false,
@@ -3699,7 +3673,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.ok(drv.host.closedOverlays.includes("ov-confirm-2"), "keep-confirm uses refreshed live props after reuse");
     }
 
-    // 3. keep-context-menu: cm-rename-* works when props() === null during ui act and commits rename
+    // 3. keep-context-menu: cm-rename-* works under another mod's props and commits rename
     {
       const m = await drv.mountReady("keep-context-menu", {
         overlay: "ov-cm-null",
@@ -3713,7 +3687,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.ok(renameNode, "keep-context-menu snapshot includes cm-rename-* node");
       const renameClick = await m.act({ id: renameNode.id, action: "click" });
       assert.equal(renameClick.ok, true);
-      assert.equal(m.view._threadRenameActive, true, "cm-rename-* activates thread rename even when props() === null");
+      assert.equal(m.view._threadRenameActive, true, "cm-rename-* activates thread rename under another mod's props");
       m.render();
       const renameSnap = await m.snapshot();
       assert.ok(
@@ -3756,7 +3730,31 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.ok(drv.host.closedOverlays.includes("ov-nt-nf"));
     }
 
-    // 5. Remaining overlay mods close cleanly under null props() during ui act
+    // Delete closes the menu before the confirmation opens, whatever props() says by then
+    {
+      const { host } = drv;
+      const m = await drv.mountReady("keep-context-menu", {
+        overlay: "ov-cm-delete",
+        tabId: "tb1",
+        spaceId: "sp1",
+        triggerId: "row-cm-tb1",
+      });
+      m.render();
+      const id = (await m.snapshot()).nodes.find((n) => n.id.startsWith("cm-delete-")).id;
+      const opened = host.overlays.length;
+      const push = host.overlays.push;
+      let closedFirst = false;
+      host.overlays.push = function (...specs) {
+        closedFirst = host.closedOverlays.includes("ov-cm-delete");
+        return push.apply(this, specs);
+      };
+      assert.equal((await m.act({ id, action: "click", allowConfirm: true })).ok, true);
+      delete host.overlays.push;
+      assert.equal(host.overlays.length, opened + 1, "the confirmation opens");
+      assert.ok(closedFirst, "the menu is closed by then");
+    }
+
+    // 5. Remaining overlay mods close cleanly under another mod's props during ui act
     {
       const prs = await drv.mountReady("keep-prs", { overlay: "ov-prs-null" });
       prs.render();

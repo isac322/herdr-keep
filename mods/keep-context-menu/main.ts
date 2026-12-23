@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, type InputState } from "gpui-base";
-import { checking, props, panes, terminals, spaces } from "herdr";
+import { checking, panes, terminals, spaces } from "herdr";
 import {
   ACTION_ICON,
   C,
@@ -16,7 +16,6 @@ import {
   isSessionAwaitingChildren,
   updateMachineSettings,
   projectOverrideKeyForProject,
-  spaceMachine,
   pinThread,
   unpinThread,
   requestSettleThread,
@@ -80,6 +79,7 @@ import {
   setInputFocusTracked,
   anyInputFocused,
   flexTruncateText,
+  overlayProps,
 } from "../../src/keep_core.ts";
 import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
@@ -94,7 +94,6 @@ type MenuActionItem = {
   danger?: boolean;
   keepOpen?: boolean;
   opensPopup?: boolean;
-  directAsync?: boolean;
   disabled?: boolean;
   run: (cx?: KeepCx | null) => unknown;
 };
@@ -110,7 +109,8 @@ export default class KeepContextMenu extends View {
   _scope!: ViewScope | null;
   _closed!: boolean;
   at!: number;
-  _busy!: boolean;
+  /** An item was picked: the menu is closing and takes no second one. */
+  _done!: boolean;
   _settingRename!: boolean;
   _renameCancelled!: boolean;
   _threadRenameActive!: boolean;
@@ -120,20 +120,8 @@ export default class KeepContextMenu extends View {
   handle!: FocusHandle | null;
   renameInput!: InputState | null;
 
-  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext) {
@@ -153,7 +141,7 @@ export default class KeepContextMenu extends View {
       });
     }
     this.at = 0;
-    this._busy = false;
+    this._done = false;
     this._settingRename = false;
     this._renameCancelled = false;
     this._threadRenameActive = false;
@@ -244,7 +232,7 @@ export default class KeepContextMenu extends View {
   }
 
   invokeItem(item: MenuActionItem | undefined, cx: KeepCx | null | undefined) {
-    if (!item || this._busy || item.disabled) return;
+    if (!item || this._done || item.disabled) return;
     const popupProps = this.liveProps();
     if (item.keepOpen) {
       item.run(cx);
@@ -256,29 +244,8 @@ export default class KeepContextMenu extends View {
       safeCloseOverlay(prevOverlay);
       return;
     }
-    if (item.directAsync) {
-      this._busy = true;
-      if (cx?.spawn) {
-        cx.spawn(async () => {
-          try {
-            await item.run(cx);
-          } finally {
-            this._busy = false;
-            if (!this._closed && !this._scope?.closed) {
-              closePopupAction(popupProps);
-            }
-          }
-        });
-      } else {
-        Promise.resolve(item.run(cx)).finally(() => {
-          this._busy = false;
-          if (!this._closed && !this._scope?.closed) {
-            closePopupAction(popupProps);
-          }
-        });
-      }
-      return;
-    }
+    // First, and whatever the action does: its result must not decide whether the menu closes.
+    this._done = true;
     closePopupAction(popupProps);
     item.run(cx);
   }
@@ -301,7 +268,6 @@ export default class KeepContextMenu extends View {
   buildItems(shortcut: (action: string, fallback?: string) => string): MenuItem[] {
     const p = this.liveProps();
     const tabId = p.tabId;
-    const s = getSettings();
     const st = getState();
     const sess = tabId ? lookupSessionView(st.sessions, tabId) : null;
     const isPinned = sess?.shelf === "pinned" || sess?.pinnedAt != null;
@@ -325,7 +291,6 @@ export default class KeepContextMenu extends View {
         : sess?.unloading
           ? t("ctx.memUnloading")
           : null;
-    const autoResumes = Boolean(isUnloaded && getMachineSettings(spaceMachine(tabId)).autoResumeOnUnsettle);
 
     return [
       {
@@ -334,7 +299,6 @@ export default class KeepContextMenu extends View {
         fullLabel: isPinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
         icon: isPinned ? ACTION_ICON.unpin : ACTION_ICON.pin,
         shortcut: shortcut("keep-header.toggle_pin"),
-        directAsync: !isPinned && autoResumes,
         run: () => (isPinned ? unpinThread(tabId) : pinThread(tabId)),
       },
       {
@@ -343,7 +307,6 @@ export default class KeepContextMenu extends View {
         icon: isSnoozed ? "bell" : ACTION_ICON.snooze,
         shortcut: shortcut("keep-header.open_snooze"),
         opensPopup: !isSnoozed,
-        directAsync: isSnoozed && autoResumes,
         run: () => {
           if (isSnoozed) return wakeThread(tabId);
           toggleAnchoredPopup({
@@ -360,7 +323,6 @@ export default class KeepContextMenu extends View {
         fullLabel: isSettled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
         icon: isSettled ? ACTION_ICON.unsettle : ACTION_ICON.settle,
         shortcut: shortcut("keep-header.toggle_settle"),
-        directAsync: isSettled && autoResumes,
         run: () => requestSettleThread(tabId, !isSettled, "manual"),
       },
       {
@@ -368,7 +330,6 @@ export default class KeepContextMenu extends View {
         label: memBusyLabel ?? (isUnloaded ? t("common.resume") : t("common.unload")),
         icon: isUnloaded ? ACTION_ICON.resume : ACTION_ICON.sleep,
         disabled: memBusyLabel != null,
-        directAsync: true,
         run: () => (isUnloaded ? resumeThread(tabId) : unloadThread(tabId)),
       },
       { sep: true },
@@ -447,7 +408,6 @@ export default class KeepContextMenu extends View {
         label: isArchived ? t("common.restore") : t("confirm.archiveBtn"),
         fullLabel: isArchived ? t("ctx.restoreArchive") : t("ctx.archiveThread"),
         icon: isArchived ? ACTION_ICON.restore : ACTION_ICON.archive,
-        directAsync: isArchived && autoResumes,
         run: () => (isArchived ? unarchiveThread(tabId) : archiveThread(tabId)),
       },
       {
@@ -456,7 +416,6 @@ export default class KeepContextMenu extends View {
         fullLabel: t("ctx.deleteThread"),
         icon: ACTION_ICON.delete,
         danger: true,
-        directAsync: !s.confirmThreadDelete,
         run: () => deleteThread(tabId),
       },
     ];

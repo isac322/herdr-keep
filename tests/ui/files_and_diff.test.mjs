@@ -2431,6 +2431,61 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     dm.view.close();
   });
 
+  test("keep-diff: a short file list starts folded unless it alone names a file, and the user's choice wins", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, core, collectIds, clickElement, flushAsync } = drv;
+    drv.seedWorkspace();
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    const names = ["a.ts", "b.ts", "c.ts", "d.ts"];
+    let statusLines = [];
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) =>
+      method === "fs.diff"
+        ? {
+            cwd: params.cwd,
+            repoRoot: "/tmp/alpha",
+            repoPrefix: "",
+            statusLines,
+            diffLines: names.flatMap((n) =>
+              [`diff --git a/${n} b/${n}`, "@@ -1 +1 @@", "-x", "+y"].map((text) => ({ kind: " ", text }))
+            ),
+            truncated: false,
+          }
+        : {};
+    resetLayout({ panelTab: "diff" });
+    const load = async (lines) => {
+      const { view, cx } = mountView("keep-diff");
+      statusLines = lines;
+      view.render(cx);
+      await flushAsync();
+      const listed = () => collectIds(view.render(cx)).includes("diff-file-/tmp/alpha/a.ts");
+      return { view, cx, listed };
+    };
+    const modified = names.map((n) => ` M ${n}`);
+    const four = await load(modified);
+    assert.equal(four.listed(), true, "four files are listed");
+    four.view.close();
+    const untracked = await load([modified[0], "?? todo.md"]);
+    assert.equal(untracked.listed(), true, "a file without a patch keeps the list open");
+    untracked.view.close();
+
+    const three = await load(modified.slice(0, 3));
+    assert.equal(three.listed(), false, "three files start folded");
+    statusLines = modified;
+    await three.view.refresh(three.cx);
+    assert.equal(three.listed(), false, "a reload does not move the list");
+    clickElement(three.view.render(three.cx), "diff-hdr-files");
+    assert.equal(three.listed(), true);
+    for (const lines of [[], modified.slice(0, 1)]) {
+      statusLines = lines;
+      await three.view.refresh(three.cx);
+    }
+    assert.equal(three.listed(), true, "the user's choice outlives a clean tree");
+    three.view.close();
+  });
+
   test("keep-diff: file heads, notes and line numbers for every kind of change, and shared wrapping", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

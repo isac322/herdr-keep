@@ -1452,8 +1452,8 @@ describe("UI SDK primitives & QA bridge", () => {
     {
       const m = await track("keep-new-thread");
       await assertSnap(m, "keep-new-thread", 3);
-      assert.equal((await m.act({ id: "nt-agent-toggle", action: "click" })).ok, true);
-      assert.equal(m.view.showAgents, true);
+      assert.equal((await m.act({ id: "nt-chip-shell", action: "click" })).ok, true);
+      assert.equal(m.view.agent, "shell");
     }
 
     // 23. keep-settings (switch + stepper + tabs + confirmRequired + keep-required fallback safety)
@@ -1801,11 +1801,11 @@ describe("UI SDK primitives & QA bridge", () => {
     assert.equal(typeof pendingCallback, "function");
   });
 
-  test("30: nullPropsDuringAct & nonFiringInputs mod bridge actions (settings, confirm, context-menu, new-project, snooze)", async () => {
+  test("30: foreignPropsDuringAct & nonFiringInputs mod bridge actions (settings, confirm, context-menu, new-project, snooze)", async () => {
     const drv = createUiDriver({
       qaBridge: true,
       enableUiBridge: true,
-      nullPropsDuringAct: true,
+      foreignPropsDuringAct: true,
       nonFiringInputs: true,
     });
     activeDrv = drv;

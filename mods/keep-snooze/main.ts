@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, type InputState } from "gpui-base";
-import { props, focused } from "herdr";
+import { focused } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   ACTION_ICON,
@@ -36,6 +36,7 @@ import {
   newTextInput,
   onInputChange,
   withFrameSnapshot,
+  overlayProps,
 } from "../../src/keep_core.ts";
 
 interface SnoozeRow {
@@ -58,20 +59,8 @@ export default class KeepSnooze extends View {
   /** One Enter can arrive both as a key and as the field's submit; the next render clears this. */
   private enterTaken = false;
 
-  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {

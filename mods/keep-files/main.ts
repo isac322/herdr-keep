@@ -838,22 +838,30 @@ export default class KeepFiles extends View {
               );
             })
             .child(
-              zedSearchBar(c, {
-                id: "files-filter-bar",
-                onChrome: true,
-                input: this.filterInput!,
-                cx,
-                label: t("files.filterPlaceholder"),
-                focused: isInputFocused(this.filterInput!, cx),
-                onClear: (c2) => this.clearFilter(c2),
-                onKeyDown: (ev, c2) => {
-                  const key = normalizeKey(ev);
-                  if (this.filterQuery && key.unmodified && key.key === "escape") {
-                    c2.stop_propagation();
-                    this.clearFilter(c2);
-                  }
-                },
-              })
+              h_flex()
+                .flex_none()
+                .w_full()
+                .px(UI.inset)
+                .pb(8)
+                .child(
+                  zedSearchBar(c, {
+                    id: "files-filter-bar",
+                    flex: true,
+                    onChrome: true,
+                    input: this.filterInput!,
+                    cx,
+                    label: t("files.filterPlaceholder"),
+                    focused: isInputFocused(this.filterInput!, cx),
+                    onClear: (c2) => this.clearFilter(c2),
+                    onKeyDown: (ev, c2) => {
+                      const key = normalizeKey(ev);
+                      if (this.filterQuery && key.unmodified && key.key === "escape") {
+                        c2.stop_propagation();
+                        this.clearFilter(c2);
+                      }
+                    },
+                  })
+                )
             )
             .when(Boolean(effectiveMachine && mHealth.known && !mHealth.online), (el) =>
               el.child(

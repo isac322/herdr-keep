@@ -7,7 +7,7 @@ import {
   I,
   UI,
   t,
-  activityColor,
+  activityGlyph,
   zedVRule,
   branchMark,
   createViewScope,
@@ -48,25 +48,7 @@ import {
   withFrameSnapshot,
   hostZoom,
 } from "../../src/keep_core.ts";
-import type { ChildAgentView, ThemePalette, ViewScope } from "../../src/keep_types.ts";
-
-function statusDot(c: ThemePalette, status: string | undefined, unread = false): Element {
-  const st = status || "idle";
-  const dotColor = activityColor(c, st, unread);
-  const isPulsing = st === "working" || st === "pending_approval" || st === "awaiting_input";
-  return div()
-    .w(10)
-    .h(10)
-    .flex_none()
-    .relative()
-    .flex()
-    .items_center()
-    .justify_center()
-    .when(isPulsing, (el) =>
-      el.child(div().absolute().inset_0().rounded_full().border_1().border_color(dotColor).opacity(0.45))
-    )
-    .child(div().w(6).h(6).rounded_full().bg(dotColor));
-}
+import type { ChildAgentView, ViewScope } from "../../src/keep_types.ts";
 
 export default class KeepSubtabs extends View {
   _scope!: ViewScope | null;
@@ -236,7 +218,15 @@ export default class KeepSubtabs extends View {
       const totalItems = children.length;
 
       const mainActive = !shownAddr;
-      const ownStatus = view?.ownStatus || "idle";
+      const ownActivity = view?.ownActivity || "idle";
+      const ownStatus =
+        ownActivity !== "idle"
+          ? ownActivity
+          : view?.isWorkingEffective
+            ? "awaiting_children"
+            : view?.unread
+              ? "completed"
+              : "idle";
       const allPanes = typeof panes === "function" ? panes() : [];
       const parentPane =
         allPanes.find((p) => p?.tab === tab.id && p.terminal && p.branch) ||
@@ -449,7 +439,7 @@ export default class KeepSubtabs extends View {
               // One size up, which covers the semibold of the active tab.
               tabTexts.map(({ label }) => estimateTextW(label, UI.fsControl)),
               tabTexts.reduce(
-                (room, { context }) => room - 36 - (context ? 20 + Math.min(96, estimateTextW(context)) : 0),
+                (room, { context }) => room - 37 - (context ? 20 + Math.min(96, estimateTextW(context)) : 0),
                 this._availSlotWidth
               ),
               138,
@@ -475,7 +465,7 @@ export default class KeepSubtabs extends View {
             const zoom = hostZoom();
             this._mainAnchorWidth = sz.width / zoom;
           })
-          .child(statusDot(c, ownStatus, Boolean(view?.unread)))
+          .child(activityGlyph(c, ownStatus, { unread: Boolean(view?.unread) }))
           .child(
             flexTruncateText(t("subtabs.parentTab"), {
               size: UI.fsSub,
@@ -881,7 +871,7 @@ export default class KeepSubtabs extends View {
                                 .gap(6)
                                 .items_center()
                                 .flex_none()
-                                .child(statusDot(c, child.status))
+                                .child(activityGlyph(c, child.status))
                                 .child(
                                   flexTruncateText(label, {
                                     size: UI.fsSub,

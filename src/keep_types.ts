@@ -115,6 +115,10 @@ export interface ThemePalette {
   /** The track of a segmented control, and the fill of its chosen segment and of a chosen chip. */
   segTrack: Color;
   segOn: Color;
+  /** Label and icon on `segOn`. */
+  segText: Color;
+  /** An unchosen segment under the pointer. */
+  segHover: Color;
   active: Color;
   btnBg: Color;
   inputBg: Color;

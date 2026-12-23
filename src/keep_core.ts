@@ -196,7 +196,7 @@ import {
   renderHostPill,
   localHostTooltip,
   machineTone,
-  activityColor,
+  activityGlyph,
   handoffIssueText,
   ACTION_ICON,
   zedMenuRow,
@@ -382,7 +382,7 @@ export {
   renderHostPill,
   localHostTooltip,
   machineTone,
-  activityColor,
+  activityGlyph,
   handoffIssueText,
   ACTION_ICON,
   zedMenuRow,
@@ -427,6 +427,7 @@ import {
   agents as _rawAgents,
   terminals as _rawTerminals,
   focused as _rawFocused,
+  props as hostProps,
   machines as _rawMachines,
   layout as _rawLayout,
   window as _rawHostWindow,
@@ -890,6 +891,24 @@ export function openHandoffPopup(
     side: "above",
     props,
   });
+}
+
+/**
+ * The props an overlay's view was opened with, kept in `view._props`. `init` passes its argument.
+ * The host's `props()` answers for the copy it is calling: in a task, a timer or after an `await`
+ * that can be another mod, so it is read only in `init` and `render`.
+ */
+export function overlayProps(
+  view: { _props?: Record<string, any> },
+  initial?: Record<string, any> | null
+): Record<string, any> {
+  if (!view._props || initial || getActiveFrameSnapshot()) {
+    const live = hostProps();
+    if (live && typeof live === "object") {
+      view._props = initial?.overlay && !live.overlay ? { ...live, overlay: initial.overlay } : live;
+    } else if (initial) view._props = { ...initial };
+  }
+  return view._props || {};
 }
 
 export function openConfirmDialog(props: Record<string, any> = {}): string {
@@ -1577,17 +1596,25 @@ export const LAUNCH_BAR_H = 2 * UI.ctlH + 8;
  * Agents of a launch bar `width` wide. Chips are the first ones that fit with their full names; the menu
  * holds only the others. When the chosen agent has no chip, the menu button names it and takes its room.
  * With room for one chip or none, the button alone is the control: a dropdown.
+ * `complete`: every choice is a chip, Shell included, so there is no menu.
  */
 export function splitLaunchAgents(
   agents: readonly AgentDef[],
   current: string,
   width: number
-): { chips: readonly AgentDef[]; menu: readonly AgentDef[] } {
+): { chips: readonly AgentDef[]; menu: readonly AgentDef[]; complete: boolean } {
+  const chipW = (a: AgentDef): number => LAUNCH_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.03;
+  if (agents.length <= LAUNCH_CHIP_LIMIT) {
+    const every = [...agents, shellAgentDef(C())];
+    // Clear of Start by 16px; the last chip's own gap is 4 of them.
+    const room = width - LAUNCH_START_W - 12;
+    if (every.reduce((w, a) => w + chipW(a), 0) <= room) return { chips: every, menu: [], complete: true };
+  }
   const all = agents.slice(0, LAUNCH_CHIP_LIMIT);
   const fitting = (room: number): readonly AgentDef[] => {
     let left = room;
     const end = all.findIndex((a) => {
-      left -= LAUNCH_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.03;
+      left -= chipW(a);
       return left < 0;
     });
     return end < 0 ? all : all.slice(0, end);
@@ -1596,7 +1623,7 @@ export function splitLaunchAgents(
   let chips = fitting(room);
   if (!chips.some((a) => a.id === current)) chips = fitting(room - LAUNCH_NAMED_MENU_W);
   if (chips.length < Math.min(2, all.length)) chips = [];
-  return { chips, menu: agents.filter((a) => !chips.includes(a)) };
+  return { chips, menu: agents.filter((a) => !chips.includes(a)), complete: false };
 }
 
 /**
@@ -1613,6 +1640,7 @@ export function renderLaunchBar(
     onMode,
     where,
     chips,
+    complete,
     agent,
     shortcut,
     menuHint,
@@ -1636,6 +1664,7 @@ export function renderLaunchBar(
     onMode: (mode: "local" | "worktree", cx: Context) => void;
     where: ReadonlyArray<Element | null>;
     chips: readonly AgentDef[];
+    complete: boolean;
     agent: AgentDef;
     shortcut: (id: string) => string | null;
     menuHint: string;
@@ -1671,13 +1700,13 @@ export function renderLaunchBar(
         .child(
           div()
             .flex_none()
-            .child(renderAgentIcon(def, UI.icon, { c }))
+            .child(renderAgentIcon(on && def.id === "shell" ? { ...def, color: c.segText } : def, UI.icon, { c }))
         )
         .child(
           flexTruncateText(def.name, {
             size: UI.fsControl,
             weight: "medium",
-            color: !enabled ? c.disabled : on ? c.accentText : c.muted,
+            color: !enabled ? c.disabled : on ? c.segText : c.muted,
             flex: false,
           })
         ),
@@ -1692,62 +1721,63 @@ export function renderLaunchBar(
     );
   };
   const named = !chips.some((a) => a.id === agent.id);
-  const menuButton = zedInteractive(
-    h_flex()
-      .flex_none()
-      .h(UI.ctlH)
-      .min_w(UI.ctlH)
-      .px(named ? 8 : 6)
-      .gap(6)
-      .items_center()
-      .justify_center()
-      .relative()
-      .when(named && !menuOpen, (el) => chosenLook(c, el, enabled))
-      .when(menuOpen, (el) => el.bg(c.hover))
-      .hover((sh) => {
-        if (enabled && !menuOpen && !named) sh.bg(c.hover);
-      })
-      .tooltip(menuHint)
-      .when(!named, (el) =>
-        el.child(
-          svg(I("more-horizontal"))
-            .size(UI.icon)
-            .text_color(enabled ? c.muted : c.disabled)
+  const menuButton = (): Element =>
+    zedInteractive(
+      h_flex()
+        .flex_none()
+        .h(UI.ctlH)
+        .min_w(UI.ctlH)
+        .px(named ? 8 : 6)
+        .gap(6)
+        .items_center()
+        .justify_center()
+        .relative()
+        .when(named && !menuOpen, (el) => chosenLook(c, el, enabled))
+        .when(menuOpen, (el) => el.bg(c.hover))
+        .hover((sh) => {
+          if (enabled && !menuOpen && !named) sh.bg(c.hover);
+        })
+        .tooltip(menuHint)
+        .when(!named, (el) =>
+          el.child(
+            svg(I("more-horizontal"))
+              .size(UI.icon)
+              .text_color(enabled ? c.muted : c.disabled)
+          )
         )
-      )
-      .when(named, (el) =>
-        el
-          .child(
-            div()
-              .flex_none()
-              .child(renderAgentIcon(agent, UI.icon, { c }))
-          )
-          .child(
-            flexTruncateText(agent.name, {
-              size: UI.fsControl,
-              weight: "medium",
-              color: enabled ? c.accentText : c.disabled,
-              flex: false,
-              maxW: 96,
-            })
-          )
-          .child(
-            svg(I(menuOpen ? "chevron-up" : "chevron-down"))
-              .size(UI.iconXs)
-              .flex_none()
-              .text_color(c.dim)
-          )
-      ),
-    {
-      id: `${id}-agent-toggle`,
-      role: "button",
-      label: `${t("newThread.chooseAgent")} · ${agent.name}`,
-      meta: { expanded: menuOpen },
-      enabled,
-      cursorPointer: enabled,
-      onClick: (_e, cx) => onMenu(cx),
-    }
-  );
+        .when(named, (el) =>
+          el
+            .child(
+              div()
+                .flex_none()
+                .child(renderAgentIcon(agent, UI.icon, { c }))
+            )
+            .child(
+              flexTruncateText(agent.name, {
+                size: UI.fsControl,
+                weight: "medium",
+                color: enabled ? c.segText : c.disabled,
+                flex: false,
+                maxW: 96,
+              })
+            )
+            .child(
+              svg(I(menuOpen ? "chevron-up" : "chevron-down"))
+                .size(UI.iconXs)
+                .flex_none()
+                .text_color(c.dim)
+            )
+        ),
+      {
+        id: `${id}-agent-toggle`,
+        role: "button",
+        label: `${t("newThread.chooseAgent")} · ${agent.name}`,
+        meta: { expanded: menuOpen },
+        enabled,
+        cursorPointer: enabled,
+        onClick: (_e, cx) => onMenu(cx),
+      }
+    );
   return v_flex()
     .id(`${id}-launch`)
     .w_full()
@@ -1810,11 +1840,13 @@ export function renderLaunchBar(
           )
         )
         // Outside the clipping chip row, so it is always in view.
-        .child(
-          Popup.new(`${id}-agent-pop`, menuButton)
-            .flex_none()
-            .anchor(menuAnchor)
-            .when(menu !== null, (p) => p.content(menu!))
+        .when(!complete, (row) =>
+          row.child(
+            Popup.new(`${id}-agent-pop`, menuButton())
+              .flex_none()
+              .anchor(menuAnchor)
+              .when(menu !== null, (p) => p.content(menu!))
+          )
         )
         .child(div().flex_1())
         .child(
@@ -1835,15 +1867,14 @@ export function renderLaunchBar(
 
 /** Beside the checkout choice of a launch bar while the current checkout has uncommitted changes. */
 export function sharedChangesNote(c: ThemePalette, id: string): Element {
+  // 8 more than the row's gap: a remark about the choice, not a third option.
   return h_flex()
     .id(id)
     .flex_initial()
     .min_w(0)
-    .gap(6)
-    .items_center()
+    .pl(8)
     .tooltip(t("projectHome.dirtyFiles"))
-    .child(svg(I("file-diff")).size(UI.iconSm).flex_none().text_color(c.muted))
-    .child(flexTruncateText(t("newThread.sharesChanges"), { size: UI.fsSub, color: c.fg, flex: false }));
+    .child(flexTruncateText(t("newThread.sharesChanges"), { size: UI.fsSub, color: c.dim, flex: false }));
 }
 
 /** A folder with the home directory written as `~`. */
@@ -9827,6 +9858,11 @@ export function formatTimeLeft(ms: number): string {
   const days = Math.floor(hrs / 24);
   const remH = hrs % 24;
   return remH > 0 ? t("time.dayHour", { d: days, h: remH }) : t("time.day", { n: days });
+}
+
+/** When a snoozed thread comes back ("in 3h"), wherever the time stands alone: other bare times look back. */
+export function formatWakeIn(ms: number): string {
+  return t("time.in", { time: formatTimeLeft(ms) });
 }
 
 /** A live working duration at minute resolution ("<1m", "12m", "1h 5m"), so the view redraws once a minute. */
