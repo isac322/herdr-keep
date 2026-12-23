@@ -136,6 +136,7 @@ export default class KeepDetails extends View {
   sectionHead(c: ThemePalette, key: "state" | "workspace", label: string): Element {
     return zedSectionHead(c, {
       bg: null,
+      strong: true,
       id: `dt-hdr-${key}`,
       label,
       expanded: !this.collapsed[key],
@@ -633,14 +634,18 @@ export default class KeepDetails extends View {
               trackScroll: true,
               bar: "fill",
               children: [
-                this.sectionHead(c, "state", t("details.stateMachine")),
+                div()
+                  .w_full()
+                  .flex_none()
+                  .pt(8)
+                  .child(this.sectionHead(c, "state", t("details.stateMachine"))),
                 v_flex()
                   .id("dt-sec-state")
                   .w_full()
                   .flex_none()
                   .h(
                     stateOpen
-                      ? measuredHeight(this._sectionH, "state", renderedState.length * UI.listRowH + UI.menuPadY * 2)
+                      ? measuredHeight(this._sectionH, "state", renderedState.length * UI.listRowH + UI.menuPadY)
                       : 0
                   )
                   .opacity(stateOpen ? 1 : 0)
@@ -649,18 +654,22 @@ export default class KeepDetails extends View {
                   .transition("height", { duration: 180, easing: "ease-out" })
                   .transition("opacity", { duration: 150, easing: "ease-out" })
                   .child(
-                    measureHeight(v_flex().w_full().flex_none().py(UI.menuPadY), this._sectionH, "state", () =>
+                    measureHeight(v_flex().w_full().flex_none().pb(UI.menuPadY), this._sectionH, "state", () =>
                       Boolean(this._closed)
                     ).children(renderedState)
                   ),
-                this.sectionHead(c, "workspace", t("details.agentWorkspace")),
+                div()
+                  .w_full()
+                  .flex_none()
+                  .pt(8)
+                  .child(this.sectionHead(c, "workspace", t("details.agentWorkspace"))),
                 v_flex()
                   .id("dt-sec-ws")
                   .w_full()
                   .flex_none()
                   .h(
                     wsOpen
-                      ? measuredHeight(this._sectionH, "workspace", renderedWs.length * UI.listRowH + UI.menuPadY * 2)
+                      ? measuredHeight(this._sectionH, "workspace", renderedWs.length * UI.listRowH + UI.menuPadY)
                       : 0
                   )
                   .opacity(wsOpen ? 1 : 0)
@@ -669,7 +678,7 @@ export default class KeepDetails extends View {
                   .transition("height", { duration: 180, easing: "ease-out" })
                   .transition("opacity", { duration: 150, easing: "ease-out" })
                   .child(
-                    measureHeight(v_flex().w_full().flex_none().py(UI.menuPadY), this._sectionH, "workspace", () =>
+                    measureHeight(v_flex().w_full().flex_none().pb(UI.menuPadY), this._sectionH, "workspace", () =>
                       Boolean(this._closed)
                     ).children(renderedWs)
                   ),

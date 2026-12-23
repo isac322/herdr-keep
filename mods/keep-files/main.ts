@@ -840,6 +840,7 @@ export default class KeepFiles extends View {
             .child(
               zedSearchBar(c, {
                 id: "files-filter-bar",
+                onChrome: true,
                 input: this.filterInput!,
                 cx,
                 label: t("files.filterPlaceholder"),

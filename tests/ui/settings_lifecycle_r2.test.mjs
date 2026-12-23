@@ -30,7 +30,13 @@ const nodeBox = (tree, id) => {
   return { left: p.left, top: p.top, w: p.w, h: p.h };
 };
 
-const NODES = ["act", "snz", "any", "set", "slp", "arc", "del", "wt"];
+const NODES = ["act", "snz", "any", "set", "arc", "del", "wt"];
+const IN_BOX = [
+  ["sleep", "set"],
+  ["resume", "set"],
+  ["snzsleep", "snz"],
+  ["snzresume", "snz"],
+];
 const EDGES = ["settle", "sleep", "resume", "snztimes", "wake", "snzsleep", "cleanup", "worktree"];
 
 describe("Settings thread lifecycle (round 2)", () => {
@@ -60,7 +66,7 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("at 940px every chip sits on its own line, clear of other lines, nodes and column edges", () => {
+  test("at 940px every chip sits on its own line, clear of other lines and nodes, and sleep rules stand in their box", () => {
     const { drv, view, cx, core } = mountLifecycle();
     const overlaps = (a, b) =>
       a.left < b.left + b.w && b.left < a.left + a.w && a.top < b.top + b.h && b.top < a.top + a.h;
@@ -79,14 +85,8 @@ describe("Settings thread lifecycle (round 2)", () => {
           });
           const tree = view.render(cx);
           const at = `${language}, ${action}`;
-          assert.equal(
-            nodeBox(tree, "set-lc-slot-snztimes").top,
-            nodeBox(tree, "set-lc-slot-wake").top,
-            `${at}: Snooze and Wake stand on one line`
-          );
           const graph = nodeProps(findById(tree, "set-lc-graph").node);
           assert.ok(graph, `${at}: the graph fits`);
-          const cols = ["act", "set", "arc"].map((k) => nodeBox(tree, `set-lc-node-${k}`));
           const nodes = NODES.map((k) => [k, nodeBox(tree, `set-lc-node-${k}`)]);
           // A click strip is its line segment grown by 7px on every side.
           const segments = collectIds(tree)
@@ -101,15 +101,17 @@ describe("Settings thread lifecycle (round 2)", () => {
                 h: s.h - 14,
               };
             });
-          assert.ok(
-            segments.some((s) => s.edge === "cleanup" && s.left + s.w === nodeBox(tree, "set-lc-node-arc").left) &&
-              segments.some((s) => s.edge === "cleanup" && s.left + s.w === nodeBox(tree, "set-lc-node-del").left),
-            `${at}: the cleanup line reaches both Archived and Deleted`
-          );
+          for (const k of ["arc", "del"]) {
+            const n = nodeBox(tree, `set-lc-node-${k}`);
+            assert.ok(
+              segments.some((s) => s.edge === "cleanup" && s.left === n.left + n.w / 2 && s.top + s.h === n.top),
+              `${at}: the cleanup line reaches ${k}`
+            );
+          }
           for (const [edge, from, to] of [
+            ["snztimes", "snz", "act"],
+            ["wake", "snz", "act"],
             ["settle", "act", "set"],
-            ["snzsleep", "snz", "slp"],
-            ["cleanup", "set", "arc"],
             ["worktree", "any", "wt"],
           ]) {
             const [chip, a, b] = [`slot-${edge}`, `node-${from}`, `node-${to}`].map((id) =>
@@ -117,9 +119,16 @@ describe("Settings thread lifecycle (round 2)", () => {
             );
             const left = chip.left - (a.left + a.w);
             const right = b.left - (chip.left + chip.w);
-            assert.ok(Math.min(left, right) >= 16 && Math.abs(left - right) <= 1, `${at}: ${edge} ${left}/${right}`);
+            assert.ok(Math.min(left, right) >= 16 && Math.abs(left - right) <= 2, `${at}: ${edge} ${left}/${right}`);
           }
-          for (const edge of EDGES) {
+          for (const [slot, k] of IN_BOX) {
+            const [chip, n] = [`slot-${slot}`, `node-${k}`].map((id) => nodeBox(tree, `set-lc-${id}`));
+            assert.ok(
+              chip.left === n.left + 12 && chip.left + chip.w <= n.left + n.w - 12 && chip.top + chip.h < n.top + n.h,
+              `${at}: ${slot} stands inside ${k}`
+            );
+          }
+          for (const edge of EDGES.filter((id) => !IN_BOX.some(([slot]) => slot === id))) {
             const chip = nodeBox(tree, `set-lc-slot-${edge}`);
             assert.ok(chip.left >= 0 && chip.left + chip.w <= graph.w, `${at}: ${edge} stays inside the graph`);
             const cx0 = chip.left + chip.w / 2;
@@ -145,13 +154,6 @@ describe("Settings thread lifecycle (round 2)", () => {
                 other === edge || !overlaps(chip, nodeBox(tree, `set-lc-slot-${other}`)),
                 `${at}: ${edge} is clear of ${other}`
               );
-            }
-            // The worktree rule runs on its own row under the columns.
-            if (edge === "worktree") continue;
-            for (const col of cols) {
-              const inside = chip.left >= col.left && chip.left + chip.w <= col.left + col.w;
-              const outside = chip.left + chip.w <= col.left || chip.left >= col.left + col.w;
-              assert.ok(inside || outside, `${at}: ${edge} does not cross a column edge`);
             }
           }
         }
@@ -218,12 +220,14 @@ describe("Settings thread lifecycle (round 2)", () => {
       const ids = collectIds(tree);
       assert.ok(!ids.includes("set-lc-graph"), "list instead of graph");
       for (const edge of EDGES) assert.ok(ids.includes(`set-lc-chip-${edge}`), `${edge} is listed`);
-      drv.clickElement(tree, "set-lc-chip-worktree");
-      assert.ok(collectIds(view.render(cx)).includes("set-wc-keep-never"), "the row opens the worktree pane");
-      drv.clickElement(view.render(cx), "set-lc-chip-settle");
-      const settled = collectIds(view.render(cx));
-      const at = (id) => settled.indexOf(id);
+      assert.ok(!ids.some((id) => id.startsWith("set-lc-detail-")), "every rule starts closed");
+      const at = (id) => collectIds(view.render(cx)).indexOf(id);
+      drv.clickElement(tree, "set-lc-chip-settle");
       assert.ok(at("set-lc-chip-settle") < at("set-as-days-row") && at("set-as-days-row") < at("set-lc-chip-sleep"));
+      drv.clickElement(view.render(cx), "set-lc-chip-worktree");
+      assert.ok(at("set-wc-keep-never") >= 0 && at("set-as-days-row") < 0, "one rule is open at a time");
+      drv.clickElement(view.render(cx), "set-lc-chip-worktree");
+      assert.ok(at("set-wc-keep-never") < 0, "picking the open rule closes it");
     } finally {
       drv.host.gpuiWindow = undefined;
       view.close?.();

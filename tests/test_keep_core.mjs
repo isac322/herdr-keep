@@ -7522,12 +7522,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         ["muted", ["surface", "chrome", "popover", "raised", "selected"]],
         ["dim", ["surface", "chrome", "popover", "raised", "selected"]],
         ["accentText", ["surface", "chrome", "popover", "raised", "selected", "accentSurface"]],
-        ["working", ["workingSurface", "popover", "chrome"]],
-        ["blocked", ["blockedSurface", "popover", "chrome"]],
-        ["done", ["doneSurface", "popover", "chrome"]],
-        ["error", ["errorSurface", "popover", "chrome"]],
-        ["indigo", ["indigoSurface", "popover", "chrome"]],
-        ["violet", ["violetSurface", "popover", "chrome"]],
+        ["working", ["workingSurface", "popover", "chrome", "selected"]],
+        ["blocked", ["blockedSurface", "popover", "chrome", "selected"]],
+        ["done", ["doneSurface", "popover", "chrome", "selected"]],
+        ["error", ["errorSurface", "popover", "chrome", "selected"]],
+        ["indigo", ["indigoSurface", "popover", "chrome", "selected"]],
+        ["violet", ["violetSurface", "popover", "chrome", "selected"]],
       ]) {
         for (const bgKey of bgKeys) {
           const cr = contrastRatio(pal[fgKey], pal[bgKey]);

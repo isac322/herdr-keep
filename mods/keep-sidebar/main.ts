@@ -3742,7 +3742,7 @@ export default class KeepSidebar extends View {
         });
         return { rows, contentH };
       };
-      // A shut shelf that shows the open thread's row stands open, says how much it shows and offers the rest.
+      // A shut shelf that shows the open thread's row stands open and offers the rest. The count is the shelf's own.
       const shelfHead = (
         key: "working" | "snoozed" | "settled",
         label: string,
@@ -3754,9 +3754,8 @@ export default class KeepSidebar extends View {
       ) => {
         const total = rows.length;
         const partial = folded && rows.some((r) => r.drawn);
-        let count = (partial || onMore) && total > 1 ? t("sidebar.shownOf", { n: 1, total }) : `${total}`;
         const pinned = key === "working" ? pinnedRows.filter((i) => i.isWorkingNow).length : 0;
-        if (pinned > 0) count += ` + ${t("sidebar.pinnedCount", { n: pinned })}`;
+        const count = pinned > 0 ? `${total} · ${t("sidebar.pinnedAbove", { n: pinned })}` : total;
         const trailing =
           (partial || onMore) && total > 1
             ? zedKbd(c, t("sidebar.showMore", { n: total - 1 }), c.muted)
@@ -4537,12 +4536,14 @@ export default class KeepSidebar extends View {
               .flex_none()
               .h(UI.barH)
               .bg(c.chrome)
+              .pl(UI.inset)
               .pr(BAR_PAD)
               .gap(2)
               .items_center()
               .child(
                 zedSearchBar(c, {
                   id: "sb-search-wrap",
+                  onChrome: true,
                   input: this.search,
                   cx,
                   flex: true,

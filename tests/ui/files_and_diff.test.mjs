@@ -2509,6 +2509,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       view.setFocus(`/tmp/alpha/${path}`, cx);
       return nodeChildren(list(path)).map((row) => {
         const cells = nodeChildren(row);
+        // The number cell holds the old and the new number side by side.
         // A code row is number, sign and code; the code is cut where its color changes.
         return (cells.length === 3 ? cells.map((cell) => collectText(cell).join("")) : collectText(row)).filter(
           Boolean
@@ -2530,14 +2531,14 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       ["R", "new name.ts", "src", core.t("diff.tagRenamed"), "+2", "-2"],
       [core.t("diff.fromPath", { path: "src/old name.ts" })],
       ["…", "function load() {"],
-      ["9", "keep"],
-      ["-", "old"],
+      ["99", "keep"],
+      ["10", "-", "old"],
       ["10", "+", "new"],
       ["11", "+", "more"],
-      ["12", "after"],
+      ["1112", "after"],
       ["…"],
-      ["141", "tail"],
-      ["-", "cut"],
+      ["140141", "tail"],
+      ["141", "-", "cut"],
     ]);
     assert.deepEqual(rowsOf("run.sh"), [
       ["M", "run.sh"],

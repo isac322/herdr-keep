@@ -59,7 +59,6 @@ import type { SessionView, ThemePalette, ViewScope } from "../../src/keep_types.
 
 type SortMode = "recent" | "project";
 
-const MAX_H = 640;
 /** Room for the message of an empty list. */
 const EMPTY_H = 104;
 
@@ -556,6 +555,7 @@ export default class KeepArchive extends View {
           .child(
             zedSearchBar(c, {
               id: "archive-search",
+              onChrome: true,
               input: this.search,
               label: search,
               placeholder: search,
@@ -655,9 +655,8 @@ export default class KeepArchive extends View {
       id: "keep-archive-card",
       width: this.confirming ? 420 : 720,
       captureEscape: Boolean(this.confirming || this.search.value()),
-      height: this.confirming ? null : Math.min(MAX_H, this.fitH),
-      // The top stays put while searching, sorting and picking change the height.
-      anchorH: this.confirming ? null : MAX_H,
+      height: this.confirming ? null : Math.min(UI.dialogH, this.fitH),
+      centered: Boolean(this.confirming),
       focusHandle: this.focus,
       onClose: (cx) => this.dismiss(cx),
       onKeyDown: (ev, cx) => {

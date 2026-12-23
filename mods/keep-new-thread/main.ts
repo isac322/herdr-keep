@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, type InputState, Popup, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, type InputState, ScrollHandle } from "gpui-base";
 import { props, spaces, focused, knownAgents, home, checking, nextCommand } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
@@ -12,12 +12,10 @@ import {
   SCRATCH_PROJECT_KEY,
   machineIcon,
   shortFolder,
-  modifiedPill,
   zedNotice,
   getCachedMachineAgents,
   partitionMachineLauncherAgents,
   resolveMachineAgentCatalog,
-  renderAgentIcon,
   renderProjectIcon,
   getState,
   getAllProjects,
@@ -47,10 +45,13 @@ import {
   locKey,
   shellAgentDef,
   agentMenuKeys,
+  splitLaunchAgents,
+  renderLaunchBar,
+  sharedChangesNote,
+  LAUNCH_BAR_H,
   renderAgentMenu,
   launchDialogHeight,
   viewportHeight,
-  estimateTextW,
   listCursorIndex,
   measureHeight,
   measuredHeight,
@@ -81,8 +82,6 @@ import {
   renderKeepLayoutRequiredDialog,
   t,
   zedInteractive,
-  zedTab,
-  zedSeg,
   zedListRow,
   zedScrollRegion,
   setQaScopeMeta,
@@ -102,22 +101,14 @@ import type {
 } from "../../src/keep_types.ts";
 
 const CARD_W = 640;
-/** One-click agent chips in the footer, at most. */
-const QUICK_AGENT_LIMIT = 5;
-/** A chip around its name, with the gap after it: 8 + 14px icon + 6 + name + 8 + 4. */
-const QUICK_CHIP_PAD_W = 40;
-/** Room for the chips: the card's inner width less Start (88), the menu button and the gaps around it. */
-const QUICK_CHIPS_W = CARD_W - 2 - 2 * UI.inset - 88 - UI.ctlH - 8;
-/** What the menu button grows by when it names the chosen agent. */
-const QUICK_NAMED_MENU_W = 115;
-
-/** Two rows of controls on one surface under the list, with its top line. */
-const CONTROLS_H = 1 + 3 * 8 + 2 * UI.ctlH;
+/** Inner width of the launch bar: the card less its border and the bar's insets. */
+const LAUNCH_BAR_W = CARD_W - 2 - 2 * UI.inset;
+/** The launch bar's surface under the list, with its top line. */
+const CONTROLS_H = 1 + 2 * 8 + LAUNCH_BAR_H;
 /** Everything around the project rows: card border, search bar with its line, list padding, controls. */
 const LAUNCH_CHROME_H = 2 + UI.dlgHeadH + 1 + 2 * UI.menuPadY + CONTROLS_H;
 /** Launch card height bounds; the card sizes to the project count once per opening. */
 const LAUNCH_MIN_H = LAUNCH_CHROME_H + 3 * UI.listRowH;
-const LAUNCH_MAX_H = 640;
 /** Band pickers never show fewer rows than this before scrolling, nor more than the max. */
 const PICK_MIN_ROWS = 3;
 const PICK_MAX_ROWS = 10;
@@ -747,28 +738,9 @@ export default class KeepNewThread extends View {
     return pinned;
   }
 
-  /**
-   * Footer chips: the picker's first agents, as many as fit with their full names. The others are only
-   * in the menu. When the chosen agent is one of them, the menu button names it and the chips make room.
-   */
-  getQuickAgents(buckets = this.getLauncherAgentBuckets()): AgentDef[] {
-    const all = [...this.getAgentSlots(buckets), ...buckets.more].slice(0, QUICK_AGENT_LIMIT);
-    const fitting = (room: number): AgentDef[] => {
-      let left = room;
-      const end = all.findIndex((a) => {
-        left -= QUICK_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.03;
-        return left < 0;
-      });
-      return end < 0 ? all : all.slice(0, end);
-    };
-    const chips = fitting(QUICK_CHIPS_W);
-    return chips.some((a) => a.id === this.agent) ? chips : fitting(QUICK_CHIPS_W - QUICK_NAMED_MENU_W);
-  }
-
-  /** Rows of the overflow menu before Shell: only the agents that have no chip. */
-  getMenuAgents(buckets = this.getLauncherAgentBuckets()): AgentDef[] {
-    const chips = new Set(this.getQuickAgents(buckets).map((a) => a.id));
-    return [...this.getAgentSlots(buckets), ...buckets.more].filter((a) => !chips.has(a.id));
+  /** What the launch bar shows as chips and what only its menu lists. */
+  launchAgents(buckets = this.getLauncherAgentBuckets()): ReturnType<typeof splitLaunchAgents> {
+    return splitLaunchAgents([...this.getAgentSlots(buckets), ...buckets.more], this.agent, LAUNCH_BAR_W);
   }
 
   /**
@@ -1151,7 +1123,7 @@ export default class KeepNewThread extends View {
   private openAgents(cx: Context): void {
     this.closeOtherPopups("agents");
     this.showAgents = true;
-    const rows = this.agentMenuRows();
+    const rows = agentMenuKeys(this.launchAgents().menu);
     this.agentCursor = rows.includes(this.agent) ? this.agent : rows[0];
     // Keep Enter and arrows out of the text field while the picker owns the keyboard.
     this.handle.focus();
@@ -1168,12 +1140,8 @@ export default class KeepNewThread extends View {
     cx.notify();
   }
 
-  private agentMenuRows(): string[] {
-    return agentMenuKeys({ pinned: this.getMenuAgents(), more: [] }, false);
-  }
-
   private agentKey(key: string, shift: boolean, cx: Context): void {
-    const rows = this.agentMenuRows();
+    const rows = agentMenuKeys(this.launchAgents().menu);
     const current = Math.max(0, rows.indexOf(this.agentCursor));
     if (key === "escape") {
       this.closeAgents(cx);
@@ -1330,21 +1298,21 @@ export default class KeepNewThread extends View {
       // moves Start. The window cap is re-read each frame: at least LAUNCH_MIN_H, at most 75% of the
       // window, never past its edge, so a resize with the launcher open refits it.
       this.launchNeed ||= LAUNCH_CHROME_H + (filtered.length + 1) * UI.listRowH;
-      this.launchHeight = launchDialogHeight(this.launchNeed, LAUNCH_MIN_H, LAUNCH_MAX_H);
+      this.launchHeight = launchDialogHeight(this.launchNeed, LAUNCH_MIN_H, UI.dialogH);
       const noMatches = filtered.length === 0;
       const machineOpts = getMachineOptions();
       const agentBuckets = this.getLauncherAgentBuckets();
       const agentSlots = this.getAgentSlots(agentBuckets);
-      const quickAgents = this.getQuickAgents(agentBuckets);
       const slotKeyById = new Map(agentSlots.map((a, i) => [a.id, formatStroke(`secondary-${i + 1}`)]));
       const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
-      const menuAgents = this.getMenuAgents(agentBuckets);
-      // The menu opens below the card, clear of the branch line, unless the window leaves too little room.
-      // The card is centered and its foot ends 9px under the button; 12 is the menu's gap and a margin.
+      const { chips, menu: menuAgents } = this.launchAgents(agentBuckets);
+      // The menu opens below the card, clear of the first row, unless the window leaves too little room.
+      // The card hangs from the shared dialog top and its foot ends 9px under the button; 12 is the menu's
+      // gap and a margin.
       const winH = viewportHeight();
-      const roomBelow = winH > 0 ? (winH - this.launchHeight) / 2 + 9 - 12 : 300;
+      const cardTop = (winH - Math.min(UI.dialogH, 0.92 * (winH - 48))) / 2;
+      const roomBelow = winH > 0 ? winH - cardTop - this.launchHeight + 9 - 12 : 300;
       const menuBelow = roomBelow >= (Math.min(menuAgents.length, 3) + 1) * UI.listRowH + 2 * UI.menuPadY + 7;
-      const agentInQuick = quickAgents.some((a) => a.id === this.agent);
       const selectedAgentEntry = agentBuckets.installed.find((e) => e.id === this.agent) || null;
       const shellFallback = shellAgentDef(c);
       const curDef =
@@ -1364,8 +1332,9 @@ export default class KeepNewThread extends View {
       );
       const hostActive = this.hostPickerActive(hasHosts);
       const baseActive = this.basePickerActive(worktreeVisible);
-      const worktreeDisabledReason = t(isScratch ? "newThread.scratchHint" : "newThread.notGitHint");
-      const modeTip = worktreeAllowed ? t("newThread.modeTip", { key: formatStroke("alt-w") }) : null;
+      const modeHint = worktreeAllowed
+        ? t("newThread.modeTip", { key: formatStroke("alt-w") })
+        : t(isScratch ? "newThread.scratchHint" : "newThread.notGitHint");
       const targetPath = !isScratch ? this.folder || selectedItem?.folder || selectedItem?.root || "" : "";
       const curGi =
         !isScratch && targetPath
@@ -1647,247 +1616,134 @@ export default class KeepNewThread extends View {
                       })
                     )
                   )
-                  // Where the thread runs. Mode stays mounted in every state (zero shift);
-                  // the right side switches between host, base + branch, scratch machines, or path.
+                  // The right side of the first row switches between host, base + branch, scratch machines,
+                  // the shared changes or the path.
                   .child(
-                    h_flex()
-                      .id("nt-context-band")
-                      .flex_none()
-                      .w_full()
-                      .h(UI.ctlH)
-                      .gap(8)
-                      .items_center()
-                      .justify_between()
-                      .child(
+                    renderLaunchBar(c, {
+                      id: "nt",
+                      mode: activeWorktreeMode,
+                      modeEnabled: worktreeAllowed,
+                      modeHint,
+                      onMode: (mode, c2) => this.setMode(mode, c2),
+                      where: [
                         h_flex()
-                          .id("nt-mode-slot")
-                          .flex_none()
-                          .when(!worktreeAllowed, (el) => el.tooltip(worktreeDisabledReason))
-                          .child(
-                            zedSeg(
-                              c,
-                              "nt-mode",
-                              [
-                                { value: "local", label: t("newThread.modeLocalShort"), tooltip: modeTip },
-                                { value: "worktree", label: t("newThread.modeWorktreeShort"), tooltip: modeTip },
-                              ],
-                              activeWorktreeMode,
-                              (mode, c2) => this.setMode(mode, c2),
-                              { enabled: worktreeAllowed }
+                          .flex_1()
+                          .min_w(0)
+                          .h_full()
+                          .gap(8)
+                          .items_center()
+                          .when(noMatches, (el) =>
+                            el.child(div().flex_1()).child(
+                              zedBtn(c, {
+                                id: "nt-reset-search",
+                                label: t("common.clearSearch"),
+                                size: "xs",
+                                variant: "ghost",
+                                onClick: (_e, c2) => this.clearSearch(c2),
+                              })
                             )
                           )
-                      )
-                      .when(noMatches, (el) =>
-                        el.child(
-                          zedBtn(c, {
-                            id: "nt-reset-search",
-                            label: t("common.clearSearch"),
-                            size: "xs",
-                            variant: "ghost",
-                            onClick: (_e, c2) => this.clearSearch(c2),
-                          })
-                        )
-                      )
-                      // Host picker: project bindings or scratch machines, searchable and scrolling.
-                      .when(hasHosts, (el) => {
-                        const hostOnline = getMachineHealth(this.machine).online;
-                        const hostLabel = formatHostLabel(this.machine);
-                        return el.child(
-                          div()
-                            .relative()
-                            .flex_none()
-                            .child(
-                              zedInteractive(
-                                h_flex()
-                                  .w(isScratch ? 160 : 112)
-                                  .h(UI.ctlH)
-                                  .px(6)
-                                  .gap(4)
-                                  .items_center()
-                                  .bg(hostActive ? c.hover : c.raised)
-                                  .hover((sh) => {
-                                    if (!hostActive) sh.bg(c.hover);
-                                  })
-                                  .child(
-                                    svg(I(machineIcon(this.machine)))
-                                      .size(UI.iconSm)
-                                      .flex_none()
-                                      .text_color(c.muted)
-                                  )
-                                  .child(
-                                    flexTruncateText(hostLabel, {
-                                      size: UI.fsSub,
-                                      weight: "medium",
-                                      color: hostOnline ? c.fg : c.blocked,
-                                    })
-                                  )
-                                  .child(
-                                    svg(I(hostActive ? "chevron-up" : "chevron-down"))
-                                      .size(UI.iconXs)
-                                      .flex_none()
-                                      .text_color(c.dim)
-                                  ),
-                                {
-                                  id: "nt-machine-toggle",
-                                  role: "button",
-                                  label: hostLabel,
-                                  meta: { expanded: hostActive },
-                                  onClick: (_e, c2) => {
-                                    if (hostActive) this.dismissHostPicker();
-                                    else this.openHostPicker(c2);
-                                    c2.notify();
-                                  },
-                                }
-                              )
-                            )
-                            .when(hostActive, (e2) => {
-                              const opts = this.getHostOptions(selectedItem);
-                              const cursor = Math.min(this.hostCursor, opts.length - 1);
-                              const rows = opts.map((o, i) =>
-                                zedMenuRow(c, {
-                                  id: o.id,
-                                  label: o.label,
-                                  cursor: i === cursor,
-                                  selectable: true,
-                                  current: o.selected,
-                                  trailing: o.online
-                                    ? null
-                                    : div()
-                                        .flex_none()
-                                        .text_size(UI.fsMeta)
-                                        .text_color(c.blocked)
-                                        .child(t("projectHome.offline")),
-                                  onClick: (_ev, c3) => this.pickHost(i, c3),
-                                })
-                              );
-                              // Anchored to the toggle (bottom 100%); width keeps it inside the card.
-                              return e2.child(
-                                div()
-                                  .absolute()
-                                  .left(0)
-                                  .bottom("100%")
-                                  .pb(4)
-                                  .id("nt-machine-reveal")
-                                  .opacity(this.pickerOpening ? 0.4 : 1)
-                                  .transition("opacity", { duration: 120, easing: "ease-out" })
-                                  .child(
-                                    zedFloatCard(c, {
-                                      id: "nt-machine-popover",
-                                      width: 240,
-                                      radius: 0,
-                                      bg: c.popover,
-                                      elevation: "popup",
-                                      child: v_flex()
-                                        .w_full()
-                                        .child(zedSearchBar(c, { id: "nt-machine-filter", input: this.hostInput, cx }))
-                                        .child(
-                                          zedMenuList([
-                                            this.pickListBody(c, rows, {
-                                              maxRows: this.pickRows(),
-                                              scrollId: "nt-machine-pop-scroll",
-                                              scroll: this.hostPopScroll,
-                                              empty: t("newThread.hostNoMatches"),
-                                            }),
-                                          ])
-                                        ),
-                                    })
-                                  )
-                              );
-                            })
-                        );
-                      })
-                      .when(worktreeVisible, (el) => {
-                        const baseLabel = this.baseRef
-                          ? this.baseRef.replace(/^refs\/(?:remotes|heads)\//, "")
-                          : this.defaultBranch || "HEAD";
-                        return (
-                          el
-                            .child(
+                          // Host picker: project bindings or scratch machines, searchable and scrolling.
+                          .when(hasHosts, (el) => {
+                            const hostOnline = getMachineHealth(this.machine).online;
+                            const hostLabel = formatHostLabel(this.machine);
+                            return el.child(
                               div()
                                 .relative()
                                 .flex_none()
                                 .child(
                                   zedInteractive(
                                     h_flex()
+                                      .w(isScratch ? 160 : 112)
                                       .h(UI.ctlH)
                                       .px(6)
                                       .gap(4)
                                       .items_center()
-                                      .bg(this.showBasePicker ? c.hover : c.raised)
+                                      .bg(hostActive ? c.hover : c.raised)
                                       .hover((sh) => {
-                                        if (!this.showBasePicker) sh.bg(c.hover);
+                                        if (!hostActive) sh.bg(c.hover);
                                       })
                                       .child(
-                                        div().text_size(UI.fsSub).text_color(c.muted).child(t("newThread.baseFrom"))
+                                        svg(I(machineIcon(this.machine)))
+                                          .size(UI.iconSm)
+                                          .flex_none()
+                                          .text_color(c.muted)
                                       )
                                       .child(
-                                        flexTruncateText(baseLabel, {
+                                        flexTruncateText(hostLabel, {
                                           size: UI.fsSub,
                                           weight: "medium",
-                                          color: c.fg,
-                                          flex: false,
-                                          maxW: 180,
+                                          color: hostOnline ? c.fg : c.blocked,
                                         })
                                       )
                                       .child(
-                                        svg(I(this.showBasePicker ? "chevron-up" : "chevron-down"))
+                                        svg(I(hostActive ? "chevron-up" : "chevron-down"))
                                           .size(UI.iconXs)
                                           .flex_none()
                                           .text_color(c.dim)
                                       ),
                                     {
-                                      id: "nt-base-toggle",
+                                      id: "nt-machine-toggle",
                                       role: "button",
-                                      label: baseLabel,
-                                      meta: { expanded: this.showBasePicker },
+                                      label: hostLabel,
+                                      meta: { expanded: hostActive },
                                       onClick: (_e, c2) => {
-                                        if (this.showBasePicker) this.closeBasePicker(c2);
-                                        else this.openBasePicker(c2);
+                                        if (hostActive) this.dismissHostPicker();
+                                        else this.openHostPicker(c2);
+                                        c2.notify();
                                       },
                                     }
                                   )
                                 )
-                                .when(baseActive, (e2) => {
-                                  const opts = this.getBaseOptions();
-                                  const activeVal = this.activeBaseValue();
-                                  const cursor = Math.min(this.baseCursor, Math.max(0, opts.length - 1));
-                                  const rows = opts.slice(0, BRANCH_RESULTS).map((optR, rIdx) =>
+                                .when(hostActive, (e2) => {
+                                  const opts = this.getHostOptions(selectedItem);
+                                  const cursor = Math.min(this.hostCursor, opts.length - 1);
+                                  const rows = opts.map((o, i) =>
                                     zedMenuRow(c, {
-                                      id: `nt-br-${optR.id}`,
-                                      label: optR.label,
-                                      cursor: rIdx === cursor,
+                                      id: o.id,
+                                      label: o.label,
+                                      cursor: i === cursor,
                                       selectable: true,
-                                      current: activeVal === optR.value || activeVal === optR.label,
-                                      onClick: (_ev, c2) => this.pickBase(rIdx, c2),
+                                      current: o.selected,
+                                      trailing: o.online
+                                        ? null
+                                        : div()
+                                            .flex_none()
+                                            .text_size(UI.fsMeta)
+                                            .text_color(c.blocked)
+                                            .child(t("projectHome.offline")),
+                                      onClick: (_ev, c3) => this.pickHost(i, c3),
                                     })
                                   );
+                                  // Anchored to the toggle (bottom 100%); width keeps it inside the card.
                                   return e2.child(
                                     div()
                                       .absolute()
                                       .left(0)
                                       .bottom("100%")
                                       .pb(4)
-                                      .id("nt-base-reveal")
+                                      .id("nt-machine-reveal")
                                       .opacity(this.pickerOpening ? 0.4 : 1)
                                       .transition("opacity", { duration: 120, easing: "ease-out" })
                                       .child(
                                         zedFloatCard(c, {
-                                          id: "nt-base-popover",
+                                          id: "nt-machine-popover",
                                           width: 240,
                                           radius: 0,
                                           bg: c.popover,
                                           elevation: "popup",
                                           child: v_flex()
                                             .w_full()
-                                            .child(zedSearchBar(c, { id: "nt-base-filter", input: this.baseInput, cx }))
+                                            .child(
+                                              zedSearchBar(c, { id: "nt-machine-filter", input: this.hostInput, cx })
+                                            )
                                             .child(
                                               zedMenuList([
                                                 this.pickListBody(c, rows, {
                                                   maxRows: this.pickRows(),
-                                                  scrollId: "nt-base-pop-scroll",
-                                                  scroll: this.basePopScroll,
-                                                  empty: t("newThread.baseNoMatches"),
-                                                  more: opts.length > BRANCH_RESULTS,
+                                                  scrollId: "nt-machine-pop-scroll",
+                                                  scroll: this.hostPopScroll,
+                                                  empty: t("newThread.hostNoMatches"),
                                                 }),
                                               ])
                                             ),
@@ -1895,233 +1751,219 @@ export default class KeepNewThread extends View {
                                       )
                                   );
                                 })
-                            )
-                            // Branch name: plain text, no completion from local or remote refs.
-                            .child(
-                              div()
-                                .flex_1()
-                                .min_w(0)
+                            );
+                          })
+                          .when(worktreeVisible, (el) => {
+                            const baseLabel = this.baseRef
+                              ? this.baseRef.replace(/^refs\/(?:remotes|heads)\//, "")
+                              : this.defaultBranch || "HEAD";
+                            return (
+                              el
                                 .child(
-                                  zedInputField(c, this.branchInput, cx, {
-                                    id: "nt-branch-input",
-                                    flex: true,
-                                    h: UI.ctlH,
-                                    px: 8,
-                                    textSize: UI.fsSub,
-                                  })
+                                  div()
+                                    .relative()
+                                    .flex_none()
+                                    .child(
+                                      zedInteractive(
+                                        h_flex()
+                                          .h(UI.ctlH)
+                                          .px(6)
+                                          .gap(4)
+                                          .items_center()
+                                          .bg(this.showBasePicker ? c.hover : c.raised)
+                                          .hover((sh) => {
+                                            if (!this.showBasePicker) sh.bg(c.hover);
+                                          })
+                                          .child(
+                                            div().text_size(UI.fsSub).text_color(c.muted).child(t("newThread.baseFrom"))
+                                          )
+                                          .child(
+                                            flexTruncateText(baseLabel, {
+                                              size: UI.fsSub,
+                                              weight: "medium",
+                                              color: c.fg,
+                                              flex: false,
+                                              maxW: 180,
+                                            })
+                                          )
+                                          .child(
+                                            svg(I(this.showBasePicker ? "chevron-up" : "chevron-down"))
+                                              .size(UI.iconXs)
+                                              .flex_none()
+                                              .text_color(c.dim)
+                                          ),
+                                        {
+                                          id: "nt-base-toggle",
+                                          role: "button",
+                                          label: baseLabel,
+                                          meta: { expanded: this.showBasePicker },
+                                          onClick: (_e, c2) => {
+                                            if (this.showBasePicker) this.closeBasePicker(c2);
+                                            else this.openBasePicker(c2);
+                                          },
+                                        }
+                                      )
+                                    )
+                                    .when(baseActive, (e2) => {
+                                      const opts = this.getBaseOptions();
+                                      const activeVal = this.activeBaseValue();
+                                      const cursor = Math.min(this.baseCursor, Math.max(0, opts.length - 1));
+                                      const rows = opts.slice(0, BRANCH_RESULTS).map((optR, rIdx) =>
+                                        zedMenuRow(c, {
+                                          id: `nt-br-${optR.id}`,
+                                          label: optR.label,
+                                          cursor: rIdx === cursor,
+                                          selectable: true,
+                                          current: activeVal === optR.value || activeVal === optR.label,
+                                          onClick: (_ev, c2) => this.pickBase(rIdx, c2),
+                                        })
+                                      );
+                                      return e2.child(
+                                        div()
+                                          .absolute()
+                                          .left(0)
+                                          .bottom("100%")
+                                          .pb(4)
+                                          .id("nt-base-reveal")
+                                          .opacity(this.pickerOpening ? 0.4 : 1)
+                                          .transition("opacity", { duration: 120, easing: "ease-out" })
+                                          .child(
+                                            zedFloatCard(c, {
+                                              id: "nt-base-popover",
+                                              width: 240,
+                                              radius: 0,
+                                              bg: c.popover,
+                                              elevation: "popup",
+                                              child: v_flex()
+                                                .w_full()
+                                                .child(
+                                                  zedSearchBar(c, { id: "nt-base-filter", input: this.baseInput, cx })
+                                                )
+                                                .child(
+                                                  zedMenuList([
+                                                    this.pickListBody(c, rows, {
+                                                      maxRows: this.pickRows(),
+                                                      scrollId: "nt-base-pop-scroll",
+                                                      scroll: this.basePopScroll,
+                                                      empty: t("newThread.baseNoMatches"),
+                                                      more: opts.length > BRANCH_RESULTS,
+                                                    }),
+                                                  ])
+                                                ),
+                                            })
+                                          )
+                                      );
+                                    })
                                 )
-                            )
-                        );
-                      })
-                      .when(!noMatches && !worktreeVisible, (el) =>
-                        el
-                          .child(
-                            h_flex()
-                              .flex_1()
-                              .min_w(0)
-                              .gap(6)
-                              .items_center()
-                              .child(
-                                svg(I(isScratch ? "terminal" : "folder"))
-                                  .size(UI.iconSm)
-                                  .flex_none()
-                                  .text_color(c.dim)
-                              )
-                              .child(
-                                flexTruncateText(
-                                  isScratch
-                                    ? t("newThread.badgeScratch")
-                                    : shortFolder(targetPath) || selectedItem?.name || "",
-                                  { size: UI.fsSub, color: c.muted }
+                                // Branch name: plain text, no completion from local or remote refs.
+                                .child(
+                                  div()
+                                    .flex_1()
+                                    .min_w(0)
+                                    .child(
+                                      zedInputField(c, this.branchInput, cx, {
+                                        id: "nt-branch-input",
+                                        flex: true,
+                                        h: UI.ctlH,
+                                        px: 8,
+                                        textSize: UI.fsSub,
+                                        onChrome: true,
+                                      })
+                                    )
                                 )
-                              )
-                          )
-                          .when(!isScratch && Boolean(curGi?.branch), (row) =>
-                            row.child(
-                              h_flex()
-                                .id("nt-checkout-branch")
-                                .flex_none()
-                                .max_w(hasHosts ? 180 : 240)
-                                .min_w(0)
-                                .gap(6)
-                                .items_center()
-                                .tooltip(curGi!.branch)
-                                .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
-                                .child(flexTruncateText(curGi!.branch, { size: UI.fsSub, color: c.muted, flex: false }))
-                                .when(Boolean(curGi!.dirty), (e2) => e2.child(modifiedPill(c, "nt-modified")))
-                            )
-                          )
-                      )
-                  )
-                  // Footer: one-click agent chips, "All agents" picker, primary Start.
-                  .child(
-                    h_flex()
-                      .id("nt-footer")
-                      .flex_none()
-                      .w_full()
-                      .h(UI.ctlH)
-                      .gap(4)
-                      .items_center()
-                      .child(
-                        h_flex()
-                          .id("nt-quick-agents")
-                          .flex_initial()
-                          .min_w(0)
-                          .h_full()
-                          .gap(4)
-                          .items_center()
-                          .overflow_hidden()
-                          .children(
-                            quickAgents.map((def) => {
-                              const id = def.id;
-                              const on = this.agent === id;
-                              const key = slotKeyById.get(id);
-                              return zedTab(
+                            );
+                          })
+                          .when(!noMatches && !worktreeVisible, (el) => {
+                            const branch = isScratch ? null : curGi?.branch || null;
+                            const place = isScratch
+                              ? t("newThread.badgeScratch")
+                              : shortFolder(targetPath) || selectedItem?.name || "";
+                            // Uncommitted changes matter more than the path, which stays in the branch's tooltip.
+                            const shares = Boolean(branch && curGi?.dirty);
+                            return el
+                              .child(
                                 h_flex()
-                                  .flex_none()
-                                  .h(UI.ctlH)
-                                  .px(8)
+                                  .flex_1()
+                                  .min_w(0)
                                   .gap(6)
                                   .items_center()
-                                  .overflow_hidden()
-                                  .bg(on ? c.selected : "#00000000")
-                                  .hover((sh) => {
-                                    if (!on) sh.bg(c.hover);
-                                  })
-                                  .tooltip(key ? t("common.withKey", { name: def.name, key }) : def.name)
-                                  .child(
-                                    div()
-                                      .flex_none()
-                                      .child(renderAgentIcon(def, 14, { c }))
+                                  .when(shares, (x) => x.child(sharedChangesNote(c, "nt-shares-changes")))
+                                  .when(!shares, (x) =>
+                                    x
+                                      .child(
+                                        svg(I(isScratch ? "terminal" : "folder"))
+                                          .size(UI.iconSm)
+                                          .flex_none()
+                                          .text_color(c.dim)
+                                      )
+                                      .child(flexTruncateText(place, { size: UI.fsSub, color: c.muted }))
                                   )
-                                  .child(
-                                    flexTruncateText(def.name, {
-                                      size: UI.fsControl,
-                                      weight: "medium",
-                                      color: on ? c.accentText : c.muted,
-                                      flex: false,
-                                    })
-                                  ),
-                                {
-                                  id: `nt-qk-${id}`,
-                                  label: def.name,
-                                  selected: on,
-                                  onClick: (_e, c2) => this.pickAgent(id, c2),
-                                }
-                              );
-                            })
-                          )
-                      )
-                      // Overflow stays outside the clipping chip row so it is always in view.
-                      .child(
-                        Popup.new(
-                          "nt-agent-pop",
-                          zedInteractive(
-                            h_flex()
-                              .flex_none()
-                              .h(UI.ctlH)
-                              .min_w(UI.ctlH)
-                              .px(6)
-                              .gap(5)
-                              .items_center()
-                              .justify_center()
-                              .bg(this.showAgents ? c.hover : agentInQuick ? "#00000000" : c.selected)
-                              .hover((sh) => {
-                                if (!this.showAgents && agentInQuick) sh.bg(c.hover);
-                              })
-                              .tooltip(
-                                t("common.withKey", { name: t("newThread.chooseAgent"), key: formatStroke("tab") })
                               )
-                              .when(agentInQuick, (e2) =>
-                                e2.child(svg(I("more-horizontal")).size(UI.icon).text_color(c.muted))
-                              )
-                              .when(!agentInQuick, (e2) =>
-                                e2
-                                  .child(
-                                    div()
-                                      .flex_none()
-                                      .child(renderAgentIcon(curDef, 14, { c }))
-                                  )
-                                  .child(
-                                    flexTruncateText(curDef.name, {
-                                      size: UI.fsControl,
-                                      weight: "medium",
-                                      color: c.accentText,
-                                      flex: false,
-                                      maxW: 96,
-                                    })
-                                  )
-                                  .child(
-                                    svg(I(this.showAgents ? "chevron-up" : "chevron-down"))
-                                      .size(UI.iconXs)
-                                      .flex_none()
-                                      .text_color(c.dim)
-                                  )
-                              ),
-                            {
-                              id: "nt-agent-toggle",
-                              role: "button",
-                              label: `${t("newThread.chooseAgent")} · ${curDef.name}`,
-                              meta: { expanded: this.showAgents },
-                              onClick: (_e, c2) => {
-                                if (this.showAgents) this.closeAgents(c2);
-                                else this.openAgents(c2);
-                              },
-                            }
-                          )
-                        )
-                          .flex_none()
-                          .anchor(menuBelow ? "top_right" : "bottom_right")
-                          .when(this.showAgents, (p) =>
-                            p.content(
-                              div()
-                                .id("nt-agent-reveal")
-                                .py(4)
-                                .opacity(this.pickerOpening ? 0.4 : 1)
-                                .transition("opacity", { duration: 120, easing: "ease-out" })
-                                .child(
-                                  zedFloatCard(c, {
-                                    id: "nt-agent-popover",
-                                    width: 212,
-                                    radius: 0,
-                                    bg: c.popover,
-                                    elevation: "popup",
-                                    child: renderAgentMenu(c, {
-                                      idPrefix: "nt-ag",
-                                      pinned: menuAgents,
-                                      current: this.agent,
-                                      cursor: this.agentCursor,
-                                      shortcut: (id) => slotKeyById.get(id) || null,
-                                      scrollId: "nt-agent-pop-scroll",
-                                      scroll: this.agentPopScroll,
-                                      maxH: Math.min(300, menuBelow ? roomBelow : bodyH - UI.ctlH - 20),
-                                      onPick: (id, c2) => this.closeAgents(c2, id),
-                                    }),
-                                  })
+                              .when(branch !== null, (row) =>
+                                row.child(
+                                  h_flex()
+                                    .id("nt-checkout-branch")
+                                    .flex_none()
+                                    .max_w(hasHosts ? 120 : 200)
+                                    .min_w(0)
+                                    .gap(6)
+                                    .items_center()
+                                    .tooltip(`${branch} · ${place}`)
+                                    .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
+                                    .child(flexTruncateText(branch!, { size: UI.fsSub, color: c.muted, flex: false }))
                                 )
+                              );
+                          }),
+                      ],
+                      chips,
+                      agent: curDef,
+                      shortcut: (id) => slotKeyById.get(id) || null,
+                      menuHint: t("common.withKey", { name: t("newThread.chooseAgent"), key: formatStroke("tab") }),
+                      menuOpen: this.showAgents,
+                      onMenu: (c2) => {
+                        if (this.showAgents) this.closeAgents(c2);
+                        else this.openAgents(c2);
+                      },
+                      menuAnchor: menuBelow ? "top_right" : "bottom_right",
+                      menu: this.showAgents
+                        ? div()
+                            .id("nt-agent-reveal")
+                            .py(4)
+                            .opacity(this.pickerOpening ? 0.4 : 1)
+                            .transition("opacity", { duration: 120, easing: "ease-out" })
+                            .child(
+                              zedFloatCard(c, {
+                                id: "nt-agent-popover",
+                                width: 212,
+                                radius: 0,
+                                bg: c.popover,
+                                elevation: "popup",
+                                child: renderAgentMenu(c, {
+                                  idPrefix: "nt-ag",
+                                  agents: menuAgents,
+                                  current: this.agent,
+                                  cursor: this.agentCursor,
+                                  shortcut: (id) => slotKeyById.get(id) || null,
+                                  scrollId: "nt-agent-pop-scroll",
+                                  scroll: this.agentPopScroll,
+                                  maxH: Math.min(300, menuBelow ? roomBelow : bodyH - UI.ctlH - 20),
+                                  onPick: (id, c2) => this.closeAgents(c2, id),
+                                }),
+                              })
                             )
-                          )
-                      )
-                      .child(div().flex_1())
-                      .child(
-                        zedBtn(c, {
-                          id: "nt-start",
-                          label: !this._submitting
-                            ? t("newThread.start")
-                            : t(worktreeVisible ? "newThread.creatingWorktree" : "newThread.starting"),
-                          busy: this._submitting,
-                          icon: "play",
-                          kbd: "↵",
-                          variant: "primary",
-                          minW: 88,
-                          disabled: noMatches || !getMachineHealth(this.machine).online,
-                          onClick: (_e, c2) => {
-                            // Start uses the committed machine and base, never the highlighted menu row.
-                            this.closeOtherPopups();
-                            this.triggerSubmit(c2);
-                          },
-                        })
-                      )
+                        : null,
+                      onAgent: (id, c2) => this.pickAgent(id, c2),
+                      startLabel: !this._submitting
+                        ? t("newThread.start")
+                        : t(worktreeVisible ? "newThread.creatingWorktree" : "newThread.starting"),
+                      busy: this._submitting,
+                      canStart: !noMatches && getMachineHealth(this.machine).online,
+                      onStart: (c2) => {
+                        // Start uses the committed machine and base, never the highlighted menu row.
+                        this.closeOtherPopups();
+                        this.triggerSubmit(c2);
+                      },
+                    })
                   )
               )
           ),

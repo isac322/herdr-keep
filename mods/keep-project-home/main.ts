@@ -38,12 +38,10 @@ import {
   newTextInput,
   createPlaceholderSync,
   keepKeyboardAfterPress,
-  isInputFocused,
   anyInputFocused,
   flexTruncateText,
   zedInteractive,
   zedTab,
-  zedSeg,
   zedMenuRow,
   zedMenuList,
   zedMenuSep,
@@ -52,6 +50,7 @@ import {
   machineTone,
   zedScrollRegion,
   zedInputField,
+  zedInputBar,
   setQaScopeMeta,
   zedBtn,
   zedIconBtn,
@@ -67,7 +66,10 @@ import {
   setUi,
   formatStroke,
   shortFolder,
-  modifiedPill,
+  sharedChangesNote,
+  splitLaunchAgents,
+  renderLaunchBar,
+  LAUNCH_BAR_H,
   renderThreadStatus,
   renderCompletion,
   workingLabel,
@@ -140,6 +142,8 @@ type ThreadRow = {
 /** Widest the page column gets: the launcher and the threads below it. */
 const PAGE_W = 720;
 const MASTHEAD_H = 48;
+/** Below this the page has small margins. The page sits beside the sidebar, so this is its own pane's width. */
+const NARROW_W = 500;
 /** Rows a group shows, and how many each "Show more" adds: an old project can hold hundreds. */
 const GROUP_ROWS = 8;
 /** Last row of a picker with its separator and padding, below the scrolling rows. */
@@ -172,7 +176,6 @@ export default class KeepProjectHome extends View {
   agent!: string;
   agentEntries!: ResolvedMachineAgent[];
   agentsProbed!: boolean;
-  showMoreAgents!: boolean;
   popover!: PopoverKind;
   popIdx!: number;
   threadHostFilter!: string;
@@ -220,7 +223,6 @@ export default class KeepProjectHome extends View {
     this.popScroll = ScrollHandle.new();
     this.agentEntries = [];
     this.agentsProbed = false;
-    this.showMoreAgents = false;
     this.popover = null;
     this.popIdx = -1;
     this.threadHostFilter = "all";
@@ -600,7 +602,6 @@ export default class KeepProjectHome extends View {
     this._launchError = null;
     this.popover = null;
     this.popIdx = -1;
-    this.showMoreAgents = false;
     cx.notify();
 
     this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
@@ -839,7 +840,6 @@ export default class KeepProjectHome extends View {
     this._closedOutKind = null;
     if (justClosedSame) return;
     this.popover = this.popover === kind ? null : kind;
-    this.showMoreAgents = false;
     this.popIdx = this.popover ? this.currentPopIdx(kind) : -1;
     if (this.popover) {
       this._popScrollIndexMap = [];
@@ -855,9 +855,7 @@ export default class KeepProjectHome extends View {
     if (!proj || !binding) return -1;
     if (kind === "machine") return proj.bindings.indexOf(binding);
     if (kind === "agent") {
-      const buckets = this.getAgentBuckets(binding);
-      this.showMoreAgents = buckets.more.some((a) => a.id === this.agent);
-      return agentMenuKeys(buckets, this.showMoreAgents).indexOf(this.agent);
+      return Math.max(0, agentMenuKeys(this.launchAgents(binding).menu).indexOf(this.agent));
     }
     if (kind === "base") {
       const { flatRows, activeVal } = this.buildBaseGroups(binding, this.resolvedBase(binding));
@@ -885,7 +883,6 @@ export default class KeepProjectHome extends View {
         this._closedOutAt = Date.now();
         this.popover = null;
         this.popIdx = -1;
-        if (kind === "agent") this.showMoreAgents = false;
         c2?.notify?.();
       },
     });
@@ -938,9 +935,8 @@ export default class KeepProjectHome extends View {
       ];
     }
     if (this.popover === "agent") {
-      return agentMenuKeys(this.getAgentBuckets(binding), this.showMoreAgents).map((key) => (c2: KeepCx) => {
-        if (key === "more") this.showMoreAgents = !this.showMoreAgents;
-        else this.pickAgent(key);
+      return agentMenuKeys(this.launchAgents(binding).menu).map((key) => (c2: KeepCx) => {
+        this.pickAgent(key);
         c2.notify();
       });
     }
@@ -978,7 +974,6 @@ export default class KeepProjectHome extends View {
     this.agent = id;
     this.popover = null;
     this.popIdx = -1;
-    this.showMoreAgents = false;
   }
 
   /** The pointer moves the same cursor as the arrow keys, and leaves it where it was last. */
@@ -1069,10 +1064,23 @@ export default class KeepProjectHome extends View {
     });
   }
 
+  /** Width of the page's column. */
+  private pageW(): number {
+    const wEff = this._viewW > 0 ? this._viewW : Number(shared("keep.hdrW")) || 900;
+    return Math.min(PAGE_W, wEff - 2 * (wEff < NARROW_W ? 12 : 20));
+  }
+
+  /** What the launch bar shows as chips and what only its menu lists. */
+  private launchAgents(binding: UnifiedBinding | null): ReturnType<typeof splitLaunchAgents> {
+    const { pinned, more } = this.getAgentBuckets(binding);
+    return splitLaunchAgents([...pinned, ...more], this.agent, this.pageW() - 2 * UI.inset);
+  }
+
   renderAgentPopover(binding: UnifiedBinding, maxH: number): Element {
     const c = C();
-    const { pinned, more } = this.getAgentBuckets(binding);
-    const keys = agentMenuKeys({ pinned, more }, this.showMoreAgents);
+    const { pinned } = this.getAgentBuckets(binding);
+    const { menu } = this.launchAgents(binding);
+    const keys = agentMenuKeys(menu);
     // Shell is below the scrolling rows, so its slot scrolls to the last of them.
     this._popScrollIndexMap = keys.map((_, idx) => Math.max(0, Math.min(idx, keys.length - 2)));
     this.revealPopCursor();
@@ -1082,9 +1090,7 @@ export default class KeepProjectHome extends View {
       elevation: "popup",
       child: renderAgentMenu(c, {
         idPrefix: "ph-ag",
-        pinned,
-        more,
-        showMore: this.showMoreAgents,
+        agents: menu,
         current: this.agent,
         cursor: keys[this.popIdx] ?? null,
         shortcut: (id) => {
@@ -1096,10 +1102,6 @@ export default class KeepProjectHome extends View {
         maxH: Math.min(300, maxH),
         onPick: (id, c2) => {
           this.pickAgent(id);
-          c2.notify();
-        },
-        onToggleMore: (c2) => {
-          this.showMoreAgents = !this.showMoreAgents;
           c2.notify();
         },
         onHover: (key, hov, c2) => this.hoverRow(keys.indexOf(key), hov, c2),
@@ -1434,7 +1436,6 @@ export default class KeepProjectHome extends View {
         if (switchedBinding) {
           this.popover = null;
           this.popIdx = -1;
-          this.showMoreAgents = false;
           this.agentsProbed = false;
           this.threadHostFilter = "all";
           this.threadCursor = null;
@@ -1478,13 +1479,11 @@ export default class KeepProjectHome extends View {
       const wEff = this._viewW > 0 ? this._viewW : Number(shared("keep.hdrW")) || 900;
       const hEff = this._viewH > 0 ? this._viewH : 700;
       const narrowHome = wEff < 700;
-      // The launcher lives beside the sidebar, so size it from its own pane.
-      const stackLaunch = wEff < 500;
+      const slimPage = wEff < NARROW_W;
       const padTop = hEff < 700 ? 24 : 48;
-      // Space under the launch row's triggers at the top scroll position: masthead, name field and
-      // one or two control rows are above. 16 leaves the popup's gap and a margin.
-      const launchRows = stackLaunch ? 3 : 2;
-      const popMaxH = hEff - (padTop + MASTHEAD_H + 16 + UI.inset + launchRows * UI.inputH + (launchRows - 1) * 8) - 16;
+      // Space under the launch bar at the top scroll position: masthead, name field and the bar are above.
+      // 16 leaves the popup's gap and a margin.
+      const popMaxH = hEff - (padTop + MASTHEAD_H + 16 + UI.inset + UI.inputH + 8 + LAUNCH_BAR_H) - 16;
       const baseSelectable = effIsGit && isWt && !existingWt && !existingLocalRef;
       const machinePopOpen = isMultiMachine && this.popover === "machine";
       const agentPopOpen = isOnline && this.popover === "agent";
@@ -1492,9 +1491,7 @@ export default class KeepProjectHome extends View {
       const wtPopOpen = effIsGit && worktreeList.length > 0 && this.popover === "worktrees";
 
       const currentBranch = binding.currentBranch || cachedInfo?.current || "HEAD";
-      // One width for every branch name, so neither the field nor anything else moves with it.
-      const baseW = stackLaunch ? 132 : narrowHome ? 164 : 220;
-      // What a worktree starts from, beside its branch. Without one the checkout is named above.
+      // What a worktree starts from. Without one the checkout is named above.
       const slotBaseEl = (): Element => {
         if (!baseSelectable) {
           const [icon, text] = existingWt
@@ -1502,24 +1499,21 @@ export default class KeepProjectHome extends View {
             : ["git-branch", t("projectHome.existingBranchReadout")];
           return h_flex()
             .id("ph-slot-branch")
-            .w(baseW)
-            .flex_none()
-            .overflow_hidden()
+            .flex_1()
+            .min_w(0)
             .h_full()
-            .pl(10)
-            .gap(8)
+            .gap(6)
             .items_center()
             .tooltip(text)
-            .child(svg(I(icon)).size(UI.icon).flex_none().text_color(c.dim))
-            .child(flexTruncateText(text, { size: UI.fsControl, color: isOnline ? c.muted : c.disabled, flex: false }));
+            .child(svg(I(icon)).size(UI.iconSm).flex_none().text_color(c.dim))
+            .child(flexTruncateText(text, { size: UI.fsSub, color: isOnline ? c.muted : c.disabled, flex: false }));
         }
 
         const baseTrigger = zedInteractive(
           h_flex()
-            .size_full()
-            .min_w(0)
-            .px(10)
-            .gap(8)
+            .h(UI.ctlH)
+            .px(6)
+            .gap(4)
             .items_center()
             .bg(!isOnline ? "#00000000" : basePopOpen ? c.hover : c.raised)
             .when(isOnline, (el) =>
@@ -1528,17 +1522,24 @@ export default class KeepProjectHome extends View {
               })
             )
             .tooltip(resolvedBase)
-            .child(svg(I("git-branch")).size(UI.icon).flex_none().text_color(c.dim))
+            .child(
+              div()
+                .text_size(UI.fsSub)
+                .text_color(isOnline ? c.muted : c.disabled)
+                .child(t("newThread.baseFrom"))
+            )
             .child(
               flexTruncateText(resolvedBase, {
-                size: UI.fsControl,
+                size: UI.fsSub,
                 weight: "medium",
                 color: isOnline ? c.fg : c.disabled,
+                flex: false,
+                maxW: slimPage ? 60 : 240,
               })
             )
             .child(
               svg(I(basePopOpen ? "chevron-up" : "chevron-down"))
-                .size(UI.iconSm)
+                .size(UI.iconXs)
                 .flex_none()
                 .text_color(c.dim)
             ),
@@ -1552,10 +1553,8 @@ export default class KeepProjectHome extends View {
           }
         );
         return Popup.new("ph-pop-wrap-base", baseTrigger)
-          .w(baseW)
           .flex_none()
-          .h_full()
-          .anchor("top_right")
+          .anchor("top_left")
           .when(basePopOpen, (p) =>
             p.content(this.wrapPopoverContent("base", this.renderBasePopover(binding, resolvedBase, wEff, popMaxH)))
           );
@@ -1768,7 +1767,6 @@ export default class KeepProjectHome extends View {
                         .tooltip(currentBranch)
                         .child(svg(I("git-branch")).size(UI.iconXs).flex_none().text_color(c.dim))
                         .child(flexTruncateText(currentBranch, { size: UI.fsSub, color: c.muted, flex: false }))
-                        .when(binding.dirty, (e2) => e2.child(modifiedPill(c, "ph-modified")))
                     )
                   )
                   .when(effIsGit && Number(binding.aheadCount) > 0, (el) =>
@@ -1836,7 +1834,7 @@ export default class KeepProjectHome extends View {
             return el.child(
               Popup.new("ph-pop-wrap-machine", machineTrigger)
                 .flex_none()
-                .w(stackLaunch ? 120 : narrowHome ? 156 : 212)
+                .w(slimPage ? 120 : narrowHome ? 156 : 212)
                 .h(UI.ctlH)
                 .anchor("top_right")
                 .when(machinePopOpen, (p) =>
@@ -1844,52 +1842,6 @@ export default class KeepProjectHome extends View {
                 )
             );
           });
-      };
-
-      const agentSlot = (): Element => {
-        const agentTrigger = zedInteractive(
-          h_flex()
-            .size_full()
-            .px(10)
-            .gap(8)
-            .items_center()
-            .bg(!isOnline ? "#00000000" : agentPopOpen ? c.hover : c.raised)
-            .when(isOnline, (el) =>
-              el.hover((sh) => {
-                if (!agentPopOpen) sh.bg(c.hover);
-              })
-            )
-            .child(renderAgentIcon(curAgent, UI.icon, { c }))
-            .child(
-              flexTruncateText(curAgent.name, {
-                size: UI.fsControl,
-                weight: "medium",
-                color: isOnline ? c.fg : c.disabled,
-              })
-            )
-            .child(
-              svg(I(agentPopOpen ? "chevron-up" : "chevron-down"))
-                .size(UI.iconSm)
-                .flex_none()
-                .text_color(c.dim)
-            ),
-          {
-            id: "ph-trigger-agent",
-            role: "button",
-            label: curAgent.name,
-            enabled: isOnline,
-            cursorPointer: isOnline,
-            onClick: (_e, c2) => this.togglePopover("agent", c2),
-          }
-        );
-        return Popup.new("ph-pop-wrap-agent", agentTrigger)
-          .when(stackLaunch, (el) => el.flex_1().min_w(0))
-          .when(!stackLaunch, (el) => el.flex_none().w(144))
-          .h_full()
-          .anchor("top_left")
-          .when(agentPopOpen, (p) =>
-            p.content(this.wrapPopoverContent("agent", this.renderAgentPopover(binding, popMaxH)))
-          );
       };
 
       const inputRow = (): Element =>
@@ -1909,58 +1861,51 @@ export default class KeepProjectHome extends View {
               .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"))
           )
           .child(
-            h_flex()
-              .relative()
-              .flex_1()
-              .min_w(0)
-              .h_full()
-              .items_center()
-              .bg(isOnline ? c.inputBg : "#00000000")
-              .child(
-                zedInputField(c, activeInput, cx, {
+            isOnline
+              ? zedInputBar(c, {
+                  id: "ph-active-input",
+                  input: activeInput,
+                  cx,
+                  h: UI.inputH,
+                  flush: true,
+                  flex: true,
+                  onChrome: !c.isDark,
+                  inputPadX: 10,
+                  // Always reserved, so typing never changes the field's width.
+                  trailing: h_flex()
+                    .w(30)
+                    .h_full()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .when(hasTyped, (el) =>
+                      el.child(
+                        zedIconBtn(c, {
+                          id: "ph-input-clear",
+                          icon: "x",
+                          tip: t("projectHome.clearInput"),
+                          size: "xs",
+                          onClick: (_e, c2) => {
+                            activeInput.set_value("");
+                            activeInput.focus();
+                            c2.notify();
+                          },
+                        })
+                      )
+                    ),
+                })
+              : zedInputField(c, activeInput, cx, {
                   id: "ph-active-input",
                   quiet: true,
                   noFocusBorder: true,
-                  enabled: isOnline,
+                  enabled: false,
                   flex: true,
                   hFull: true,
                   px: 10,
-                  textSize: UI.fsControl,
-                  textColor: isOnline ? c.fg : c.disabled,
+                  textColor: c.disabled,
                 })
-              )
-              .child(
-                // Always reserved, so typing never changes the field's width.
-                h_flex()
-                  .w(30)
-                  .h_full()
-                  .flex_none()
-                  .items_center()
-                  .justify_center()
-                  .when(hasTyped && isOnline, (el) =>
-                    el.child(
-                      zedIconBtn(c, {
-                        id: "ph-input-clear",
-                        icon: "x",
-                        tip: t("projectHome.clearInput"),
-                        size: "xs",
-                        onClick: (_e, c2) => {
-                          activeInput.set_value("");
-                          activeInput.focus();
-                          c2.notify();
-                        },
-                      })
-                    )
-                  )
-              )
-              .when(isOnline && isInputFocused(activeInput, cx), (el) =>
-                el.child(div().absolute().left(0).right(0).bottom(0).border_b(2).border_color(c.focusBorder))
-              )
-          )
-          .when(isWt, (row) => row.child(slotBaseEl()));
+          );
 
-      const modeKey = formatStroke("alt-w");
-      const modeTip = t("newThread.modeTip", { key: modeKey });
       const setMode = (next: "local" | "worktree", c2: KeepCx): void => {
         setRememberedWorktreeMode(binding.machine, binding.folder, next);
         this.popover = null;
@@ -1970,6 +1915,7 @@ export default class KeepProjectHome extends View {
         c2.notify();
       };
 
+      const { chips } = this.launchAgents(binding);
       const launchPanel = (): Element =>
         v_flex()
           .id("ph-hero-box")
@@ -1982,71 +1928,38 @@ export default class KeepProjectHome extends View {
           .bg(c.isDark ? c.popover : c.chrome)
           .child(inputRow())
           .child(
-            (stackLaunch ? v_flex() : h_flex())
-              .id("ph-launch")
-              .w_full()
-              .min_w(0)
-              .gap(8)
-              .items_stretch()
-              .child(
-                h_flex()
-                  .h(UI.inputH)
-                  .gap(8)
-                  .items_stretch()
-                  .when(stackLaunch, (row) => row.w_full())
-                  .when(!stackLaunch, (row) => row.flex_none())
-                  .child(agentSlot())
-                  .when(effIsGit, (el) =>
-                    el.child(
-                      zedSeg(
-                        c,
-                        "ph-mode",
-                        [
-                          {
-                            value: "local",
-                            label: t("newThread.modeLocalShort"),
-                            tooltip: modeTip,
-                          },
-                          {
-                            value: "worktree",
-                            label: t("newThread.modeWorktreeShort"),
-                            tooltip: modeTip,
-                          },
-                        ],
-                        mode,
-                        setMode,
-                        { flush: true, enabled: isOnline }
-                      )
-                    )
-                  )
-              )
-              .child(
-                h_flex()
-                  .id("ph-launch-target")
-                  .h(UI.inputH)
-                  .gap(8)
-                  .min_w(0)
-                  .items_stretch()
-                  .when(stackLaunch, (row) => row.w_full())
-                  .when(!stackLaunch, (row) => row.flex_1())
-                  .child(div().flex_1())
-                  .child(
-                    zedBtn(c, {
-                      id: "ph-cta-start",
-                      label: !this._submitting
-                        ? t("newThread.start")
-                        : t(isWt && !existingWt ? "newThread.creatingWorktree" : "newThread.starting"),
-                      icon: "play",
-                      kbd: "↵",
-                      variant: "primary",
-                      flush: true,
-                      minW: narrowHome ? 88 : 104,
-                      busy: this._submitting,
-                      disabled: !isOnline,
-                      onClick: (_e, c2) => this.launch(c2),
-                    })
-                  )
-              )
+            renderLaunchBar(c, {
+              id: "ph",
+              mode,
+              modeEnabled: effIsGit && isOnline,
+              modeHint: effIsGit ? t("newThread.modeTip", { key: formatStroke("alt-w") }) : t("newThread.notGitHint"),
+              onMode: setMode,
+              where: [
+                isWt ? slotBaseEl() : effIsGit && binding.dirty ? sharedChangesNote(c, "ph-shares-changes") : null,
+              ],
+              chips,
+              agent: curAgent,
+              shortcut: (id) => {
+                const slot = agentBuckets.pinned.findIndex((a) => a.id === id);
+                return slot >= 0 ? String(slot + 1) : null;
+              },
+              menuHint: t("newThread.chooseAgent"),
+              menuOpen: agentPopOpen,
+              onMenu: (c2) => this.togglePopover("agent", c2),
+              menuAnchor: chips.length > 0 ? "top_right" : "top_left",
+              menu: agentPopOpen ? this.wrapPopoverContent("agent", this.renderAgentPopover(binding, popMaxH)) : null,
+              onAgent: (id, c2) => {
+                this.pickAgent(id);
+                c2.notify();
+              },
+              enabled: isOnline,
+              startLabel: !this._submitting
+                ? t("newThread.start")
+                : t(isWt && !existingWt ? "newThread.creatingWorktree" : "newThread.starting"),
+              busy: this._submitting,
+              canStart: isOnline,
+              onStart: (c2) => this.launch(c2),
+            })
           );
 
       // Every part is a direct child of the scroll region, which scrolls to children by index.
@@ -2134,7 +2047,7 @@ export default class KeepProjectHome extends View {
         const hint = !isOnline
           ? null
           : effIsGit
-            ? t("projectHome.emptyThreadsGitHint", { key: modeKey })
+            ? t("projectHome.emptyThreadsGitHint", { key: formatStroke("alt-w") })
             : t("projectHome.emptyThreadsHint");
         addToPage(
           v_flex()
@@ -2207,7 +2120,6 @@ export default class KeepProjectHome extends View {
               if (this.popover) {
                 this.popover = null;
                 this.popIdx = -1;
-                this.showMoreAgents = false;
                 c2?.notify?.();
                 return;
               }
@@ -2284,7 +2196,7 @@ export default class KeepProjectHome extends View {
       ).child(
         zedScrollRegion(
           v_flex()
-            .px(stackLaunch ? 12 : 20)
+            .px(slimPage ? 12 : 20)
             .items_center(),
           "ph-page",
           this.pageScroll,

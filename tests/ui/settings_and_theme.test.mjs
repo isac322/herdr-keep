@@ -340,29 +340,11 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "Toggling project override keeps Storage ScrollHandle"
         );
 
-        // Lifecycle tab: presets + graph stay put and only the edge pane scrolls; a short window scrolls the whole tab
         clickElement(stTree4, "set-nav-automation");
-        stAView._lcSel = "snztimes";
-        const thTree1 = stAView.render(stACx);
         assert.equal(
-          nodeProps(findById(thTree1, "set-lc-detail-scroll").node)?.track_scroll,
-          stAView.lcDetailScroll,
-          "Tall window: only the lifecycle edge pane scrolls"
-        );
-        // The dialog is 92% of the window (at most 1000px): a 700px window leaves the pane under 260px.
-        stAView._lcH = { ...stAView._lcH, top: 470 };
-        drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 700 }) };
-        let thShort;
-        try {
-          thShort = stAView.render(stACx);
-        } finally {
-          drv.host.gpuiWindow = undefined;
-        }
-        assert.equal(findById(thShort, "set-lc-detail-scroll").node ?? null, null);
-        assert.equal(
-          nodeProps(findById(thShort, "set-body-scroll-automation").node)?.track_scroll,
+          nodeProps(findById(stAView.render(stACx), "set-body-scroll-automation").node)?.track_scroll,
           stAView.tabScrolls.automation,
-          "Short window: the whole lifecycle tab scrolls with its own ScrollHandle"
+          "The lifecycle tab scrolls as one page with its own ScrollHandle"
         );
 
         console.log("PASS (17): keep-header title shrink & keep-settings ScrollHandle + animatedReveal transitions");

@@ -1670,7 +1670,7 @@ export default class KeepFileViewer extends View {
             .pr(UI.inset)
             .gap(4)
             .items_center()
-            .bg(c.chrome)
+            .bg(c.canvas)
             .border_b(1)
             .border_color(c.borderSubtle)
             .child(

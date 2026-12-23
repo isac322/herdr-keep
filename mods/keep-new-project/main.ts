@@ -781,7 +781,7 @@ export default class KeepNewProject extends View {
         ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
         : this.fallbackNotice;
       this.rowsSeen = Math.max(this.rowsSeen, items.length, this.discoveredRepos.length);
-      const toolbarH = UI.inputH + 1;
+      const toolbarH = UI.ctlH + 2 * 8 + 1;
       const chromeH = UI.dlgHeadH + toolbarH + UI.dlgActionH + 2 * UI.menuPadY + 2;
 
       return zedDialogFrame(c, {
@@ -902,7 +902,8 @@ export default class KeepNewProject extends View {
             h_flex()
               .flex_none()
               .w_full()
-              .pr(UI.inset)
+              .px(UI.inset)
+              .py(8)
               .gap(8)
               .items_center()
               .border_b(1)
@@ -912,10 +913,9 @@ export default class KeepNewProject extends View {
                   id: "np-query-bar",
                   input: this.queryInput,
                   cx,
-                  h: UI.inputH,
+                  h: UI.ctlH,
                   flush: true,
                   flex: true,
-                  inputPadX: 12,
                   placeholderIcon: "search",
                   trailing: [
                     this.query

@@ -123,6 +123,10 @@ export interface ThemePalette {
   borderStrong: Color;
   /** Dividers and card outlines drawn on `popover`; `borderSubtle` is for canvas and chrome. */
   ruleOnPopover: Color;
+  /** Under the tabs of a thread's sub-agents, between `chrome` and `hover`. */
+  tabGroup: Color;
+  /** The bottom line of a text field at rest, about 3:1 on every surface. */
+  fieldLine: Color;
   focusBorder: Color;
   input: Color;
   fg: Color;

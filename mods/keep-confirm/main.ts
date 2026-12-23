@@ -150,6 +150,7 @@ export default class KeepConfirm extends View {
         id: "keep-confirm-card",
         width: hasSecondary ? 480 : 420,
         modal: true,
+        centered: true,
         onClose: () => {
           if (!this._submitting) safeCloseOverlay(this.liveProps().overlay);
         },

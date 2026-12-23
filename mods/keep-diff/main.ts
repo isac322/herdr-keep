@@ -79,8 +79,9 @@ import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 interface PatchLine {
   /** "+", "-" or " " for code, "@" for a skipped stretch, "n" for a note about the file. */
   kind: "+" | "-" | " " | "@" | "n";
-  /** Line number in the new file, so numbers only ever grow; in a deleted file, the old one. 0 for none. */
-  no: number;
+  /** Line numbers before and after the change; 0 on the side that lacks the line. */
+  oldNo: number;
+  newNo: number;
   /** Code without its sign, the enclosing scope of a hunk, or a note's string key. */
   text: string;
   params?: Record<string, string>;
@@ -142,6 +143,8 @@ const FILE_GAP = 8;
 const HUNK_H = 24;
 /** Puts the last glyph of a row's tray over the right inset, where the counts end. */
 const TRAY_RIGHT = 6;
+/** Space between the old and the new line number. */
+const NUM_GAP = 6;
 /** Space between the gutter and the code. */
 const CODE_PAD = 5;
 
@@ -219,7 +222,7 @@ function diffHeaderPath(text: string): string | null {
 /** Reads one line between a file's `diff` line and its first hunk; false when it is not such a line. */
 function readFileHeader(file: PatchFile, text: string): boolean {
   const note = (key: string, params?: Record<string, string>): void => {
-    file.lines.push({ kind: "n", no: 0, text: key, params });
+    file.lines.push({ kind: "n", oldNo: 0, newNo: 0, text: key, params });
   };
   if (text.startsWith("new file mode ")) file.code = "A";
   else if (text.startsWith("deleted file mode ")) file.code = "D";
@@ -263,26 +266,31 @@ function parsePatch(src: Array<{ text: string }>): PatchFile[] {
       oldNo = m ? Number(m[1]) : 0;
       newNo = m ? Number(m[2]) : 0;
       // A hunk that starts the file skips nothing.
-      if (!m || oldNo > 1 || newNo > 1) file.lines.push({ kind: "@", no: 0, text: m?.[3] ?? "" });
+      if (!m || oldNo > 1 || newNo > 1) file.lines.push({ kind: "@", oldNo: 0, newNo: 0, text: m?.[3] ?? "" });
       continue;
     }
     if (inHeader && readFileHeader(file, text)) continue;
     if (text[0] === "\\") {
-      file.lines.push({ kind: "n", no: 0, text: "diff.noNewline" });
+      file.lines.push({ kind: "n", oldNo: 0, newNo: 0, text: "diff.noNewline" });
       continue;
     }
     const kind = text[0] === "+" || text[0] === "-" ? text[0] : " ";
-    const no = kind !== "-" ? newNo : file.code === "D" ? oldNo : 0;
-    if (oldNo && kind !== "+") oldNo++;
-    if (newNo && kind !== "-") newNo++;
+    const line = {
+      kind,
+      oldNo: kind === "+" ? 0 : oldNo,
+      newNo: kind === "-" ? 0 : newNo,
+      text: text.slice(1).replace(/\t/g, "    "),
+    } satisfies PatchLine;
+    if (line.oldNo) oldNo++;
+    if (line.newNo) newNo++;
     if (kind === "+") file.adds++;
     else if (kind === "-") file.dels++;
-    if (no > file.maxNo) file.maxNo = no;
-    file.lines.push({ kind, no, text: text.slice(1).replace(/\t/g, "    ") });
+    file.maxNo = Math.max(file.maxNo, line.oldNo, line.newNo);
+    file.lines.push(line);
   }
   for (const f of files) {
     if (f.lines.length === 0 && (f.code === "A" || f.code === "D")) {
-      f.lines.push({ kind: "n", no: 0, text: "diff.emptyFile" });
+      f.lines.push({ kind: "n", oldNo: 0, newNo: 0, text: "diff.emptyFile" });
     }
   }
   return files;
@@ -958,7 +966,10 @@ export default class KeepDiff extends View {
       const wrap = getFileViewerSoftWrap();
       const cellW = this._cellW || codeSize * 0.6;
       const digits = Math.max(2, String(shownFiles.reduce((max, f) => Math.max(max, f.maxNo), 0)).length);
-      const gutterW = UI.inset + Math.ceil(digits * cellW);
+      const numW = Math.ceil(digits * cellW);
+      // A file that is all new or all gone has numbers on one side only; alone, it needs one column.
+      const paired = shownFiles.some((f) => f.code !== "A" && f.code !== "D");
+      const gutterW = UI.inset + (paired ? numW * 2 + NUM_GAP : numW);
       const signW = Math.ceil(cellW) + 14;
       const codeX = gutterW + signW;
       const cols = wrap && this._viewW > 0 ? Math.max(20, Math.floor((this._viewW - codeX - UI.inset) / cellW)) : 0;
@@ -1402,7 +1413,13 @@ export default class KeepDiff extends View {
                                             )
                                         );
                                       }
-                                      const { kind, no } = line;
+                                      const { kind, oldNo, newNo } = line;
+                                      const number = (no: number, w: number): Element =>
+                                        h_flex()
+                                          .flex_none()
+                                          .w(w)
+                                          .justify_end()
+                                          .child(no > 0 && !item.cont ? String(no) : "");
                                       const tone = kind === "+" ? c.diffAdd : kind === "-" ? c.diffDel : c.dim;
                                       const fill = kind === "+" ? c.doneSurface : kind === "-" ? c.errorSurface : null;
                                       return row
@@ -1412,11 +1429,17 @@ export default class KeepDiff extends View {
                                         .text_color(tone)
                                         .when(fill !== null, (el) => (fill ? el.bg(fill) : el))
                                         .child(
-                                          h_flex()
-                                            .flex_none()
-                                            .w(gutterW)
-                                            .justify_end()
-                                            .child(kind === "@" ? "…" : no > 0 && !item.cont ? String(no) : "")
+                                          kind === "@"
+                                            ? h_flex().flex_none().w(gutterW).justify_end().child("…")
+                                            : paired
+                                              ? h_flex()
+                                                  .flex_none()
+                                                  .w(gutterW)
+                                                  .pl(UI.inset)
+                                                  .gap(NUM_GAP)
+                                                  .child(number(oldNo, numW))
+                                                  .child(number(newNo, numW))
+                                              : number(oldNo || newNo, gutterW)
                                         )
                                         .child(
                                           h_flex()

@@ -241,7 +241,6 @@ export default class KeepStatusbar extends View {
             onClick: () => wakeThread(tab.id),
           });
         } else if (bannerModel.kind === "settled") {
-          nFg = c.muted;
           nIcon = ACTION_ICON.settle;
           const age =
             typeof bmSess?.settledAt === "number"

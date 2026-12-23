@@ -10,6 +10,7 @@ import {
   activityColor,
   zedVRule,
   zedHoverGroup,
+  branchMark,
   renderAgentIcon,
   agentMeta,
   renderNextWaitingPill,
@@ -144,15 +145,41 @@ const PILL_TONE: Record<string, string> = {
   plan_ready: "violet",
 };
 
-/** Width to reserve for a 12px label: measured one size up, which covers the semibold of an active tab. */
+/** Width to reserve for a tab's label: 5% over the estimate covers its error and the semibold of an active tab. */
 function labelWidth(text: string): number {
-  return Math.ceil(estimateTextW(text, UI.fsControl));
+  return Math.ceil(estimateTextW(text, UI.fsSub) * 1.05);
 }
 
-/** A sub-agent tab without its name: padding, icon, dot, close button and edge. */
-const SUBTAB_CHROME_W = 76;
+/** A sub-agent tab without its name: padding, icon, dot and edge. */
+const SUBTAB_CHROME_W = 58;
+/** The mark before the first sub-agent tab. */
+const BRANCH_MARK_W = 22;
+const TAB_ICON = 15;
+
+/** What every thread and sub-agent tab starts with: the agent, and a dot that is larger the more it matters. */
+function agentAndDot(
+  c: ThemePalette,
+  icon: Element,
+  activity: string | undefined,
+  blocked = activity === "pending_approval" || activity === "awaiting_input",
+  dotId = ""
+): Element {
+  let dot = div()
+    .size(blocked || activity === "failed" ? 10 : activity === "working" ? 8 : 6)
+    .rounded_full()
+    .bg(activityColor(c, activity))
+    .transition("width", { duration: 140, easing: "ease-out" })
+    .transition("height", { duration: 140, easing: "ease-out" });
+  if (dotId) dot = dot.id(dotId);
+  return h_flex()
+    .flex_none()
+    .items_center()
+    .gap(4)
+    .child(icon)
+    .child(div().size(10).flex_none().flex().items_center().justify_center().child(dot));
+}
 const MIN_SUBTAB_TEXT_W = 132;
-const MAX_SUBTAB_TEXT_W = 240;
+const MAX_SUBTAB_TEXT_W = 320;
 
 export default class KeepHeader extends View {
   _closed!: boolean;
@@ -1148,13 +1175,14 @@ export default class KeepHeader extends View {
         Math.min(splitRailMaxW, splitFileTabs.length * 170);
       const titleNeedW = Math.min(MAX_TITLE_W, 61 + labelWidth(info.title));
       const subNameW = subChildren.map((ch) => labelWidth(ch.name || ch.address));
+      const subLeadW = subChildren.length > 0 ? BRANCH_MARK_W : 0;
       const subTextW = fairTextWidth(
         subNameW,
-        room - titleNeedW - fileTabsW - subChildren.length * SUBTAB_CHROME_W,
+        room - titleNeedW - fileTabsW - subLeadW - subChildren.length * SUBTAB_CHROME_W,
         MIN_SUBTAB_TEXT_W,
         MAX_SUBTAB_TEXT_W
       );
-      const tabsW = subNameW.reduce((sum, w) => sum + Math.min(w, subTextW) + SUBTAB_CHROME_W, fileTabsW);
+      const tabsW = subNameW.reduce((sum, w) => sum + Math.min(w, subTextW) + SUBTAB_CHROME_W, fileTabsW + subLeadW);
       const titleMaxW = !pinMain
         ? MAX_TITLE_W
         : tight
@@ -1223,31 +1251,13 @@ export default class KeepHeader extends View {
                   .join(" · ")
               )
               .child(
-                div()
-                  .id("hdr-thread-agent")
-                  .flex_none()
-                  .flex()
-                  .items_center()
-                  .justify_center()
-                  .gap(4)
-                  .child(renderAgentIcon(info.agent, 15, { c }))
-                  .child(
-                    div()
-                      .size(10)
-                      .flex_none()
-                      .flex()
-                      .items_center()
-                      .justify_center()
-                      .child(
-                        div()
-                          .id("hdr-activity-dot")
-                          .size(info.isOwnBlocked || info.ownActivity === "failed" ? 10 : info.isWorkingNow ? 8 : 6)
-                          .rounded_full()
-                          .bg(activityColor(c, info.ownActivity))
-                          .transition("width", { duration: 140, easing: "ease-out" })
-                          .transition("height", { duration: 140, easing: "ease-out" })
-                      )
-                  )
+                agentAndDot(
+                  c,
+                  renderAgentIcon(info.agent, TAB_ICON, { c }),
+                  info.ownActivity,
+                  info.isOwnBlocked,
+                  "hdr-activity-dot"
+                ).id("hdr-thread-agent")
               )
               .child(
                 flexTruncateText(info.title, {
@@ -1396,24 +1406,26 @@ export default class KeepHeader extends View {
                               ...subChildren.map((ch, idx) => {
                                 const active = shownAddr === ch.address && fileStage.mode !== "file_full";
                                 const running = isSubAgentRunning(ch);
-                                const showEnd = active || this._hoveredSubtab === ch.address;
-                                return zedTab(
+                                const hovered = this._hoveredSubtab === ch.address;
+                                const subTab = zedTab(
                                   h_flex()
                                     .relative()
                                     .h_full()
-                                    .pl(10)
-                                    .pr(4)
+                                    .px(10)
                                     .gap(6)
                                     .flex_none()
                                     .items_center()
                                     .border_r_1()
                                     .border_color(c.border)
                                     .child(
-                                      ch.agent
-                                        ? renderAgentIcon(agentMeta(ch.agent, c), UI.iconSm, { c })
-                                        : renderAgentIcon(info.agent, UI.iconSm, { c, colorOverride: c.muted })
+                                      agentAndDot(
+                                        c,
+                                        ch.agent
+                                          ? renderAgentIcon(agentMeta(ch.agent, c), TAB_ICON, { c })
+                                          : renderAgentIcon(info.agent, TAB_ICON, { c, colorOverride: c.muted }),
+                                        ch.status
+                                      )
                                     )
-                                    .child(div().w(6).h(6).flex_none().rounded_full().bg(activityColor(c, ch.status)))
                                     .child(
                                       flexTruncateText(ch.name || ch.address, {
                                         size: UI.fsSub,
@@ -1423,22 +1435,32 @@ export default class KeepHeader extends View {
                                       })
                                     )
                                     .child(
-                                      // Its place is kept, so tabs do not change width under the pointer.
-                                      zedHoverGroup(active ? null : `hdr-subtab-${idx}`, () =>
-                                        zedIconBtn(c, {
-                                          id: `hdr-subtab-${idx}-kill`,
-                                          icon: running ? "circle-stop" : "x",
-                                          tip: t(running ? "subtabs.killTip" : "subtabs.closeTip"),
-                                          size: "sm",
-                                          iconSize: running ? 15 : undefined,
-                                          color: running ? c.muted : c.dim,
-                                          confirmRequired: true,
-                                          onClick: (_e, c2) => {
-                                            stopSubAgent(tab.id, ch);
-                                            c2?.notify?.();
-                                          },
-                                        })
-                                      ).opacity(showEnd ? 1 : 0)
+                                      // Over the end of the name, so that the name has the whole tab at rest.
+                                      h_flex()
+                                        .absolute()
+                                        .top(0)
+                                        .bottom(0)
+                                        .right(0)
+                                        .px(4)
+                                        .items_center()
+                                        .bg(active ? c.canvas : c.hover)
+                                        .opacity(hovered ? 1 : 0)
+                                        .child(
+                                          zedHoverGroup(`hdr-subtab-${idx}`, () =>
+                                            zedIconBtn(c, {
+                                              id: `hdr-subtab-${idx}-kill`,
+                                              icon: running ? "circle-stop" : "x",
+                                              tip: t(running ? "subtabs.killTip" : "subtabs.closeTip"),
+                                              size: "sm",
+                                              iconSize: running ? 15 : undefined,
+                                              confirmRequired: true,
+                                              onClick: (_e, c2) => {
+                                                stopSubAgent(tab.id, ch);
+                                                c2?.notify?.();
+                                              },
+                                            })
+                                          )
+                                        )
                                     ),
                                   {
                                     id: `hdr-subtab-${idx}`,
@@ -1459,6 +1481,13 @@ export default class KeepHeader extends View {
                                     },
                                   }
                                 );
+                                // One tone under the sub-agents, led by a branch from their parent's tab.
+                                return h_flex()
+                                  .h_full()
+                                  .flex_none()
+                                  .bg(c.tabGroup)
+                                  .when(idx === 0, (el) => el.child(branchMark(c, "hdr-subtabs-branch")))
+                                  .child(subTab);
                               }),
                               ...leftFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, false)),
                             ])

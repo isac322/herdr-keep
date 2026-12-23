@@ -56,7 +56,6 @@ type PrFilter = "OPEN" | "MERGED" | "CLOSED" | "ALL";
 /** Unsettled threads and spaces by branch, so each row looks up its own few. */
 type BranchIndex = Map<string, { sessions: SessionView[]; spaces: SpaceInfo[] }>;
 
-const MAX_H = 640;
 /** Room for the message of an empty list. */
 const EMPTY_H = 72;
 const ERROR_STRIP_H = 80;
@@ -330,11 +329,13 @@ export default class KeepPullRequests extends View {
     }
     const numberW = Math.max(28, digits * 7 + 8);
     const branches = this.indexBranches(st, allSpaces);
+    const threadIds = shown.map((pr) => this.matchThread(pr, st, allSpaces, branches));
+    const hasThreads = threadIds.some((id) => id != null);
     return shown.map((pr, idx) => {
       const idSuffix = (numberCounts.get(pr.number) || 0) > 1 ? `${idx}-${pr.number}` : `${pr.number}`;
       const rowId = `pr-row-${idSuffix}`;
       const vis = prVisual(c, pr as Partial<TrackedPr>);
-      const threadId = this.matchThread(pr, st, allSpaces, branches);
+      const threadId = threadIds[idx];
       const showSettle = threadId != null && (this.hovered === rowId || idx === this.at);
       const repo = prRepoName({ repo: pr.repoIdentity || pr.repoRoot });
       const place = [[repo, pr.machine ? formatHostLabel(pr.machine) : ""].filter(Boolean).join(" "), pr.headRefName]
@@ -381,12 +382,18 @@ export default class KeepPullRequests extends View {
               color: pr.state === "OPEN" ? c.fg : c.muted,
             })
           )
-          .when(threadId != null, (el) => el.child(this.threadBtn(c, `pr-thread-${idSuffix}`, threadId!, st)))
           .child(
             div()
               .max_w(200)
               .flex_none()
               .child(flexTruncateText(place, { size: UI.fsMeta, color: c.dim, align: "right", flex: false }))
+          )
+          .when(hasThreads, (el) =>
+            el.child(
+              threadId != null
+                ? this.threadBtn(c, `pr-thread-${idSuffix}`, threadId, st)
+                : div().size(UI.btnSmH).flex_none()
+            )
           )
           .child(
             h_flex()
@@ -484,9 +491,7 @@ export default class KeepPullRequests extends View {
       return zedDialogFrame(c, {
         id: "keep-prs-card",
         width: 660,
-        height: Math.min(MAX_H, wantH),
-        // The top stays put, so the filter never moves from under the pointer.
-        anchorH: MAX_H,
+        height: Math.min(UI.dialogH, wantH),
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {

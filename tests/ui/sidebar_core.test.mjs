@@ -360,7 +360,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const held = open("r2");
       assert.deepEqual([shelfRows(held), bodyH(held)], [["th-item-r2"], 42]);
       const heldHead = drv.collectText(drv.findById(held, "sec-hdr-settled").node);
-      assert.ok(heldHead.includes("1 of 2") && heldHead.includes(drv.core.t("sidebar.showMore", { n: 1 })));
+      assert.ok(heldHead.includes("2") && heldHead.includes(drv.core.t("sidebar.showMore", { n: 1 })));
       assert.equal(drv.findById(held, "sb-dock-sash").node, null, "One held row needs no sash");
       drv.clickElement(held, "sec-hdr-settled");
       const opened = open("r2");
@@ -2917,7 +2917,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         });
       });
       const headText = () => drv.collectText(findById(view.render(cx), "sec-hdr-working").node);
-      assert.ok(headText().includes(`2 + ${core.t("sidebar.pinnedCount", { n: 1 })}`));
+      assert.ok(headText().includes(`2 · ${core.t("sidebar.pinnedAbove", { n: 1 })}`));
       const hover = (on) => nodeHandler(findById(view.render(cx), "sb-top-region").node, "hover")(on, cx);
       hover(true);
       assert.equal(body(560).h, 84, "The shelf does not move under the pointer");
@@ -2928,7 +2928,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const shown = () => drv.collectIds(view.render(cx)).filter((id) => ["th-item-r6", "th-item-r7"].includes(id));
       assert.equal(shown().length, 1);
       assert.ok(headText().includes(core.t("sidebar.showMore", { n: 1 })));
-      assert.ok(headText().some((text) => text.startsWith(core.t("sidebar.shownOf", { n: 1, total: 2 }))));
+      assert.ok(
+        headText().some((text) => text.startsWith("2 · ")),
+        "The count stays the shelf's own"
+      );
       hover(true);
       drv.clickElement(view.render(cx), "sec-hdr-working");
       assert.equal(shown().length, 2, "The head shows the rest, also under the pointer");

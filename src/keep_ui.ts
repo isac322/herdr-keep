@@ -933,6 +933,8 @@ export const UI = {
   /** Overlay bars: dialog head, bands, toast, undo strip, banner, dormant bar. Flush actions fill
    *  heads and toasts; notices and the dormant bar inset 24px buttons. */
   dlgHeadH: 32,
+  /** Tallest dialog. Every dialog but a confirmation keeps the top edge this height gives. */
+  dialogH: 640,
   dlgFootH: 32,
   /** Foot of a dialog or popup: 28px buttons with 8px above and below. */
   dlgActionH: 44,
@@ -1892,6 +1894,7 @@ export function C(): ThemePalette {
     tTok.dim || "",
     tTok.disabled || "",
     tTok.rule_on_popover || "",
+    tTok.blocked_surface || "",
     tTok.accent || "",
     tTok.accent_text || "",
     tTok.accent_foreground || "",
@@ -1940,7 +1943,7 @@ export function C(): ThemePalette {
   );
   const accentFg = resolveColor(tTok.accent_foreground, accent, "#ffffff");
   const ring = tTok.ring ? resolveColor(tTok.ring, surface, accent) : isDark ? mixHex(accent, fg, 0.16) : accent;
-  const inputBg = resolveColor(tTok.input, surface, raised);
+  const inputBg = resolveColor(tTok.input, surface, chrome);
   const solid = resolveColor(tTok.solid, surface, isDark ? "#f3f4f6" : "#111827");
   const solidFg = resolveColor(tTok.solid_foreground, solid, isDark ? "#08090b" : "#ffffff");
 
@@ -1981,6 +1984,8 @@ export function C(): ThemePalette {
       popover,
       isDark ? mixHex(popover, fg, 0.08) : mixHex(popover, borderOpaque, 0.75)
     ),
+    tabGroup: mixHex(chrome, fg, 0.05),
+    fieldLine: mixHex(borderOpaque, fg, 0.38),
     focusBorder: ring,
     input: inputBg,
     fg,
@@ -1999,7 +2004,9 @@ export function C(): ThemePalette {
     working,
     workingSurface: deriveTintedSurface(surface, working, working, isDark ? 0.16 : 0.14),
     blocked,
-    blockedSurface: deriveTintedSurface(surface, blocked, blocked, isDark ? 0.16 : 0.16),
+    blockedSurface: tTok.blocked_surface
+      ? resolveColor(tTok.blocked_surface, surface, surface)
+      : deriveTintedSurface(surface, blocked, blocked, isDark ? 0.16 : 0.16),
     blockedBorder: mixHex(surface, blocked, isDark ? 0.4 : 0.48),
     done,
     doneSurface: deriveTintedSurface(surface, done, done, isDark ? 0.16 : 0.14),
@@ -2354,9 +2361,27 @@ export function zedInteractive(el: Element, spec: ZedInteractiveSpec): Element {
 }
 
 /** A 2px line over one edge of its parent: it marks focus or selection without moving the content. */
-function edgeLine(edge: "top" | "bottom", color: Color): Element {
+function edgeLine(edge: "top" | "bottom", color: Color, width = 2): Element {
   const line = div().absolute().left_0().right_0().border_color(color);
-  return edge === "top" ? line.top_0().border_t(2) : line.bottom_0().border_b(2);
+  return edge === "top" ? line.top_0().border_t(width) : line.bottom_0().border_b(width);
+}
+
+/** A field's bottom line: 1px at rest, 2px for focus or an error. An unfocused quiet field has none. */
+function fieldLine(c: ThemePalette, focused: boolean, invalid: boolean, quiet: boolean): Element | null {
+  if (invalid || focused) return edgeLine("bottom", invalid ? c.error : c.focusBorder);
+  return quiet ? null : edgeLine("bottom", c.fieldLine, 1);
+}
+
+/** Leads a run of sub-agent tabs from the tab of their thread. */
+export function branchMark(c: ThemePalette, id: string): Element {
+  return h_flex()
+    .id(id)
+    .flex_none()
+    .h_full()
+    .pl(8)
+    .items_center()
+    .bg(c.tabGroup)
+    .child(svg(I("corner-down-right")).size(UI.iconSm).flex_none().text_color(c.dim));
 }
 
 /**
@@ -2944,7 +2969,15 @@ export function zedBtn(
     el = el.child(lbl);
   }
   if (kbd && !busy) {
-    el = el.child(div().text_size(UI.fsMeta).text_color(fg).child(kbd));
+    // 8px from the label with the row's own gap; muted wherever the fill leaves room for it.
+    const plain = variant !== "primary" && variant !== "danger" && !disabled;
+    el = el.child(
+      div()
+        .pl(3)
+        .text_size(UI.fsMeta)
+        .text_color(plain ? c.dim : fg)
+        .child(kbd)
+    );
   }
   if (inactive || !onClick) return el;
   return withFocusStop(el, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }), {
@@ -3195,6 +3228,7 @@ export function zedInputField(
     label = null,
     placeholder = null,
     quiet = false,
+    onChrome = false,
     invalid = false,
     focused = null,
     enabled = true,
@@ -3212,6 +3246,8 @@ export function zedInputField(
     label?: string | null;
     placeholder?: string | null;
     quiet?: boolean;
+    /** The field sits on `chrome`, where the usual fill would not show. */
+    onChrome?: boolean;
     invalid?: boolean;
     focused?: boolean | null;
     enabled?: boolean;
@@ -3227,23 +3263,21 @@ export function zedInputField(
   } = {}
 ): Element {
   const isFocused = focused ?? isInputFocused(input, cx);
-  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
-  // The bottom line marks focus or an error; its space is always kept, so the text never moves.
-  let el = Input.new(input)
-    .rounded(0)
-    .bg(bg)
-    .when(!noFocusBorder, (x) =>
-      x.border_b(2).border_color(invalid ? c.error : isFocused ? c.focusBorder : "#00000000")
-    )
+  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : onChrome ? c.canvas : c.inputBg;
+  let text = Input.new(input)
+    .size_full()
     .text_size(textSize)
     .text_color(textColor || c.fg);
-  if (fontFamily) el = el.font_family(fontFamily);
+  if (fontFamily) text = text.font_family(fontFamily);
+  if (px != null) text = text.px(px);
+  const line = noFocusBorder ? null : fieldLine(c, isFocused, invalid, quiet);
+  let el = div().relative().rounded(0).bg(bg).child(text);
+  if (line) el = el.child(line);
   if (id) el = el.id(id);
   if (flex) el = el.flex_1().min_w(0);
   if (w != null) el = el.w(w);
   if (hFull) el = el.h_full();
   else if (h != null) el = el.h(h);
-  if (px != null) el = el.px(px);
   if (id) registerTextFieldPrimitive(id, input, { cx, label, placeholder, focused: isFocused, enabled });
   if (enabled) focusStop(id, null, input);
   return el;
@@ -3266,6 +3300,7 @@ export function zedInputBar(
     maxW = null,
     textSize = UI.fsControl,
     quiet = false,
+    onChrome = false,
     hoverBg = null,
     invalid = false,
     focused = null,
@@ -3291,6 +3326,8 @@ export function zedInputBar(
     maxW?: number | null;
     textSize?: number;
     quiet?: boolean;
+    /** The field sits on `chrome`, where the usual fill would not show. */
+    onChrome?: boolean;
     hoverBg?: Color | null;
     invalid?: boolean;
     focused?: boolean | null;
@@ -3307,7 +3344,7 @@ export function zedInputBar(
   const isFocused = focused ?? isInputFocused(input, cx);
   const padX = px ?? (flush ? 0 : 8);
   const itemGap = gap ?? (flush ? 0 : 6);
-  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
+  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : onChrome ? c.canvas : c.inputBg;
   let wrap = h_flex()
     .when(flex, (x) => x.flex_1().min_w(0))
     .when(!flex, (x) => x.flex_none().w_full())
@@ -3360,7 +3397,8 @@ export function zedInputBar(
   for (const item of trailList) {
     if (item) wrap = wrap.child(item);
   }
-  if (invalid || isFocused) wrap = wrap.child(edgeLine("bottom", invalid ? c.error : c.focusBorder));
+  const line = fieldLine(c, isFocused, invalid, quiet);
+  if (line) wrap = wrap.child(line);
   return wrap;
 }
 
@@ -3375,6 +3413,7 @@ export function zedSearchBar(
     input,
     cx = null,
     size = "bar",
+    onChrome = false,
     label = null,
     placeholder = null,
     icon = "search",
@@ -3391,6 +3430,8 @@ export function zedSearchBar(
     input: InputState;
     cx?: KeepCx | Context | null;
     size?: "bar" | "compact";
+    /** The field sits on `chrome`, where the usual fill would not show. */
+    onChrome?: boolean;
     label?: string | null;
     placeholder?: string | null;
     icon?: string;
@@ -3422,6 +3463,7 @@ export function zedSearchBar(
     textSize: compact ? UI.fsSub : UI.fsControl,
     invalid,
     focused,
+    onChrome,
     placeholderIcon: icon,
     placeholderIconSize: compact ? UI.iconSm : UI.icon,
     trailing,
@@ -3798,6 +3840,7 @@ export function zedSectionHead(
     label,
     count = null,
     trailing = null,
+    strong = false,
     expanded = true,
     onToggle = null,
     bg = c.raised,
@@ -3809,6 +3852,8 @@ export function zedSectionHead(
     label: string;
     count?: string | number | null;
     trailing?: Element | null;
+    /** Heads a group of labels and values, which would outweigh a quiet head. */
+    strong?: boolean;
     expanded?: boolean;
     onToggle?: ((cx: Context) => void) | null;
     bg?: Color | null;
@@ -3848,7 +3893,14 @@ export function zedSectionHead(
     .min_w(0)
     .gap(6)
     .items_center()
-    .child(flexTruncateText(label, { size: UI.fsSub, color: c.muted, weight: "semibold", flex: false }));
+    .child(
+      flexTruncateText(label, {
+        size: strong ? UI.fsControl : UI.fsSub,
+        color: strong ? c.fg : c.muted,
+        weight: "semibold",
+        flex: false,
+      })
+    );
   if (count != null && count !== "") {
     title = title.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(String(count)));
   }
@@ -3888,6 +3940,25 @@ export function zedEmpty(
   if (hint) el = el.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint));
   if (action) el = el.child(div().flex_none().pt(8).child(action));
   return el;
+}
+
+/**
+ * A tile that turns a setting on. One choice of several: the chosen one has the `selected` fill, and
+ * its title and check are `accentText`. `multi`, for tiles that are on independently: the tile stays
+ * plain and carries a `zedCheckbox`.
+ */
+export function zedTile(
+  c: ThemePalette,
+  el: Element,
+  { on, multi = false, ...spec }: Omit<ZedInteractiveSpec, "selected" | "checked"> & { on: boolean; multi?: boolean }
+): Element {
+  const filled = on && !multi;
+  return zedInteractive(
+    el
+      .bg(filled ? c.selected : c.popover)
+      .when(!filled && spec.enabled !== false, (x) => x.hover((sh) => sh.bg(c.hover))),
+    { role: multi ? "toggle" : "button", ...spec, selected: on, ...(multi ? { checked: on } : {}) }
+  );
 }
 
 /**
@@ -4259,8 +4330,7 @@ export function zedDialogFrame(
     id = "dlg-frame",
     width = 560,
     height = null,
-    maxH = "92%",
-    anchorH = null,
+    centered = false,
     modal = false,
     onClose = null,
     focusHandle = null,
@@ -4273,9 +4343,8 @@ export function zedDialogFrame(
     id?: string;
     width?: number;
     height?: number | `${number}%` | null;
-    maxH?: number | `${number}%` | null;
-    /** The dialog's largest height: its top edge stays where that one is centered, whatever `height` is. */
-    anchorH?: number | null;
+    /** For a confirmation. Any other dialog has its top edge where one of `UI.dialogH` is centered. */
+    centered?: boolean;
     modal?: boolean;
     onClose?: ((cx: Context) => void) | null;
     focusHandle?: FocusHandle | null;
@@ -4318,7 +4387,7 @@ export function zedDialogFrame(
     width,
     height,
     maxW: "96%",
-    maxH: anchorH == null ? maxH : "100%",
+    maxH: centered ? "92%" : "100%",
     radius: 0,
     bg: c.popover,
     stopProp: true,
@@ -4362,7 +4431,7 @@ export function zedDialogFrame(
             }
           })
       )
-      .child(anchorH == null ? card : v_flex().relative().w_full().h(anchorH).max_h("92%").items_center().child(card))
+      .child(centered ? card : v_flex().relative().w_full().h(UI.dialogH).max_h("92%").items_center().child(card))
   );
 }
 

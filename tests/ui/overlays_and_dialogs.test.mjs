@@ -258,11 +258,11 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         ntTree = ntView.render(ntCx);
         assert.ok(collectIds(ntTree).includes("nt-agent-popover"), "nt-agent-toggle opens nt-agent-popover");
         assert.deepEqual(
-          collectIds(ntTree).filter((id) => /^nt-(ag|qk)-/.test(id)),
-          ["nt-qk-claude", "nt-qk-codex", "nt-qk-omo", "nt-ag-shell"],
+          collectIds(ntTree).filter((id) => /^nt-(ag|chip)-/.test(id)),
+          ["nt-chip-claude", "nt-chip-codex", "nt-chip-omo", "nt-ag-shell"],
           "Each installed agent is a chip or a menu row, never both"
         );
-        clickElement(ntTree, "nt-qk-omo");
+        clickElement(ntTree, "nt-chip-omo");
         assert.equal(ntView.agent, "omo");
         assert.equal(ntView.showAgents, false, "A chip closes the menu");
 
@@ -292,7 +292,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
             const nt6Tree = nt6View.render(nt6Cx);
             const nt6Ids = collectIds(nt6Tree);
-            assert.ok(nt6Ids.includes("nt-qk-omo") && !nt6Ids.includes("nt-ag-omo"), "The fifth agent is a chip");
+            assert.ok(nt6Ids.includes("nt-chip-omo") && !nt6Ids.includes("nt-ag-omo"), "The fifth agent is a chip");
             assert.ok(nt6Ids.includes("nt-ag-goose") && nt6Ids.includes("nt-ag-aider"), "The menu lists the others");
             clickElement(nt6Tree, "nt-ag-goose");
             assert.equal(nt6View.agent, "goose");
@@ -1640,21 +1640,21 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
       // Claude and Codex are one click away without opening any picker; overflow stays behind "All agents".
       let ids = collectIds(view.render(cx));
-      assert.ok(ids.includes("nt-qk-claude") && ids.includes("nt-qk-codex"), "Footer shows Claude and Codex chips");
+      assert.ok(ids.includes("nt-chip-claude") && ids.includes("nt-chip-codex"), "Footer shows Claude and Codex chips");
       assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "All agents stays collapsed");
-      clickElement(view.render(cx), "nt-qk-codex");
+      clickElement(view.render(cx), "nt-chip-codex");
       assert.equal(view.agent, "codex", "Chip click selects the agent");
       assert.equal(view.showAgents, false, "Chip click does not open the picker");
       assert.equal(launched(), before, "Chip click never launches");
 
       // ⌘1 picks the first chip; the shortcut is not a launch either.
       pressKey(view.render(cx), null, "1", { cmd: true });
-      const firstChip = view.getQuickAgents()[0].id;
+      const firstChip = view.launchAgents().chips[0].id;
       assert.equal(view.agent, firstChip, "⌘1 selects the first quick agent");
       assert.equal(launched(), before, "⌘1 never launches");
 
       // Ctrl+2 works on macOS too; other Ctrl/⌘ chords (IME, editing, ⌘⌃1, ⌘4) fall through untouched.
-      const secondChip = view.getQuickAgents()[1].id;
+      const secondChip = view.launchAgents().chips[1].id;
       assert.ok(pressKey(view.render(cx), null, "2", { ctrl: true })._stopped, "Ctrl+2 is consumed");
       assert.equal(view.agent, secondChip, "Ctrl+2 selects the second quick agent");
       for (const [key, mods] of [
@@ -1676,7 +1676,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.equal(view.agent, "shell", "End + Enter in All agents picks Shell");
       const ovTree = view.render(cx);
       ids = collectIds(ovTree);
-      for (const a of view.getQuickAgents()) assert.ok(ids.includes(`nt-qk-${a.id}`), `Chip ${a.id} stays mounted`);
+      for (const a of view.launchAgents().chips)
+        assert.ok(ids.includes(`nt-chip-${a.id}`), `Chip ${a.id} stays mounted`);
       assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "Overflow toggle stays mounted");
       assert.ok(
         collectText(findById(ovTree, "nt-agent-toggle").node).join(" ").includes("Shell"),
@@ -1687,7 +1688,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       // A chip click while All agents is open applies the choice and closes the picker.
       clickElement(view.render(cx), "nt-agent-toggle");
       assert.equal(view.showAgents, true);
-      clickElement(view.render(cx), "nt-qk-claude");
+      clickElement(view.render(cx), "nt-chip-claude");
       assert.equal(view.agent, "claude");
       assert.equal(view.showAgents, false, "Chip click closes the All agents picker");
 
@@ -2132,11 +2133,13 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         await flushAsync();
         phTree = phView.render(phCx);
         phView._viewW = 328;
-        const slimHome = phView.render(phCx);
-        const launchTarget = drv.findById(slimHome, "ph-launch-target").node;
-        assert.ok(collectIds(launchTarget).includes("ph-cta-start"));
-        assert.ok(!collectIds(launchTarget).includes("ph-trigger-agent"));
-        assert.ok("w_full" in nodeProps(launchTarget), "Start has a full-width row of its own");
+        const slimIds = collectIds(phView.render(phCx));
+        assert.ok(
+          slimIds.includes("ph-start") &&
+            slimIds.includes("ph-agent-toggle") &&
+            !slimIds.some((id) => id.startsWith("ph-chip-")),
+          "Without room for chips the agent control is a dropdown"
+        );
         phView._viewW = 820;
         assert.ok(!collectIds(phTree).includes("ph-trigger-base"), "Local mode has no base branch to pick");
         clickElement(phTree, "ph-mode-worktree");
@@ -2162,10 +2165,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
         clickElement(phView.render(phCx), "ph-base-origin/main");
         phView.branchInput.set_value("feat/ph-launch");
-        clickElement(phView.render(phCx), "ph-cta-start");
+        clickElement(phView.render(phCx), "ph-start");
         await flushAsync();
         const prepCall = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
-        assert.ok(prepCall, "(22): ph-cta-start invokes workspace.prepare_thread");
+        assert.ok(prepCall, "(22): ph-start invokes workspace.prepare_thread");
         assert.equal(
           prepCall.params?.base_ref,
           "refs/remotes/origin/main",
@@ -2176,7 +2179,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         core.openProjectHome(acmeProj.projectId, { bindingKey: "local::/Users/tester/acme" });
         phRpcCalls.length = 0;
         phView.branchInput.set_value("feat/existing");
-        clickElement(phView.render(phCx), "ph-cta-start");
+        clickElement(phView.render(phCx), "ph-start");
         await flushAsync();
         const attachCall = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
         assert.equal(attachCall?.params?.folder, "/Users/tester/acme/.worktrees/wt-1");
@@ -2848,12 +2851,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         phTree = phView.render(phCx);
         const phAgentPopIds = collectIds(phTree);
         assert.ok(
-          phAgentPopIds.includes("ph-ag-claude") &&
-            phAgentPopIds.includes("ph-ag-codex") &&
-            phAgentPopIds.includes("ph-ag-omo") &&
+          phAgentPopIds.includes("ph-chip-claude") &&
+            phAgentPopIds.includes("ph-chip-codex") &&
+            phAgentPopIds.includes("ph-chip-omo") &&
             phAgentPopIds.includes("ph-ag-shell") &&
-            !phAgentPopIds.includes("ph-ag-agy"),
-          "Project Home agent popover shows installed agents + shell only"
+            !phAgentPopIds.some((id) => /^ph-(chip|ag)-agy$/.test(id)),
+          "Each installed agent is a chip and the menu adds Shell"
         );
         const rootKd = nodeHandler(phTree, "keydown");
         assert.equal(typeof rootKd, "function");
@@ -2881,12 +2884,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         ];
         phView.popover = null;
         const baseWrapTree = phView.render(phCx);
-        for (const wrapId of [
-          "ph-pop-wrap-machine",
-          "ph-pop-wrap-agent",
-          "ph-pop-wrap-base",
-          "ph-pop-wrap-worktrees",
-        ]) {
+        for (const wrapId of ["ph-pop-wrap-machine", "ph-agent-pop", "ph-pop-wrap-base", "ph-pop-wrap-worktrees"]) {
           const wrapNode = findById(baseWrapTree, wrapId).node;
           assert.equal(nodeTag(wrapNode), "Popup", `${wrapId} uses native gpui-base Popup`);
         }
@@ -2923,10 +2921,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
 
         // on_mouse_down_out closes same trigger without reopening on click, and switches cleanly to another trigger
-        clickElement(phView.render(phCx), "ph-trigger-agent");
+        clickElement(phView.render(phCx), "ph-agent-toggle");
         assert.equal(phView.popover, "agent", "Clicking agent trigger opens agent popover");
         const agPopTree = phView.render(phCx);
-        const agWrap = findById(agPopTree, "ph-pop-wrap-agent").node;
+        const agWrap = findById(agPopTree, "ph-agent-pop").node;
         const agContentWrap = nodeProps(agWrap)?.content;
         assert.equal(
           typeof nodeHandler(agContentWrap, "mousedown_out"),
@@ -2935,7 +2933,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         nodeHandler(agContentWrap, "mousedown_out")({}, phCx);
         assert.equal(phView.popover, null, "on_mouse_down_out closes active popover");
-        clickElement(phView.render(phCx), "ph-trigger-agent");
+        clickElement(phView.render(phCx), "ph-agent-toggle");
         assert.equal(phView.popover, null, "Clicking same trigger immediately after on_mouse_down_out does not reopen");
         nodeHandler(agContentWrap, "mousedown_out")({}, phCx);
         clickElement(phView.render(phCx), "ph-trigger-base");
@@ -2948,9 +2946,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         // A picker opens on the value in use, so Enter changes nothing by itself.
         phView.popover = null;
         phView.agent = "codex";
+        phView._viewW = 328;
         core.setInputFocusTracked(phView.branchInput, false);
         core.setInputFocusTracked(phView.titleInput, false);
-        clickElement(phView.render(phCx), "ph-trigger-agent");
+        clickElement(phView.render(phCx), "ph-agent-toggle");
         nodeHandler(phView.render(phCx), "keydown")({ key: "enter" }, phCx);
         assert.equal(phView.agent, "codex", "Opening the agent menu and pressing Enter keeps the agent");
         assert.equal(phView.popover, null);
@@ -3200,16 +3199,21 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const grpOrderIds = [...phU2View.groupThreadRows(grpBuckets.all).map((g) => g.id)];
         assert.deepEqual(grpOrderIds, ["attn", "threads", "settled"], "Threads group in the sidebar's order");
         assert.equal(grpBuckets.all.find((r) => r.tabId === "tb-g-working").view.badge?.id, "working");
-        assert.ok(!collectIds(phU2View.render(phU2Cx)).includes("ph-modified"), "A clean checkout has no mark");
+        assert.ok(!collectIds(phU2View.render(phU2Cx)).includes("ph-shares-changes"), "A clean checkout has no mark");
         const setDirty = (dirty) =>
           core.mutateState((d) => {
             d.gitCache["local::/Users/tester/app"].dirty = dirty;
           });
         setDirty(true);
         assert.ok(
-          collectText(findById(phU2View.render(phU2Cx), "ph-modified").node).includes(core.t("projectHome.modified")),
-          "The current checkout says it has uncommitted changes"
+          collectText(findById(phU2View.render(phU2Cx), "ph-shares-changes").node).includes(
+            core.t("newThread.sharesChanges")
+          ),
+          "The current checkout says its uncommitted changes are shared"
         );
+        core.setRememberedWorktreeMode(null, "/Users/tester/app", "worktree");
+        assert.ok(!collectIds(phU2View.render(phU2Cx)).includes("ph-shares-changes"), "A worktree shares nothing");
+        core.setRememberedWorktreeMode(null, "/Users/tester/app", "local");
         setDirty(false);
         const grpTree = phU2View.render(phU2Cx);
         const thScrollNode = findById(grpTree, "ph-page").node;
@@ -3313,13 +3317,13 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           []
         );
         phU2View.agentsProbed = true;
-        phU2View._viewW = 1024;
-        phU2View._viewH = 356; // 168px are left under the triggers, less Shell or the fetch row
+        phU2View._viewW = 400; // the agent control is a dropdown
+        phU2View._viewH = 372; // 152px are left under the launch bar, less Shell or the fetch row
         phU2View.popover = "agent";
         const shortAgTree = phU2View.render(phU2Cx);
-        const shortAgContent = nodeProps(findById(shortAgTree, "ph-pop-wrap-agent").node)?.content;
+        const shortAgContent = nodeProps(findById(shortAgTree, "ph-agent-pop").node)?.content;
         const shortAgScroll = findById(shortAgContent, "ph-pop-agent-scroll").node;
-        assert.equal(nodeProps(shortAgScroll)?.h, 127, "Short-viewport agent popover scrolls inside the pane");
+        assert.equal(nodeProps(shortAgScroll)?.h, 111, "Short-viewport agent popover scrolls inside the pane");
         assert.ok("overflow_y_scroll" in (nodeProps(shortAgScroll) || {}), "Agent menu scrolls");
         core.updateSettings({
           pinnedAgentsByMachine: prevPinsShort || {},
@@ -3332,7 +3336,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const shortBaseContent = nodeProps(findById(shortBaseTree, "ph-pop-wrap-base").node)?.content;
         const shortBaseScroll = findById(shortBaseContent, "ph-pop-base-scroll").node;
         assert.ok(shortBaseScroll, "Worktree mode short-viewport renders ph-pop-base-scroll");
-        assert.equal(nodeProps(shortBaseScroll)?.h, 127, "Short-viewport base popover scrolls inside the pane");
+        assert.equal(nodeProps(shortBaseScroll)?.h, 111, "Short-viewport base popover scrolls inside the pane");
         assert.ok("overflow_y_scroll" in (nodeProps(shortBaseScroll) || {}), "Base picker scrolls");
 
         for (let i = 0; i < 20; i++) {

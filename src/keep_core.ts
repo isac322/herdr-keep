@@ -3,7 +3,7 @@
 
 import { div, svg, image } from "gpui-kit";
 import type { Color, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, Popup } from "gpui-base";
 import type { ScrollHandle } from "gpui-base";
 import * as fs from "fs/promises";
 import { MESSAGES, SUPPORTED_LOCALES, normalizeLocale } from "./keep_i18n.ts";
@@ -207,6 +207,8 @@ import {
   zedSectionHead,
   zedEmpty,
   zedCheckbox,
+  zedTile,
+  branchMark,
   zedConfirm,
   zedFocusOrder,
   listCursorIndex,
@@ -390,6 +392,8 @@ export {
   zedSectionHead,
   zedEmpty,
   zedCheckbox,
+  zedTile,
+  branchMark,
   zedConfirm,
   zedFocusOrder,
   listCursorIndex,
@@ -1497,29 +1501,16 @@ export function shellAgentDef(c: ThemePalette): AgentDef {
   return { id: "shell", name: t("newThread.shell"), icon: I("terminal"), tint: true, color: c.muted };
 }
 
-/** Rows of `renderAgentMenu` in keyboard order; "more" is the row that unfolds unpinned agents. */
-export function agentMenuKeys(
-  { pinned, more }: { pinned: readonly AgentDef[]; more: readonly AgentDef[] },
-  showMore: boolean
-): string[] {
-  const keys = pinned.map((a) => a.id);
-  if (more.length > 0) keys.push("more");
-  if (showMore) keys.push(...more.map((a) => a.id));
-  keys.push("shell");
-  return keys;
+/** Rows of `renderAgentMenu` in keyboard order. */
+export function agentMenuKeys(agents: readonly AgentDef[]): string[] {
+  return [...agents.map((a) => a.id), "shell"];
 }
 
-/**
- * Agent picker of New thread and Project home. Rows have the id `<idPrefix>-<agent>`. Agents scroll
- * once the menu would be taller than `maxH`; Shell stays in view below them.
- */
 export function renderAgentMenu(
   c: ThemePalette,
   {
     idPrefix,
-    pinned,
-    more = [],
-    showMore = false,
+    agents,
     current,
     cursor,
     shortcut,
@@ -1527,14 +1518,10 @@ export function renderAgentMenu(
     scroll,
     maxH,
     onPick,
-    onToggleMore = null,
     onHover = null,
   }: {
     idPrefix: string;
-    pinned: readonly AgentDef[];
-    /** Agents behind a row that unfolds them; needs `onToggleMore`. */
-    more?: readonly AgentDef[];
-    showMore?: boolean;
+    agents: readonly AgentDef[];
     current: string;
     /** Key under the arrow keys, see `agentMenuKeys`. */
     cursor: string | null;
@@ -1543,7 +1530,6 @@ export function renderAgentMenu(
     scroll: ScrollHandle | null;
     maxH: number;
     onPick: (id: string, cx: Context) => void;
-    onToggleMore?: ((cx: Context) => void) | null;
     onHover?: ((key: string, hovered: boolean, cx: Context) => void) | null;
   }
 ): Element {
@@ -1560,26 +1546,7 @@ export function renderAgentMenu(
       onClick: (_e, cx) => onPick(a.id, cx),
       onHover: hover(a.id),
     });
-  const rows = pinned.map(row);
-  if (more.length > 0) {
-    rows.push(
-      zedMenuRow(c, {
-        id: `${idPrefix}-more-toggle`,
-        role: "button",
-        label: t("agents.moreCount", { count: more.length }),
-        icon: "more-horizontal",
-        trailing: svg(I(showMore ? "chevron-up" : "chevron-down"))
-          .size(UI.iconSm)
-          .flex_none()
-          .text_color(c.dim),
-        cursor: cursor === "more",
-        meta: { expanded: showMore },
-        onClick: (_e, cx) => onToggleMore?.(cx),
-        onHover: hover("more"),
-      })
-    );
-    if (showMore) rows.push(...more.map(row));
-  }
+  const rows = agents.map(row);
   const shell = row(shellAgentDef(c));
   if (rows.length === 0) return zedMenuList([shell]);
   const room = Math.max(UI.listRowH * 2, maxH - 2 * UI.menuPadY - UI.listRowH - 5);
@@ -1594,9 +1561,284 @@ export function renderAgentMenu(
   ]);
 }
 
-/** Beside a checkout with uncommitted changes, in both launchers: a thread in the current checkout shares them. */
-export function modifiedPill(c: ThemePalette, id: string): Element {
-  return zedPill(c, { id, label: t("projectHome.modified"), size: "xs", tooltip: t("projectHome.dirtyFiles") });
+/** One-click agent chips in a launch bar, at most. */
+const LAUNCH_CHIP_LIMIT = 5;
+/** A chip around its name, with the gap after it: 8 + 14px icon + 6 + name + 8 + 4. */
+const LAUNCH_CHIP_PAD_W = 40;
+const LAUNCH_START_W = 88;
+/** What the menu button grows by when it names the chosen agent. */
+const LAUNCH_NAMED_MENU_W = 115;
+/** Height of `renderLaunchBar`: two rows of controls. */
+export const LAUNCH_BAR_H = 2 * UI.ctlH + 8;
+
+/**
+ * Agents of a launch bar `width` wide. Chips are the first ones that fit with their full names; the menu
+ * holds only the others. When the chosen agent has no chip, the menu button names it and takes its room.
+ * With room for one chip or none, the button alone is the control: a dropdown.
+ */
+export function splitLaunchAgents(
+  agents: readonly AgentDef[],
+  current: string,
+  width: number
+): { chips: readonly AgentDef[]; menu: readonly AgentDef[] } {
+  const all = agents.slice(0, LAUNCH_CHIP_LIMIT);
+  const fitting = (room: number): readonly AgentDef[] => {
+    let left = room;
+    const end = all.findIndex((a) => {
+      left -= LAUNCH_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.03;
+      return left < 0;
+    });
+    return end < 0 ? all : all.slice(0, end);
+  };
+  const room = width - LAUNCH_START_W - UI.ctlH - 8;
+  let chips = fitting(room);
+  if (!chips.some((a) => a.id === current)) chips = fitting(room - LAUNCH_NAMED_MENU_W);
+  if (chips.length < Math.min(2, all.length)) chips = [];
+  return { chips, menu: agents.filter((a) => !chips.includes(a)) };
+}
+
+/**
+ * The controls that start a thread, the same in New thread and on Project home. First row: which checkout,
+ * then `where`. Second row: which agent, then Start. Nothing in either row moves Start.
+ */
+export function renderLaunchBar(
+  c: ThemePalette,
+  {
+    id,
+    mode,
+    modeEnabled,
+    modeHint,
+    onMode,
+    where,
+    chips,
+    agent,
+    shortcut,
+    menuHint,
+    menuOpen,
+    onMenu,
+    menuAnchor,
+    menu,
+    onAgent,
+    enabled = true,
+    startLabel,
+    busy,
+    canStart,
+    onStart,
+  }: {
+    /** Prefix of the ids: `-mode`, `-chip-<agent>`, `-agent-toggle`, `-start`. */
+    id: string;
+    mode: "local" | "worktree";
+    modeEnabled: boolean;
+    /** What the choice means, or why there is none. */
+    modeHint: string;
+    onMode: (mode: "local" | "worktree", cx: Context) => void;
+    where: ReadonlyArray<Element | null>;
+    chips: readonly AgentDef[];
+    agent: AgentDef;
+    shortcut: (id: string) => string | null;
+    menuHint: string;
+    menuOpen: boolean;
+    onMenu: (cx: Context) => void;
+    menuAnchor: "top_left" | "top_right" | "bottom_right";
+    /** The open menu, else null. */
+    menu: Element | null;
+    onAgent: (id: string, cx: Context) => void;
+    enabled?: boolean;
+    startLabel: string;
+    busy: boolean;
+    canStart: boolean;
+    onStart: (cx: Context) => void;
+  }
+): Element {
+  const chip = (def: AgentDef): Element => {
+    const on = def.id === agent.id;
+    const key = shortcut(def.id);
+    return zedTab(
+      h_flex()
+        .flex_none()
+        .h(UI.ctlH)
+        .px(8)
+        .gap(6)
+        .items_center()
+        .bg(on ? c.selected : "#00000000")
+        .hover((sh) => {
+          if (!on && enabled) sh.bg(c.hover);
+        })
+        .tooltip(key ? t("common.withKey", { name: def.name, key }) : def.name)
+        .child(
+          div()
+            .flex_none()
+            .child(renderAgentIcon(def, UI.icon, { c }))
+        )
+        .child(
+          flexTruncateText(def.name, {
+            size: UI.fsControl,
+            weight: "medium",
+            color: !enabled ? c.disabled : on ? c.accentText : c.muted,
+            flex: false,
+          })
+        ),
+      {
+        id: `${id}-chip-${def.id}`,
+        label: def.name,
+        selected: on,
+        enabled,
+        cursorPointer: enabled,
+        onClick: (_e, cx) => onAgent(def.id, cx),
+      }
+    );
+  };
+  const named = !chips.some((a) => a.id === agent.id);
+  const menuButton = zedInteractive(
+    h_flex()
+      .flex_none()
+      .h(UI.ctlH)
+      .min_w(UI.ctlH)
+      .px(named ? 8 : 6)
+      .gap(6)
+      .items_center()
+      .justify_center()
+      .bg(menuOpen ? c.hover : named ? c.selected : "#00000000")
+      .hover((sh) => {
+        if (enabled && !menuOpen && !named) sh.bg(c.hover);
+      })
+      .tooltip(menuHint)
+      .when(!named, (el) =>
+        el.child(
+          svg(I("more-horizontal"))
+            .size(UI.icon)
+            .text_color(enabled ? c.muted : c.disabled)
+        )
+      )
+      .when(named, (el) =>
+        el
+          .child(
+            div()
+              .flex_none()
+              .child(renderAgentIcon(agent, UI.icon, { c }))
+          )
+          .child(
+            flexTruncateText(agent.name, {
+              size: UI.fsControl,
+              weight: "medium",
+              color: enabled ? c.accentText : c.disabled,
+              flex: false,
+              maxW: 96,
+            })
+          )
+          .child(
+            svg(I(menuOpen ? "chevron-up" : "chevron-down"))
+              .size(UI.iconXs)
+              .flex_none()
+              .text_color(c.dim)
+          )
+      ),
+    {
+      id: `${id}-agent-toggle`,
+      role: "button",
+      label: `${t("newThread.chooseAgent")} · ${agent.name}`,
+      meta: { expanded: menuOpen },
+      enabled,
+      cursorPointer: enabled,
+      onClick: (_e, cx) => onMenu(cx),
+    }
+  );
+  return v_flex()
+    .id(`${id}-launch`)
+    .w_full()
+    .min_w(0)
+    .gap(8)
+    .child(
+      h_flex()
+        .w_full()
+        .min_w(0)
+        .h(UI.ctlH)
+        .gap(8)
+        .items_center()
+        .child(
+          h_flex()
+            .id(`${id}-mode-slot`)
+            .flex_none()
+            .when(!modeEnabled, (el) => el.tooltip(modeHint))
+            .child(
+              zedSeg(
+                c,
+                `${id}-mode`,
+                [
+                  {
+                    value: "local",
+                    label: t("newThread.modeLocalShort"),
+                    tooltip: modeEnabled ? modeHint : null,
+                  },
+                  {
+                    value: "worktree",
+                    label: t("newThread.modeWorktreeShort"),
+                    tooltip: modeEnabled ? modeHint : null,
+                  },
+                ],
+                mode,
+                onMode,
+                { enabled: modeEnabled }
+              )
+            )
+        )
+        .children(where.filter((el) => el !== null))
+    )
+    .child(
+      h_flex()
+        .w_full()
+        .min_w(0)
+        .h(UI.ctlH)
+        .gap(4)
+        .items_center()
+        .when(chips.length > 0, (row) =>
+          row.child(
+            h_flex()
+              .id(`${id}-chips`)
+              .flex_initial()
+              .min_w(0)
+              .h_full()
+              .gap(4)
+              .items_center()
+              .overflow_hidden()
+              .children(chips.map(chip))
+          )
+        )
+        // Outside the clipping chip row, so it is always in view.
+        .child(
+          Popup.new(`${id}-agent-pop`, menuButton)
+            .flex_none()
+            .anchor(menuAnchor)
+            .when(menu !== null, (p) => p.content(menu!))
+        )
+        .child(div().flex_1())
+        .child(
+          zedBtn(c, {
+            id: `${id}-start`,
+            label: startLabel,
+            icon: "play",
+            kbd: "↵",
+            variant: "primary",
+            minW: LAUNCH_START_W,
+            busy,
+            disabled: !canStart,
+            onClick: (_e, cx) => onStart(cx),
+          })
+        )
+    );
+}
+
+/** Beside the checkout choice of a launch bar while the current checkout has uncommitted changes. */
+export function sharedChangesNote(c: ThemePalette, id: string): Element {
+  return h_flex()
+    .id(id)
+    .flex_initial()
+    .min_w(0)
+    .gap(6)
+    .items_center()
+    .tooltip(t("projectHome.dirtyFiles"))
+    .child(svg(I("file-diff")).size(UI.iconSm).flex_none().text_color(c.muted))
+    .child(flexTruncateText(t("newThread.sharesChanges"), { size: UI.fsSub, color: c.fg, flex: false }));
 }
 
 /** A folder with the home directory written as `~`. */
@@ -15464,6 +15706,7 @@ export function renderKeepLayoutRequiredDialog(
   return zedDialogFrame(c, {
     id,
     width: showSecondaryLook ? 480 : 420,
+    centered: true,
     onClose,
     focusHandle,
     onKeyDown: (ev) => {

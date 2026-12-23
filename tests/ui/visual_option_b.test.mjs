@@ -207,6 +207,12 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal(nodeProps(barUnfocused).bg, c.inputBg, "zedInputBar is a tonal field");
         const focusLine = (bar) => nodeChildren(bar).find((n) => nodeProps(n)?.border_b === 2);
         assert.equal(focusLine(barUnfocused), undefined, "unfocused zedInputBar has no focus line");
+        assert.ok(
+          nodeChildren(barUnfocused).some(
+            (n) => nodeProps(n).border_b === 1 && nodeProps(n).border_color === c.fieldLine
+          ),
+          "a field at rest keeps a 1px bottom line, which a button never has"
+        );
         assert.ok(findById(barUnfocused, "optb-lead"), "zedInputBar renders leading slot");
         assert.ok(findById(barUnfocused, "optb-trail"), "zedInputBar renders truthy trailing items");
 
@@ -214,7 +220,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         const searchBar = () =>
           core.zedInputBar(c, { id: "optb-search", input: barInput, cx: barCx, placeholderIcon: "search" });
         const [emptyIcon, ...emptyRest] = nodeChildren(searchBar());
-        assert.equal(emptyRest.length, 1, "an empty search bar holds the icon and the input");
+        assert.equal(emptyRest.length, 2, "an empty search bar holds the icon, the input and the bottom line");
         let focusCalls = 0;
         let stopped = 0;
         const realFocus = barInput.focus;
@@ -224,7 +230,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal(focusCalls, 1, "pressing the search icon focuses the input");
         assert.equal(stopped, 1, "the press does not reach an ancestor that would take the focus");
         barInput.set_value("x");
-        assert.equal(nodeChildren(searchBar()).length, 2, "a search bar with text keeps its icon");
+        assert.equal(nodeChildren(searchBar()).length, 3, "a search bar with text keeps its icon");
         barInput.set_value("");
 
         let notifyCount = 0;
@@ -270,9 +276,13 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         });
         assert.equal(nodeProps(fieldDefault).rounded, 0, "zedInputField uses rounded(0)");
         assert.equal(nodeProps(fieldDefault).bg, c.inputBg, "zedInputField is a tonal field");
-        assert.equal(nodeProps(fieldDefault).border_color, c.focusBorder, "focused zedInputField draws the focus line");
+        assert.equal(
+          nodeProps(focusLine(fieldDefault)).border_color,
+          c.focusBorder,
+          "focused zedInputField draws the focus line"
+        );
         const fieldQuietFocused = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: true });
-        assert.equal(nodeProps(fieldQuietFocused).border_b, 2, "focused quiet zedInputField keeps the 2px bottom line");
+        assert.ok(focusLine(fieldQuietFocused), "focused quiet zedInputField keeps the 2px bottom line");
         // Z: dialog bars sit on the overlay rung of the size ladder with no fill; the foot is separated
         // by a 1px top border and holds standard buttons inside the dialog's inset.
         const head = core.zedDlgHead(c, { title: "Z", onClose: () => {} });
@@ -295,8 +305,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.ok(core.UI.dlgHeadH > core.UI.ctlH, "overlay bars stay taller than the controls inside them");
         const fieldQuiet = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: false });
         assert.equal(nodeProps(fieldQuiet).bg, "#00000000", "quiet unfocused zedInputField uses transparent bg");
-        assert.equal(nodeProps(fieldQuiet).border_b, 2, "quiet zedInputField reserves the focus line's space");
-        assert.equal(nodeProps(fieldQuiet).border_color, "#00000000", "the reserved line is invisible without focus");
+        assert.equal(nodeChildren(fieldQuiet).length, 1, "an unfocused quiet zedInputField has no line");
         silentInput.release();
 
         // 2. zedPopupFrame uses 0px corners, border_1, and top rim highlight (in all popup mods)

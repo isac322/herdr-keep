@@ -9,6 +9,7 @@ import {
   t,
   activityColor,
   zedVRule,
+  branchMark,
   createViewScope,
   zedIconBtn,
   zedBtn,
@@ -419,7 +420,7 @@ export default class KeepSubtabs extends View {
         if (!showRightFileZone || this._barWidth <= 0) return false;
         let sessChildrenW = 0;
         for (const ch of children) sessChildrenW += this._childWidths[ch.address] || 110;
-        const sessNaturalW = this._mainAnchorWidth + (children.length > 0 ? 13 + sessChildrenW : 0) + 16;
+        const sessNaturalW = this._mainAnchorWidth + (children.length > 0 ? 21 + sessChildrenW : 0) + 16;
         let filesNaturalW = 0;
         for (const ft of openFiles) {
           filesNaturalW += this._fileTabWidths[fileTabKey(ft.path, ft.machine)] || 138;
@@ -440,7 +441,7 @@ export default class KeepSubtabs extends View {
         return { label, context: context !== label ? context : null };
       });
       // Names share the strip while it is theirs alone; beside open files they stay short. A tab adds
-      // its padding, dot and context to the name, and the open tab and a hovered one each add their two buttons.
+      // its padding, dot and context to the name.
       const nameMaxW =
         showRightFileZone || this._availSlotWidth <= 0
           ? 138
@@ -449,7 +450,7 @@ export default class KeepSubtabs extends View {
               tabTexts.map(({ label }) => estimateTextW(label, UI.fsControl)),
               tabTexts.reduce(
                 (room, { context }) => room - 36 - (context ? 20 + Math.min(96, estimateTextW(context)) : 0),
-                this._availSlotWidth - 88
+                this._availSlotWidth
               ),
               138,
               240
@@ -706,7 +707,7 @@ export default class KeepSubtabs extends View {
           }
         })
         .child(mainAnchor)
-        .when(children.length > 0, (el) => el.child(zedVRule(c, { mx: 6 }).id("subtabs-anchor-divider")))
+        .when(children.length > 0, (el) => el.child(branchMark(c, "subtabs-branch")))
         .child(
           zedInteractive(h_flex().flex_1().min_w(0).h_full().items_center().on_size_change(onSlotSize), {
             id: "keep-subtabs-strip-slot",
@@ -826,7 +827,7 @@ export default class KeepSubtabs extends View {
                 children.map((child, idx) => {
                   const { label, context: contextText } = tabTexts[idx];
                   const active = shownAddr === child.address;
-                  const reveal = active || this._hoveredChildAddr === child.address;
+                  const reveal = this._hoveredChildAddr === child.address;
                   const dragLeft = this._dragActive?.targetKey === child.address && !this._dragActive.after;
                   const dragRight = this._dragActive?.targetKey === child.address && this._dragActive.after;
                   const draggingSelf = this._dragActive?.key === child.address;
@@ -835,6 +836,7 @@ export default class KeepSubtabs extends View {
                     .id(`subtab-slot-${tab.id}::${child.address}`)
                     .flex_none()
                     .h_full()
+                    .bg(c.tabGroup)
                     .on_size_change((sz, c2) => {
                       if (!sz || sz.width <= 0) return;
                       const zoom = hostZoom();
@@ -915,40 +917,39 @@ export default class KeepSubtabs extends View {
                             .child(
                               zedInteractive(
                                 div()
-                                  .flex_none()
-                                  .min_w(0)
-                                  .h(18)
-                                  .w(reveal ? 44 : 0)
+                                  // Over the end of the name so that no tab changes width under the pointer.
+                                  .absolute()
+                                  .top(0)
+                                  .bottom(0)
+                                  .right(0)
+                                  .bg(active ? c.canvas : c.hover)
                                   .opacity(reveal ? 1 : 0)
-                                  .overflow_hidden()
-                                  .spring("width", { response: 150, damping: 1 })
                                   .transition("opacity", { duration: 110, easing: "ease-out" })
                                   .child(
                                     h_flex()
                                       .id(`subtab-actions-${idx}`)
-                                      .w(44)
-                                      .h(18)
-                                      .pl(6)
+                                      .h_full()
+                                      .px(4)
                                       .flex_none()
                                       .items_center()
                                       .justify_end()
                                       .gap(2)
                                       .child(
-                                        zedHoverGroup(active ? null : `subtab-child-${idx}`, () =>
+                                        zedHoverGroup(`subtab-child-${idx}`, () =>
                                           zedIconBtn(c, {
                                             id: `subtab-detach-${idx}`,
                                             icon: "arrow-up-right",
                                             tip: t("subtabs.detachTip"),
                                             size: "xs",
                                             onClick: () => {
-                                              if (active || this._hoveredChildAddr === child.address)
+                                              if (this._hoveredChildAddr === child.address)
                                                 detachChild(tab.id, child.address);
                                             },
                                           })
                                         )
                                       )
                                       .child(
-                                        zedHoverGroup(active ? null : `subtab-child-${idx}`, () =>
+                                        zedHoverGroup(`subtab-child-${idx}`, () =>
                                           zedIconBtn(c, {
                                             id: `subtab-kill-${idx}`,
                                             icon: isSubAgentRunning(child) ? "circle-stop" : "x",
@@ -957,8 +958,7 @@ export default class KeepSubtabs extends View {
                                             iconSize: isSubAgentRunning(child) ? 14 : undefined,
                                             confirmRequired: true,
                                             onClick: () => {
-                                              if (active || this._hoveredChildAddr === child.address)
-                                                stopSubAgent(tab.id, child);
+                                              if (this._hoveredChildAddr === child.address) stopSubAgent(tab.id, child);
                                             },
                                           })
                                         )

@@ -30,7 +30,7 @@
     "hover": "#dde3ed",
     "selected": "#d5e2f7",
     "border": "#dde2ec",
-    "input": "#e6eaf1",
+    "input": "#f2f4f8",
     "foreground": "#111827",
     "muted": "#3f4957",
     "dim": "#525965",
@@ -42,6 +42,7 @@
     "solid_foreground": "#ffffff",
     "working": "#0369a1",
     "blocked": "#92400e",
+    "blocked_surface": "#fbdf9d",
     "done": "#065f46",
     "idle": "#525965",
     "unknown": "#3f4957"

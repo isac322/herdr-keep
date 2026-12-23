@@ -1255,7 +1255,7 @@ describe("UI SDK primitives & QA bridge", () => {
       const m = await track("keep-project-home");
       const snap = await assertSnap(m, "keep-project-home", 3);
       assert.equal((await m.act({ id: "ph-active-input", action: "type", text: "feat-branch" })).ok, true);
-      assert.ok(snap.nodes.some((n) => n.id === "ph-cta-start"));
+      assert.ok(snap.nodes.some((n) => n.id === "ph-start"));
       drv.core.closeProjectHome();
     }
 
@@ -1268,7 +1268,14 @@ describe("UI SDK primitives & QA bridge", () => {
       m.view.machine = loc.on ?? null;
       m.view.statusLines = ["M  src/keep_ui.ts"];
       m.view.files = [
-        { path: "", code: "M", adds: 1, dels: 0, maxNo: 1, lines: [{ kind: "+", no: 1, text: "added line" }] },
+        {
+          path: "",
+          code: "M",
+          adds: 1,
+          dels: 0,
+          maxNo: 1,
+          lines: [{ kind: "+", oldNo: 0, newNo: 1, text: "added line" }],
+        },
       ];
       m.view.loadedLocKey = m.view.diffLocKey(loc.cwd, loc.on);
       const snap = await assertSnap(m, "keep-diff", 2, false);
