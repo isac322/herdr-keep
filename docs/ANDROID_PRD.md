@@ -83,6 +83,7 @@ The daemon owns thread state. The app never keeps its own version of it.
 | C2 | The SSH key needs a fingerprint or the screen lock. One unlock covers connecting to several machines in a row. | Device QA |
 | C3 | Background alerts are on by default: the app stays connected and notifies when a thread needs you or finishes. | Test |
 | C4 | Android has its own versions and releases, independent of desktop. | Test |
+| C5 | A phone without secure hardware still connects. The key stays in software-backed Android Keystore, and the Machines screen warns about it. *This is the one exception to I11.* | Review |
 
 ## 4. Working defaults
 
@@ -116,7 +117,6 @@ Do not settle these in code; the owner decides.
 
 - **Key bar layout.** Five layouts ship as a setting so that the owner can compare them in daily use: Current, Grid, Ring, Pills and Rail. Keep all of them working until one is chosen.
 - **A working thread whose helper needs approval.** It stays in Working, as on desktop, and the Working header shows the approval mark. The alternative is to move it to the top, because S1 puts threads that need you first.
-- **Phones without secure hardware.** Android then keeps the key in software. The app warns and still connects, which is weaker than I11. The alternative is to refuse.
 
 ## 7. Out of scope for now
 

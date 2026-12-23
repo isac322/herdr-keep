@@ -27,7 +27,7 @@ Read [docs/ANDROID_PRD.md](../../docs/ANDROID_PRD.md) before you plan any change
 | 8 | Terminal and app gestures do not conflict: scrolling or selecting never opens the sidebar, and selection and links are handled inside the terminal. | Reading output is the most common gesture. |
 | 9 | Folded and unfolded are both first class: same features, and wide screens are not wasted on needless full-screen switches. | A foldable changes posture in the middle of a task. |
 | 10 | State is legible and distinguishable in every theme: selection, category, notices. Machine marks appear only with two or more machines. | State is read at a glance; marks with one machine are noise. |
-| 11 | The private key never leaves the device's secure hardware. One key serves all machines, and one authentication is reused for a while. A changed host key is never trusted automatically. | The key opens a shell on every machine. |
+| 11 | The private key never leaves the device's secure hardware. (Phones without it: PRD C5.) One key serves all machines, and one authentication is reused for a while. A changed host key is never trusted automatically. | The key opens a shell on every machine. |
 | 12 | No third party between the phone and the user's machines: no relay, and no usage collection without consent. | Terminals show source code and secrets. |
 
 ## Enforcement
