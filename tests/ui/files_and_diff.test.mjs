@@ -2483,8 +2483,11 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     statusLines = modified;
     await three.view.refresh(three.cx);
     assert.equal(three.listed(), false, "a reload does not move the list");
+    clickElement(three.view.render(three.cx), "diff-files-toggle");
+    assert.equal(three.listed(), true, "the list button unfolds");
     clickElement(three.view.render(three.cx), "diff-hdr-files");
-    assert.equal(three.listed(), true);
+    assert.equal(three.listed(), false, "so does the row, once per click");
+    clickElement(three.view.render(three.cx), "diff-hdr-files");
     for (const lines of [[], modified.slice(0, 1)]) {
       statusLines = lines;
       await three.view.refresh(three.cx);

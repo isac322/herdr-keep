@@ -2866,6 +2866,7 @@ export function zedIconBtn(
     quiet = false,
     disabled = false,
     open = false,
+    edgeRight = false,
     confirmRequired = false,
     allow,
   }: {
@@ -2893,6 +2894,8 @@ export function zedIconBtn(
     disabled?: boolean;
     /** Its popup is open: the hover fill stays and the tooltip does not cover the popup. */
     open?: boolean;
+    /** Last in a column: a button without a fill moves out by its padding, so its content ends on the column's edge. */
+    edgeRight?: boolean;
     confirmRequired?: boolean;
     allow?: UiAllowFn<any>;
   }
@@ -2947,6 +2950,7 @@ export function zedIconBtn(
     .child(svg(I(icon)).w(glyph).h(glyph).text_color(fg));
   if (id) el = el.id(id);
   el = flush ? el.w(box || 38).h_full() : el.w(box).h(size === "tray" ? ICON_BTN_SIZES.tray.h : box);
+  if (edgeRight) el = el.mr(-(box - glyph) / 2);
   if (tip && !open) el = el.tooltip(tip);
   if (disabled || !onClick) return el;
   return withFocusStop(el, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }));
@@ -2975,6 +2979,7 @@ export function zedBtn(
     disabled = false,
     open = false,
     busy = false,
+    edgeRight = false,
     confirmRequired,
     allow,
   }: {
@@ -2998,6 +3003,8 @@ export function zedBtn(
     open?: boolean;
     /** Its action is running: not clickable, but it keeps its look and shows a spinner. */
     busy?: boolean;
+    /** Last in a column: a button without a fill moves out by its padding, so its content ends on the column's edge. */
+    edgeRight?: boolean;
     confirmRequired?: boolean;
     allow?: UiAllowFn<any>;
   }
@@ -3059,6 +3066,7 @@ export function zedBtn(
 
   if (id) el = el.id(id);
   el = flush ? el.h_full() : el.h(h);
+  if (edgeRight) el = el.mr(-px);
   if (minW != null) el = el.min_w(minW);
   if (maxW != null) el = el.flex_initial().min_w(0).max_w(maxW);
   if (tooltip && !open) el = el.tooltip(tooltip);
@@ -3213,8 +3221,13 @@ export function zedRailRow(
   return withFocusStop(row, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }));
 }
 
+/** The active row of a picker or a result list: the one Enter acts on. `el` must be `relative()`. */
+export function activeRowLook(c: ThemePalette, el: Element): Element {
+  return el.bg(c.selected).child(div().absolute().left(0).top(0).bottom(0).w(3).bg(c.selRail));
+}
+
 /**
- * One row of a menu or picker. `cursor` is where the arrow keys are (hover fill), `current` is the
+ * One row of a menu or picker. `cursor` is where the arrow keys are, `current` is the
  * value in use (check on the right). `icon` is an icon name or a ready element of 14px.
  */
 export function zedMenuRow(
@@ -3227,6 +3240,7 @@ export function zedMenuRow(
     iconColor = null,
     trailing = null,
     cursor = false,
+    command = false,
     current = false,
     chosen = false,
     selectable = false,
@@ -3250,9 +3264,12 @@ export function zedMenuRow(
     iconColor?: Color | null;
     /** Shortcut, count or note at 11px, or a ready element. */
     trailing?: string | number | Element | null;
+    /** The row Enter acts on: a fill and a rail. The pointer leaves only a grey fill. */
     cursor?: boolean;
+    /** The menu holds actions, not choices: its cursor is the grey fill too. */
+    command?: boolean;
     current?: boolean;
-    /** The chosen item of a list that stays open: a fill and a rail instead of a check. */
+    /** The choice of a list that stays open, where it is also the active row: it looks like `cursor`. */
     chosen?: boolean;
     /** The menu has a current value: every row keeps the check's place, so trailing text shares one edge. */
     selectable?: boolean;
@@ -3271,6 +3288,7 @@ export function zedMenuRow(
   }
 ): Element {
   const inert = disabled || readOnly;
+  const active = chosen || (cursor && !command && !inert);
   const fg = disabled ? c.disabled : readOnly ? c.muted : danger ? c.error : c.fg;
   let row = h_flex()
     .w_full()
@@ -3280,12 +3298,12 @@ export function zedMenuRow(
     .px(UI.inset)
     .gap(8)
     .items_center()
-    .bg(chosen ? c.selected : cursor && !inert ? c.hover : "#00000000")
+    .bg(cursor && command && !inert ? c.hover : "#00000000")
     .role("menu_item")
     .aria_selected(current || chosen)
     .accessibility_label(fullLabel);
-  if (!inert) row = row.hover((sh) => sh.bg(chosen ? c.selected : c.hover));
-  if (chosen) row = row.relative().child(div().absolute().left(0).top(0).bottom(0).w(3).bg(c.selRail));
+  if (!inert) row = row.hover((sh) => sh.bg(active ? c.selected : c.hover));
+  if (active) row = activeRowLook(c, row.relative());
   if (tooltip) row = row.tooltip(tooltip);
   if (typeof icon === "string") {
     const color = disabled ? c.disabled : iconColor || (danger ? c.error : c.muted);
@@ -4066,7 +4084,7 @@ export function zedSectionHead(
   }
   el = el.child(title);
   if (trailing) el = el.child(trailing);
-  if (folds && strong) el = el.child(h_flex().w(UI.iconBtn).flex_none().justify_center().child(chevron(UI.iconSm)));
+  if (folds && strong) el = el.child(h_flex().w(UI.icon).flex_none().justify_center().child(chevron(UI.iconSm)));
   if (!folds) return id ? el.id(id) : el;
   return zedDisclosureHeader(el, {
     id: id!,

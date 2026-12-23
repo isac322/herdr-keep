@@ -128,6 +128,8 @@ import {
   measuredHeight,
   formatStroke,
   shortFolder,
+  activeRowLook,
+  mixHex,
   machineIcon,
   isMacPlatform,
   safeCloseOverlay,
@@ -1982,36 +1984,42 @@ export default class KeepSettings extends View {
   /** A layout drawn small, in neutral tones: only the selected row and a waiting thread carry color. */
   renderMiniSidebarPreview(c: ThemePalette, id: (typeof SIDEBAR_PRESETS)[number]["id"]): Element {
     const bar = (color: Color, w: number, h = 3) => div().h(h).w(w).bg(color).flex_none();
+    // Mixed from the surface under them, so the lines show equally on a plain, tinted or dark one.
+    const title = (surface: Color) => mixHex(surface, c.fg, 0.36);
+    const detail = (surface: Color) => mixHex(surface, c.fg, 0.2);
     // A card is three lines tall, a row of By project two and a compact row one, as in the sidebar.
     const row = (
       w: number,
       { sel = false, rail = true, attn = false, fill = false, card = false, two = false, indent = 0 } = {}
-    ) =>
-      v_flex()
+    ) => {
+      const surface = sel ? c.selected : fill ? c.blockedSurface : c.chrome;
+      return v_flex()
         .ml(indent)
         .px(4)
         .py(card ? 3 : 2)
         .gap(2)
         .border_l(2)
         .border_color(sel && rail ? c.accent : fill ? c.blocked : "#00000000")
-        .bg(sel ? c.selected : fill ? c.blockedSurface : "#00000000")
-        .when(card, (el) => el.child(bar(c.border, 14, 2)))
+        .bg(surface)
+        .when(card, (el) => el.child(bar(detail(surface), 14, 2)))
         .child(
           h_flex()
             .gap(4)
             .items_center()
-            .child(bar(sel ? c.fg : c.borderStrong, w))
+            .child(bar(sel ? c.fg : title(surface), w))
             .when(attn, (el) => el.child(div().size(4).rounded_full().bg(c.blocked).flex_none()))
         )
-        .when(card || two, (el) => el.child(bar(c.border, 22, 2)));
+        .when(card || two, (el) => el.child(bar(detail(surface), 22, 2)));
+    };
+    // A project's icon and name, in the tone of a heading; its threads start to the right of the name.
     const group = (w: number) =>
       h_flex()
         .px(4)
         .py(1)
         .gap(4)
         .items_center()
-        .child(bar(c.borderStrong, 5, 5))
-        .child(bar(c.borderStrong, w));
+        .child(bar(c.muted, 6, 6))
+        .child(bar(c.muted, w));
     // The same threads in every layout, so only the layout differs: the second one waits for the user.
     const [open, waits, third] = [
       (o = {}) => row(44, { ...o, sel: true }),
@@ -2035,19 +2043,19 @@ export default class KeepSettings extends View {
         attention(),
         waits({ two: true, fill: true }),
         group(28),
-        open({ two: true, rail: false, indent: 8 }),
+        open({ two: true, rail: false, indent: 12 }),
         group(34),
-        third({ two: true, indent: 8 }),
+        third({ two: true, indent: 12 }),
       ],
       compact: () => [
         group(28),
-        open({ indent: 8 }),
-        waits({ indent: 8 }),
+        open({ indent: 12 }),
+        waits({ indent: 12 }),
         group(34),
-        third({ indent: 8 }),
-        row(30, { indent: 8 }),
+        third({ indent: 12 }),
+        row(30, { indent: 12 }),
         group(24),
-        row(40, { indent: 8 }),
+        row(40, { indent: 12 }),
       ],
     };
 
@@ -2068,7 +2076,7 @@ export default class KeepSettings extends View {
           .border_b(1)
           .border_color(c.borderSubtle)
           .items_center()
-          .children([0, 1, 2].map(() => div().size(3).rounded_full().bg(c.border)))
+          .children([0, 1, 2].map(() => div().size(3).rounded_full().bg(detail(c.chrome))))
       )
       .child(
         h_flex()
@@ -2084,7 +2092,7 @@ export default class KeepSettings extends View {
               .h_full()
               .p(6)
               .gap(4)
-              .children([46, 54, 32].map((w) => bar(c.border, w)))
+              .children([46, 54, 32].map((w) => bar(detail(c.background), w)))
           )
       );
   }
@@ -2772,10 +2780,10 @@ export default class KeepSettings extends View {
           line()
             .flex_wrap()
             .gap_x(3)
-            .text_color(c.muted)
+            .text_color(c.fg)
             .children(sentence.split(" ").map((word) => div().flex_none().child(word)))
         )
-        .child(line().text_color(c.fg).child(lcPresetLine(values)));
+        .child(line().text_color(c.muted).child(lcPresetLine(values)));
     const cards = POLICY_PRESETS.map((p) => {
       const on = active === p.id;
       const pv = lcVals(lcWithPatch(ms, p.patch));
@@ -5896,40 +5904,33 @@ export default class KeepSettings extends View {
       const sel = i === this._searchSel;
       const tabDef = SETTINGS_TABS.find((tb) => tb.id === e.tab) || SETTINGS_TABS[0];
       const title = t(e.title);
-      return zedListRow(
-        h_flex()
-          .w_full()
-          .flex_none()
-          .px(12)
-          .py(6)
-          .gap(8)
-          .items_center()
-          .bg(sel ? c.hover : c.popover)
-          .relative()
-          .when(i > 0, (el) => el.child(topRule(c)))
-          .hover((sh) => sh.bg(c.hover))
-          .child(svg(I(tabDef.icon)).size(UI.icon).flex_none().text_color(c.muted))
-          .child(
-            v_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(2)
-              .child(flexTruncateText(title, { size: UI.fsControl, color: c.fg, flex: false }))
-              .child(flexTruncateText(this.searchPlace(e), { size: UI.fsSub, color: c.dim, flex: false }))
-          )
-          .child(svg(I("chevron-right")).size(UI.iconSm).flex_none().text_color(c.dim)),
-        {
-          id: `set-search-result-${i}`,
-          label: title,
-          selected: sel,
-          onHover: (hovered, c2) => {
-            if (!hovered || this._searchSel === i) return;
-            this._searchSel = i;
-            c2?.notify?.();
-          },
-          onClick: (_e, c2) => this.openSearchResult(e, c2),
-        }
-      );
+      const row = h_flex()
+        .w_full()
+        .flex_none()
+        .px(12)
+        .py(6)
+        .gap(8)
+        .items_center()
+        .bg(c.popover)
+        .relative()
+        .when(i > 0, (el) => el.child(topRule(c)))
+        .when(!sel, (el) => el.hover((sh) => sh.bg(c.hover)))
+        .child(svg(I(tabDef.icon)).size(UI.icon).flex_none().text_color(c.muted))
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(2)
+            .child(flexTruncateText(title, { size: UI.fsControl, color: c.fg, flex: false }))
+            .child(flexTruncateText(this.searchPlace(e), { size: UI.fsSub, color: c.dim, flex: false }))
+        )
+        .child(svg(I("chevron-right")).size(UI.iconSm).flex_none().text_color(c.dim));
+      return zedListRow(sel ? activeRowLook(c, row) : row, {
+        id: `set-search-result-${i}`,
+        label: title,
+        selected: sel,
+        onClick: (_e, c2) => this.openSearchResult(e, c2),
+      });
     });
     return v_flex()
       .flex_1()

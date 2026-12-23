@@ -4,6 +4,7 @@ import { h_flex, type InputState, ScrollHandle, v_flex } from "gpui-base";
 import { spaces } from "herdr";
 import {
   ACTION_ICON,
+  activeRowLook,
   anyInputFocused,
   archiveThread,
   bindPopupEscapeKey,
@@ -343,8 +344,10 @@ export default class KeepArchive extends View {
         .role("row")
         .accessibility_label(row.title)
         .when(focused, (el) => el.aria_active_descendant())
-        .bg(checked ? (focused ? c.active : c.selected) : focused ? c.hover : "#00000000")
-        .when(!checked, (el) => el.hover((sh) => sh.bg(c.hover))),
+        .relative()
+        .when(checked, (el) => el.bg(c.selected))
+        .when(focused, (el) => activeRowLook(c, el))
+        .when(!checked && !focused, (el) => el.hover((sh) => sh.bg(c.hover))),
       {
         id,
         label: row.title,

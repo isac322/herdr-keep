@@ -1044,6 +1044,11 @@ export default class KeepDiff extends View {
       // One head for the tab: it names the place, sums the changes and folds the file list.
       const canFold = hasDataForLoc && this.statusLines.length > 0;
       const totals = focusPath ? null : lineCounts(c, patch.adds, patch.dels);
+      const toggleFiles = (c2: Context | null | undefined): void => {
+        this._foldChosen = true;
+        this.filesFolded = !this.filesFolded;
+        c2?.notify?.();
+      };
       const head = h_flex()
         .id("diff-head")
         .relative()
@@ -1055,10 +1060,24 @@ export default class KeepDiff extends View {
         .gap(8)
         .items_center()
         .child(
-          svg(I(!canFold ? "folder" : filesOpen ? "chevron-down" : "chevron-right"))
-            .size(UI.icon)
-            .flex_none()
-            .text_color(c.muted)
+          canFold
+            ? div()
+                .flex_none()
+                // The glyph stands on the rows' icon column, the name on their names.
+                .mx(-(UI.btnSmH - UI.icon) / 2)
+                .child(
+                  zedParentScope("diff-hdr-files", () =>
+                    zedIconBtn(c, {
+                      id: "diff-files-toggle",
+                      icon: "list",
+                      tip: t("diff.fileList"),
+                      pressed: filesOpen,
+                      size: "sm",
+                      onClick: (_e, c2) => toggleFiles(c2),
+                    })
+                  )
+                )
+            : svg(I("folder")).size(UI.icon).flex_none().text_color(c.muted)
         )
         .child(
           h_flex()
@@ -1128,6 +1147,7 @@ export default class KeepDiff extends View {
               .child(
                 zedIconBtn(c, {
                   id: "diff-refresh",
+                  edgeRight: true,
                   icon: "refresh-cw",
                   tip: this.machine
                     ? `${t("diff.refreshTip")} · ${t("diff.remoteManualRefresh")}`
@@ -1174,19 +1194,12 @@ export default class KeepDiff extends View {
             .bg(c.chrome)
             .child(
               canFold
-                ? zedDisclosureHeader(
-                    head.hover((sh) => sh.bg(c.hover)),
-                    {
-                      id: "diff-hdr-files",
-                      label: t("diff.changedFiles"),
-                      expanded: filesOpen,
-                      onToggle: (c2) => {
-                        this._foldChosen = true;
-                        this.filesFolded = !this.filesFolded;
-                        c2?.notify?.();
-                      },
-                    }
-                  )
+                ? zedDisclosureHeader(head.hover((sh) => sh.bg(c.hover)).tooltip(t("diff.fileList")), {
+                    id: "diff-hdr-files",
+                    label: t("diff.fileList"),
+                    expanded: filesOpen,
+                    onToggle: toggleFiles,
+                  })
                 : head
             )
             .when(Boolean(this.cwd && this.machine && mHealth.known && !mHealth.online), (el) =>
@@ -1349,6 +1362,7 @@ export default class KeepDiff extends View {
                                       .child(
                                         zedIconBtn(c, {
                                           id: `${rowId}-reveal`,
+                                          edgeRight: true,
                                           icon: ACTION_ICON.showInFiles,
                                           tip: t("diff.showInFiles"),
                                           size: "tray",

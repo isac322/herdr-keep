@@ -99,6 +99,7 @@ export default class KeepPanelHead extends View {
                 iconOnly: this.compact,
                 trailing: zedIconBtn(c, {
                   id: "ph-close",
+                  edgeRight: true,
                   icon: "x",
                   tip: t("panelHead.closePanel"),
                   onClick: (_e, cx) => closeRightPanel(cx),

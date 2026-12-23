@@ -474,6 +474,7 @@ export default class KeepHeader extends View {
           id: "hdr-win-close",
           icon: "x",
           tip: t("header.closeWindow"),
+          edgeRight: true,
           confirmRequired: true,
           onClick: () => run("window.close"),
         })
@@ -1739,6 +1740,7 @@ export default class KeepHeader extends View {
                     tip: compactXs ? t("header.moreActionsTip") : t("header.threadActions"),
                     open: activePopupTrigger === "hdr-more",
                     quiet,
+                    edgeRight: !w?.buttons,
                     onMouseDown: (ev) => {
                       this._morePress = capturePopupTriggerPress("hdr-more", ev);
                     },

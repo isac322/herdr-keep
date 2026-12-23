@@ -210,6 +210,7 @@ export default class KeepSnooze extends View {
           icon: row.icon,
           trailing: row.trailing,
           cursor: idx === this.at,
+          command: true,
           onClick: row.run,
         });
 

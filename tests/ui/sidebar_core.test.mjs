@@ -3010,11 +3010,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const c = core.C();
       assert.ok(drv.collectText(row("r1")).includes(core.t("shelf.titleSettled")));
       assert.equal(drv.collectTooltips(row("r1")).get("ra-status-r1"), core.t("badge.sleeping"));
-      assert.equal(nodeProps(row("r0")).bg, c.hover);
+      assert.equal(nodeProps(row("r0")).bg, c.selected);
       assert.equal(nodeProps(row("r0")).border_color, undefined);
       assert.equal(nodeProps(row("r2")).bg, "#00000000", "The fill belongs to the picked result");
       const rail = (id) => nodeProps(nodeChildren(row(id))[0]).bg;
-      assert.deepEqual(["r0", "r2"].map(rail), ["#00000000", c.selRail], "The open thread keeps its rail");
+      assert.deepEqual(["r0", "r2"].map(rail), [c.selRail, "#00000000"], "The rail marks what Enter opens");
       const says = (id) => drv.collectText(row(id)).some((text) => text.includes(core.t("sidebar.openTag")));
       assert.deepEqual(["r0", "r1", "r2"].map(says), [false, false, true]);
       const hits = [];

@@ -639,7 +639,7 @@ export default class KeepHandoff extends View {
         .child(icon)
         .child(
           caveat
-            ? flexTruncateText(label, { size: UI.fsSub, color: c.blocked })
+            ? flexTruncateText(label, { size: UI.fsSub, color: c.muted })
             : div().flex_none().text_size(UI.fsControl).text_color(c.fg).child(label)
         )
         .when(!caveat, (row) =>
@@ -779,8 +779,9 @@ export default class KeepHandoff extends View {
           label: cand.label,
           tooltip: localHostTooltip(cand.key),
           icon: machineIcon(cand.key),
-          // Up and Down change the target itself, so it needs no cursor of its own.
-          chosen: active,
+          // Up, Down and Enter act on the target, until the open agent list takes them; then a check marks it.
+          chosen: active && !this.showHarnessMenu,
+          current: active && this.showHarnessMenu,
           disabled,
           readOnly: cand.isCurrent,
           selectable: true,
@@ -1182,7 +1183,7 @@ export default class KeepHandoff extends View {
                         .child(
                           this.settingRow(c, {
                             id: "ho-caveats",
-                            icon: svg(I("alert-triangle")).size(UI.icon).flex_none().text_color(c.blocked),
+                            icon: svg(I("info")).size(UI.icon).flex_none().text_color(c.muted),
                             label: [
                               blockRows.length === 0 && pf?.canMove && t("handoff.canSwitch"),
                               t(

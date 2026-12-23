@@ -249,20 +249,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           assert.ok(chips.length !== 1, `At ${w}px one chip gives way to the dropdown`);
         }
 
-        // The keys show only where they fit, Tab first
-        const keysText = () => {
-          const hint = findById(ntView.render(ntCx), "nt-agent-keys")?.node;
-          return hint ? collectText(hint).join("") : null;
-        };
-        assert.equal(keysText(), `Tab · ${core.formatStroke("secondary-1")}–3`, "Few agents leave room for every key");
-        ntView.agentEntries = core.resolveMachineAgentCatalog(
-          null,
-          ["claude", "codex", "agy", "omp", "omo"].map((name) => ({ name, installed: true })),
-          []
-        );
-        assert.equal(keysText(), "Tab", "Five agents and Shell leave room for Tab");
-        assert.ok(collectIds(ntView.render(ntCx)).includes("nt-chip-shell"), "The keys never push out an agent");
-
         // Beyond five agents the menu lists the others directly
         const prevKaNt = host.knownAgents;
         const prevPinsNt = core.getSettings().pinnedAgentsByMachine;

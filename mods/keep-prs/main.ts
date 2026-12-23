@@ -6,6 +6,7 @@ import type { SpaceInfo } from "herdr";
 import type { KeepCx, KeepState, ThemePalette, TrackedPr, ViewScope } from "../../src/keep_types.ts";
 import {
   ACTION_ICON,
+  activeRowLook,
   C,
   I,
   UI,
@@ -85,7 +86,7 @@ interface PrErrorItem {
 
 const FILTERS: PrFilter[] = ["YOURS", "OPEN", "MERGED", "CLOSED", "ALL"];
 const FILTER_LABEL_KEYS: Record<PrFilter, string> = {
-  YOURS: "prs.filterYours",
+  YOURS: "prs.threadBranches",
   OPEN: "prs.filterOpen",
   MERGED: "prs.filterMerged",
   CLOSED: "prs.filterClosed",
@@ -306,8 +307,9 @@ export default class KeepPullRequests extends View {
           // Open sits under Close in the head.
           .pr(4)
           .justify_center()
-          .bg(idx === this.at ? c.hover : "#00000000")
-          .hover((sh) => sh.bg(c.hover))
+          .relative()
+          .when(idx === this.at, (el) => activeRowLook(c, el))
+          .when(idx !== this.at, (el) => el.hover((sh) => sh.bg(c.hover)))
           .tooltip(
             [
               `${vis.label} · ${vis.state}`,
@@ -509,7 +511,7 @@ export default class KeepPullRequests extends View {
         linked.length === 0
           ? rows
           : [
-              zedSectionHead(c, { label: t("prs.onBranches"), count: linked.length }),
+              zedSectionHead(c, { label: t("prs.threadBranches"), count: linked.length }),
               ...rows.slice(0, linked.length),
               ...(others.length
                 ? [zedSectionHead(c, { label: t("prs.others"), count: others.length, spaced: true })]

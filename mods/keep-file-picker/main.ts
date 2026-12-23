@@ -192,11 +192,6 @@ export default class KeepFilePicker extends View {
                             )
                           )
                         ),
-                      onHover: (hovered, c2) => {
-                        if (!hovered || this.at === idx) return;
-                        this.at = idx;
-                        c2.notify();
-                      },
                       onClick: () => selectIdx(idx),
                     });
                   }),

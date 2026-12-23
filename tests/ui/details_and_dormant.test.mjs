@@ -95,6 +95,8 @@ describe("Banner, details & AgentInfo.since timing", () => {
           "non-blocking settled does not open keep-banner"
         );
         const { view: sb5View, cx: sb5Cx } = mountView("keep-statusbar");
+        const undo = findById(sb5View.render(sb5Cx), "sb-notice-unsettle").node;
+        assert.ok(collectText(undo).includes(core.t("common.undo")), "The settled notice offers Undo");
         clickElement(sb5View.render(sb5Cx), "sb-notice-unsettle");
         host.panes = [...savedPanes5];
 

@@ -993,13 +993,6 @@ export default class KeepProjectHome extends View {
     this.popIdx = -1;
   }
 
-  /** The pointer moves the same cursor as the arrow keys, and leaves it where it was last. */
-  private hoverRow(idx: number, hovered: boolean, cx: Context): void {
-    if (!hovered || this.popIdx === idx) return;
-    this.popIdx = idx;
-    cx.notify();
-  }
-
   renderMachinePopover(proj: UnifiedProject, activeBinding: UnifiedBinding, wEff: number, maxH: number): Element {
     const c = C();
     const scrollMaxH = Math.min(260, Math.max(96, maxH - UI.sectionHeadH - POP_FOOT_H));
@@ -1037,7 +1030,6 @@ export default class KeepProjectHome extends View {
         cursor: this.popIdx === idx,
         selectable: true,
         current: bd.bindingKey === activeBinding.bindingKey,
-        onHover: (hov, c2) => this.hoverRow(idx, hov, c2),
         onClick: (_e, c2) => {
           setUi({ projectHomeBindingKey: bd.bindingKey });
           if (bd.online) setRememberedProjectMachine(proj.projectId, bd.bindingKey);
@@ -1074,7 +1066,6 @@ export default class KeepProjectHome extends View {
               label: t("projectHome.addAnotherMachine"),
               icon: "plus",
               cursor: this.popIdx === addIdx,
-              onHover: (hov, c2) => this.hoverRow(addIdx, hov, c2),
               onClick: (_e, c2) => {
                 this.popover = null;
                 this.popIdx = -1;
@@ -1127,7 +1118,6 @@ export default class KeepProjectHome extends View {
           this.pickAgent(id);
           c2.notify();
         },
-        onHover: (key, hov, c2) => this.hoverRow(keys.indexOf(key), hov, c2),
       }),
     });
   }
@@ -1155,7 +1145,6 @@ export default class KeepProjectHome extends View {
             cursor: this.popIdx === rowIdx,
             selectable: true,
             current: activeVal === row.value || activeVal === row.ref,
-            onHover: (hov, c2) => this.hoverRow(rowIdx, hov, c2),
             onClick: (_e, c2) => {
               this.baseByBinding[binding.bindingKey] = row.value;
               this.popover = null;
@@ -1209,7 +1198,6 @@ export default class KeepProjectHome extends View {
                 : "refresh-cw",
               trailing: cached?.lastFetchedAt && !this._fetching ? formatRelativeAge(cached.lastFetchedAt) : null,
               cursor: this.popIdx === fetchIdx,
-              onHover: (hov, c2) => this.hoverRow(fetchIdx, hov, c2),
               onClick: (_e, c2) => this.triggerFetch(binding, c2),
             }),
           ])
@@ -1259,7 +1247,6 @@ export default class KeepProjectHome extends View {
             el.child(zedPill(c, { label: t("projectHome.linkedWtBadge"), tone: "neutral", size: "xs" }))
           ),
         cursor: this.popIdx === idx,
-        onHover: (hov, c2) => this.hoverRow(idx, hov, c2),
         onClick: (_e, c2) => {
           if (this.effectiveIsGit(binding)) {
             setRememberedWorktreeMode(binding.machine, binding.folder, "worktree");
@@ -1782,6 +1769,7 @@ export default class KeepProjectHome extends View {
                 icon: "plus",
                 label: t("projectHome.addAnotherMachine"),
                 variant: "ghost",
+                edgeRight: true,
                 onClick: () => openNewProjectDialog({ linkProjectKey: proj.projectId }),
               })
             )

@@ -430,6 +430,7 @@ export default class KeepContextMenu extends View {
       icon: item.icon,
       trailing: item.shortcut,
       cursor: actIdx === this.at,
+      command: true,
       disabled: item.disabled,
       danger: item.danger,
       confirmRequired: Boolean(item.danger),

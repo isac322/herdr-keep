@@ -1147,13 +1147,13 @@ export default class KeepSidebar extends View {
     borderTopColor: Color | null;
     borderBottomColor: Color | null;
   } {
-    // In search results the fill belongs to the arrow keys; the open thread keeps its rail.
+    // In search results the fill and rail mark what Enter opens; the open thread says "Current" instead.
     const isCursor = item.tabId === this._cursorTab;
     if (isCursor || (this._query && isSel)) {
       return {
-        railColor: isSel ? c.selRail : "#00000000",
-        bg: isCursor || hasMenu ? c.hover : "#00000000",
-        hoverBg: c.hover,
+        railColor: isCursor ? c.selRail : "#00000000",
+        bg: isCursor ? c.selected : hasMenu ? c.hover : "#00000000",
+        hoverBg: isCursor ? c.selected : c.hover,
         borderTopColor: null,
         borderBottomColor: null,
       };

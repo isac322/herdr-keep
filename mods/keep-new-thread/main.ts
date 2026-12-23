@@ -84,6 +84,7 @@ import {
   t,
   zedInteractive,
   zedListRow,
+  activeRowLook,
   zedScrollRegion,
   setQaScopeMeta,
   safeCloseOverlay,
@@ -1307,7 +1308,7 @@ export default class KeepNewThread extends View {
       const agentSlots = this.getAgentSlots(agentBuckets);
       const slotKeyById = new Map(agentSlots.map((a, i) => [a.id, formatStroke(`secondary-${i + 1}`)]));
       const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
-      const { chips, menu: menuAgents, complete, spare } = this.launchAgents(agentBuckets);
+      const { chips, menu: menuAgents, complete } = this.launchAgents(agentBuckets);
       if (complete) this.showAgents = false;
       // The menu opens below the card, clear of the first row, unless the window leaves too little room.
       // The card hangs from the shared dialog top and its foot ends 9px under the button; 12 is the menu's
@@ -1495,8 +1496,7 @@ export default class KeepNewThread extends View {
                           .h(UI.listRowH)
                           .relative()
                           .px(UI.inset)
-                          .bg(on ? c.selected : "#00000000")
-                          .when(on, (el) => el.child(div().absolute().left(0).top(0).bottom(0).w(3).bg(c.selRail)))
+                          .when(on, (el) => activeRowLook(c, el))
                           .items_center()
                           .justify_between()
                           .gap(8)
@@ -1911,11 +1911,6 @@ export default class KeepNewThread extends View {
                       complete,
                       agent: curDef,
                       shortcut: (id) => slotKeyById.get(id) || null,
-                      keys:
-                        agentSlots.length > 1
-                          ? [formatStroke("tab"), `${formatStroke("secondary-1")}–${agentSlots.length}`]
-                          : [formatStroke("tab")],
-                      spare,
                       nextHint: t("newThread.nextAgent", { key: formatStroke("tab") }),
                       menuHint: t("common.withKey", { name: t("newThread.chooseAgent"), key: formatStroke("tab") }),
                       menuOpen: this.showAgents,

@@ -747,6 +747,7 @@ export default class KeepFiles extends View {
                     .child(
                       zedIconBtn(c, {
                         id: "files-refresh",
+                        edgeRight: true,
                         icon: "refresh-cw",
                         tip: t("common.refresh"),
                         onClick: (_e, c2) => {
@@ -1062,6 +1063,7 @@ export default class KeepFiles extends View {
                       .child(
                         zedIconBtn(c, {
                           id: "files-view-diff",
+                          edgeRight: true,
                           icon: "plus-minus",
                           tip: t("files.viewDiff"),
                           size: "tray",

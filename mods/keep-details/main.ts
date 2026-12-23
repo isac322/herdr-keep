@@ -420,6 +420,7 @@ export default class KeepDetails extends View {
               icon: "copy",
               tip: t("dormant.copyId"),
               size: "tray",
+              edgeRight: true,
               onClick: (_e, cx) => {
                 copyToClipboard(sid, cx);
                 showToast(t("common.copied"));
@@ -459,6 +460,7 @@ export default class KeepDetails extends View {
           icon: "copy",
           tip: t("ctx.copyPath"),
           size: "tray",
+          edgeRight: true,
           onClick: (_e, cx) => {
             copyToClipboard(effCwd, cx);
             showToast(t("toast.pathCopied"));
@@ -485,6 +487,7 @@ export default class KeepDetails extends View {
                 tip: t("projectHome.openTip"),
                 icon: "home",
                 size: "tray",
+                edgeRight: true,
                 onClick: () => openProjectHome(uProj.projectId, { bindingKey: activeBinding?.bindingKey }),
               }),
           })
@@ -508,6 +511,7 @@ export default class KeepDetails extends View {
               icon: "copy",
               tip: t("details.copyBranch"),
               size: "tray",
+              edgeRight: true,
               onClick: (_e, cx) => {
                 copyToClipboard(effBranch, cx);
                 showToast(t("common.copied"));
@@ -537,6 +541,7 @@ export default class KeepDetails extends View {
                   icon: "external-link",
                   tip: t("details.openPr"),
                   size: "tray",
+                  edgeRight: true,
                   onClick: (_e, cx) => openExternalUrl(url, cx),
                 })
             : null,
@@ -562,6 +567,7 @@ export default class KeepDetails extends View {
                   icon: "external-link",
                   tip: t("details.openPr"),
                   size: "tray",
+                  edgeRight: true,
                   onClick: (_e, cx) => openExternalUrl(info.pr.url, cx),
                 })
             : null,

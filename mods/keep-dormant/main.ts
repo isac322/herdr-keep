@@ -518,6 +518,7 @@ export default class KeepDormant extends View {
                     label: t(settled ? "dormant.resumeKeepSettled" : "dormant.resumeKeepSnoozed"),
                     icon: settled ? ACTION_ICON.settle : ACTION_ICON.snooze,
                     cursor: true,
+                    command: true,
                     onClick: () => triggerResume(true),
                   }),
                   div()

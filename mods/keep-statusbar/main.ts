@@ -258,7 +258,8 @@ export default class KeepStatusbar extends View {
           nText = t("banner.settled", { age, suffix }).trim();
           actionBtn = zedBtn(c, {
             id: "sb-notice-unsettle",
-            label: t("common.unsettle"),
+            label: t("common.undo"),
+            tooltip: t("sidebar.unsettleThread"),
             kbd: buildShortcutMap()("keep-header.toggle_settle") || null,
             size: "xs",
             onClick: () => unsettleThread(tab.id),
@@ -279,11 +280,11 @@ export default class KeepStatusbar extends View {
             .child(svg(I(nIcon)).size(UI.iconXs).flex_none().text_color(nFg))
             .child(
               flexTruncateText(nText, {
-                size: UI.fsMeta,
+                size: UI.fsSub,
                 weight: "medium",
                 color: nFg,
                 flex: false,
-                maxW: 260,
+                maxW: 284,
               })
             )
             .when(Boolean(actionBtn), (el) => el.child(div().flex_none().ml(5).child(actionBtn!)))

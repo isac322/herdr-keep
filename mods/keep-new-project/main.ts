@@ -60,6 +60,7 @@ import {
   zedInteractive,
   zedTabStrip,
   zedListRow,
+  activeRowLook,
   zedScrollRegion,
   setQaScopeMeta,
   safeCloseOverlay,
@@ -909,8 +910,11 @@ export default class KeepNewProject extends View {
                         .px(UI.inset)
                         .gap(8)
                         .items_center()
-                        .bg(on ? c.hover : "#00000000")
-                        .hover((sh) => sh.bg(c.hover))
+                        .relative()
+                        .when(on, (el) => activeRowLook(c, el))
+                        .hover((sh) => {
+                          if (!on) sh.bg(c.hover);
+                        })
                         .child(
                           item.icon
                             ? div()
