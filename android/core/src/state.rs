@@ -3,7 +3,7 @@
 //! Snapshots and events reach the phone in any order. Everything is applied under one
 //! lock, and events that arrive while a snapshot is on its way are replayed over it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -96,8 +96,10 @@ struct Inner {
     /// Events since a snapshot was requested; None when none is on its way.
     held: Option<Vec<Value>>,
     /// Aliases whose herdr-app document changed before a snapshot named their core.
-    /// Kept until the document is read.
-    unnamed_docs: HashSet<String>,
+    /// Kept with the number of the change until a read that began after it.
+    unnamed_docs: HashMap<String, u64>,
+    /// How many such changes there were.
+    unnamed_changes: u64,
     /// Which connection reads the snapshots; each new one has the next number.
     follower: u64,
 }
@@ -178,7 +180,9 @@ impl MachineState {
                             let known = s.snap.aliases.iter().find(|(_, a)| **a == alias);
                             let core = known.map(|(core, _)| core.clone());
                             if core.is_none() {
-                                s.unnamed_docs.insert(name.clone());
+                                s.unnamed_changes += 1;
+                                let change = s.unnamed_changes;
+                                s.unnamed_docs.insert(name.clone(), change);
                             }
                             core
                         }
@@ -238,20 +242,25 @@ impl MachineState {
         });
     }
 
-    /// `alias`: where the document was read.
-    pub(crate) fn set_doc(&self, core: &str, alias: Option<&str>, doc: &Value) {
+    pub(crate) fn set_doc(&self, core: &str, doc: &Value) {
         let layouts = Arc::new(parse_layouts(doc));
         self.update(|s| {
-            // Without a snapshot that names it, the alias changed again after this read began.
-            if let Some(alias) = alias
-                && s.snap.alias(core) == Some(Some(alias))
-            {
-                s.unnamed_docs.remove(alias);
-            }
             Arc::make_mut(&mut s.snap)
                 .layouts
                 .insert(core.to_owned(), layouts)
         });
+    }
+
+    /// Take before reading a peer's document, for `doc_was_read`.
+    pub(crate) fn unnamed_changes(&self) -> u64 {
+        self.inner.lock().unwrap().unnamed_changes
+    }
+
+    /// The document at `alias` was read. Changes after `began` still need a read.
+    pub(crate) fn doc_was_read(&self, alias: &str, began: u64) {
+        let mut s = self.inner.lock().unwrap();
+        s.unnamed_docs
+            .retain(|a, change| a != alias || *change > began);
     }
 
     /// The peers' documents to read after a snapshot: those never read, and those that
@@ -263,7 +272,7 @@ impl MachineState {
             .iter()
             .filter_map(|(core, alias)| {
                 let alias = alias.as_ref()?;
-                let changed = s.unnamed_docs.contains(alias);
+                let changed = s.unnamed_docs.contains_key(alias);
                 (changed || !s.snap.layouts.contains_key(core)).then(|| DocTarget {
                     core_id: core.clone(),
                     alias: Some(alias.clone()),
@@ -510,7 +519,7 @@ impl MachineState {
             "method": "snapshot", "params": {"terminals": parse(&terminals)},
         }));
         for (core, doc) in docs {
-            self.set_doc(&core, None, &parse(&doc));
+            self.set_doc(&core, &parse(&doc));
         }
         self.update_keep(|s| ((), self.finish(s, Some(keep))));
     }
@@ -780,11 +789,15 @@ pub(crate) mod tests {
     #[test]
     fn a_document_of_an_unknown_peer_waits_for_the_snapshot_that_names_it() {
         let s = state();
+        let read = |alias, began| {
+            s.set_doc("p", &json!({}));
+            s.doc_was_read(alias, began);
+        };
         s.set_local_core("hub");
         assert_eq!(doc_changed(&s, json!("box"), "herdr-app"), None);
         peer_known_as(&s, "box");
         assert_eq!(s.unread_docs(), [target("p", Some("box"))]);
-        s.set_doc("p", Some("box"), &json!({}));
+        read("box", s.unnamed_changes());
         assert_eq!(s.unread_docs(), []);
 
         // A peer that was read before, under a name that no snapshot had yet.
@@ -795,14 +808,20 @@ pub(crate) mod tests {
         // The read failed or its connection was lost: the next snapshot asks again.
         peer_known_as(&s, "renamed");
         assert_eq!(s.unread_docs(), [target("p", Some("renamed"))]);
-        s.set_doc("p", Some("renamed"), &json!({}));
+        read("renamed", s.unnamed_changes());
         assert_eq!(s.unread_docs(), []);
+    }
 
-        // The peer goes away and changes its document while an older read is on its way.
+    #[test]
+    fn a_read_does_not_settle_a_document_change_after_it_began() {
+        let s = state();
+        peer_known_as(&s, "box");
+        let began = s.unnamed_changes();
         end(&s, Some(json!({"local_core_id": "hub"})));
-        assert_eq!(doc_changed(&s, json!("renamed"), "herdr-app"), None);
-        s.set_doc("p", Some("renamed"), &json!({}));
-        peer_known_as(&s, "renamed");
-        assert_eq!(s.unread_docs(), [target("p", Some("renamed"))]);
+        assert_eq!(doc_changed(&s, json!("box"), "herdr-app"), None);
+        peer_known_as(&s, "box");
+        s.set_doc("p", &json!({}));
+        s.doc_was_read("box", began);
+        assert_eq!(s.unread_docs(), [target("p", Some("box"))]);
     }
 }

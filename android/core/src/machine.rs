@@ -472,8 +472,14 @@ impl Machine {
         if let Some(alias) = alias {
             params["on"] = json!(alias);
         }
+        let began = self.state.unnamed_changes();
         match self.hc("doc.get", params).await {
-            Ok(doc) => self.state.set_doc(core, alias, doc.at("value")),
+            Ok(doc) => {
+                self.state.set_doc(core, doc.at("value"));
+                if let Some(alias) = alias {
+                    self.state.doc_was_read(alias, began);
+                }
+            }
             Err(_) => log::info!("cannot read a herdr-app document"),
         }
     }
