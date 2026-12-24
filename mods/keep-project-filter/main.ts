@@ -218,65 +218,55 @@ export default class KeepProjectFilter extends View {
                       });
                     };
                     const inUse = this.hovered === pid || this.at === i + 1;
-                    const trailing = () =>
-                      h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(2)
-                        .when(Boolean(countTxt), (el) =>
-                          el.child(
-                            zedPill(c, {
-                              label: countTxt,
-                              tone: allOffline ? machineTone("offline") : "neutral",
-                              dot: allOffline,
-                              size: "xs",
+                    const trailing = countTxt
+                      ? zedPill(c, {
+                          label: countTxt,
+                          tone: allOffline ? machineTone("offline") : "neutral",
+                          dot: allOffline,
+                          size: "xs",
+                        })
+                      : singleMachine
+                        ? renderHostPill(c, { machine: singleMachine, online: !allOffline, size: "xs", maxW: 84 })
+                        : null;
+                    // Their places stay, so nothing moves when they show.
+                    const actions = () =>
+                      zedInertRegion(!inUse, () =>
+                        h_flex()
+                          .flex_none()
+                          .h_full()
+                          .when(!inUse, (x) => x.invisible())
+                          .child(
+                            zedIconBtn(c, {
+                              id: `pf-home-${pid}`,
+                              icon: "home",
+                              tip: t("projectHome.openTip"),
+                              flush: true,
+                              size: UI.listRowH,
+                              onClick: () => {
+                                openProjectHome(pid);
+                                closePopupAction(this.liveProps());
+                              },
                             })
                           )
-                        )
-                        .when(!countTxt && Boolean(singleMachine), (el) =>
-                          el.child(
-                            renderHostPill(c, { machine: singleMachine, online: !allOffline, size: "xs", maxW: 84 })
+                          .child(
+                            zedIconBtn(c, {
+                              id: menuTriggerId,
+                              icon: "more-vertical",
+                              tip: t("sidebar.projectMenuTip"),
+                              flush: true,
+                              size: UI.listRowH,
+                              onMouseDown: (ev) => {
+                                this._menuBounds = captureAnchorBounds(ev);
+                              },
+                              onClick: (ev) => {
+                                openProjMenu(ev, this._menuBounds);
+                                this._menuBounds = null;
+                              },
+                            })
                           )
-                        )
-                        // Their places stay, so nothing moves when they show.
-                        .when(!isScratchProj, (el) =>
-                          el.child(
-                            zedInertRegion(!inUse, () =>
-                              h_flex()
-                                .gap(2)
-                                .when(!inUse, (x) => x.invisible())
-                                .child(
-                                  zedIconBtn(c, {
-                                    id: `pf-home-${pid}`,
-                                    icon: "home",
-                                    tip: t("projectHome.openTip"),
-                                    size: "sm",
-                                    onClick: () => {
-                                      openProjectHome(pid);
-                                      closePopupAction(this.liveProps());
-                                    },
-                                  })
-                                )
-                                .child(
-                                  zedIconBtn(c, {
-                                    id: menuTriggerId,
-                                    icon: "more-vertical",
-                                    tip: t("sidebar.projectMenuTip"),
-                                    size: "sm",
-                                    onMouseDown: (ev) => {
-                                      this._menuBounds = captureAnchorBounds(ev);
-                                    },
-                                    onClick: (ev) => {
-                                      openProjMenu(ev, this._menuBounds);
-                                      this._menuBounds = null;
-                                    },
-                                  })
-                                )
-                            )
-                          )
-                        );
+                      );
                     // Tab reaches a row before the buttons on it.
-                    return zedFocusOrder(i * 2 + 1, () =>
+                    const row = zedFocusOrder(i * 2 + 1, () =>
                       zedMenuRow(c, {
                         id: `pf-${pid}`,
                         label: dispName,
@@ -291,7 +281,7 @@ export default class KeepProjectFilter extends View {
                           icon: up.icon || null,
                           seed: up.repoIdentity || up.projectId || dispName,
                         }),
-                        trailing: zedFocusOrder(i * 2 + 2, trailing),
+                        trailing,
                         cursor: this.at === i + 1,
                         current: isSel,
                         selectable: true,
@@ -305,6 +295,7 @@ export default class KeepProjectFilter extends View {
                         onRightClick: !isScratchProj ? (ev) => openProjMenu(ev) : null,
                       })
                     );
+                    return isScratchProj ? row : row.pr(0).child(zedFocusOrder(i * 2 + 2, actions));
                   }),
                 ],
               }

@@ -185,8 +185,6 @@ const PROJECT_HEAD_H = UI.sectionHeadH;
 const SHELF_GAP = 4;
 /** Space under the last row of the shelves, which end at the footer. */
 const SHELF_END_PAD = 6;
-/** An xs button's own padding, taken back so its label ends at the inset. */
-const MORE_PAD = 8;
 /** Room an empty top list asks for: a title and two small buttons. */
 const EMPTY_LIST_H = 134;
 /** Space above every project but the first. */
@@ -3281,6 +3279,8 @@ export default class KeepSidebar extends View {
       const secCollapsed = (k: string) => isSectionCollapsed(st, k);
       const resultMessage = toastMessage();
 
+      // The footer's buttons fill its height side by side; a narrow sidebar has less room for each.
+      const footerCellW = (this.viewW || 312) < 300 ? UI.statusH : UI.icon + UI.inset * 2;
       const footerBadgeBtn = (
         id: string,
         icon: string,
@@ -3292,9 +3292,10 @@ export default class KeepSidebar extends View {
         return zedInteractive(
           h_flex()
             .relative()
-            .h(UI.iconBtn)
-            .min_w(countBadge > 0 ? 40 : UI.iconBtn)
-            .px(countBadge > 0 ? 7 : 0)
+            .flex_none()
+            .h_full()
+            .min_w(footerCellW)
+            .px(countBadge > 0 ? (footerCellW - UI.icon) / 2 : 0)
             .rounded(0)
             .gap(5)
             .items_center()
@@ -3315,7 +3316,18 @@ export default class KeepSidebar extends View {
                   .child(`${countBadge}`)
               )
             )
-            .when(notifDot, (el) => el.child(div().absolute().right(3).top(3).w(6).h(6).rounded_full().bg(c.blocked))),
+            .when(notifDot, (el) =>
+              el.child(
+                div()
+                  .absolute()
+                  .right(footerCellW / 2 - 11)
+                  .top(5)
+                  .w(6)
+                  .h(6)
+                  .rounded_full()
+                  .bg(c.blocked)
+              )
+            ),
           {
             id,
             role: "button",
@@ -3851,10 +3863,12 @@ export default class KeepSidebar extends View {
                 label: t("sidebar.showMore", { n: hidden }),
                 variant: "ghost",
                 size: "xs",
+                flush: true,
                 // The head under it has the usual hover fill.
                 hoverBg: c.borderStrong,
                 onClick: show,
-              }).mr(-MORE_PAD)
+                // Out of the head's inset to the edge; the label keeps the inset.
+              }).mr(-UI.inset)
             : note
               ? zedKbd(c, note)
               : undefined;
@@ -4704,16 +4718,13 @@ export default class KeepSidebar extends View {
               .flex_none()
               .h(UI.barH)
               .bg(c.chrome)
-              .pl(UI.inset)
-              .pr(BAR_PAD)
-              .gap(2)
               .items_center()
               .child(
                 zedSearchBar(c, {
                   id: "sb-search-wrap",
                   onChrome: true,
                   // The text starts where the cards' titles do.
-                  px: UI.inset - 3,
+                  px: UI.inset * 2 - 3,
                   input: this.search,
                   cx,
                   flex: true,
@@ -4754,7 +4765,7 @@ export default class KeepSidebar extends View {
                       }
                     }
                   },
-                })
+                }).h_full()
               )
               .when(projectsMap.size > 0, (el) => {
                 const filterTip = projFilter
@@ -4776,7 +4787,8 @@ export default class KeepSidebar extends View {
                   zedInteractive(
                     div()
                       .relative()
-                      .size(UI.iconBtn)
+                      .w(UI.icon + UI.inset * 2)
+                      .h_full()
                       .flex_none()
                       .bg(projFilter || activePopupTrigger === "sb-filter-proj" ? c.hover : "#00000000")
                       .flex()
@@ -4800,7 +4812,7 @@ export default class KeepSidebar extends View {
                           : svg(I("list-filter")).size(UI.icon).text_color(c.muted)
                       )
                       .when(Boolean(projFilter), (dotEl) =>
-                        dotEl.child(div().absolute().right(3).bottom(3).w(6).h(6).rounded_full().bg(c.accent))
+                        dotEl.child(div().absolute().right(8).bottom(12).w(6).h(6).rounded_full().bg(c.accent))
                       ),
                     {
                       id: "sb-filter-proj",
@@ -4819,6 +4831,7 @@ export default class KeepSidebar extends View {
               .child(
                 zedIconBtn(c, {
                   id: "sb-add-proj",
+                  flush: true,
                   icon: "folder-plus",
                   tip: shortcut("mod.open:keep-new-project")
                     ? `${t("sidebar.addProject")} (${shortcut("mod.open:keep-new-project")})`
@@ -4830,6 +4843,7 @@ export default class KeepSidebar extends View {
               .child(
                 zedIconBtn(c, {
                   id: "sb-new-thread",
+                  flush: true,
                   icon: ACTION_ICON.newThread,
                   tip: (() => {
                     const ntKey = shortcut("mod.open:keep-new-thread");
@@ -5128,9 +5142,9 @@ export default class KeepSidebar extends View {
               const prsTip = openPrCount > 0 ? t("sidebar.openPrsTip", { n: openPrCount }) : t("sidebar.pullRequests");
               const withTotal = (label: string, n: number) => (n > 0 ? `${label} · ${n}` : label);
               // Room for the words beside the buttons, and for a cell's 8px padding.
-              const buttonsW = (UI.iconBtn + 2) * (archivedCount > 0 ? 5 : 4) + (openPrCount > 0 ? 12 : 0) + 12;
+              const buttonsW = footerCellW * (archivedCount > 0 ? 5 : 4) + (openPrCount > 0 ? 18 : 0);
               const modeW = modeTabs.reduce((sum, tab) => sum + estimateTextW(tab.label, UI.fsControl) + 16, 0);
-              const wideMode = footerW - BAR_PAD - UI.inset - buttonsW >= modeW;
+              const wideMode = footerW - buttonsW >= modeW;
               return (
                 h_flex()
                   .flex_none()
@@ -5139,9 +5153,6 @@ export default class KeepSidebar extends View {
                   // One line across the window with the status bar's.
                   .border_t(1)
                   .border_color(c.border)
-                  .pl(BAR_PAD)
-                  .pr(narrowFooter ? BAR_PAD : UI.inset)
-                  .gap(narrowFooter ? 2 : 4)
                   .bg(c.chrome)
                   .items_center()
                   .justify_between()
@@ -5150,8 +5161,7 @@ export default class KeepSidebar extends View {
                     h_flex()
                       .flex_1()
                       .min_w(0)
-                      .gap(narrowFooter ? 1 : 2)
-                      .items_center()
+                      .h_full()
                       .child(
                         footerBadgeBtn(
                           "sb-footer-settings",
@@ -5259,10 +5269,11 @@ export default class KeepSidebar extends View {
                   )
                   .child(
                     wideMode
-                      ? zedSeg(c, "sb-footer-mode", modeTabs, mode, setMode, { h: UI.btnSmH })
+                      ? zedSeg(c, "sb-footer-mode", modeTabs, mode, setMode, { flush: true })
                       : h_flex()
                           .id("sb-footer-mode")
                           .flex_none()
+                          .h_full()
                           .bg(c.segTrack)
                           .children(
                             modeTabs.map((tab) =>
@@ -5270,7 +5281,8 @@ export default class KeepSidebar extends View {
                                 id: `sb-footer-mode-${tab.value}`,
                                 icon: tab.icon,
                                 tip: tab.label,
-                                size: "sm",
+                                flush: true,
+                                size: footerCellW,
                                 active: tab.value === mode,
                                 activeBg: c.segOn,
                                 activeColor: c.fg,

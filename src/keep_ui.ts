@@ -955,16 +955,15 @@ export const UI = {
   statusH: 32,
   /** Left and right inset of the sidebar, panels, menus and dialogs. */
   inset: 12,
-  /** Overlay bars: dialog head, bands, toast, undo strip, banner, dormant bar. Flush actions fill
-   *  heads and toasts; notices and the dormant bar inset 24px buttons. */
+  /** Overlay bars: dialog head, bands, notice, toast, undo strip, banner, dormant bar. Their controls
+   *  are flush: they fill the bar's height and touch each other and its edges. */
   dlgHeadH: 32,
   /** Tallest dialog. Every dialog but a confirmation keeps the top edge this height gives. */
   dialogH: 640,
   /** Width of a list dialog: New thread, Add project, Pull requests and Archive. */
   dialogW: 680,
+  /** Foot of a dialog or popup, and one row of a launch bar. */
   dlgFootH: 32,
-  /** Foot of a dialog or popup: 28px buttons with 8px above and below. */
-  dlgActionH: 44,
   sectionHeadH: 28,
   /** Space above every group head after the first, so that it reads with its own rows. */
   groupGap: 12,
@@ -2457,9 +2456,22 @@ export function zedTab(
   return zedInteractive(themed, { ...spec, role: "tab", cursorPointer: spec.cursorPointer ?? true });
 }
 
+/** Controls (`flush: true`) or text at the end of a bar. Text brings its own `UI.inset`. */
+export type BarItems = Element | ReadonlyArray<Element | null | undefined | false> | null;
+
+/** The end of a bar: flush controls fill its height and touch each other and the bar's edge. */
+function barEnd(items: BarItems): Element {
+  const list = (Array.isArray(items) ? items : [items]) as Array<Element | null | undefined | false>;
+  return h_flex()
+    .flex_none()
+    .h_full()
+    .items_center()
+    .children(list.filter((el): el is Element => Boolean(el)));
+}
+
 /**
- * The tabs of a panel or a dialog, in a bar over its content: the fill of the current tab starts at the
- * content margin, and an icon has the color of its label.
+ * The tabs of a panel or a dialog, in a bar over its content: a tab fills the bar's height, the first
+ * starts at its left edge, and `trailing` ends at its right edge. An icon has the color of its label.
  */
 export function zedTabStrip(
   c: ThemePalette,
@@ -2477,7 +2489,7 @@ export function zedTabStrip(
     h?: number;
     /** Too narrow for labels: they move to tooltips. */
     iconOnly?: boolean;
-    trailing?: Element | null;
+    trailing?: BarItems;
   }
 ): Element {
   return h_flex()
@@ -2485,8 +2497,6 @@ export function zedTabStrip(
     .w_full()
     .min_w(0)
     .h(h)
-    .px(UI.inset)
-    .gap(8)
     .items_stretch()
     .border_b(1)
     .border_color(c.border)
@@ -2494,7 +2504,6 @@ export function zedTabStrip(
       h_flex()
         .flex_1()
         .min_w(0)
-        .gap(4)
         .items_stretch()
         .overflow_hidden()
         .children(
@@ -2505,7 +2514,7 @@ export function zedTabStrip(
                 .relative()
                 .flex_initial()
                 .min_w(0)
-                .px(iconOnly ? 8 : 10)
+                .px(UI.inset)
                 .gap(6)
                 .items_center()
                 .when(iconOnly, (el) => el.tooltip(label))
@@ -2526,7 +2535,7 @@ export function zedTabStrip(
           })
         )
     )
-    .when(trailing !== null, (el) => el.child(h_flex().flex_none().items_center().child(trailing!)));
+    .when(trailing !== null, (el) => el.child(barEnd(trailing)));
 }
 
 export function zedListRow(el: Element, spec: Omit<ZedInteractiveSpec, "role"> & { hoverParent?: boolean }): Element {
@@ -2872,7 +2881,7 @@ export function zedIconBtn(
     onClick,
     onMouseDown = null,
     activeColor = null,
-    size = "md",
+    size = flush ? UI.icon + 2 * UI.inset : "md",
     quiet = false,
     disabled = false,
     open = false,
@@ -2896,7 +2905,7 @@ export function zedIconBtn(
     onClick?: (ev: ClickEvent, cx: Context) => void;
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     activeColor?: Color | null;
-    /** A number is only for buttons that fill a bar (`flush`). */
+    /** A number is only for the width of a `flush` button, which by default puts its icon on the inset. */
     size?: keyof typeof ICON_BTN_SIZES | number;
     /** Dimmed until hovered: only for the "Quiet icons" setting. */
     quiet?: boolean;
@@ -2957,7 +2966,7 @@ export function zedIconBtn(
     )
     .child(svg(I(icon)).w(glyph).h(glyph).text_color(fg));
   if (id) el = el.id(id);
-  el = flush ? el.w(box || 38).h_full() : el.w(box).h(size === "tray" ? ICON_BTN_SIZES.tray.h : box);
+  el = flush ? el.w(box).h_full() : el.w(box).h(size === "tray" ? ICON_BTN_SIZES.tray.h : box);
   if (edgeRight) el = el.mr(-(box - glyph) / 2);
   if (tip && !open) el = el.tooltip(tip);
   if (disabled || !onClick) return el;
@@ -3551,8 +3560,8 @@ export function zedInputBar(
 }
 
 /**
- * The search or filter field of a list: "bar" (32px) over dialogs, menus and the sidebar, "compact"
- * (24px) inside a toolbar. `onClear` adds a clear button while there is text.
+ * The search or filter field of a list. It fills its bar, and `trailing` controls are flush with its right
+ * edge. "compact" has smaller text. `onClear` adds a clear button while there is text.
  */
 export function zedSearchBar(
   c: ThemePalette,
@@ -3579,7 +3588,7 @@ export function zedSearchBar(
     input: InputState;
     cx?: KeepCx | Context | null;
     size?: "bar" | "compact";
-    /** Side padding, when the field does not share its left edge with the list below. */
+    /** Space before the icon, when the field does not share its left edge with the list below. */
     px?: number;
     /** The field sits on `chrome`, where the usual fill would not show. */
     onChrome?: boolean;
@@ -3605,10 +3614,11 @@ export function zedSearchBar(
     cx,
     label,
     placeholder,
-    h: compact ? UI.btnSmH : UI.inputH,
-    px,
-    // The field insets its text by 2px: with them the text starts where the labels of a list below do.
-    gap: 6,
+    h: UI.inputH,
+    // Flush: 6px after the icon, and the field insets its text by 2px, so the text starts where the
+    // labels of a list below do.
+    flush: true,
+    inputPadX: px,
     flex,
     minW,
     maxW,
@@ -3626,7 +3636,8 @@ export function zedSearchBar(
     zedIconBtn(c, {
       id: `${id}-clear`,
       icon: "x",
-      size: "xs",
+      flush: true,
+      size: UI.inputH,
       tip: t("common.clearSearch"),
       onClick: (_ev, c2) => clear(c2),
     })
@@ -3795,7 +3806,7 @@ export function attentionPill(
   });
 }
 
-/** One line over a view that says what is wrong, with at most one xs button to fix it. */
+/** One line over a view that says what is wrong. Its `action` buttons are flush. */
 export function zedNotice(
   c: ThemePalette,
   {
@@ -3803,21 +3814,22 @@ export function zedNotice(
     tone = "blocked",
     text,
     action = null,
-  }: { id?: string | null; tone?: "blocked" | "error"; text: string; action?: Element | null }
+  }: { id?: string | null; tone?: "blocked" | "error"; text: string; action?: BarItems }
 ): Element {
   let el = h_flex()
     .flex_none()
     .w_full()
     .min_w(0)
     .h(UI.dlgHeadH)
-    .px(UI.inset)
+    .pl(UI.inset)
+    .pr(action ? 0 : UI.inset)
     .gap(8)
     .items_center()
     .bg(tone === "error" ? c.errorSurface : c.blockedSurface)
     .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c[tone]))
     .child(flexTruncateText(text, { size: UI.fsSub, weight: "medium", color: c[tone] }));
   if (id) el = el.id(id).tooltip(text);
-  return action ? el.child(action) : el;
+  return action ? el.child(barEnd(action)) : el;
 }
 
 function folderLeaf(folder: string | null | undefined): string {
@@ -4224,7 +4236,7 @@ export function zedDlgHead(
     iconColor?: Color | null;
     title: string;
     titleAccessory?: Element | null;
-    rightEl?: Element | null;
+    rightEl?: BarItems;
     onClose?: ((ev: ClickEvent, cx: Context) => void) | null;
     closeId?: string;
   }
@@ -4271,7 +4283,7 @@ export function zedDlgHead(
         .h_full()
         .gap(0)
         .items_stretch()
-        .when(Boolean(rightEl), (el) => el.child(h_flex().h_full().items_center().child(rightEl!)))
+        .when(Boolean(rightEl), (el) => el.child(barEnd(rightEl)))
         .when(Boolean(onClose), (el) =>
           el.child(
             zedIconBtn(c, {
@@ -4287,16 +4299,17 @@ export function zedDlgHead(
     );
 }
 
+/** The foot of a dialog or popup: text at the inset on the left, flush buttons up to the right edge. */
 export function zedDlgFoot(
   c: ThemePalette,
-  { leftEl = null, rightEl = null }: { leftEl?: Element | null; rightEl?: Element | null }
+  { leftEl = null, rightEl = null }: { leftEl?: Element | null; rightEl?: BarItems }
 ): Element {
   return h_flex()
     .flex_none()
     .w_full()
     .min_w(0)
-    .h(UI.dlgActionH)
-    .px(UI.inset)
+    .h(UI.dlgFootH)
+    .pl(UI.inset)
     .border_t(1)
     .border_color(c.ruleOnPopover)
     .items_center()
@@ -4306,11 +4319,12 @@ export function zedDlgFoot(
       div()
         .flex_1()
         .min_w(0)
+        .h_full()
         .flex()
         .items_center()
         .when(Boolean(leftEl), (el) => el.child(leftEl!))
     )
-    .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().child(rightEl!)));
+    .when(Boolean(rightEl), (el) => el.child(barEnd(rightEl)));
 }
 
 /**
@@ -4405,43 +4419,38 @@ export function zedConfirm(
     )
     .child(
       zedDlgFoot(c, {
-        rightEl: h_flex()
-          .gap(8)
-          .items_center()
-          .child(
+        rightEl: [
+          zedBtn(c, {
+            id: `${idPrefix}-cancel`,
+            label: cancelLabel || t("common.cancel"),
+            variant: "ghost",
+            flush: true,
+            minW: 64,
+            disabled: busy,
+            onClick: cancel,
+          }),
+          secondary &&
             zedBtn(c, {
-              id: `${idPrefix}-cancel`,
-              label: cancelLabel || t("common.cancel"),
-              variant: "ghost",
+              id: `${idPrefix}-secondary`,
+              label: secondary.label,
+              variant: secondary.variant || "default",
+              flush: true,
               minW: 64,
               disabled: busy,
-              onClick: cancel,
-            })
-          )
-          .when(Boolean(secondary), (el) =>
-            el.child(
-              zedBtn(c, {
-                id: `${idPrefix}-secondary`,
-                label: secondary!.label,
-                variant: secondary!.variant || "default",
-                minW: 64,
-                disabled: busy,
-                onClick: (_ev, cx) => secondary!.onClick(cx),
-              })
-            )
-          )
-          .child(
-            zedBtn(c, {
-              id: `${idPrefix}-ok`,
-              label: confirmLabel,
-              kbd: busy ? null : "↵",
-              variant: destructive ? "danger" : "primary",
-              minW: 64,
-              disabled: busy,
-              confirmRequired: destructive,
-              onClick: (_ev, cx) => onConfirm(cx),
-            })
-          ),
+              onClick: (_ev, cx) => secondary.onClick(cx),
+            }),
+          zedBtn(c, {
+            id: `${idPrefix}-ok`,
+            label: confirmLabel,
+            kbd: busy ? null : "↵",
+            variant: destructive ? "danger" : "primary",
+            flush: true,
+            minW: 64,
+            disabled: busy,
+            confirmRequired: destructive,
+            onClick: (_ev, cx) => onConfirm(cx),
+          }),
+        ],
       })
     );
 }
@@ -4797,7 +4806,7 @@ export function zedSeg<T extends string = string>(
         let cell = div()
           .id(cellId)
           .h_full()
-          .px(8)
+          .px(flush ? UI.inset : 8)
           .role("button")
           .aria_selected(on)
           .relative()

@@ -63,7 +63,7 @@ type SortMode = "recent" | "project";
 
 /** Room for the message of an empty list. */
 const EMPTY_H = 104;
-const TOOLBAR_H = UI.ctlH + 16;
+const TOOLBAR_H = UI.inputH;
 
 type ArchiveRow = {
   id: string;
@@ -337,8 +337,6 @@ export default class KeepArchive extends View {
         .w_full()
         .h(UI.listRowH)
         .pl(UI.inset)
-        // Delete sits under Close in the head.
-        .pr(4)
         .gap(8)
         .items_center()
         .role("row")
@@ -374,24 +372,32 @@ export default class KeepArchive extends View {
           el.child(zedPill(c, { label: t("projectHome.offline"), size: "xs", tone: machineTone(health) }))
         )
         .child(
-          zedBtn(c, {
-            id: `archive-restore-${row.id}`,
-            label: t("common.restore"),
-            tooltip: t("archive.restoreThread", { title: row.title }),
-            size: "xs",
-            disabled: this.busy,
-            onClick: (_ev, cx) => this.restore([row], cx),
-          })
-        )
-        .child(
-          zedIconBtn(c, {
-            id: `archive-delete-${row.id}`,
-            icon: ACTION_ICON.delete,
-            tip: t("archive.deleteThread", { title: row.title }),
-            size: "sm",
-            disabled: this.busy,
-            onClick: (_ev, cx) => this.confirmDelete([row], cx),
-          })
+          h_flex()
+            .flex_none()
+            .h_full()
+            .child(
+              zedBtn(c, {
+                id: `archive-restore-${row.id}`,
+                label: t("common.restore"),
+                tooltip: t("archive.restoreThread", { title: row.title }),
+                size: "xs",
+                flush: true,
+                disabled: this.busy,
+                onClick: (_ev, cx) => this.restore([row], cx),
+              })
+            )
+            .child(
+              zedIconBtn(c, {
+                id: `archive-delete-${row.id}`,
+                icon: ACTION_ICON.delete,
+                tip: t("archive.deleteThread", { title: row.title }),
+                flush: true,
+                // Under Close in the head.
+                size: UI.dlgHeadH,
+                disabled: this.busy,
+                onClick: (_ev, cx) => this.confirmDelete([row], cx),
+              })
+            )
         )
     );
   }
@@ -432,32 +438,30 @@ export default class KeepArchive extends View {
     const n = picked.length;
     return zedDlgFoot(c, {
       leftEl: div().text_size(UI.fsSub).text_color(c.muted).child(t("archive.selected", { n })),
-      rightEl: h_flex()
-        .gap(8)
-        .child(
-          zedBtn(c, {
-            id: "archive-bulk-restore",
-            label: t("archive.restoreSelected", { n }),
-            tooltip: t("archive.restoreSelected", { n }),
-            icon: ACTION_ICON.restore,
-            minW: 64,
-            disabled: this.busy,
-            onClick: (_ev, cx) => this.restore(picked, cx),
-          })
-        )
-        .child(
-          zedBtn(c, {
-            id: "archive-bulk-delete",
-            label: t("archive.deleteSelected", { n }),
-            tooltip: t("archive.deleteSelected", { n }),
-            icon: ACTION_ICON.delete,
-            variant: "danger",
-            minW: 64,
-            confirmRequired: false,
-            disabled: this.busy,
-            onClick: (_ev, cx) => this.confirmDelete(picked, cx),
-          })
-        ),
+      rightEl: [
+        zedBtn(c, {
+          id: "archive-bulk-restore",
+          label: t("archive.restoreSelected", { n }),
+          tooltip: t("archive.restoreSelected", { n }),
+          icon: ACTION_ICON.restore,
+          flush: true,
+          minW: 64,
+          disabled: this.busy,
+          onClick: (_ev, cx) => this.restore(picked, cx),
+        }),
+        zedBtn(c, {
+          id: "archive-bulk-delete",
+          label: t("archive.deleteSelected", { n }),
+          tooltip: t("archive.deleteSelected", { n }),
+          icon: ACTION_ICON.delete,
+          variant: "danger",
+          flush: true,
+          minW: 64,
+          confirmRequired: false,
+          disabled: this.busy,
+          onClick: (_ev, cx) => this.confirmDelete(picked, cx),
+        }),
+      ],
     });
   }
 
@@ -522,7 +526,7 @@ export default class KeepArchive extends View {
       Math.max(0, groups - 1) * UI.groupGap +
       UI.menuPadY +
       UI.listEndPad;
-    const footH = ((picked.length ? 1 : 0) + (toast ? 1 : 0)) * UI.dlgActionH;
+    const footH = ((picked.length ? 1 : 0) + (toast ? 1 : 0)) * UI.dlgFootH;
     this.fitH = UI.dlgHeadH + TOOLBAR_H + 1 + (items.length ? listH : EMPTY_H) + footH + 2;
     const undo = t("common.undo");
     const search = t("archive.search");
@@ -545,11 +549,9 @@ export default class KeepArchive extends View {
           .flex_none()
           .w_full()
           .h(TOOLBAR_H + 1)
-          .px(UI.inset)
-          .gap(8)
           .border_b(1)
           .border_color(c.ruleOnPopover)
-          .items_center()
+          .items_stretch()
           .child(
             zedSearchBar(c, {
               id: "archive-search",
@@ -560,9 +562,7 @@ export default class KeepArchive extends View {
               flex: true,
               minW: 172,
               onClear: (c2) => this.clearSearch(c2),
-            })
-              .h(UI.ctlH)
-              .tooltip(search)
+            }).tooltip(search)
           )
           .child(
             zedSeg(
@@ -576,7 +576,8 @@ export default class KeepArchive extends View {
               (mode, c2) => {
                 this.sort = mode;
                 this.resetScroll(c2);
-              }
+              },
+              { flush: true }
             ).tooltip(t("archive.sort"))
           )
       )
@@ -612,6 +613,7 @@ export default class KeepArchive extends View {
                 id: "archive-undo",
                 label: undo,
                 tooltip: undo,
+                flush: true,
                 minW: 64,
                 disabled: this.busy,
                 onClick: (_ev, c2) => this.undo(c2),

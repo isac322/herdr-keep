@@ -1124,6 +1124,17 @@ export default class KeepFileViewer extends View {
       const isFull = fileStage.mode === "file_full";
       const isColSplit = fileStage.mode === "split" && fileStage.splitAxis === "col";
       const compactViewBtns = this._headerWidth < 430;
+      // Where a split is narrow, the toolbar's buttons leave more room for the file name.
+      const barBtn = { flush: true, ...(compactViewBtns ? { size: UI.dlgHeadH } : {}) };
+      const onBarSize = (sz: Size, c2: Context): void => {
+        if (!sz || sz.width <= 0) return;
+        const zoom = hostZoom();
+        const wLog = Math.round(sz.width / zoom);
+        if (Math.abs(wLog - this._headerWidth) > 2) {
+          this._headerWidth = wLog;
+          c2.notify();
+        }
+      };
       const subCount = resolveSubtabChildren(tabId, st).length;
       const mainActiveBackLabel = subCount > 0 ? `${t("subtabs.parentTab")} (+${subCount})` : t("subtabs.parentTab");
       const activeMetaPlace = formatLinkPlace(activeTab.line, activeTab.column);
@@ -1139,19 +1150,8 @@ export default class KeepFileViewer extends View {
         .flex_none()
         .w_full()
         .h(34)
-        .px(UI.inset)
-        .gap(4)
         .items_center()
         .bg(c.chrome)
-        .on_size_change((sz: Size, c2: Context) => {
-          if (!sz || sz.width <= 0) return;
-          const zoom = hostZoom();
-          const wLog = Math.round(sz.width / zoom);
-          if (Math.abs(wLog - this._headerWidth) > 2) {
-            this._headerWidth = wLog;
-            c2.notify();
-          }
-        })
         .when(isFull, (el) => {
           return el.child(
             zedBtn(c, {
@@ -1160,6 +1160,7 @@ export default class KeepFileViewer extends View {
               label: mainActiveBackLabel,
               tooltip: t("files.backToTerminal"),
               size: "xs",
+              flush: true,
               onClick: (_ev, c2) => {
                 this.returnTerminalFocus(tabId, { backToTerminal: true });
                 c2?.notify?.();
@@ -1174,7 +1175,6 @@ export default class KeepFileViewer extends View {
             .min_w(0)
             .h_full()
             .items_center()
-            .gap(2)
             .on_size_change((sz: Size, c2: Context) => {
               if (!sz || sz.width <= 0) return;
               const zoom = hostZoom();
@@ -1285,7 +1285,7 @@ export default class KeepFileViewer extends View {
                         .relative()
                         .h_full()
                         .flex_none()
-                        .pl(8)
+                        .pl(UI.inset)
                         .pr(4)
                         .gap(6)
                         .items_center()
@@ -1372,14 +1372,14 @@ export default class KeepFileViewer extends View {
                   .flex_none()
                   .h_full()
                   .items_center()
-                  .gap(2)
-                  .child(zedVRule(c, { mx: 2 }))
+                  .child(zedVRule(c, { mx: 0 }))
                   .child(
                     zedBtn(c, {
                       id: `fv-ov-count-${mySlot}`,
                       label: `+${ov.estHidden}`,
                       tooltip: t("files.openFilesSwitch"),
                       size: "xs",
+                      flush: true,
                       onMouseDown: (ev) => {
                         this._ovPickerPress = capturePopupTriggerPress(`fv-ov-count-${mySlot}`, ev);
                       },
@@ -1404,7 +1404,8 @@ export default class KeepFileViewer extends View {
                       id: `fv-ov-left-${mySlot}`,
                       icon: "chevron-left",
                       tip: t("subtabs.scrollLeftTip"),
-                      size: "sm",
+                      flush: true,
+                      size: UI.btnSmH,
                       disabled: !ov.canScrollLeft,
                       onClick: (_ev, c2) => stepScroll(-1, c2),
                     })
@@ -1414,7 +1415,8 @@ export default class KeepFileViewer extends View {
                       id: `fv-ov-right-${mySlot}`,
                       icon: "chevron-right",
                       tip: t("subtabs.scrollRightTip"),
-                      size: "sm",
+                      flush: true,
+                      size: UI.btnSmH,
                       disabled: !ov.canScrollRight,
                       onClick: (_ev, c2) => stepScroll(1, c2),
                     })
@@ -1426,7 +1428,8 @@ export default class KeepFileViewer extends View {
                 id: `fv-add-tab-${mySlot}`,
                 icon: "plus",
                 tip: t("files.addFileTab"),
-                size: "sm",
+                flush: true,
+                size: UI.btnSmH,
                 onClick: (_ev, c2) => this.toggleBrowseFilesPanel(tabId, c2),
               })
             )
@@ -1436,7 +1439,6 @@ export default class KeepFileViewer extends View {
             .id(`fv-view-ctrls-${mySlot}`)
             .flex_none()
             .h_full()
-            .gap(2)
             .items_center()
             .child(
               (() => {
@@ -1506,13 +1508,13 @@ export default class KeepFileViewer extends View {
                 }
               )
             )
-            .child(zedVRule(c, { mx: 2 }))
+            .child(zedVRule(c, { mx: 0 }))
             .child(
               zedIconBtn(c, {
                 id: `fv-minimize-${mySlot}`,
                 icon: "x",
                 tip: t("files.closePreview"),
-                size: "sm",
+                ...barBtn,
                 onClick: (_ev, c2) => {
                   this.returnTerminalFocus(tabId, { backToTerminal: true });
                   c2.notify();
@@ -1538,10 +1540,11 @@ export default class KeepFileViewer extends View {
         .flex_none()
         .w_full()
         .h(32)
-        .px(UI.inset)
+        .pl(UI.inset)
         .gap(8)
         .items_center()
         .justify_between()
+        .on_size_change(onBarSize)
         .bg(c.canvas)
         .border_b(1)
         .border_color(c.borderSubtle)
@@ -1583,15 +1586,14 @@ export default class KeepFileViewer extends View {
         .child(
           h_flex()
             .flex_none()
-            .gap(2)
-            .items_center()
+            .h_full()
             .child(
               zedIconBtn(c, {
                 id: `fv-find-toggle-${mySlot}`,
                 icon: "search",
                 tip: `${t("files.findInFile")} (⌘/Ctrl+F)`,
                 pressed: this.findOpen,
-                size: "sm",
+                ...barBtn,
                 onClick: (_ev, c2) => {
                   if (this.findOpen) this.closeFind(c2);
                   else this.openFind(c2);
@@ -1605,7 +1607,7 @@ export default class KeepFileViewer extends View {
                   icon: "eye",
                   tip: t("files.renderMarkdown"),
                   pressed: this.primaryDoc.markdownRendered,
-                  size: "sm",
+                  ...barBtn,
                   onClick: (_ev, c2) => {
                     this.primaryDoc = {
                       ...this.primaryDoc,
@@ -1626,7 +1628,7 @@ export default class KeepFileViewer extends View {
                     icon: "wrap-text",
                     tip: t("files.softWrap"),
                     pressed: getFileViewerSoftWrap(),
-                    size: "sm",
+                    ...barBtn,
                     onClick: (_ev, c2) => this.toggleSoftWrap(c2),
                   })
                 )
@@ -1637,7 +1639,7 @@ export default class KeepFileViewer extends View {
                 icon: "columns-2",
                 tip: t("files.compareSplit"),
                 pressed: fileStage.splitCompare,
-                size: "sm",
+                ...barBtn,
                 onClick: (_ev, c2) => {
                   toggleFileSplitCompare(tabId);
                   c2.notify();
@@ -1651,7 +1653,7 @@ export default class KeepFileViewer extends View {
                   icon: isColSplit ? "panel-right" : "panel-bottom",
                   tip: isColSplit ? t("files.splitRight") : t("files.splitBottom"),
                   pressed: isColSplit,
-                  size: "sm",
+                  ...barBtn,
                   onClick: (_ev, c2) => {
                     setFileSplitAxis(tabId, isColSplit ? "row" : "col");
                     c2.notify();
@@ -1668,8 +1670,6 @@ export default class KeepFileViewer extends View {
             .flex_none()
             .w_full()
             .h(UI.inputH)
-            .pr(UI.inset)
-            .gap(4)
             .items_center()
             .bg(c.canvas)
             .border_b(1)
@@ -1694,7 +1694,7 @@ export default class KeepFileViewer extends View {
             .child(
               div()
                 .flex_none()
-                .px(4)
+                .px(8)
                 .text_size(UI.fsMeta)
                 .text_color(findMatches.length > 0 ? c.muted : c.dim)
                 .child(
@@ -1710,7 +1710,7 @@ export default class KeepFileViewer extends View {
                 id: `fv-find-prev-${mySlot}`,
                 icon: "chevron-up",
                 tip: t("files.findPrev"),
-                size: "sm",
+                ...barBtn,
                 disabled: findMatches.length === 0,
                 onClick: (_ev, c2) => this.stepFind(-1, c2),
               })
@@ -1720,7 +1720,7 @@ export default class KeepFileViewer extends View {
                 id: `fv-find-next-${mySlot}`,
                 icon: "chevron-down",
                 tip: t("files.findNext"),
-                size: "sm",
+                ...barBtn,
                 disabled: findMatches.length === 0,
                 onClick: (_ev, c2) => this.stepFind(1, c2),
               })
@@ -1730,7 +1730,7 @@ export default class KeepFileViewer extends View {
                 id: `fv-find-close-${mySlot}`,
                 icon: "x",
                 tip: t("common.close"),
-                size: "sm",
+                ...barBtn,
                 onClick: (_ev, c2) => this.closeFind(c2),
               })
             )
@@ -1821,9 +1821,6 @@ export default class KeepFileViewer extends View {
                   h_flex()
                     .flex_none()
                     .h(UI.sectionHeadH)
-                    .pl(6)
-                    .pr(UI.inset)
-                    .gap(6)
                     .bg(c.chrome)
                     .items_center()
                     .justify_between()
@@ -1832,8 +1829,8 @@ export default class KeepFileViewer extends View {
                         h_flex()
                           .flex_1()
                           .min_w(0)
-                          .h(UI.btnSmH)
-                          .px(6)
+                          .h_full()
+                          .px(UI.inset)
                           .gap(6)
                           .items_center()
                           .when(pickerOpen, (el) => el.bg(c.hover))
@@ -1881,7 +1878,7 @@ export default class KeepFileViewer extends View {
                         id: `fv-compare-close-${mySlot}`,
                         icon: "x",
                         tip: t("common.close"),
-                        size: "sm",
+                        ...barBtn,
                         onClick: (_ev, c2) => {
                           toggleFileSplitCompare(tabId);
                           c2.notify();

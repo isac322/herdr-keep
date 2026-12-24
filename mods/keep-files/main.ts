@@ -661,31 +661,30 @@ export default class KeepFiles extends View {
                 .relative()
                 .flex_none()
                 .h(UI.dlgHeadH)
-                .px(UI.inset)
+                .pl(this.cwd ? 0 : UI.inset)
                 .bg(c.chrome)
                 .items_center()
                 .justify_between()
-                .gap(8)
+                .gap(2)
                 .when(Boolean(this.cwd), (el) =>
                   el.child(
                     // Leads the path it climbs. Its icon stands on the entries' icon column, the path on their names.
-                    div()
-                      .flex_none()
-                      .mx(-(UI.iconBtn - UI.icon) / 2)
-                      .child(
-                        zedIconBtn(c, {
-                          id: "files-up",
-                          icon: "arrow-up",
-                          tip: t("files.parentFolder"),
-                          disabled: this.cwd === "/" || isWindowsDriveRoot(this.cwd),
-                          onClick: (_e, c2) => {
-                            c2.spawn(async (c3) => {
-                              await this.loadFiles(parentDir(this.cwd), c3);
-                              c3.notify();
-                            });
-                          },
-                        })
-                      )
+                    zedIconBtn(c, {
+                      id: "files-up",
+                      icon: "arrow-up",
+                      tip: t("files.parentFolder"),
+                      flush: true,
+                      size: UI.inset + UI.icon + 6,
+                      disabled: this.cwd === "/" || isWindowsDriveRoot(this.cwd),
+                      onClick: (_e, c2) => {
+                        c2.spawn(async (c3) => {
+                          await this.loadFiles(parentDir(this.cwd), c3);
+                          c3.notify();
+                        });
+                      },
+                    })
+                      .pl(UI.inset)
+                      .pr(6)
                   )
                 )
                 .child(
@@ -728,11 +727,12 @@ export default class KeepFiles extends View {
                 .child(
                   h_flex()
                     .flex_none()
-                    .gap(4)
+                    .h_full()
                     .when(awayFromRoot, (el) =>
                       el.child(
                         zedIconBtn(c, {
                           id: "files-root",
+                          flush: true,
                           icon: "home",
                           tip: t("files.workspaceRoot"),
                           onClick: (_e, c2) => {
@@ -747,7 +747,7 @@ export default class KeepFiles extends View {
                     .child(
                       zedIconBtn(c, {
                         id: "files-refresh",
-                        edgeRight: true,
+                        flush: true,
                         icon: "refresh-cw",
                         tip: t("common.refresh"),
                         onClick: (_e, c2) => {
@@ -776,30 +776,22 @@ export default class KeepFiles extends View {
                 )
             )
             .child(
-              h_flex()
-                .flex_none()
-                .w_full()
-                .px(UI.inset)
-                .pb(8)
-                .child(
-                  zedSearchBar(c, {
-                    id: "files-filter-bar",
-                    flex: true,
-                    onChrome: true,
-                    input: this.filterInput!,
-                    cx,
-                    label: t("files.filterPlaceholder"),
-                    focused: isInputFocused(this.filterInput!, cx),
-                    onClear: (c2) => this.clearFilter(c2),
-                    onKeyDown: (ev, c2) => {
-                      const key = normalizeKey(ev);
-                      if (this.filterQuery && key.unmodified && key.key === "escape") {
-                        c2.stop_propagation();
-                        this.clearFilter(c2);
-                      }
-                    },
-                  })
-                )
+              zedSearchBar(c, {
+                id: "files-filter-bar",
+                onChrome: true,
+                input: this.filterInput!,
+                cx,
+                label: t("files.filterPlaceholder"),
+                focused: isInputFocused(this.filterInput!, cx),
+                onClear: (c2) => this.clearFilter(c2),
+                onKeyDown: (ev, c2) => {
+                  const key = normalizeKey(ev);
+                  if (this.filterQuery && key.unmodified && key.key === "escape") {
+                    c2.stop_propagation();
+                    this.clearFilter(c2);
+                  }
+                },
+              })
             )
             .when(Boolean(effectiveMachine && mHealth.known && !mHealth.online), (el) =>
               el.child(
@@ -810,6 +802,7 @@ export default class KeepFiles extends View {
                     id: "files-open-machines",
                     label: t("projectHome.openMachines"),
                     size: "xs",
+                    flush: true,
                     onClick: () => openSettingsDialog({ tab: "machines" }),
                   }),
                 })
@@ -825,6 +818,7 @@ export default class KeepFiles extends View {
                     id: "files-retry",
                     label: t("common.refresh"),
                     size: "xs",
+                    flush: true,
                     onClick: (_e, _c2) =>
                       this._scope?.spawn(async (c3) => {
                         await (this.entries.length > 0 && this.hasMore
@@ -961,7 +955,7 @@ export default class KeepFiles extends View {
                 h_flex()
                   .flex_none()
                   .h(UI.listRowH)
-                  .px(UI.inset)
+                  .pl(UI.inset)
                   .bg(c.raised)
                   .items_center()
                   .justify_between()
@@ -981,6 +975,7 @@ export default class KeepFiles extends View {
                       id: "files-load-more",
                       label: this.loadingMore ? t("common.loading") : t("files.loadMore"),
                       size: "xs",
+                      flush: true,
                       disabled: this.loadingMore,
                       onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
                     })
@@ -1004,7 +999,7 @@ export default class KeepFiles extends View {
                   .w_full()
                   .min_w(0)
                   .h(UI.listRowH)
-                  .px(UI.inset)
+                  .pl(UI.inset)
                   .gap(8)
                   .items_center()
                   .bg(c.raised)
@@ -1032,13 +1027,13 @@ export default class KeepFiles extends View {
                   .child(
                     h_flex()
                       .flex_none()
-                      .gap(4)
+                      .h_full()
                       .child(
                         zedIconBtn(c, {
                           id: "files-reveal-active",
                           icon: "locate",
                           tip: t("files.revealActive"),
-                          size: "tray",
+                          flush: true,
                           onClick: (_e, c2) => {
                             c2.spawn(async (c3) => {
                               await this.revealPath(af.path, af.machine, c3);
@@ -1050,10 +1045,9 @@ export default class KeepFiles extends View {
                       .child(
                         zedIconBtn(c, {
                           id: "files-view-diff",
-                          edgeRight: true,
+                          flush: true,
                           icon: "plus-minus",
                           tip: t("files.viewDiff"),
-                          size: "tray",
                           onClick: (_e, c2) => this.showDiffFor(af.path, af.machine, c2),
                         })
                       )

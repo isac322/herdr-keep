@@ -1716,7 +1716,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     fullscreen: true,
     active: true,
   };
-  assert.equal(core.titlebarLeftPadding(), 5);
+  assert.equal(core.titlebarLeftPadding(), 0);
 
   host.keys = [
     { section: "layout:keep", keys: "alt-shift-n", action: "mod.open:keep-new-thread" },
@@ -1732,7 +1732,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   };
   assert.equal(core.formatShortcut("mod.open:keep-new-thread"), "Alt+Shift+N");
   assert.equal(core.formatShortcut("keep-header.toggle_sidebar"), "Alt+Shift+B");
-  assert.equal(core.titlebarLeftPadding(), 5);
+  assert.equal(core.titlebarLeftPadding(), 0);
   assert.equal(core.primaryEnterHint(), "Ctrl+↵");
 
   // D3b: window().visible (herdr-app 0.1.18+): only an explicit false pauses work

@@ -90,7 +90,6 @@ const POPUP_WIDTH = 320;
 /** Right insets that center the check of a row, a chevron and a small icon button under Close in the head. */
 const CHECK_INSET = Math.round((UI.dlgHeadH - UI.iconSm) / 2);
 const CHEVRON_INSET = (UI.dlgHeadH - UI.icon) / 2;
-const ICON_BTN_INSET = (UI.dlgHeadH - UI.btnSmH) / 2;
 const PEER_LIST_H = 168;
 
 /** The command that settles a check, run on the target machine. */
@@ -539,21 +538,9 @@ export default class KeepHandoff extends View {
     return v_flex()
       .w_full()
       .min_w(0)
-      .child(
-        div()
-          .pr(UI.inset - ICON_BTN_INSET)
-          .text_size(UI.fsSub)
-          .text_color(c.fg)
-          .child(title)
-      )
+      .child(div().pr(UI.inset).text_size(UI.fsSub).text_color(c.fg).child(title))
       .when(command == null && Boolean(hint), (x) =>
-        x.child(
-          div()
-            .pr(UI.inset - ICON_BTN_INSET)
-            .text_size(UI.fsSub)
-            .text_color(c.muted)
-            .child(hint)
-        )
+        x.child(div().pr(UI.inset).text_size(UI.fsSub).text_color(c.muted).child(hint))
       )
       .when(command != null, (x) =>
         x.child(
@@ -590,7 +577,8 @@ export default class KeepHandoff extends View {
                 id: `ho-copy-${command!.split(" ")[0]}`,
                 icon: copied ? "check" : "copy",
                 tip: copied ? t("common.copied") : t("handoff.copyCommand", { command }),
-                size: "sm",
+                flush: true,
+                size: UI.dlgHeadH,
                 onClick: (_e, c2) => {
                   copyToClipboard(command!, c2);
                   this.copied = command;
@@ -805,7 +793,7 @@ export default class KeepHandoff extends View {
           v_flex()
             .w_full()
             .when(columnH > 0, (el) =>
-              el.max_h(Math.max(0, columnH - UI.dlgHeadH - (remoteMachines.length ? FATE_H : 0) - UI.dlgActionH - 2))
+              el.max_h(Math.max(0, columnH - UI.dlgHeadH - (remoteMachines.length ? FATE_H : 0) - UI.dlgFootH - 2))
             ),
           "handoff-body-scroll",
           this.bodyScroll,
@@ -989,7 +977,7 @@ export default class KeepHandoff extends View {
                       el2.child(
                         h_flex()
                           .w_full()
-                          .px(UI.inset)
+                          .pl(UI.inset)
                           .h(UI.listRowH)
                           .gap(8)
                           .items_center()
@@ -1020,7 +1008,7 @@ export default class KeepHandoff extends View {
                                 this.waitForIdle = val === "wait";
                                 c2.notify();
                               },
-                              { h: UI.btnSmH }
+                              { flush: true }
                             )
                           )
                       )
@@ -1115,51 +1103,54 @@ export default class KeepHandoff extends View {
                                       )
                                   )
                               )
-                              .when(Boolean(pf?.gitignoredCandidates?.length), (x) =>
-                                x.child(
-                                  v_flex()
-                                    .child(
-                                      div()
-                                        .text_size(UI.fsSub)
-                                        .text_color(c.muted)
-                                        .child(t("handoff.includeGitignored"))
-                                    )
-                                    .children(
-                                      (pf?.gitignoredCandidates || []).map((g, idx) => {
-                                        const checked = Boolean(this.gitignoredSelected[g.path]);
-                                        return zedInteractive(
-                                          h_flex()
-                                            .w_full()
-                                            .h(UI.listRowH)
-                                            .gap(8)
-                                            .items_center()
-                                            .hover((sh) => sh.bg(c.hover))
-                                            .child(zedCheckbox(c, { checked }))
-                                            .child(flexTruncateText(g.path, { size: UI.fsControl, color: c.fg }))
-                                            .child(
-                                              div()
-                                                .text_size(UI.fsMeta)
-                                                .text_color(c.dim)
-                                                .child(formatSize(g.sizeBytes))
-                                            ),
-                                          {
-                                            id: `ho-gi-${idx}`,
-                                            role: "toggle",
-                                            label: g.path,
-                                            checked,
-                                            stopProp: true,
-                                            onClick: (_e, c2) => {
-                                              this.gitignoredSelected = {
-                                                ...this.gitignoredSelected,
-                                                [g.path]: !checked,
-                                              };
-                                              this.refreshPreflight(c2);
-                                            },
-                                          }
-                                        );
-                                      })
-                                    )
-                                )
+                          )
+                        )
+                        .when(this.showOptions && Boolean(pf?.gitignoredCandidates?.length), (el3) =>
+                          el3.child(
+                            v_flex()
+                              .w_full()
+                              .pb(8)
+                              .child(
+                                div()
+                                  .pl(UI.inset + UI.icon + 8)
+                                  .pr(UI.inset)
+                                  .text_size(UI.fsSub)
+                                  .text_color(c.muted)
+                                  .child(t("handoff.includeGitignored"))
+                              )
+                              .children(
+                                (pf?.gitignoredCandidates || []).map((g, idx) => {
+                                  const checked = Boolean(this.gitignoredSelected[g.path]);
+                                  return zedInteractive(
+                                    h_flex()
+                                      .w_full()
+                                      .h(UI.listRowH)
+                                      .pl(UI.inset + UI.icon + 8)
+                                      .pr(UI.inset)
+                                      .gap(8)
+                                      .items_center()
+                                      .hover((sh) => sh.bg(c.hover))
+                                      .child(zedCheckbox(c, { checked }))
+                                      .child(flexTruncateText(g.path, { size: UI.fsControl, color: c.fg }))
+                                      .child(
+                                        div().text_size(UI.fsMeta).text_color(c.dim).child(formatSize(g.sizeBytes))
+                                      ),
+                                    {
+                                      id: `ho-gi-${idx}`,
+                                      role: "toggle",
+                                      label: g.path,
+                                      checked,
+                                      stopProp: true,
+                                      onClick: (_e, c2) => {
+                                        this.gitignoredSelected = {
+                                          ...this.gitignoredSelected,
+                                          [g.path]: !checked,
+                                        };
+                                        this.refreshPreflight(c2);
+                                      },
+                                    }
+                                  );
+                                })
                               )
                           )
                         )
@@ -1212,7 +1203,6 @@ export default class KeepHandoff extends View {
                               .min_w(0)
                               .flex_none()
                               .pl(UI.inset + UI.icon + 8)
-                              .pr(ICON_BTN_INSET)
                               .pb(4)
                               .gap(8)
                               .children(
@@ -1249,29 +1239,29 @@ export default class KeepHandoff extends View {
           )
           .child(
             zedDlgFoot(c, {
-              rightEl: h_flex()
-                .gap(8)
-                .child(
-                  zedBtn(c, {
-                    id: "ho-cancel",
-                    label: t("common.cancel"),
-                    variant: "ghost",
-                    minW: 64,
-                    onClick: () => closePopupAction(this.liveProps(), "cancel"),
-                  })
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "ho-start",
-                    label: startLabel,
-                    icon: this.preflightLoading || this.starting ? "spinner" : null,
-                    kbd: canStart ? "↵" : null,
-                    variant: "primary",
-                    minW: 64,
-                    disabled: !canStart,
-                    onClick: (_e, c2) => this.triggerStart(c2),
-                  })
-                ),
+              rightEl: [
+                zedBtn(c, {
+                  id: "ho-cancel",
+                  label: t("common.cancel"),
+                  variant: "ghost",
+                  flush: true,
+                  minW: 64,
+                  onClick: () => closePopupAction(this.liveProps(), "cancel"),
+                }),
+                zedBtn(c, {
+                  id: "ho-start",
+                  label: startLabel,
+                  icon: this.preflightLoading || this.starting ? "spinner" : null,
+                  kbd: canStart ? "↵" : null,
+                  variant: "primary",
+                  flush: true,
+                  minW: 64,
+                  // A long machine name ends in an ellipsis beside Cancel, inside the popup's border.
+                  maxW: POPUP_WIDTH - 2 - 64 - UI.inset - 8,
+                  disabled: !canStart,
+                  onClick: (_e, c2) => this.triggerStart(c2),
+                }),
+              ],
             })
           ),
       });

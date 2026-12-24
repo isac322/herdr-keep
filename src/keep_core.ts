@@ -576,13 +576,12 @@ export function titlebarLeftPadding(): number {
   const w = hostWindow() as Record<string, any> | null;
   const root = layout() as Record<string, any> | null;
   const lights = root?.traffic_lights || root?.root?.traffic_lights;
-  // The first icon button's own padding completes the sidebar's inset.
-  const bare = UI.inset - (UI.iconBtn - UI.icon) / 2;
   if (w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && Array.isArray(lights)) {
     // Round up: the padding is a lower bound that must clear the buttons once zoomed back.
-    return Math.max(bare, Math.ceil((lights[0] + 64) / hostZoom()));
+    return Math.ceil((lights[0] + 64) / hostZoom());
   }
-  return bare;
+  // The first button is flush with the window's edge.
+  return 0;
 }
 
 export function formatStroke(stroke: unknown, mac = isMacPlatform()): string {
@@ -1586,13 +1585,15 @@ export function renderAgentMenu(
 
 /** One-click agent chips in a launch bar, at most. */
 const LAUNCH_CHIP_LIMIT = 5;
-/** A chip around its name: 8 + 14px icon + 6 + name + 8. */
-const LAUNCH_CHIP_PAD_W = 36;
-const LAUNCH_START_W = 88;
+/** A chip around its name: the inset + 14px icon + 6 + name + the inset. */
+const LAUNCH_CHIP_PAD_W = 2 * UI.inset + 20;
+const LAUNCH_START_W = 92;
+/** The agent menu button without a name: its icon between two insets. */
+const LAUNCH_MENU_W = 2 * UI.inset + UI.icon;
 /** What the menu button grows by when it names the chosen agent. */
-const LAUNCH_NAMED_MENU_W = 115;
-/** Height of `renderLaunchBar`: two rows of controls. */
-export const LAUNCH_BAR_H = 2 * UI.ctlH + 8;
+const LAUNCH_NAMED_MENU_W = 119;
+/** Height of `renderLaunchBar`: two rows of flush controls. */
+export const LAUNCH_BAR_H = 2 * UI.dlgFootH;
 
 /**
  * Agents of a launch bar `width` wide. Chips are the first ones that fit with their full names; the menu
@@ -1609,9 +1610,9 @@ export function splitLaunchAgents(
   const chipW = (a: AgentDef): number => LAUNCH_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.05;
   if (agents.length <= LAUNCH_CHIP_LIMIT) {
     const every = [...agents, shellAgentDef(C())];
-    // Clear of Start by 12px.
+    // The last chip's own padding keeps its name clear of Start.
     const stripW = every.reduce((w, a) => w + chipW(a), 0);
-    if (stripW <= width - LAUNCH_START_W - 12) return { chips: every, menu: [], complete: true };
+    if (stripW <= width - LAUNCH_START_W) return { chips: every, menu: [], complete: true };
   }
   const all = agents.slice(0, Math.min(LAUNCH_CHIP_LIMIT, agents.length - 1));
   const fitting = (room: number): readonly AgentDef[] => {
@@ -1622,7 +1623,7 @@ export function splitLaunchAgents(
     });
     return end < 0 ? all : all.slice(0, end);
   };
-  const room = width - LAUNCH_START_W - UI.ctlH - 8;
+  const room = width - LAUNCH_START_W - LAUNCH_MENU_W;
   let chips = fitting(room);
   if (!chips.some((a) => a.id === current)) chips = fitting(room - LAUNCH_NAMED_MENU_W);
   if (chips.length < 2) chips = [];
@@ -1693,8 +1694,8 @@ export function renderLaunchBar(
     return zedTab(
       h_flex()
         .flex_none()
-        .h(UI.ctlH)
-        .px(8)
+        .h_full()
+        .px(UI.inset)
         .gap(6)
         .items_center()
         .relative()
@@ -1731,9 +1732,8 @@ export function renderLaunchBar(
     zedInteractive(
       h_flex()
         .flex_none()
-        .h(UI.ctlH)
-        .min_w(UI.ctlH)
-        .px(named ? 8 : 6)
+        .h_full()
+        .px(UI.inset)
         .gap(6)
         .items_center()
         .justify_center()
@@ -1788,18 +1788,19 @@ export function renderLaunchBar(
     .id(`${id}-launch`)
     .w_full()
     .min_w(0)
-    .gap(8)
     .child(
       h_flex()
         .w_full()
         .min_w(0)
-        .h(UI.ctlH)
-        .gap(8)
+        .h(UI.dlgFootH)
+        .border_b(1)
+        .border_color(c.border)
         .items_center()
         .child(
           h_flex()
             .id(`${id}-mode-slot`)
             .flex_none()
+            .h_full()
             .when(!modeEnabled, (el) => el.tooltip(modeHint))
             .child(
               zedSeg(
@@ -1819,7 +1820,7 @@ export function renderLaunchBar(
                 ],
                 mode,
                 onMode,
-                { enabled: modeEnabled, plain: true }
+                { enabled: modeEnabled, plain: true, flush: true }
               )
             )
         )
@@ -1829,7 +1830,7 @@ export function renderLaunchBar(
       h_flex()
         .w_full()
         .min_w(0)
-        .h(UI.ctlH)
+        .h(UI.dlgFootH)
         .items_center()
         // No track, like the checkout choice above: the name field and Start lead here.
         .child(
@@ -1856,6 +1857,7 @@ export function renderLaunchBar(
               row.child(
                 Popup.new(`${id}-agent-pop`, menuButton())
                   .flex_none()
+                  .h_full()
                   .anchor(menuAnchor)
                   .when(menu !== null, (p) => p.content(menu!))
               )
@@ -1869,6 +1871,7 @@ export function renderLaunchBar(
             icon: "play",
             kbd: "↵",
             variant: "primary",
+            flush: true,
             minW: LAUNCH_START_W,
             busy,
             disabled: !canStart,
@@ -1888,7 +1891,7 @@ export function checkoutBranchMark(
     .flex_initial()
     .min_w(0)
     .max_w(maxW)
-    .pl(8)
+    .pl(UI.inset)
     .gap(6)
     .items_center()
     .tooltip(tooltip)
@@ -1898,12 +1901,12 @@ export function checkoutBranchMark(
 
 /** After the branch in a launch bar while the current checkout has uncommitted changes. */
 export function sharedChangesNote(c: ThemePalette, id: string): Element {
-  // 8 more than the row's gap: a remark about the choice, not a third option.
+  // Wider than the gaps before it: a remark about the choice, not a third option.
   return h_flex()
     .id(id)
     .flex_initial()
     .min_w(0)
-    .pl(8)
+    .pl(16)
     .tooltip(t("projectHome.dirtyFiles"))
     .child(flexTruncateText(t("newThread.sharesChanges"), { size: UI.fsSub, color: c.dim, flex: false }));
 }
@@ -16262,38 +16265,33 @@ export function renderKeepLayoutRequiredDialog(
       .child(div().px(12).pt(8).pb(16).text_size(UI.fsBody).text_color(c.muted).child(bodyText))
       .child(
         zedDlgFoot(c, {
-          rightEl: h_flex()
-            .gap(8)
-            .items_center()
-            .child(
+          rightEl: [
+            zedBtn(c, {
+              id: `${id}-cancel`,
+              label: t("common.cancel"),
+              variant: "ghost",
+              flush: true,
+              minW: 64,
+              onClick: onClose,
+            }),
+            showSecondaryLook &&
               zedBtn(c, {
-                id: `${id}-cancel`,
-                label: t("common.cancel"),
-                variant: "ghost",
+                id: `${id}-look`,
+                label: t("keepLayoutRequired.openLookSettingsBtn"),
+                flush: true,
                 minW: 64,
-                onClick: onClose,
-              })
-            )
-            .when(showSecondaryLook, (el) =>
-              el.child(
-                zedBtn(c, {
-                  id: `${id}-look`,
-                  label: t("keepLayoutRequired.openLookSettingsBtn"),
-                  minW: 64,
-                  onClick: openLookSettings,
-                })
-              )
-            )
-            .child(
-              zedBtn(c, {
-                id: `${id}-switch`,
-                label: primaryLabel,
-                kbd: "↵",
-                variant: "primary",
-                minW: 64,
-                onClick: recoverLayout,
-              })
-            ),
+                onClick: openLookSettings,
+              }),
+            zedBtn(c, {
+              id: `${id}-switch`,
+              label: primaryLabel,
+              kbd: "↵",
+              variant: "primary",
+              flush: true,
+              minW: 64,
+              onClick: recoverLayout,
+            }),
+          ],
         })
       ),
   });

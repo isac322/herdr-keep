@@ -78,7 +78,7 @@ export default class KeepPane extends View {
     label: string,
     confirmRequired = false
   ): Element {
-    return zedIconBtn(c, { id, icon, tip: label, size: "sm", confirmRequired, onClick: () => run(command, args) });
+    return zedIconBtn(c, { id, icon, tip: label, flush: true, confirmRequired, onClick: () => run(command, args) });
   }
 
   render(_cx: Context): Element {
@@ -132,7 +132,8 @@ export default class KeepPane extends View {
       return zedListRow(
         h_flex()
           .size_full()
-          .px(UI.inset)
+          .pl(UI.inset)
+          .pr(this.hovered ? 0 : UI.inset)
           .gap(8)
           .items_center()
           .bg(c.chrome)
@@ -155,7 +156,9 @@ export default class KeepPane extends View {
             el.child(zedPill(c, { id: `pane-blocked-${pane}`, label: t("sidebar.needsAttention"), tone: "blocked" }))
           )
           .when(st === "done", (el) => el.child(div().size(6).flex_none().rounded_full().bg(c.done)))
-          .when(this.hovered && Boolean(hoverBtns), (el) => el.children(hoverBtns!)),
+          .when(this.hovered && Boolean(hoverBtns), (el) =>
+            el.child(h_flex().flex_none().h_full().children(hoverBtns!))
+          ),
         {
           id: headId,
           label: name,

@@ -103,10 +103,10 @@ import type {
   ViewScope,
 } from "../../src/keep_types.ts";
 
-/** Inner width of the launch bar: the card less its border and the bar's insets. */
-const LAUNCH_BAR_W = UI.dialogW - 2 - 2 * UI.inset;
+/** Width of the launch bar: the card less its border. */
+const LAUNCH_BAR_W = UI.dialogW - 2;
 /** The launch bar's surface under the list, with its top line. */
-const CONTROLS_H = 1 + 2 * 8 + LAUNCH_BAR_H;
+const CONTROLS_H = 1 + LAUNCH_BAR_H;
 /** Everything around the project rows: card border, search bar with its line, list padding, controls. */
 const LAUNCH_CHROME_H = 2 + UI.dlgHeadH + 1 + UI.menuPadY + UI.listEndPad + CONTROLS_H;
 /** Launch card height bounds; the card sizes to the project count once per opening. */
@@ -1311,11 +1311,11 @@ export default class KeepNewThread extends View {
       const { chips, menu: menuAgents, complete } = this.launchAgents(agentBuckets);
       if (complete) this.showAgents = false;
       // The menu opens below the card, clear of the first row, unless the window leaves too little room.
-      // The card hangs from the shared dialog top and its foot ends 9px under the button; 12 is the menu's
-      // gap and a margin.
+      // The card hangs from the shared dialog top and its border is all there is under the button; 12 is the
+      // menu's gap and a margin.
       const winH = viewportHeight();
       const cardTop = (winH - Math.min(UI.dialogH, 0.92 * (winH - 48))) / 2;
-      const roomBelow = winH > 0 ? winH - cardTop - this.launchHeight + 9 - 12 : 300;
+      const roomBelow = winH > 0 ? winH - cardTop - this.launchHeight + 1 - 12 : 300;
       const menuBelow = roomBelow >= (Math.min(menuAgents.length, 3) + 1) * UI.listRowH + 2 * UI.menuPadY + 7;
       const selectedAgentEntry = agentBuckets.installed.find((e) => e.id === this.agent) || null;
       const shellFallback = shellAgentDef(c);
@@ -1443,12 +1443,13 @@ export default class KeepNewThread extends View {
                       ? zedIconBtn(c, {
                           id: "nt-search-bar-clear",
                           icon: "x",
-                          size: "xs",
+                          flush: true,
+                          size: UI.dlgHeadH,
                           tip: t("common.clearSearch"),
                           onClick: (_e, c2) => this.clearSearch(c2),
                         })
                       : null,
-                    this.query ? zedVRule(c, { mx: 8 }) : null,
+                    this.query ? zedVRule(c, { mx: 0 }) : null,
                     zedIconBtn(c, {
                       id: "nt-close",
                       icon: "x",
@@ -1592,10 +1593,7 @@ export default class KeepNewThread extends View {
                   .relative()
                   .flex_none()
                   .w_full()
-                  .pt(9)
-                  .pb(8)
-                  .px(UI.inset)
-                  .gap(8)
+                  .pt(1)
                   .bg(c.chrome)
                   // A border would be painted over the menus that open upwards from here.
                   .child(div().absolute().top(0).left(0).w_full().h(1).bg(c.ruleOnPopover))
@@ -1625,7 +1623,6 @@ export default class KeepNewThread extends View {
                           .flex_1()
                           .min_w(0)
                           .h_full()
-                          .gap(8)
                           .items_center()
                           .when(noMatches, (el) =>
                             el.child(div().flex_1()).child(
@@ -1634,6 +1631,7 @@ export default class KeepNewThread extends View {
                                 label: t("common.clearSearch"),
                                 size: "xs",
                                 variant: "ghost",
+                                flush: true,
                                 onClick: (_e, c2) => this.clearSearch(c2),
                               })
                             )
@@ -1646,12 +1644,15 @@ export default class KeepNewThread extends View {
                               div()
                                 .relative()
                                 .flex_none()
+                                .h_full()
                                 .child(
                                   zedInteractive(
                                     h_flex()
-                                      .w(isScratch ? 160 : 112)
-                                      .h(UI.ctlH)
-                                      .px(6)
+                                      .w(isScratch ? 172 : 124)
+                                      .h_full()
+                                      .px(UI.inset)
+                                      .border_l(1)
+                                      .border_color(c.border)
                                       .gap(4)
                                       .items_center()
                                       .bg(hostActive ? c.hover : c.raised)
@@ -1758,11 +1759,14 @@ export default class KeepNewThread extends View {
                                   div()
                                     .relative()
                                     .flex_none()
+                                    .h_full()
                                     .child(
                                       zedInteractive(
                                         h_flex()
-                                          .h(UI.ctlH)
-                                          .px(6)
+                                          .h_full()
+                                          .px(UI.inset)
+                                          .border_l(1)
+                                          .border_color(c.border)
                                           .gap(4)
                                           .items_center()
                                           .bg(this.showBasePicker ? c.hover : c.raised)
@@ -1856,12 +1860,13 @@ export default class KeepNewThread extends View {
                                   div()
                                     .flex_1()
                                     .min_w(0)
+                                    .h_full()
                                     .child(
                                       zedInputField(c, this.branchInput, cx, {
                                         id: "nt-branch-input",
                                         flex: true,
-                                        h: UI.ctlH,
-                                        px: 8,
+                                        hFull: true,
+                                        px: UI.inset,
                                         textSize: UI.fsSub,
                                         onChrome: true,
                                       })
@@ -1877,6 +1882,7 @@ export default class KeepNewThread extends View {
                             // Uncommitted changes matter more than the path, which stays in the branch's tooltip.
                             const shares = Boolean(branch && curGi?.dirty);
                             return el
+                              .pr(UI.inset)
                               .when(branch !== null, (row) =>
                                 row.child(
                                   checkoutBranchMark(c, {
@@ -1893,7 +1899,7 @@ export default class KeepNewThread extends View {
                                   h_flex()
                                     .flex_initial()
                                     .min_w(0)
-                                    .pl(8)
+                                    .pl(UI.inset)
                                     .gap(6)
                                     .items_center()
                                     .child(
@@ -1940,7 +1946,7 @@ export default class KeepNewThread extends View {
                                   shortcut: (id) => slotKeyById.get(id) || null,
                                   scrollId: "nt-agent-pop-scroll",
                                   scroll: this.agentPopScroll,
-                                  maxH: Math.min(300, menuBelow ? roomBelow : bodyH - UI.ctlH - 20),
+                                  maxH: Math.min(300, menuBelow ? roomBelow : bodyH - UI.dlgFootH - 12),
                                   onPick: (id, c2) => this.closeAgents(c2, id),
                                 }),
                               })

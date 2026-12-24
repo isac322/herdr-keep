@@ -771,9 +771,9 @@ export default class KeepNewProject extends View {
         ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
         : this.fallbackNotice;
       this.rowsSeen = Math.max(this.rowsSeen, items.length, this.discoveredRepos.length);
-      const toolbarH = UI.ctlH + 2 * 8 + 1;
+      const searchH = UI.inputH + 1;
       // Title and machine tabs, then the search row.
-      const chromeH = 2 * UI.dlgHeadH + toolbarH + UI.dlgActionH + UI.menuPadY + UI.listEndPad + 2;
+      const chromeH = 2 * UI.dlgHeadH + searchH + UI.dlgFootH + UI.menuPadY + UI.listEndPad + 2;
 
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
@@ -834,6 +834,7 @@ export default class KeepNewProject extends View {
                 label: t("projectHome.addMachine"),
                 icon: "plus",
                 size: "xs",
+                flush: true,
                 onClick: () => {
                   safeCloseOverlay(this.liveProps().overlay);
                   run("mod.open", { name: "machine-add" });
@@ -845,10 +846,8 @@ export default class KeepNewProject extends View {
             h_flex()
               .flex_none()
               .w_full()
-              .px(UI.inset)
-              .py(8)
-              .gap(8)
-              .items_center()
+              .h(searchH)
+              .items_stretch()
               .border_b(1)
               .border_color(c.ruleOnPopover)
               .child(
@@ -858,13 +857,14 @@ export default class KeepNewProject extends View {
                   cx,
                   flex: true,
                   onClear: (c2) => this.clearQuery(c2),
-                }).h(UI.ctlH)
+                })
               )
               .child(
                 zedBtn(c, {
                   id: "np-browse",
                   label: t("newProject.browse"),
                   icon: "folder",
+                  flush: true,
                   onClick: (_e, c2) => {
                     const runBrowse = (c3: AsyncContext) => this.browse(c3);
                     if (this._scope?.spawn) this._scope.spawn(runBrowse);
@@ -1031,6 +1031,7 @@ export default class KeepNewProject extends View {
                 icon: selectedAlreadyBound ? null : "plus",
                 kbd: noMatches ? null : "↵",
                 variant: "primary",
+                flush: true,
                 minW: 64,
                 busy: this._submitting,
                 disabled: noMatches,

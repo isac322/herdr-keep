@@ -153,7 +153,7 @@ export default class KeepFilePicker extends View {
                     const isActive = ft.path === currentPath && (ft.machine ?? null) === (currentMachine ?? null);
                     const ext = fileExtensionOf(ft.name);
                     const rowId = `fp-row-${idx}-${fileTabKey(ft.path, ft.machine)}`;
-                    return zedMenuRow(c, {
+                    const row = zedMenuRow(c, {
                       id: rowId,
                       label: ft.name,
                       tooltip: ft.path,
@@ -168,6 +168,7 @@ export default class KeepFilePicker extends View {
                         .child(ext),
                       trailing: h_flex()
                         .flex_none()
+                        .h_full()
                         .gap(8)
                         .items_center()
                         .when(Boolean(ft.preview), (el2) =>
@@ -180,7 +181,8 @@ export default class KeepFilePicker extends View {
                                 id: `fp-close-${idx}`,
                                 icon: "x",
                                 tip: t("common.close"),
-                                size: "xs",
+                                flush: true,
+                                size: UI.listRowH,
                                 onClick: (_ev, c2) => {
                                   const remaining = closeFileTab(tabId, ft.path, ft.machine).files.length;
                                   if (remaining === 0) {
@@ -194,6 +196,7 @@ export default class KeepFilePicker extends View {
                         ),
                       onClick: () => selectIdx(idx),
                     });
+                    return mode === "secondary" ? row : row.pr(0);
                   }),
                 }
               )
@@ -205,6 +208,7 @@ export default class KeepFilePicker extends View {
                 rightEl: zedBtn(c, {
                   id: "fp-close-all",
                   label: t("files.pickerCloseAll"),
+                  flush: true,
                   onClick: () => {
                     if (tabId) {
                       closeAllFileTabs(tabId);

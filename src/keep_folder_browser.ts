@@ -744,34 +744,29 @@ export class FolderBrowserController {
               id: "fb-error",
               tone: "error",
               text: this.error || "",
-              action: h_flex()
-                .flex_none()
-                .items_center()
-                .gap(4)
-                .when(Boolean(this.prevCwd && this.prevCwd !== this.cwd), (e2) =>
-                  e2.child(
-                    zedBtn(c, {
-                      id: "fb-err-back",
-                      label: t("browser.back"),
-                      icon: "chevron-left",
-                      size: "xs",
-                      onClick: (_e, c2) => this._triggerNavigate(this.prevCwd, c2),
-                    })
-                  )
-                )
-                .child(
+              action: [
+                Boolean(this.prevCwd && this.prevCwd !== this.cwd) &&
                   zedBtn(c, {
-                    id: "fb-retry",
-                    label: t("common.refresh"),
-                    icon: "refresh-cw",
+                    id: "fb-err-back",
+                    label: t("browser.back"),
+                    icon: "chevron-left",
                     size: "xs",
-                    onClick: (_e, c2) =>
-                      c2.spawn(async (c3) => {
-                        if (this.dirs.length > 0 && this.hasMore) await this.loadMore(c3);
-                        else await this.navigate(this.cwd, c3, { resetFilter: false, forceRefresh: true });
-                      }),
-                  })
-                ),
+                    flush: true,
+                    onClick: (_e, c2) => this._triggerNavigate(this.prevCwd, c2),
+                  }),
+                zedBtn(c, {
+                  id: "fb-retry",
+                  label: t("common.refresh"),
+                  icon: "refresh-cw",
+                  size: "xs",
+                  flush: true,
+                  onClick: (_e, c2) =>
+                    c2.spawn(async (c3) => {
+                      if (this.dirs.length > 0 && this.hasMore) await this.loadMore(c3);
+                      else await this.navigate(this.cwd, c3, { resetFilter: false, forceRefresh: true });
+                    }),
+                }),
+              ],
             })
           )
         )
@@ -875,46 +870,41 @@ export class FolderBrowserController {
         .child(
           zedDlgFoot(c, {
             leftEl: this.isGit ? div().text_size(UI.fsMeta).text_color(c.done).child(t("browser.gitRepoPill")) : null,
-            rightEl: h_flex()
-              .gap(8)
-              .items_center()
-              .child(
+            rightEl: [
+              zedBtn(c, {
+                id: "fb-cancel",
+                label: t("common.cancel"),
+                variant: "ghost",
+                flush: true,
+                minW: 64,
+                onClick: (_e, c2) => {
+                  this.commitRememberedPath();
+                  onCancel?.(c2);
+                },
+              }),
+              this.hasMore &&
                 zedBtn(c, {
-                  id: "fb-cancel",
-                  label: t("common.cancel"),
-                  variant: "ghost",
+                  id: "fb-load-more",
+                  label: this.loadingMore ? t("common.loading") : t("browser.loadMore"),
+                  flush: true,
                   minW: 64,
-                  onClick: (_e, c2) => {
-                    this.commitRememberedPath();
-                    onCancel?.(c2);
-                  },
-                })
-              )
-              .when(this.hasMore, (el) =>
-                el.child(
-                  zedBtn(c, {
-                    id: "fb-load-more",
-                    label: this.loadingMore ? t("common.loading") : t("browser.loadMore"),
-                    minW: 64,
-                    disabled: this.loadingMore,
-                    onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
-                  })
-                )
-              )
-              .child(
-                zedBtn(c, {
-                  id: "fb-select",
-                  label: t("browser.selectFolder"),
-                  variant: "primary",
-                  minW: 64,
-                  disabled: !this.cwdValid || Boolean(this.error) || this.showLoading,
-                  onClick: (_e, c2) => {
-                    if (!this.cwdValid || this.error || this.loading) return;
-                    this.commitRememberedPath();
-                    onSelect?.(this.cwd, c2);
-                  },
-                })
-              ),
+                  disabled: this.loadingMore,
+                  onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
+                }),
+              zedBtn(c, {
+                id: "fb-select",
+                label: t("browser.selectFolder"),
+                variant: "primary",
+                flush: true,
+                minW: 64,
+                disabled: !this.cwdValid || Boolean(this.error) || this.showLoading,
+                onClick: (_e, c2) => {
+                  if (!this.cwdValid || this.error || this.loading) return;
+                  this.commitRememberedPath();
+                  onSelect?.(this.cwd, c2);
+                },
+              }),
+            ],
           })
         )
     );

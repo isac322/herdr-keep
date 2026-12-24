@@ -179,7 +179,7 @@ describe("Archived threads", () => {
     assert.equal(undone.has("archive-row-arch-api"), true);
     assert.equal(undone.has("archive-toast"), false);
     const { UI } = drv.core;
-    assert.equal(cardH(undone) - restoredH, UI.listRowH - UI.dlgActionH, "undo has its own strip, off the rows");
+    assert.equal(cardH(undone) - restoredH, UI.listRowH - UI.dlgFootH, "undo has its own strip, off the rows");
     assert.equal(drv.host.overlays.length, 0);
   });
 

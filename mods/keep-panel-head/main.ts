@@ -60,12 +60,11 @@ export default class KeepPanelHead extends View {
       const activeTab = stackActive || getRememberedRightPanelTab() || getState().ui.rightPanelTab || "diff";
       const panelOut = getPanelAnim() !== "open";
       const tabs = TABS.map(({ id, labelKey, icon }) => ({ value: id, id: `ph-tab-${id}`, label: t(labelKey), icon }));
-      // The labels, with the padding and icon of each tab, the gaps, the insets and the close button.
+      // The labels, with the padding, icon and gap of each tab, and the close button.
       const fullW =
-        tabs.reduce((w, tab) => w + estimateTextW(tab.label, UI.fsControl) * 1.05 + UI.icon + 26, 0) +
-        16 +
-        UI.inset * 2 +
-        UI.iconBtn;
+        tabs.reduce((w, tab) => w + estimateTextW(tab.label, UI.fsControl) * 1.05 + UI.icon + 6 + UI.inset * 2, 0) +
+        UI.icon +
+        UI.inset * 2;
       const fits = (): boolean => this._headW === 0 || this._headW >= fullW;
       this.compact = !fits();
       const onHeadSize = (sz: Size, c2: Context): void => {
@@ -99,7 +98,7 @@ export default class KeepPanelHead extends View {
                 iconOnly: this.compact,
                 trailing: zedIconBtn(c, {
                   id: "ph-close",
-                  edgeRight: true,
+                  flush: true,
                   icon: "x",
                   tip: t("panelHead.closePanel"),
                   onClick: (_e, cx) => closeRightPanel(cx),

@@ -1056,27 +1056,25 @@ export default class KeepDiff extends View {
         .w_full()
         .min_w(0)
         .h(UI.dlgHeadH)
-        .px(UI.inset)
-        .gap(8)
+        .pl(canFold ? 0 : UI.inset)
+        .gap(canFold ? 2 : 8)
         .items_center()
         .child(
           canFold
-            ? div()
-                .flex_none()
-                // The glyph stands on the rows' icon column, the name on their names.
-                .mx(-(UI.btnSmH - UI.icon) / 2)
-                .child(
-                  zedParentScope("diff-hdr-files", () =>
-                    zedIconBtn(c, {
-                      id: "diff-files-toggle",
-                      icon: "list",
-                      tip: t("diff.fileList"),
-                      pressed: filesOpen,
-                      size: "sm",
-                      onClick: (_e, c2) => toggleFiles(c2),
-                    })
-                  )
-                )
+            ? zedParentScope("diff-hdr-files", () =>
+                zedIconBtn(c, {
+                  id: "diff-files-toggle",
+                  icon: "list",
+                  tip: t("diff.fileList"),
+                  pressed: filesOpen,
+                  flush: true,
+                  size: UI.inset + UI.icon + 6,
+                  onClick: (_e, c2) => toggleFiles(c2),
+                })
+                  // The glyph stands on the rows' icon column, the name on their names.
+                  .pl(UI.inset)
+                  .pr(6)
+              )
             : svg(I("folder")).size(UI.icon).flex_none().text_color(c.muted)
         )
         .child(
@@ -1115,8 +1113,7 @@ export default class KeepDiff extends View {
           zedParentScope("diff-hdr-files", () =>
             h_flex()
               .flex_none()
-              .gap(4)
-              .items_center()
+              .h_full()
               .when(hasDataForLoc && Boolean(focusPath), (el) =>
                 el.child(
                   zedBtn(c, {
@@ -1125,6 +1122,7 @@ export default class KeepDiff extends View {
                     icon: "chevron-left",
                     variant: "ghost",
                     size: "xs",
+                    flush: true,
                     onClick: (_e, c2) => this.setFocus(null, c2),
                   })
                 )
@@ -1136,7 +1134,7 @@ export default class KeepDiff extends View {
                     icon: "wrap-text",
                     tip: t("files.softWrap"),
                     pressed: wrap,
-                    size: "sm",
+                    flush: true,
                     onClick: (_e, c2) => {
                       setFileViewerSoftWrap(!getFileViewerSoftWrap());
                       c2.notify();
@@ -1147,7 +1145,7 @@ export default class KeepDiff extends View {
               .child(
                 zedIconBtn(c, {
                   id: "diff-refresh",
-                  edgeRight: true,
+                  flush: true,
                   icon: "refresh-cw",
                   tip: this.machine
                     ? `${t("diff.refreshTip")} · ${t("diff.remoteManualRefresh")}`
@@ -1211,6 +1209,7 @@ export default class KeepDiff extends View {
                     id: "diff-open-machines",
                     label: t("projectHome.openMachines"),
                     size: "xs",
+                    flush: true,
                     onClick: () => openSettingsDialog({ tab: "machines" }),
                   }),
                 })
@@ -1226,6 +1225,7 @@ export default class KeepDiff extends View {
                     id: "diff-retry",
                     label: t("common.refresh"),
                     size: "xs",
+                    flush: true,
                     onClick: () => this._scope?.spawn((c3) => this.refresh(c3)),
                   }),
                 })

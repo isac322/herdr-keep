@@ -669,15 +669,16 @@ export default class KeepContextMenu extends View {
         )
         .child(
           v_flex()
-            .px(UI.inset)
-            .py(8)
-            .gap(6)
+            .pl(UI.inset)
+            .pt(8)
+            .gap(2)
             .border_t(1)
             .border_color(c.ruleOnPopover)
             .child(groupLabel(c, t("ctx.projectColor")))
             .child(
               h_flex()
                 .w_full()
+                .h(UI.listRowH)
                 .items_center()
                 .justify_between()
                 .gap(4)
@@ -717,6 +718,7 @@ export default class KeepContextMenu extends View {
                     id: "cm-proj-col-auto",
                     label: t("ctx.colorAuto"),
                     size: "xs",
+                    flush: true,
                     variant: !isCustomColor ? "primary" : "default",
                     onClick: (_e, c2) => {
                       if (uProj) setUnifiedProjectColor(uProj.projectId, null);
@@ -729,14 +731,15 @@ export default class KeepContextMenu extends View {
         )
         .child(
           v_flex()
-            .px(UI.inset)
-            .py(8)
-            .gap(6)
+            .pb(8)
+            .gap(4)
             .border_t(1)
             .border_color(c.ruleOnPopover)
             .child(
               h_flex()
                 .w_full()
+                .h(UI.listRowH)
+                .pl(UI.inset)
                 .items_center()
                 .justify_between()
                 .child(groupLabel(c, t("ctx.projectIcon")))
@@ -745,6 +748,7 @@ export default class KeepContextMenu extends View {
                     id: "cm-proj-icon-auto",
                     label: t("ctx.projectIconAuto"),
                     size: "xs",
+                    flush: true,
                     variant: !curIcon ? "primary" : "default",
                     onClick: (_e, c2) => {
                       if (uProj) setUnifiedProjectIcon(uProj.projectId, null);
@@ -758,6 +762,7 @@ export default class KeepContextMenu extends View {
               [PROJECT_CUSTOM_ICONS.slice(0, 5), PROJECT_CUSTOM_ICONS.slice(5, 10)].map((rowSlugs) =>
                 h_flex()
                   .w_full()
+                  .px(UI.inset)
                   .gap(4)
                   .children(
                     rowSlugs.map((slug) => {
@@ -827,12 +832,11 @@ export default class KeepContextMenu extends View {
         .when(Boolean(this.renameInput), (el) =>
           el.child(
             v_flex()
-              .px(UI.inset)
-              .py(8)
+              .pt(8)
               .gap(6)
               .border_t(1)
               .border_color(c.ruleOnPopover)
-              .child(groupLabel(c, t("ctx.renameProjectLabel")))
+              .child(groupLabel(c, t("ctx.renameProjectLabel")).px(UI.inset))
               .child(
                 zedInputBar(c, {
                   id: "cm-proj-rename-bar",
@@ -840,6 +844,7 @@ export default class KeepContextMenu extends View {
                   cx,
                   h: UI.dlgHeadH,
                   flush: true,
+                  inputPadX: UI.inset,
                   trailing: zedIconBtn(c, {
                     id: "cm-proj-rename-ok",
                     icon: "check",
@@ -908,12 +913,11 @@ export default class KeepContextMenu extends View {
           .when(this._threadRenameActive && Boolean(this.renameInput), (el) =>
             el.child(
               v_flex()
-                .px(UI.inset)
-                .py(8)
+                .pt(8)
                 .gap(6)
                 .border_b(1)
                 .border_color(c.ruleOnPopover)
-                .child(groupLabel(c, t("header.renameThread")))
+                .child(groupLabel(c, t("header.renameThread")).px(UI.inset))
                 .child(
                   zedInputBar(c, {
                     id: "cm-thread-rename-bar",
@@ -921,6 +925,7 @@ export default class KeepContextMenu extends View {
                     cx,
                     h: UI.dlgHeadH,
                     flush: true,
+                    inputPadX: UI.inset,
                     trailing: zedIconBtn(c, {
                       id: "cm-thread-rename-ok",
                       icon: "check",

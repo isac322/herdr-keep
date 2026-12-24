@@ -1,5 +1,4 @@
 import { View, div, type AsyncContext, type Context, type Element } from "gpui-kit";
-import { h_flex } from "gpui-base";
 import { focused, spaces, panes } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
@@ -58,28 +57,24 @@ export default class KeepBanner extends View {
         return zedNotice(c, {
           id: "banner-anim",
           text,
-          action: h_flex()
-            .flex_none()
-            .gap(8)
-            .items_center()
-            .child(
-              zedBtn(c, {
-                id: "banner-refresh-peers",
-                label: t("common.refresh"),
-                size: "xs",
-                onClick: (_e, cx) => {
-                  refreshDaemonPeers()
-                    .then(() => cx?.notify?.())
-                    .catch(() => {});
-                },
-              })
-            )
-            .when(Boolean(model.problemPeerAlertKey), (el) =>
-              el.child(
-                zedBtn(c, {
+          action: [
+            zedBtn(c, {
+              id: "banner-refresh-peers",
+              label: t("common.refresh"),
+              size: "xs",
+              flush: true,
+              onClick: (_e, cx) => {
+                refreshDaemonPeers()
+                  .then(() => cx?.notify?.())
+                  .catch(() => {});
+              },
+            }),
+            model.problemPeerAlertKey
+              ? zedBtn(c, {
                   id: "banner-dismiss-peer",
                   label: t("common.dismiss"),
                   size: "xs",
+                  flush: true,
                   onClick: () => {
                     mutateUi((u) => {
                       const list = u.dismissedPeerAlerts || [];
@@ -89,16 +84,15 @@ export default class KeepBanner extends View {
                     });
                   },
                 })
-              )
-            )
-            .child(
-              zedBtn(c, {
-                id: "banner-open-machines",
-                label: t("daemon.openMachines"),
-                size: "xs",
-                onClick: () => openSettingsDialog({ tab: "machines" }),
-              })
-            ),
+              : null,
+            zedBtn(c, {
+              id: "banner-open-machines",
+              label: t("daemon.openMachines"),
+              size: "xs",
+              flush: true,
+              onClick: () => openSettingsDialog({ tab: "machines" }),
+            }),
+          ],
         });
       }
 
@@ -124,6 +118,7 @@ export default class KeepBanner extends View {
           id: "banner-daemon-reconnect",
           label: t("daemon.reconnect"),
           size: "xs",
+          flush: true,
           onClick: () => reconnectDaemon(),
         }),
       });

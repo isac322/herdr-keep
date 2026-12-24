@@ -289,16 +289,18 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         const fieldQuietFocused = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: true });
         assert.ok(focusLine(fieldQuietFocused), "focused quiet zedInputField keeps the 2px bottom line");
         // Z: dialog bars sit on the overlay rung of the size ladder with no fill; the foot is separated
-        // by a 1px top border and holds standard buttons inside the dialog's inset.
+        // by a 1px top border and its buttons fill it up to the right edge.
         const head = core.zedDlgHead(c, { title: "Z", onClose: () => {} });
         assert.equal(nodeProps(head).h, core.UI.dlgHeadH, "zedDlgHead uses the overlay bar height");
         assert.equal("bg" in nodeProps(head), false, "zedDlgHead has no fill");
-        const footBtn = core.zedBtn(c, { id: "z-foot-ok", label: "OK" });
+        const footBtn = core.zedBtn(c, { id: "z-foot-ok", label: "OK", flush: true });
         const foot = core.zedDlgFoot(c, { rightEl: footBtn });
-        assert.equal(nodeProps(foot).h, core.UI.dlgActionH, "zedDlgFoot uses the action bar height");
+        assert.equal(nodeProps(foot).h, core.UI.dlgFootH, "zedDlgFoot uses the overlay bar height");
         assert.equal("bg" in nodeProps(foot), false, "zedDlgFoot has no fill");
         assert.equal(nodeProps(foot).border_t, 1, "zedDlgFoot draws a 1px top border");
-        assert.equal(nodeProps(foot).px, core.UI.inset, "foot buttons keep the dialog inset");
+        assert.equal(nodeProps(foot).pl, core.UI.inset, "foot text keeps the dialog inset");
+        assert.ok(!nodeProps(foot).px && !nodeProps(foot).pr, "foot buttons touch the right edge");
+        assert.ok("h_full" in nodeProps(footBtn), "foot buttons fill the foot");
         assert.equal(
           nodeProps(core.zedBtn(c, { id: "z-xs", label: "x", size: "xs" })).h,
           core.UI.btnSmH,

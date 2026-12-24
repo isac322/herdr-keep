@@ -77,7 +77,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         );
         const npCard = findCardProps(npCompactView.render(npCompactCx), "keep-new-project-card");
         assert.equal(npCard?.w, 680, "keep-new-project is as wide as New thread");
-        assert.equal(npCard?.h, 279, "keep-new-project with one repository opens at its minimum height");
+        assert.equal(npCard?.h, 255, "keep-new-project with one repository opens at its minimum height");
         assert.equal(npCard?.rounded, 0, "keep-new-project card uses square corners (rounded 0)");
 
         clickElement(npCompactView.render(npCompactCx), "np-browse");

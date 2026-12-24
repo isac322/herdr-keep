@@ -241,7 +241,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
         // The five default agents and Shell fit the dialog; a menu never opens for Shell alone
         const fiveDefs = ["claude", "codex", "agy", "omp", "omo"].map((id) => core.agentMeta(id));
-        const barW = nodeProps(findById(ntView.render(ntCx), "keep-new-thread-card").node).w - 2 - 2 * core.UI.inset;
+        const barW = nodeProps(findById(ntView.render(ntCx), "keep-new-thread-card").node).w - 2;
         assert.equal(core.splitLaunchAgents(fiveDefs, "claude", barW).complete, true, "Shell fits beside five agents");
         for (let w = 200; w <= barW; w += 4) {
           const { chips, menu, complete } = core.splitLaunchAgents(fiveDefs, "claude", w);
@@ -3362,7 +3362,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         phU2View.agentsProbed = true;
         phU2View._viewW = 400; // the agent control is a dropdown
-        phU2View._viewH = 372; // 152px are left under the launch bar, less Shell or the fetch row
+        phU2View._viewH = 353; // 152px are left under the launch bar, less Shell or the fetch row
         phU2View.popover = "agent";
         const shortAgTree = phU2View.render(phU2Cx);
         const shortAgContent = nodeProps(findById(shortAgTree, "ph-agent-pop").node)?.content;

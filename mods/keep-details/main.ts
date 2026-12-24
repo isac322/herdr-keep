@@ -632,6 +632,7 @@ export default class KeepDetails extends View {
                   id: "dt-open-machines",
                   label: t("projectHome.openMachines"),
                   size: "xs",
+                  flush: true,
                   onClick: () => openSettingsDialog({ tab: "machines" }),
                 }),
               })

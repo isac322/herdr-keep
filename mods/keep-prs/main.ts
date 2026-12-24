@@ -67,6 +67,8 @@ const LINKED_ROW_H = 44;
 /** Room for the message of an empty list. */
 const EMPTY_H = 72;
 const ERROR_STRIP_H = 80;
+/** The two buttons at the right end of a row, under Refresh and Close in the head. */
+const ROW_ACTIONS_W = 2 * UI.dlgHeadH;
 
 interface PullRequestItem {
   number: number;
@@ -304,8 +306,6 @@ export default class KeepPullRequests extends View {
           .w_full()
           .h(threadId != null ? LINKED_ROW_H : UI.listRowH)
           .pl(UI.inset)
-          // Open sits under Close in the head.
-          .pr(4)
           .justify_center()
           .relative()
           .when(idx === this.at, (el) => activeRowLook(c, el))
@@ -370,14 +370,11 @@ export default class KeepPullRequests extends View {
               )
               .child(
                 h_flex()
-                  .relative()
-                  .w(UI.btnSmH * 2)
-                  .h_full()
+                  .w(ROW_ACTIONS_W)
                   .flex_none()
                   .items_center()
                   .justify_end()
-                  // The row ends short of the content edge for its buttons; the age ends on it.
-                  .pr(UI.inset - 4)
+                  .pr(UI.inset)
                   .text_size(UI.fsMeta)
                   .text_color(c.dim)
                   .child(
@@ -385,42 +382,43 @@ export default class KeepPullRequests extends View {
                       .when(inUse, (el) => el.invisible())
                       .child(age)
                   )
-                  // Under the pointer or the cursor, the actions take the place of the age.
-                  .child(
-                    zedInertRegion(!inUse, () =>
-                      h_flex()
-                        .absolute()
-                        .top(0)
-                        .bottom(0)
-                        .right(0)
-                        .items_center()
-                        .when(!inUse, (x) => x.invisible())
-                        .when(canSettle, (x) =>
-                          x.child(
-                            zedIconBtn(c, {
-                              id: `pr-stl-${idSuffix}`,
-                              icon: ACTION_ICON.settle,
-                              tip: t("sidebar.settleThread"),
-                              size: "sm",
-                              onClick: (_e, c2) => {
-                                if (this.needsKeepLayout(c2)) return;
-                                requestSettleThread(threadId!, true, "pr_dialog");
-                              },
-                            })
-                          )
-                        )
-                        .child(
-                          zedIconBtn(c, {
-                            id: `pr-open-${idSuffix}`,
-                            icon: "external-link",
-                            tip: t("prs.openPr"),
-                            size: "sm",
-                            onClick: (_e, c2) => openExternalUrl(pr.url, c2),
-                          })
-                        )
-                    )
-                  )
               )
+          )
+          // Under the pointer or the cursor, the actions take the place of the age, as tall as the row.
+          .child(
+            zedInertRegion(!inUse, () =>
+              h_flex()
+                .absolute()
+                .top(0)
+                .bottom(0)
+                .right(0)
+                .when(!inUse, (x) => x.invisible())
+                .when(canSettle, (x) =>
+                  x.child(
+                    zedIconBtn(c, {
+                      id: `pr-stl-${idSuffix}`,
+                      icon: ACTION_ICON.settle,
+                      tip: t("sidebar.settleThread"),
+                      flush: true,
+                      size: UI.dlgHeadH,
+                      onClick: (_e, c2) => {
+                        if (this.needsKeepLayout(c2)) return;
+                        requestSettleThread(threadId!, true, "pr_dialog");
+                      },
+                    })
+                  )
+                )
+                .child(
+                  zedIconBtn(c, {
+                    id: `pr-open-${idSuffix}`,
+                    icon: "external-link",
+                    tip: t("prs.openPr"),
+                    flush: true,
+                    size: UI.dlgHeadH,
+                    onClick: (_e, c2) => openExternalUrl(pr.url, c2),
+                  })
+                )
+            )
           )
           .when(threadId != null, (el) =>
             el.child(
@@ -429,6 +427,7 @@ export default class KeepPullRequests extends View {
                 .min_w(0)
                 .h(18)
                 .pl(UI.icon + 8 + numberW + 4)
+                .pr(ROW_ACTIONS_W)
                 .child(
                   zedInteractive(
                     h_flex()
@@ -489,7 +488,7 @@ export default class KeepPullRequests extends View {
       }
       const failed = this.prErrors.length > 0 && this.prs.length === 0;
       const showErrors = !this.loading && this.prErrors.length > 0;
-      const barH = UI.ctlH + 12 + 1;
+      const barH = UI.inputH + 1;
       const wantH =
         UI.dlgHeadH +
         barH +
@@ -504,7 +503,7 @@ export default class KeepPullRequests extends View {
           : failed && !this.loading
             ? 0
             : EMPTY_H) +
-        (failed && !this.loading ? UI.dlgActionH : 0) +
+        (failed && !this.loading ? UI.dlgFootH : 0) +
         2;
       const rows = this.renderRows(c, shown, linked, st, allSpaces);
       const items =
@@ -574,8 +573,8 @@ export default class KeepPullRequests extends View {
             h_flex()
               .flex_none()
               .w_full()
-              .py(6)
-              .px(UI.inset)
+              .h(barH)
+              .items_stretch()
               .bg(c.chrome)
               .border_b(1)
               .border_color(c.borderSubtle)
@@ -592,7 +591,8 @@ export default class KeepPullRequests extends View {
                     this.filter = filter;
                     this.at = -1;
                     c2?.notify?.();
-                  }
+                  },
+                  { flush: true }
                 )
               )
           )
@@ -629,6 +629,7 @@ export default class KeepPullRequests extends View {
               zedDlgFoot(c, {
                 rightEl: zedBtn(c, {
                   id: "prs-retry",
+                  flush: true,
                   label: t("common.refresh"),
                   icon: "refresh-cw",
                   onClick: refresh,

@@ -240,40 +240,46 @@ export default class KeepSnooze extends View {
           .w_full()
           .bg(c.popover)
           .child(
-            zedInputBar(c, {
-              id: "snz-custom-bar",
-              input: this.input,
-              cx,
-              h: UI.dlgHeadH,
-              // The columns of the rows below.
-              px: UI.inset,
-              gap: 8,
-              invalid: this.invalid,
-              label: t("common.snooze"),
-              placeholderIcon: ACTION_ICON.snooze,
-              trailing: h_flex()
-                .flex_none()
-                .gap(8)
-                .items_center()
-                .when(until != null, (el) =>
-                  el.child(
-                    div()
-                      .text_size(UI.fsMeta)
-                      .text_color(c.dim)
-                      .child(formatSnoozeEnd(until!, Date.now(), getSettings().timestampFormat))
-                  )
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "snz-custom-go",
-                    label: t("snooze.set"),
-                    variant: "primary",
-                    size: "xs",
-                    disabled: until == null,
-                    onClick: (_e, c2) => this.applyCustom(c2),
-                  })
-                ),
-            }).pr(4)
+            h_flex()
+              .flex_none()
+              .w_full()
+              .h(UI.dlgHeadH)
+              .items_stretch()
+              .child(
+                zedInputBar(c, {
+                  id: "snz-custom-bar",
+                  input: this.input,
+                  cx,
+                  h: UI.dlgHeadH,
+                  flush: true,
+                  flex: true,
+                  // The column of the rows below.
+                  inputPadX: UI.inset,
+                  invalid: this.invalid,
+                  label: t("common.snooze"),
+                  placeholderIcon: ACTION_ICON.snooze,
+                  trailing:
+                    until == null
+                      ? null
+                      : div()
+                          .flex_none()
+                          .pr(8)
+                          .text_size(UI.fsMeta)
+                          .text_color(c.dim)
+                          .child(formatSnoozeEnd(until, Date.now(), getSettings().timestampFormat)),
+                })
+              )
+              .child(
+                zedBtn(c, {
+                  id: "snz-custom-go",
+                  label: t("snooze.set"),
+                  variant: "primary",
+                  size: "xs",
+                  flush: true,
+                  disabled: until == null,
+                  onClick: (_e, c2) => this.applyCustom(c2),
+                })
+              )
           )
           .when(this.invalid, (el) =>
             el.child(

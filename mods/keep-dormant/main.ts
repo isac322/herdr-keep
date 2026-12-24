@@ -594,7 +594,7 @@ export default class KeepDormant extends View {
                   .id("dormant-status-strip")
                   .w_full()
                   .h(UI.dlgHeadH)
-                  .px(UI.inset)
+                  .pl(UI.inset)
                   .items_center()
                   .gap(8)
                   .child(
@@ -658,7 +658,7 @@ export default class KeepDormant extends View {
                   .child(
                     h_flex()
                       .flex_none()
-                      .gap(8)
+                      .h_full()
                       .items_center()
                       .when(logs.length > 0, (x) =>
                         x.child(
@@ -668,6 +668,7 @@ export default class KeepDormant extends View {
                               ? t("handoff.logToggleHide")
                               : t("handoff.logToggleShow", { n: logs.length }),
                             size: "xs",
+                            flush: true,
                             onClick: (_e, cx) => {
                               this.showLogDrawer = !this.showLogDrawer;
                               if (this.showLogDrawer) this._lastLogCount = 0;
@@ -684,6 +685,7 @@ export default class KeepDormant extends View {
                             icon: "rotate-ccw",
                             variant: "primary",
                             size: "xs",
+                            flush: true,
                             onClick: () => {
                               void handoffRetry(activeHandoff.id);
                             },
@@ -692,12 +694,16 @@ export default class KeepDormant extends View {
                       )
                       .when(!isFailed && !canCancel, (x) =>
                         x.child(
-                          zedPill(c, {
-                            id: "dormant-commit-locked",
-                            label: t("handoff.commitLockedBadge", { target: activeHandoff.targetMachine }),
-                            tone: "accent",
-                            size: "xs",
-                          })
+                          div()
+                            .px(UI.inset)
+                            .child(
+                              zedPill(c, {
+                                id: "dormant-commit-locked",
+                                label: t("handoff.commitLockedBadge", { target: activeHandoff.targetMachine }),
+                                tone: "accent",
+                                size: "xs",
+                              })
+                            )
                         )
                       )
                       .when(canCancel, (x) =>
@@ -707,6 +713,7 @@ export default class KeepDormant extends View {
                             label: t("handoff.cancelBtn"),
                             variant: "dangerGhost",
                             size: "xs",
+                            flush: true,
                             onClick: () => {
                               void handoffCancel(activeHandoff.id);
                             },
@@ -817,12 +824,13 @@ export default class KeepDormant extends View {
               .when(lines.length > 0, (x) => x.child(renderSnapshot(c, lines, cellW, cols)))
           );
       }
+      // In the bar over a snapshot, else in the row that names the session.
       const copyIdBtn = snap.transcriptId
         ? zedIconBtn(c, {
             id: "dormant-copy-sid",
             icon: this.copied ? "check" : "copy",
             tip: this.copied ? t("common.copied") : `${t("dormant.copyId")} · ${snap.transcriptId.slice(0, 8)}…`,
-            size: "sm",
+            ...(lines.length > 0 ? { flush: true } : { size: "sm" as const }),
             onClick: (_e, cx) => {
               copyToClipboard(snap.transcriptId, cx);
               this.copied = true;
@@ -866,7 +874,7 @@ export default class KeepDormant extends View {
               .w_full()
               .min_w(0)
               .h(UI.dlgHeadH)
-              .px(UI.inset)
+              .pl(UI.inset)
               .border_b(1)
               .border_color(c.borderSubtle)
               .items_center()
@@ -914,8 +922,7 @@ export default class KeepDormant extends View {
               .child(
                 h_flex()
                   .flex_none()
-                  .gap(8)
-                  .items_center()
+                  .h_full()
                   .when(lines.length > 0 && Boolean(copyIdBtn), (el) => el.child(copyIdBtn!))
                   .when(Boolean(backup), (el) =>
                     el
@@ -925,6 +932,7 @@ export default class KeepDormant extends View {
                           label: t("handoff.resumeLocalCopyBtn"),
                           icon: "play",
                           size: "xs",
+                          flush: true,
                           busy: isResuming,
                           onClick: () => triggerResume(false),
                         })
@@ -937,6 +945,7 @@ export default class KeepDormant extends View {
                             icon: "arrow-up-right",
                             variant: "primary",
                             size: "xs",
+                            flush: true,
                             onClick: () => {
                               if (backup?.toTabId) {
                                 selectThread(resolveHandoffTabKey(backup.toMachine, backup.toTabId));
@@ -950,7 +959,7 @@ export default class KeepDormant extends View {
                     el.child(
                       h_flex()
                         .flex_none()
-                        .gap(1)
+                        .h_full()
                         .child(
                           zedBtn(c, {
                             id: "dormant-resume-primary",
@@ -960,6 +969,7 @@ export default class KeepDormant extends View {
                             icon: archived ? ACTION_ICON.restore : "play",
                             variant: "primary",
                             size: "xs",
+                            flush: true,
                             busy: isResuming,
                             onClick: () => triggerResume(false),
                           })
@@ -974,6 +984,7 @@ export default class KeepDormant extends View {
                                 tooltip: t("common.withKey", { name: t("dormant.resumeMore"), key: "↓" }),
                                 variant: "primary",
                                 size: "xs",
+                                flush: true,
                                 open: menuOpen,
                                 disabled: isResuming,
                                 onMouseDown: () => {
@@ -986,8 +997,11 @@ export default class KeepDormant extends View {
                                   cx.notify();
                                 },
                               })
+                                .border_l(1)
+                                .border_color(c.canvas)
                             )
                               .flex_none()
+                              .h_full()
                               .anchor("top_right")
                               .when(menuOpen, (p) => p.content(resumeMenu()))
                           )

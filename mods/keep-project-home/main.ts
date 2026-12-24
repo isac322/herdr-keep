@@ -1087,7 +1087,7 @@ export default class KeepProjectHome extends View {
   /** What the launch bar shows as chips and what only its menu lists. */
   private launchAgents(binding: UnifiedBinding | null): ReturnType<typeof splitLaunchAgents> {
     const { pinned, more } = this.getAgentBuckets(binding);
-    return splitLaunchAgents([...pinned, ...more], this.agent, this.pageW() - 2 * UI.inset);
+    return splitLaunchAgents([...pinned, ...more], this.agent, this.pageW());
   }
 
   renderAgentPopover(binding: UnifiedBinding, maxH: number): Element {
@@ -1460,7 +1460,7 @@ export default class KeepProjectHome extends View {
       const padTop = hEff < 700 ? 24 : 48;
       // Space under the launch bar at the top scroll position: masthead, name field and the bar are above.
       // 16 leaves the popup's gap and a margin.
-      const popMaxH = hEff - (padTop + MASTHEAD_H + 16 + UI.inset + UI.inputH + 8 + LAUNCH_BAR_H) - 16;
+      const popMaxH = hEff - (padTop + MASTHEAD_H + 16 + UI.inputH + 1 + LAUNCH_BAR_H) - 16;
       const baseSelectable = effIsGit && isWt && !existingWt && !existingLocalRef;
       const machinePopOpen = isMultiMachine && this.popover === "machine";
       const { chips, complete } = this.launchAgents(binding);
@@ -1481,6 +1481,7 @@ export default class KeepProjectHome extends View {
             .flex_1()
             .min_w(0)
             .h_full()
+            .px(UI.inset)
             .gap(6)
             .items_center()
             .tooltip(text)
@@ -1490,8 +1491,10 @@ export default class KeepProjectHome extends View {
 
         const baseTrigger = zedInteractive(
           h_flex()
-            .h(UI.ctlH)
-            .px(6)
+            .h_full()
+            .px(UI.inset)
+            .border_l(1)
+            .border_color(c.border)
             .gap(4)
             .items_center()
             .bg(!isOnline ? "#00000000" : basePopOpen ? c.hover : c.raised)
@@ -1533,6 +1536,7 @@ export default class KeepProjectHome extends View {
         );
         return Popup.new("ph-pop-wrap-base", baseTrigger)
           .flex_none()
+          .h_full()
           .anchor("top_left")
           .when(basePopOpen, (p) =>
             p.content(this.wrapPopoverContent("base", this.renderBasePopover(binding, resolvedBase, wEff, popMaxH)))
@@ -1567,6 +1571,7 @@ export default class KeepProjectHome extends View {
                 : t("projectHome.openMachines"),
               variant: "ghost",
               size: "xs",
+              flush: true,
               onClick: (_e, c2) => {
                 if (useSwitchCta && onlineFallback) {
                   setUi({ projectHomeBindingKey: onlineFallback.bindingKey });
@@ -1603,7 +1608,8 @@ export default class KeepProjectHome extends View {
               id: "ph-feedback-dismiss",
               icon: "x",
               tip: t("common.dismiss"),
-              size: "sm",
+              flush: true,
+              size: UI.dlgHeadH,
               onClick: (_e, c2) => {
                 this._fetchError = null;
                 this._launchError = null;
@@ -1828,7 +1834,7 @@ export default class KeepProjectHome extends View {
       // Inside the field, so the field starts on the same edge as the launch bar below it.
       const inputLabel = (): Element =>
         div()
-          .pl(10)
+          .pl(UI.inset)
           .pr(12)
           .flex_none()
           .text_size(UI.fsSub)
@@ -1851,23 +1857,21 @@ export default class KeepProjectHome extends View {
                   h: UI.inputH,
                   flush: true,
                   flex: true,
-                  onChrome: !c.isDark,
                   leading: inputLabel(),
                   inputPadX: 10,
                   // Always reserved, so typing never changes the field's width.
                   trailing: h_flex()
-                    .w(30)
+                    .w(UI.inputH)
                     .h_full()
                     .flex_none()
-                    .items_center()
-                    .justify_center()
                     .when(hasTyped, (el) =>
                       el.child(
                         zedIconBtn(c, {
                           id: "ph-input-clear",
                           icon: "x",
                           tip: t("projectHome.clearInput"),
-                          size: "xs",
+                          flush: true,
+                          size: UI.inputH,
                           onClick: (_e, c2) => {
                             activeInput.set_value("");
                             activeInput.focus();
@@ -1903,11 +1907,10 @@ export default class KeepProjectHome extends View {
           .flex_none()
           .w_full()
           .min_w(0)
-          .p(UI.inset)
-          .gap(8)
           // Dark chrome is almost the page color.
           .bg(c.isDark ? c.popover : c.chrome)
           .child(inputRow())
+          .child(div().w_full().flex_none().border_b(1).border_color(c.border))
           .child(
             renderLaunchBar(c, {
               id: "ph",
@@ -1926,6 +1929,8 @@ export default class KeepProjectHome extends View {
                     })
                   : null,
                 effIsGit && !isWt && binding.dirty ? sharedChangesNote(c, "ph-shares-changes") : null,
+                // Text that fills the row still ends at the inset.
+                effIsGit && !isWt ? div().w(UI.inset).flex_none() : null,
               ],
               chips,
               complete,
@@ -1972,13 +1977,12 @@ export default class KeepProjectHome extends View {
         addToPage(
           h_flex()
             .w_full()
-            .px(4)
             .flex_wrap()
             .border_b(1)
             .border_color(c.border)
             .children(
               filters.map((f) =>
-                zedTab(h_flex().relative().h(UI.ctlH).px(8).items_center().text_size(UI.fsSub).child(f.label), {
+                zedTab(h_flex().relative().h(UI.ctlH).px(UI.inset).items_center().text_size(UI.fsSub).child(f.label), {
                   variant: "section",
                   id: `ph-th-filter-${f.key}`,
                   label: f.label,
