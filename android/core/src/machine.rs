@@ -15,7 +15,7 @@ use crate::keepd::Keepd;
 use crate::lines::MAX_LINE;
 use crate::model::Json;
 use crate::ssh::{self, SshHandle, Target};
-use crate::state::{DocTarget, MachineState, unread_docs};
+use crate::state::{DocTarget, MachineState};
 use crate::term::{AttachStream, TermTheme, TerminalListener, TerminalSession};
 use crate::{CoreError, KeySigner, runtime};
 
@@ -472,8 +472,14 @@ impl Machine {
         if let Some(alias) = alias {
             params["on"] = json!(alias);
         }
+        let began = self.state.unnamed_changes();
         match self.hc("doc.get", params).await {
-            Ok(doc) => self.state.set_doc(core, doc.at("value")),
+            Ok(doc) => {
+                self.state.set_doc(core, doc.at("value"));
+                if let Some(alias) = alias {
+                    self.state.doc_was_read(alias, began);
+                }
+            }
             Err(_) => log::info!("cannot read a herdr-app document"),
         }
     }
@@ -538,7 +544,7 @@ impl Machine {
             self.state.end_snapshot(follower, answer);
             drop(read);
             if ok {
-                for target in unread_docs(&self.state.snapshot()) {
+                for target in self.state.unread_docs() {
                     let _ = self.feed.docs.send(target);
                 }
             }
