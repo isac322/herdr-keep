@@ -401,6 +401,32 @@ function settingsOutboxSig(outboxArr: any[] | null | undefined): string {
   return settingsEntries ? JSON.stringify(settingsEntries) : "";
 }
 
+/** How long a thread that finished unloading may be missing from the host before its row is dropped. */
+const UNLOADED_HOLD_MS = 8000;
+/** How long a shelved thread may be missing before the daemon reports that it was unloaded. */
+const UNLOAD_REPORT_HOLD_MS = 1200;
+
+/** The host lists a frame is drawn from. */
+interface SidebarHost {
+  spaces: ReturnType<typeof spaces>;
+  panes: ReturnType<typeof panes>;
+  terms: ReturnType<typeof terminals>;
+  agents: ReturnType<typeof agents>;
+}
+
+/** A tab the host dropped, as it was in the last frame that had it. */
+interface HeldTab {
+  space: SidebarHost["spaces"][number];
+  spaceIndex: number;
+  tab: SidebarHost["spaces"][number]["tabs"][number];
+  tabIndex: number;
+  panes: SidebarHost["panes"];
+  terms: SidebarHost["terms"];
+  agents: SidebarHost["agents"];
+  since: number;
+  shown: boolean;
+}
+
 interface SidebarModelCache {
   sig: string;
   palette: ThemePalette;
@@ -532,6 +558,10 @@ export default class KeepSidebar extends View {
   _flips!: Map<string, SidebarFlip>;
   _flipSeen!: Set<string>;
   _flipTimer!: (() => void) | null;
+  /** The previous frame's host lists, with the tabs being deleted at that time. */
+  _hostPrev!: (SidebarHost & { deleting: Record<string, boolean> | null }) | null;
+  _heldTabs!: Map<string, HeldTab>;
+  _heldTimer!: (() => void) | null;
   _userDockRatio!: number | null;
   _dragPreviewRatio!: number | null;
   _sashHovered!: boolean;
@@ -651,6 +681,9 @@ export default class KeepSidebar extends View {
     this._flips = new Map();
     this._flipSeen = new Set();
     this._flipTimer = null;
+    this._hostPrev = null;
+    this._heldTabs = new Map();
+    this._heldTimer = null;
     this._userDockRatio = null;
     this._dragPreviewRatio = null;
     this._sashHovered = false;
@@ -821,8 +854,103 @@ export default class KeepSidebar extends View {
     this.shelfScrolls = {};
     this.clearMoves();
     this.clearFlips();
+    this.clearHeldTabs();
     this._motionPrev = null;
     return closing;
+  }
+
+  clearHeldTabs(): void {
+    this._heldTimer?.();
+    this._heldTimer = null;
+    this._heldTabs?.clear();
+    this._hostPrev = null;
+  }
+
+  /**
+   * Keeps the row of a thread that is being unloaded. The host drops a tab when its last
+   * terminal ends and adds it back with the dormant pane, so in between the tab is put back
+   * where it was. A tab the user closed or deleted is not held.
+   */
+  holdUnloadingTabs(host: SidebarHost, sessions: KeepState["sessions"], now: number): SidebarHost {
+    this._heldTimer?.();
+    this._heldTimer = null;
+    const prev = this._hostPrev;
+    const deleting = shared("keep.pendingDeletedTabs") as Record<string, boolean> | null;
+    this._hostPrev = { ...host, deleting };
+    const present = new Set<string>();
+    for (const sp of host.spaces) for (const tab of sp.tabs || []) present.add(tab.id);
+
+    prev?.spaces.forEach((space, spaceIndex) => {
+      (space.tabs || []).forEach((tab, tabIndex) => {
+        if (present.has(tab.id) || prev.deleting?.[tab.id]) return;
+        const tabPanes = prev.panes.filter((p) => p.tab === tab.id);
+        const addrs = new Set(tabPanes.map((p) => p.terminal).filter(Boolean));
+        // A dormant tab has nothing left to unload: it went away because it was closed.
+        if (!addrs.size) return;
+        this._heldTabs.set(tab.id, {
+          space,
+          spaceIndex,
+          tab,
+          tabIndex,
+          panes: tabPanes,
+          terms: prev.terms.filter((x) => addrs.has(x.address)),
+          agents: prev.agents.filter((x) => addrs.has(x.address)),
+          since: now,
+          shown: false,
+        });
+      });
+    });
+    if (!this._heldTabs.size) return host;
+
+    let nextExpiry = Infinity;
+    const shown: HeldTab[] = [];
+    for (const [tabId, held] of this._heldTabs) {
+      const sess = lookupSessionView(sessions, tabId);
+      if (sess?.unloading) held.since = now;
+      if (present.has(tabId) || !sess || isTabPendingDeletion(tabId) || now >= held.since + UNLOADED_HOLD_MS) {
+        this._heldTabs.delete(tabId);
+        continue;
+      }
+      const unloaded = Boolean(sess.unloading) || sess.residency === "unloaded";
+      // An automatic unload can end the terminal before its session update arrives.
+      const mayUnload = (sess.shelf === "settled" || sess.shelf === "snoozed") && sess.guards?.canAutoUnload !== false;
+      const until = held.since + (unloaded ? UNLOADED_HOLD_MS : mayUnload ? UNLOAD_REPORT_HOLD_MS : 0);
+      held.shown = now < until;
+      if (!held.shown) continue;
+      shown.push(held);
+      nextExpiry = Math.min(nextExpiry, until);
+    }
+    if (!shown.length) return host;
+
+    if (!checking()) {
+      this._heldTimer =
+        this._scope?.after(nextExpiry - now, () => {
+          this._heldTimer = null;
+          if (!this._closed) this._scope?.notify?.();
+        }) ?? null;
+    }
+    const nextSpaces = [...host.spaces];
+    shown.sort((a, b) => a.spaceIndex - b.spaceIndex || a.tabIndex - b.tabIndex);
+    for (const held of shown) {
+      const at = nextSpaces.findIndex((sp) => sp.id === held.space.id);
+      if (at < 0) {
+        nextSpaces.splice(held.spaceIndex, 0, { ...held.space, tabs: [held.tab] });
+      } else {
+        const tabs = [...(nextSpaces[at].tabs || [])];
+        tabs.splice(held.tabIndex, 0, held.tab);
+        nextSpaces[at] = { ...nextSpaces[at], tabs };
+      }
+    }
+    return {
+      spaces: nextSpaces,
+      panes: [...host.panes, ...shown.flatMap((held) => held.panes)],
+      terms: [...host.terms, ...shown.flatMap((held) => held.terms)],
+      agents: [...host.agents, ...shown.flatMap((held) => held.agents)],
+    };
+  }
+
+  private isUnloading(item: ResolvedSession): boolean {
+    return Boolean(item.session?.unloading);
   }
 
   cancelClosingShelves(): void {
@@ -2159,6 +2287,7 @@ export default class KeepSidebar extends View {
   /** On a compact row, whose hover actions take the place of the time and of the unread Settle pill. */
   private keepsStatusOnHover(item: ResolvedSession): boolean {
     return (
+      this.isUnloading(item) ||
       this.isWokeAttention(item) ||
       Boolean(item.isOwnBlocked || item.children?.attention) ||
       Boolean(item.children?.failed || item.recentFailedChildren?.length) ||
@@ -2264,6 +2393,7 @@ export default class KeepSidebar extends View {
         color: c[status.color],
         label: iconOnly ? null : status.label,
         tooltip: iconOnly ? status.label : status.tooltip,
+        blink: status.blink,
       });
     }
     if (status.kind === "done") {
@@ -2412,7 +2542,8 @@ export default class KeepSidebar extends View {
       attention !== null
         ? !hostLine && room - pillW < Math.min(titleW, isHov ? MIN_HOVER_TITLE_W : MIN_TITLE_W)
         : isHov && (inGroup || (this.viewW > 0 && this.viewW < 300));
-    if (isHov && !keepStatus && !fullShelf) {
+    const unloading = this.isUnloading(item);
+    if (isHov && !keepStatus && !unloading && !fullShelf) {
       rightSlot = buildSlimHoverSlot().mr(-TRAY_OUT);
     } else {
       const grouped = dormant && onShelf;
@@ -2421,12 +2552,12 @@ export default class KeepSidebar extends View {
         inert,
         short: true,
         hideAge: hideAge && !grouped,
-        iconOnly: iconOnly && !grouped,
+        iconOnly: (iconOnly || (unloading && !hostLine)) && !grouped,
         bare: !hostLine,
         ageOnly: inGroup,
         grouped,
       });
-      if (isHov && !grouped) {
+      if (isHov && !fullShelf && (!grouped || unloading)) {
         rightSlot = h_flex().items_center().gap(4).child(buildSlimHoverSlot()).child(rightSlot);
       }
     }
@@ -2737,10 +2868,16 @@ export default class KeepSidebar extends View {
       const now = Date.now();
       const s = getSettings();
       const st = getState();
-      const allSpaces = spaces();
-      const allPanes = panes();
-      const allTerms = terminals();
-      const allAgents = agents();
+      const {
+        spaces: allSpaces,
+        panes: allPanes,
+        terms: allTerms,
+        agents: allAgents,
+      } = this.holdUnloadingTabs(
+        { spaces: spaces(), panes: panes(), terms: terminals(), agents: agents() },
+        st.sessions,
+        now
+      );
       const allMachines = machines();
       const curFocused = focused();
 
@@ -2762,7 +2899,9 @@ export default class KeepSidebar extends View {
       const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
       const settingsOutbox = settingsOutboxSig(outboxArr);
       const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
-      const hasFlight = Boolean(flightObj && Object.keys(flightObj).length > 0);
+      // A request waits in the queue until keep-header picks it up; its row already shows it.
+      const queued = shared("keep.rpcActions") as unknown[] | null;
+      const hasFlight = Boolean((flightObj && Object.keys(flightObj).length > 0) || queued?.length);
       const useDetailedDomainSig = stateRev <= 0 || outboxLen > 0 || hasFlight;
       const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${daemonPeersSignature(dPeers)}`;
       const machinesSig = [
@@ -2809,7 +2948,7 @@ export default class KeepSidebar extends View {
           ? Object.entries(st.sessions || {})
               .map(
                 ([id, sv]) =>
-                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.awaitingChildrenSince ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
+                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.awaitingChildrenSince ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.unloading ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
               )
               .join(";")
           : `rev:${stateRev}`,
@@ -3195,6 +3334,7 @@ export default class KeepSidebar extends View {
         this._modelParked = true;
         this.clearMoves();
         this.clearFlips();
+        this.clearHeldTabs();
         return div();
       }
       setQaScopeMeta(this._scope, { visible: true });
@@ -3214,9 +3354,15 @@ export default class KeepSidebar extends View {
       const st = getState();
       const allSpaces = spaces();
       const curFocused = focused();
+      // Focus returns to a held thread once its tab is back, so its row stays the selected one.
+      const retainedTab = (shared("keep.focusRetain") as { tabId?: string } | null)?.tabId;
+      const heldFocus = retainedTab && this._heldTabs.get(retainedTab)?.shown ? retainedTab : null;
       const activeTabId = st.ui?.projectHomeKey
         ? null
-        : curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((tab) => tab.active)?.id || null;
+        : heldFocus ||
+          curFocused?.tab ||
+          allSpaces.flatMap((sp) => sp.tabs || []).find((tab) => tab.active)?.id ||
+          null;
       const activePopup = shared("keep.activePopup") as ActivePopupState | null;
       const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
       // A menu item leads somewhere else, often to a dialog: the row under the pointer drops its actions.

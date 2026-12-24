@@ -113,6 +113,216 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
+  /** Seeds an active (tb1) and a settled (tb3) live thread and a host that can drop a tab. */
+  const seedUnload = (settings = {}) => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { host, core, patchSessionView } = drv;
+    drv.seedWorkspace();
+    core.updateSettings({ boringSidebarEnabled: false, uxGroupAttention: false, ...settings });
+    core.mutateState((d) => {
+      d.ui.collapsedSections = { working: false, snoozed: false, settled: false };
+      d.sessions.tb1 = patchSessionView(d.sessions.tb1, { shelf: "active", ownActivity: "idle", unread: false });
+      d.sessions.tb3 = patchSessionView(d.sessions.tb3, {
+        shelf: "settled",
+        settledAt: drv.clock.now() - 60_000,
+        residency: "live",
+      });
+    });
+    host.panes = [
+      ...host.panes.filter((p) => p.tab !== "tb1" && p.tab !== "tb3"),
+      { pane: "pu1", tab: "tb1", terminal: "tu1" },
+      { pane: "pu3", tab: "tb3", terminal: "tu3" },
+    ];
+    host.terminals = [
+      ...host.terminals,
+      { address: "tu1", status: "idle", state: "live", title: "Unload me" },
+      { address: "tu3", status: "idle", state: "live", title: "Settled live" },
+    ];
+    const { view, cx } = drv.mountView("keep-sidebar");
+    const { spaces, panes } = host;
+    return {
+      drv,
+      view,
+      core,
+      host,
+      rows: () => drv.collectIds(view.render(cx)).filter((id) => id.startsWith("th-item-")),
+      row: (tabId) => drv.findById(view.render(cx), `th-item-${tabId}`).node,
+      drop: (tabId) => {
+        host.spaces = spaces
+          .map((sp) => ({ ...sp, tabs: sp.tabs.filter((tab) => tab.id !== tabId) }))
+          .filter((sp) => sp.tabs.length);
+        host.panes = panes.filter((p) => p.tab !== tabId);
+      },
+      restore: (tabId) => {
+        host.spaces = spaces;
+        host.panes = panes.map((p) => (p.tab === tabId ? { pane: p.pane, tab: tabId, mod: "keep-dormant" } : p));
+      },
+      patch: (tabId, patch) =>
+        core.mutateState((d) => {
+          d.sessions[tabId] = patchSessionView(d.sessions[tabId], patch);
+        }),
+    };
+  };
+  const moonOf = (row) => {
+    let moon = null;
+    walkTree(row, (n) => {
+      if (nodeProps(n)?.src?.endsWith("moon.svg")) moon = n;
+    });
+    return moon;
+  };
+  const queueUnload = (u, tabId) =>
+    u.host.shared.set("keep.rpcActions", [
+      {
+        kind: "unload",
+        dedupeKey: `unload:${tabId}`,
+        tabId,
+        metaKey: tabId,
+        id: "act-u",
+        createdAt: u.drv.clock.now(),
+      },
+    ]);
+
+  for (const [name, tabId, settings] of [
+    ["active card", "tb1", {}],
+    ["compact active row", "tb1", { uxCompactRows: true }],
+    ["compact settled row", "tb3", {}],
+    ["full settled card", "tb3", { uxCompactShelfRows: false }],
+  ]) {
+    test(`Unload blinks the moon at once and keeps the row in place: ${name}`, () => {
+      const u = seedUnload(settings);
+      try {
+        const before = u.rows();
+        assert.ok(before.includes(`th-item-${tabId}`));
+        const blinks = () => Boolean(nodeProps(moonOf(u.row(tabId)))?.loop);
+        assert.equal(blinks(), false);
+
+        queueUnload(u, tabId);
+        assert.equal(blinks(), true, "blinks while the request is still queued");
+        u.view.hoveredRow = tabId;
+        assert.equal(blinks(), true, "stays visible under the pointer");
+        const action = tabId === "tb3" ? "ra-unstl-tb3" : "ra-stl-tb1";
+        assert.ok(u.drv.findById(u.row(tabId), action).node, "hover actions stay available");
+        u.view.hoveredRow = null;
+
+        u.drop(tabId);
+        assert.deepEqual(u.rows(), before, "row stays while the host has no tab");
+        assert.equal(blinks(), true);
+
+        u.host.shared.set("keep.rpcActions", []);
+        u.patch(tabId, { residency: "unloaded" });
+        assert.deepEqual(u.rows(), before, "row stays until the dormant tab is back");
+        assert.ok(moonOf(u.row(tabId)));
+        assert.equal(blinks(), false, "the moon is steady once unloaded");
+
+        u.restore(tabId);
+        assert.deepEqual(u.rows(), before);
+        assert.equal(u.view._heldTabs.size, 0);
+      } finally {
+        u.view.close();
+      }
+    });
+  }
+
+  test("A refused unload stops blinking and shows the normal row", () => {
+    const u = seedUnload();
+    try {
+      queueUnload(u, "tb1");
+      assert.ok(nodeProps(moonOf(u.row("tb1"))).loop);
+      u.host.shared.set("keep.rpcActions", []);
+      assert.equal(moonOf(u.row("tb1")), null);
+    } finally {
+      u.view.close();
+    }
+  });
+
+  test("Number keys count the row of an unloading thread", () => {
+    const u = seedUnload();
+    try {
+      const before = u.rows().map((id) => id.slice("th-item-".length));
+      const at = before.indexOf("tb1");
+      assert.ok(at >= 0 && at + 1 < before.length);
+      queueUnload(u, "tb1");
+      u.drop("tb1");
+      u.rows();
+      const selected = () => u.host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id);
+      u.host.runs.length = 0;
+      u.core.runNavigationCommand(`select_thread_${at + 2}`);
+      assert.deepEqual(selected(), [before[at + 1]], "the next row keeps its number");
+      u.core.runNavigationCommand(`select_thread_${at + 1}`);
+      assert.deepEqual(selected(), [before[at + 1]], "a missing tab is not selected");
+    } finally {
+      u.view.close();
+    }
+  });
+
+  test("An unloading thread keeps its selection while the host focuses another tab", () => {
+    const u = seedUnload();
+    try {
+      u.host.focused = { space: "sp1", tab: "tb1", pane: "pu1" };
+      const selected = nodeProps(u.row("tb1")).bg;
+      queueUnload(u, "tb1");
+      u.core.armFocusRetain("tb1", "unload");
+      u.drop("tb1");
+      u.host.focused = { space: "sp1", tab: "tb2", pane: "pn2" };
+      assert.equal(nodeProps(u.row("tb1")).bg, selected);
+      assert.notEqual(nodeProps(u.row("tb2")).bg, selected);
+    } finally {
+      u.view.close();
+    }
+  });
+
+  test("An automatic unload keeps its row when the terminal ends before the session update", async () => {
+    const u = seedUnload();
+    try {
+      const before = u.rows();
+      u.drop("tb3");
+      assert.deepEqual(u.rows(), before);
+      u.patch("tb3", { residency: "unloaded" });
+      await u.drv.clock.advance(3000);
+      assert.deepEqual(u.rows(), before);
+      await u.drv.clock.advance(5001);
+      assert.ok(!u.rows().includes("th-item-tb3"), "a tab that never returns is dropped");
+    } finally {
+      u.view.close();
+    }
+  });
+
+  test("Closed and deleted threads leave the sidebar without a hold", () => {
+    const closed = seedUnload();
+    try {
+      closed.rows();
+      closed.drop("tb1");
+      assert.ok(!closed.rows().includes("th-item-tb1"), "closing a live thread");
+    } finally {
+      closed.view.close();
+    }
+    activeDrv.dispose({ checkLeaks: true });
+
+    const dormant = seedUnload();
+    try {
+      dormant.patch("tb3", { residency: "unloaded" });
+      dormant.restore("tb3");
+      dormant.rows();
+      dormant.drop("tb3");
+      assert.ok(!dormant.rows().includes("th-item-tb3"), "closing an unloaded thread");
+    } finally {
+      dormant.view.close();
+    }
+    activeDrv.dispose({ checkLeaks: true });
+
+    const deleted = seedUnload();
+    try {
+      deleted.host.shared.set("keep.pendingDeletedTabs", { tb3: true });
+      deleted.rows();
+      deleted.host.shared.set("keep.pendingDeletedTabs", {});
+      deleted.drop("tb3");
+      assert.ok(!deleted.rows().includes("th-item-tb3"), "deleting a settled live thread");
+    } finally {
+      deleted.view.close();
+    }
+  });
+
   test("An empty workspace offers project setup and a scratch thread, not an empty search", () => {
     const drv = createUiDriver();
     activeDrv = drv;

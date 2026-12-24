@@ -2794,6 +2794,7 @@ export function renderThreadStatus(
     label = null,
     labelColor = color,
     tooltip = null,
+    blink = false,
   }: {
     /** Required with `tooltip`. */
     id?: string | null;
@@ -2802,10 +2803,13 @@ export function renderThreadStatus(
     label?: string | null;
     labelColor?: Color;
     tooltip?: string | null;
+    /** The state is still being reached. */
+    blink?: boolean;
   }
 ): Element {
   let iconEl = svg(I(icon)).size(UI.iconXs).flex_none().text_color(color);
   if (icon === "spinner") iconEl = iconEl.spin(900);
+  if (blink) iconEl = iconEl.loop("opacity", { from: 0.25, to: 1, period: 1100 });
   let el = h_flex().h(20).flex_none().gap(4).items_center().child(iconEl);
   if (id && tooltip) el = el.id(id).tooltip(tooltip);
   if (!label) return el;
@@ -2842,6 +2846,7 @@ export type ThreadStatus =
       color: "blocked" | "error" | "working" | "dim";
       label: string;
       tooltip: string | null;
+      blink?: boolean;
     }
   | { kind: "done"; unread: boolean; label: string }
   | { kind: "age"; label: string };
@@ -2864,8 +2869,10 @@ export function resolveThreadStatus(
     icon: string,
     color: "blocked" | "error" | "working" | "dim",
     label: string,
-    tooltip: string | null = null
-  ): ThreadStatus => ({ kind: "mark", icon, color, label, tooltip });
+    tooltip: string | null = null,
+    blink = false
+  ): ThreadStatus => ({ kind: "mark", icon, color, label, tooltip, blink });
+  const unloading = Boolean(item.session?.unloading);
   const shelf = item.snoozedActive
     ? { icon: ACTION_ICON.snooze, title: t("shelf.titleSnoozed") }
     : item.settled
@@ -2874,15 +2881,17 @@ export function resolveThreadStatus(
   const wakes = item.snoozedActive && item.snoozedUntil ? formatWakeIn(item.snoozedUntil - now) : null;
   if (grouped && shelf) {
     const settled = wakes === null ? settledAge(item, fmt, now) : null;
-    const state = item.isUnloaded ? t("badge.sleeping") : shelf.title;
+    const state = unloading ? t("ctx.memUnloading") : item.isUnloaded ? t("badge.sleeping") : shelf.title;
     const active = settled !== null ? formatSinceAge(item.lastActivityAt, fmt, now) : "";
     return mark(
-      item.isUnloaded ? ACTION_ICON.sleep : shelf.icon,
+      item.isUnloaded || unloading ? ACTION_ICON.sleep : shelf.icon,
       "dim",
       wakes ?? settled ?? age,
-      active ? `${state} · ${t("sidebar.lastActivity", { age: active })}` : state
+      active ? `${state} · ${t("sidebar.lastActivity", { age: active })}` : state,
+      unloading
     );
   }
+  if (unloading) return mark(ACTION_ICON.sleep, "dim", t("ctx.memUnloading"), null, true);
   const badge = item.badge?.id;
   if (badge && Object.hasOwn(ATTENTION_PILL, badge)) {
     const waited = formatStatusAge(item.statusSince, now);
@@ -15479,8 +15488,11 @@ export function runNavigationCommand(cmd: string, cx: KeepCx | null = null): boo
     const index = Number(nth[2]) - 1;
     if (nth[1] === "tab") threadTopTabs()[index]?.open();
     else {
-      const id = navigableThreadIds("shown")[index];
-      if (id) selectThread(id);
+      const open = navigableThreadIds("shown");
+      // Number keys count the rows on screen, including one whose tab is missing while it unloads.
+      const rows = isSidebarHidden() ? open : (shared(THREAD_ORDER_KEY) as ThreadOrder | null)?.shown || [];
+      const id = rows[index];
+      if (id && open.includes(id)) selectThread(id);
     }
   }
   return true;
