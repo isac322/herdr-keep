@@ -242,7 +242,10 @@ impl MachineState {
     pub(crate) fn set_doc(&self, core: &str, alias: Option<&str>, doc: &Value) {
         let layouts = Arc::new(parse_layouts(doc));
         self.update(|s| {
-            if let Some(alias) = alias {
+            // Without a snapshot that names it, the alias changed again after this read began.
+            if let Some(alias) = alias
+                && s.snap.alias(core) == Some(Some(alias))
+            {
                 s.unnamed_docs.remove(alias);
             }
             Arc::make_mut(&mut s.snap)
@@ -794,5 +797,12 @@ pub(crate) mod tests {
         assert_eq!(s.unread_docs(), [target("p", Some("renamed"))]);
         s.set_doc("p", Some("renamed"), &json!({}));
         assert_eq!(s.unread_docs(), []);
+
+        // The peer goes away and changes its document while an older read is on its way.
+        end(&s, Some(json!({"local_core_id": "hub"})));
+        assert_eq!(doc_changed(&s, json!("renamed"), "herdr-app"), None);
+        s.set_doc("p", Some("renamed"), &json!({}));
+        peer_known_as(&s, "renamed");
+        assert_eq!(s.unread_docs(), [target("p", Some("renamed"))]);
     }
 }
