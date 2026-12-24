@@ -264,6 +264,33 @@ function settingsOutboxSig(outboxArr: any[] | null | undefined): string {
   return settingsEntries ? JSON.stringify(settingsEntries) : "";
 }
 
+const UNLOADING_BLINK = { from: 0.25, to: 1, period: 1100 };
+/** How long a thread that finished unloading may be missing from the host before its row is dropped. */
+const UNLOADED_HOLD_MS = 8000;
+/** How long a shelved thread may be missing before the daemon reports that it was unloaded. */
+const UNLOAD_REPORT_HOLD_MS = 1200;
+
+/** The host lists a frame is drawn from. */
+interface SidebarHost {
+  spaces: ReturnType<typeof spaces>;
+  panes: ReturnType<typeof panes>;
+  terms: ReturnType<typeof terminals>;
+  agents: ReturnType<typeof agents>;
+}
+
+/** A tab the host dropped, as it was in the last frame that had it. */
+interface HeldTab {
+  space: SidebarHost["spaces"][number];
+  spaceIndex: number;
+  tab: SidebarHost["spaces"][number]["tabs"][number];
+  tabIndex: number;
+  panes: SidebarHost["panes"];
+  terms: SidebarHost["terms"];
+  agents: SidebarHost["agents"];
+  since: number;
+  shown: boolean;
+}
+
 interface SidebarModelCache {
   sig: string;
   palette: ThemePalette;
@@ -349,6 +376,10 @@ export default class KeepSidebar extends View {
   _flips!: Map<string, SidebarFlip>;
   _flipSeen!: Set<string>;
   _flipTimer!: (() => void) | null;
+  /** The previous frame's host lists, with the tabs being deleted at that time. */
+  _hostPrev!: (SidebarHost & { deleting: Record<string, boolean> | null }) | null;
+  _heldTabs!: Map<string, HeldTab>;
+  _heldTimer!: (() => void) | null;
   _hoveredShelfHdr!: string | null;
   _userDockRatio!: number | null;
   _dragPreviewRatio!: number | null;
@@ -449,6 +480,9 @@ export default class KeepSidebar extends View {
     this._flips = new Map();
     this._flipSeen = new Set();
     this._flipTimer = null;
+    this._hostPrev = null;
+    this._heldTabs = new Map();
+    this._heldTimer = null;
     this._hoveredShelfHdr = null;
     this._userDockRatio = null;
     this._dragPreviewRatio = null;
@@ -605,8 +639,117 @@ export default class KeepSidebar extends View {
     this.shelfScrolls = {};
     this.clearMoves();
     this.clearFlips();
+    this.clearHeldTabs();
     this._motionPrev = null;
     return closing;
+  }
+
+  clearHeldTabs(): void {
+    this._heldTimer?.();
+    this._heldTimer = null;
+    this._heldTabs?.clear();
+    this._hostPrev = null;
+  }
+
+  /**
+   * Keeps the row of a thread that is being unloaded. The host drops a tab when its last
+   * terminal ends and adds it back with the dormant pane, so in between the tab is put back
+   * where it was. A tab the user closed or deleted is not held.
+   */
+  holdUnloadingTabs(host: SidebarHost, sessions: KeepState["sessions"], now: number, cx: Context): SidebarHost {
+    this._heldTimer?.();
+    this._heldTimer = null;
+    const prev = this._hostPrev;
+    const deleting = shared("keep.pendingDeletedTabs") as Record<string, boolean> | null;
+    this._hostPrev = { ...host, deleting };
+    const present = new Set<string>();
+    for (const sp of host.spaces) for (const tab of sp.tabs || []) present.add(tab.id);
+
+    prev?.spaces.forEach((space, spaceIndex) => {
+      (space.tabs || []).forEach((tab, tabIndex) => {
+        if (present.has(tab.id) || prev.deleting?.[tab.id]) return;
+        const tabPanes = prev.panes.filter((p) => p.tab === tab.id);
+        const addrs = new Set(tabPanes.map((p) => p.terminal).filter(Boolean));
+        // A dormant tab has nothing left to unload: it went away because it was closed.
+        if (!addrs.size) return;
+        this._heldTabs.set(tab.id, {
+          space,
+          spaceIndex,
+          tab,
+          tabIndex,
+          panes: tabPanes,
+          terms: prev.terms.filter((x) => addrs.has(x.address)),
+          agents: prev.agents.filter((x) => addrs.has(x.address)),
+          since: now,
+          shown: false,
+        });
+      });
+    });
+    if (!this._heldTabs.size) return host;
+
+    let nextExpiry = Infinity;
+    const shown: HeldTab[] = [];
+    for (const [tabId, held] of this._heldTabs) {
+      const sess = lookupSessionView(sessions, tabId);
+      if (sess?.unloading) held.since = now;
+      if (present.has(tabId) || !sess || isTabPendingDeletion(tabId) || now >= held.since + UNLOADED_HOLD_MS) {
+        this._heldTabs.delete(tabId);
+        continue;
+      }
+      const unloaded = Boolean(sess.unloading) || sess.residency === "unloaded";
+      // An automatic unload can end the terminal before its session update arrives.
+      const mayUnload = (sess.shelf === "settled" || sess.shelf === "snoozed") && sess.guards?.canAutoUnload !== false;
+      const until = held.since + (unloaded ? UNLOADED_HOLD_MS : mayUnload ? UNLOAD_REPORT_HOLD_MS : 0);
+      held.shown = now < until;
+      if (!held.shown) continue;
+      shown.push(held);
+      nextExpiry = Math.min(nextExpiry, until);
+    }
+    if (!shown.length) return host;
+
+    if (!checking()) {
+      this._heldTimer =
+        this._scope?.after(
+          nextExpiry - now,
+          () => {
+            this._heldTimer = null;
+            if (!this._closed) this._scope?.notify?.();
+          },
+          cx
+        ) ?? null;
+    }
+    const nextSpaces = [...host.spaces];
+    shown.sort((a, b) => a.spaceIndex - b.spaceIndex || a.tabIndex - b.tabIndex);
+    for (const held of shown) {
+      const at = nextSpaces.findIndex((sp) => sp.id === held.space.id);
+      if (at < 0) {
+        nextSpaces.splice(held.spaceIndex, 0, { ...held.space, tabs: [held.tab] });
+      } else {
+        const tabs = [...(nextSpaces[at].tabs || [])];
+        tabs.splice(held.tabIndex, 0, held.tab);
+        nextSpaces[at] = { ...nextSpaces[at], tabs };
+      }
+    }
+    return {
+      spaces: nextSpaces,
+      panes: [...host.panes, ...shown.flatMap((held) => held.panes)],
+      terms: [...host.terms, ...shown.flatMap((held) => held.terms)],
+      agents: [...host.agents, ...shown.flatMap((held) => held.agents)],
+    };
+  }
+
+  private isUnloading(item: ResolvedSession): boolean {
+    return Boolean(item.session?.unloading);
+  }
+
+  /** The unloaded mark; it blinks while the thread is still being unloaded. */
+  private moonIcon(c: ThemePalette, item: ResolvedSession): Element {
+    return svg(I("moon"))
+      .w(11)
+      .h(11)
+      .flex_none()
+      .text_color(c.dim)
+      .when(this.isUnloading(item), (el) => el.loop("opacity", UNLOADING_BLINK));
   }
 
   cancelClosingShelves(): void {
@@ -1911,6 +2054,7 @@ export default class KeepSidebar extends View {
   /** The unread Settle pill is not kept: the Settle action takes its place. */
   private keepsStatusOnHover(item: ResolvedSession): boolean {
     return (
+      this.isUnloading(item) ||
       this.isWokeAttention(item) ||
       Boolean(item.isOwnBlocked || item.children?.attention) ||
       Boolean(item.children?.failed || item.recentFailedChildren?.length) ||
@@ -1931,6 +2075,24 @@ export default class KeepSidebar extends View {
     iconOnly = false,
     trailingIcon = false
   ): Element {
+    const status = (icon: string, color: Color, label: string) => {
+      const iconEl = svg(I(icon))
+        .size(12)
+        .flex_none()
+        .text_color(color)
+        .when(icon === "spinner", (el) => el.spin(900))
+        .when(icon === "moon" && this.isUnloading(item), (el) => el.loop("opacity", UNLOADING_BLINK));
+      const labelEl = div().text_size(UI.fsMeta).font_medium().text_color(color).child(label);
+      const el = h_flex().h(20).flex_none().gap(4).items_center();
+      if (iconOnly) {
+        return el
+          .id(innerId(`ra-status-${item.tabId}`))
+          .tooltip(label)
+          .child(iconEl);
+      }
+      return el.children(trailingIcon ? [labelEl, iconEl] : [iconEl, labelEl]);
+    };
+    if (this.isUnloading(item)) return status("moon", c.dim, t("ctx.memUnloading"));
     const badge = item.badge?.id;
     const alert = (icon: string, color: Color, surface: Color, label: string) => {
       const waitAge = formatStatusAge(item.statusSince, now);
@@ -1954,22 +2116,6 @@ export default class KeepSidebar extends View {
     if (badge === "awaiting_input") return alert("edit", c.indigo, c.indigoSurface, t("badge.shortInput"));
     if (badge === "failed") return alert("x", c.error, c.errorSurface, t("badge.shortFail"));
     if (badge === "plan_ready") return alert("sparkles", c.violet, c.violetSurface, t("badge.shortPlan"));
-    const status = (icon: string, color: Color, label: string) => {
-      const iconEl = svg(I(icon))
-        .size(12)
-        .flex_none()
-        .text_color(color)
-        .when(icon === "spinner", (el) => el.spin(900));
-      const labelEl = div().text_size(UI.fsMeta).font_medium().text_color(color).child(label);
-      const el = h_flex().h(20).flex_none().gap(4).items_center();
-      if (iconOnly) {
-        return el
-          .id(innerId(`ra-status-${item.tabId}`))
-          .tooltip(label)
-          .child(iconEl);
-      }
-      return el.children(trailingIcon ? [labelEl, iconEl] : [iconEl, labelEl]);
-    };
     if (!item.isOwnBlocked && item.children?.attention)
       return status("alert-circle", c.blocked, t("sidebar.childWaitingBadge"));
     if (item.children?.failed || item.recentFailedChildren?.length)
@@ -2109,8 +2255,10 @@ export default class KeepSidebar extends View {
                 })
           );
     const keepStatus = !dormant && this.keepsStatusOnHover(item);
+    const unloading = this.isUnloading(item);
     const renderMoonSlot = () => {
-      const reserveMoon = Boolean(this._shelfHasUnloaded[mode] || item.isUnloaded);
+      const showMoon = item.isUnloaded || unloading;
+      const reserveMoon = Boolean(this._shelfHasUnloaded[mode] || showMoon);
       return div()
         .id(innerId(`ra-moon-slot-${item.tabId}`))
         .flex_none()
@@ -2120,13 +2268,13 @@ export default class KeepSidebar extends View {
         .flex()
         .items_center()
         .justify_end()
-        .opacity(item.isUnloaded ? 1 : 0)
+        .opacity(showMoon ? 1 : 0)
         .transition("width", { duration: checking() ? 0 : 180, easing: "ease-out" })
         .transition("opacity", { duration: checking() ? 0 : 140, easing: "ease-out" })
-        .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim));
+        .child(this.moonIcon(c, item));
     };
     const tightHover = isHov && this.viewW > 0 && this.viewW < 300;
-    if (isHov && !keepStatus) {
+    if (isHov && !keepStatus && !unloading) {
       rightSlot = fullShelf ? null : buildSlimHoverSlot();
     } else if (!dormant) {
       rightSlot = this.rowStatus(
@@ -2152,24 +2300,19 @@ export default class KeepSidebar extends View {
         .child(formatTimeLeft(item.snoozedUntil - now));
       rightSlot = compactShelf
         ? h_flex().items_center().child(leftEl).child(renderMoonSlot())
-        : item.isUnloaded
-          ? h_flex()
-              .gap(4)
-              .items_center()
-              .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
-              .child(leftEl)
+        : item.isUnloaded || unloading
+          ? h_flex().gap(4).items_center().child(this.moonIcon(c, item)).child(leftEl)
           : leftEl;
     } else {
       const ageEl = div().text_size(UI.fsMeta).text_color(c.dim).child(age);
       rightSlot = compactShelf
         ? h_flex().items_center().child(ageEl).child(renderMoonSlot())
-        : item.isUnloaded
-          ? h_flex()
-              .gap(4)
-              .items_center()
-              .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
-              .child(ageEl)
+        : item.isUnloaded || unloading
+          ? h_flex().gap(4).items_center().child(this.moonIcon(c, item)).child(ageEl)
           : ageEl;
+    }
+    if (rightSlot && dormant && isHov && unloading && !fullShelf) {
+      rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
     }
     if (!isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
@@ -2467,6 +2610,7 @@ export default class KeepSidebar extends View {
         this._motionPrev = null;
         this.clearMoves();
         this.clearFlips();
+        this.clearHeldTabs();
         return div();
       }
       setQaScopeMeta(this._scope, { visible: true });
@@ -2474,10 +2618,17 @@ export default class KeepSidebar extends View {
       this._waitingRows = [];
       const s = getSettings();
       const st = getState();
-      const allSpaces = spaces();
-      const allPanes = panes();
-      const allTerms = terminals();
-      const allAgents = agents();
+      const {
+        spaces: allSpaces,
+        panes: allPanes,
+        terms: allTerms,
+        agents: allAgents,
+      } = this.holdUnloadingTabs(
+        { spaces: spaces(), panes: panes(), terms: terminals(), agents: agents() },
+        st.sessions,
+        now,
+        cx
+      );
       const allMachines = machines();
       const curFocused = focused();
 
@@ -2501,7 +2652,9 @@ export default class KeepSidebar extends View {
       const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
       const settingsOutbox = settingsOutboxSig(outboxArr);
       const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
-      const hasFlight = Boolean(flightObj && Object.keys(flightObj).length > 0);
+      // A request waits in the queue until keep-header picks it up; its row already shows it.
+      const queued = shared("keep.rpcActions") as unknown[] | null;
+      const hasFlight = Boolean((flightObj && Object.keys(flightObj).length > 0) || queued?.length);
       const useDetailedDomainSig = stateRev <= 0 || outboxLen > 0 || hasFlight;
       const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${daemonPeersSignature(dPeers)}`;
       const machinesSig = [
@@ -2548,7 +2701,7 @@ export default class KeepSidebar extends View {
           ? Object.entries(st.sessions || {})
               .map(
                 ([id, sv]) =>
-                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.awaitingChildrenSince ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
+                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.awaitingChildrenSince ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.unloading ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
               )
               .join(";")
           : `rev:${stateRev}`,
@@ -2576,9 +2729,12 @@ export default class KeepSidebar extends View {
 
       const c = C();
       const quiet = Boolean(s.uxQuietChrome);
+      // Focus returns to a held thread once its tab is back, so its row stays the selected one.
+      const retainedTab = (shared("keep.focusRetain") as { tabId?: string } | null)?.tabId;
+      const heldFocus = retainedTab && this._heldTabs.get(retainedTab)?.shown ? retainedTab : null;
       const activeTabId = st.ui?.projectHomeKey
         ? null
-        : curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
+        : heldFocus || curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
       const rawQuery = this.searchQuery || st.ui.searchQuery || "";
       const q = rawQuery.trim().toLowerCase();
       const projFilter = st.ui.projectFilter || null;
@@ -3467,8 +3623,8 @@ export default class KeepSidebar extends View {
       }
       const bottomShelves: BottomShelf[] = [];
       this._shelfHasUnloaded = {
-        snoozed: snoozedRows.some((item) => Boolean(item.isUnloaded)),
-        settled: shownSettled.some((item) => Boolean(item.isUnloaded)),
+        snoozed: snoozedRows.some((item) => item.isUnloaded || this.isUnloading(item)),
+        settled: shownSettled.some((item) => item.isUnloaded || this.isUnloading(item)),
       };
       if (q.length === 0) {
         if (!s.boringSidebarEnabled && workingRows.length > 0) {
