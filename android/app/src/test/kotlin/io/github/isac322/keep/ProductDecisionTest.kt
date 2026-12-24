@@ -185,6 +185,24 @@ class ProductDecisionTest(qualifiers: String) : KeepAppTest(qualifiers) {
         assertNotEquals("the branch shows", base, drawn("alpha", "topic"))
     }
 
+    @Test
+    fun theHeaderKeepsTheWholeProjectNameNextToALongBranchAndMachine() {
+        fun session(branch: String) = thread("one", ""","snapshot":{"branch":"$branch"}""")
+        keep.addMachine("a", listOf(session("main")))
+        keep.addMachine("machine-with-a-long-name-".repeat(3), listOf(thread("two")))
+        openThread()
+        val project = rule.onNode(hasText("tool"), useUnmergedTree = true)
+        project.assertIsDisplayed()
+        val whole = project.bounds().width
+        keep.update("a", listOf(session("feature/a-very-long-branch-name-".repeat(4))))
+        keep.settle()
+        project.assertIsDisplayed()
+        assertEquals("the branch gives way", whole, project.bounds().width, 1f)
+        val title = rule.onAllNodes(hasText("Thread one"), useUnmergedTree = true).fetchSemanticsNodes()
+            .map { it.boundsInRoot }.filterNot { it.isEmpty }.minBy { it.top }
+        assertTrue("the title keeps room", title.width > 60 * density)
+    }
+
     // Guards: S6, S10
     @Test
     fun aSwipeOpensAndClosesTheListFromEveryPlace() {

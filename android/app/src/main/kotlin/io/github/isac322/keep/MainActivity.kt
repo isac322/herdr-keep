@@ -386,7 +386,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                     actionsFromList = fromList
                 }
                 val header: @Composable (@Composable () -> Unit, Boolean) -> Unit = { tabs, showTabs ->
-                    SessionChrome(wide, row, assets, machine, session?.coreId in available,
+                    SessionChrome(wide, row, assets, app.hub, available, machine, session?.coreId in available,
                         buckets.needsFocus + asking, waiting, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
                         { action -> if (session != null) act(session, action, fromList = false) }, { if (session != null) openActions(session, fromList = false) },
                         onReconnect = { session?.let {

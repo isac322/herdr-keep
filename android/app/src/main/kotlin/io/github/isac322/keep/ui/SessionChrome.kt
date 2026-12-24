@@ -9,6 +9,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Key
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.ConnStatus
+import io.github.isac322.keep.data.Hub
 import io.github.isac322.keep.data.Session
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.data.Shelf
@@ -73,7 +75,8 @@ internal fun threadStatus(s: Session, mark: ThreadMark): String = mark.attention
 
 @Composable
 internal fun SessionChrome(
-    wide: Boolean, row: SidebarRow?, assets: SidebarAssets, connection: ConnStatus?, online: Boolean,
+    wide: Boolean, row: SidebarRow?, assets: SidebarAssets, hub: Hub, activeCores: Set<String>,
+    connection: ConnStatus?, online: Boolean,
     count: Int, waiting: List<SidebarRow>, settings: Settings,
     listOpen: Boolean, onList: () -> Unit, onSearch: () -> Unit, onNew: () -> Unit,
     onAction: (ThreadAction) -> Unit, onMenu: () -> Unit, onReconnect: () -> Unit, onUnlock: () -> Unit, onMachines: () -> Unit,
@@ -108,23 +111,26 @@ internal fun SessionChrome(
             val titleWidth = with(LocalDensity.current) { maxOf(120.dp, 110.sp.toDp()) }
             val headerThreshold = if (settings.subtabsPlacement == "header") 400.dp else 460.dp
             // Leave space for the title after the state word, the four actions and the gaps.
-            val headerControlsWidth = 280.dp + if (machineTag != null) machineWidth else 0.dp
+            val headerControlsWidth = 320.dp + if (machineTag != null) machineWidth else 0.dp
             val inlineTabs = wide && showTabs && settings.subtabsPlacement != "overlay" &&
                 width >= maxOf(headerThreshold, titleWidth + tabsWidth + headerControlsWidth)
             Column {
                 Row(Modifier.fillMaxWidth().height(chromeHeight)
                     .padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (wide) {
-                        if (machineTag != null) MachineLabel(machineTag, scene.padding(end = 12.dp).widthIn(max = machineWidth))
+                        HeaderMark(row, assets, settings, hub, activeCores, scene.padding(end = 8.dp))
                         Row(Modifier.weight(1f).fillMaxHeight().then(scene).then(renameSemantics).keepClickable(onClick = rename),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             SidebarText(row.title, size = 15.sp, modifier = Modifier.weight(1f, fill = false), weight = FontWeight.SemiBold)
                             SidebarText(status, mark.wordColor(), 12.sp, weight = FontWeight.Medium)
-                            SidebarText(row.place, K.muted, 12.sp, Modifier.weight(0.7f, fill = false))
+                            SidebarText(row.projectName, K.fg, 13.sp, Modifier.widthIn(max = width * 0.2f), weight = FontWeight.Medium)
+                            val branch = row.branchName
+                            if (branch != null && width >= 600.dp) SidebarText(branch, K.muted, 12.sp, Modifier.weight(0.5f, fill = false))
+                            if (machineTag != null) MachineLabel(machineTag, Modifier.weight(0.4f, fill = false).widthIn(max = machineWidth))
                         }
                     } else {
                         // Below this width the title needs the room.
-                        if (width >= 300.dp) ThreadAgentMark(row, assets, scene.padding(end = 8.dp))
+                        if (width >= 300.dp) HeaderMark(row, assets, settings, hub, activeCores, scene.padding(end = 8.dp))
                         Column(Modifier.weight(1f).fillMaxHeight().then(scene).then(renameSemantics).keepClickable(onClick = rename),
                             verticalArrangement = Arrangement.Center) {
                             SidebarText(row.title, size = 15.sp, weight = FontWeight.SemiBold)
@@ -133,8 +139,10 @@ internal fun SessionChrome(
                                 Box(Modifier.semantics(mergeDescendants = true) { contentDescription = status }) {
                                     SidebarText(status, mark.wordColor(), 12.sp, Modifier.clearAndSetSemantics {}, weight = FontWeight.Medium)
                                 }
-                                if (machineTag != null) MachineLabel(machineTag)
-                                SidebarText(row.place, K.muted, 12.sp, Modifier.weight(1f))
+                                // Without a weight, so that the branch and the machine give way first.
+                                SidebarText(row.projectName, K.fg, 12.sp, weight = FontWeight.Medium)
+                                row.branchName?.let { SidebarText(it, K.muted, 12.sp, Modifier.weight(1f, fill = false)) }
+                                if (machineTag != null) MachineLabel(machineTag, Modifier.weight(1f, fill = false))
                             }
                         }
                     }
@@ -157,6 +165,20 @@ internal fun SessionChrome(
         }
         HeaderEdge(mark)
         if (!online) ConnectionLine(null, connection, onReconnect, onUnlock, onMachines)
+    }
+}
+
+/** The project's mark with the agent in its corner, as in the list. The header spells the project out next to it. */
+@Composable
+private fun HeaderMark(
+    row: SidebarRow, assets: SidebarAssets, settings: Settings, hub: Hub, activeCores: Set<String>, modifier: Modifier = Modifier,
+) {
+    Box(modifier.size(36.dp).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+        ProjectMark(row.project, row.projectName, settings, hub, activeCores, size = 30.dp, shape = KShape.key,
+            scratch = row.session.isScratch || row.project?.isScratch == true)
+        Box(Modifier.align(Alignment.BottomStart).size(16.dp).background(K.chrome, CircleShape), contentAlignment = Alignment.Center) {
+            ThreadAgentMark(row, assets, size = 12.dp)
+        }
     }
 }
 

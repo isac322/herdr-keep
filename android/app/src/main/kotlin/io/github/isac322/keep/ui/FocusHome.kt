@@ -70,9 +70,12 @@ internal fun askingHelper(s: Session): String? {
     else s.children.singleOrNull { it.status == request.kind }?.address
 }
 
+internal val SidebarRow.branchName: String?
+    get() = session.branch?.takeUnless(String::isBlank)
+
 /** Where a thread runs: project and branch. */
 internal val SidebarRow.place: String
-    get() = listOfNotNull(projectName, session.branch?.takeUnless(String::isBlank)).joinToString(" · ")
+    get() = listOfNotNull(projectName, branchName).joinToString(" · ")
 
 /**
  * What the session area shows while no thread is open: the threads that need the user now.
