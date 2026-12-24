@@ -44,8 +44,12 @@ jobs:
               "flake.lock",
               ".github/dependabot.yml",
               ".github/workflows/release.yml",
+              ".github/workflows/android.yml",
+              ".github/workflows/android-release.yml",
+              ".github/workflows/rerun-unacquired.yml",
           }
           SKIP_PREFIXES = (
+              "android/",
               "docs/",
               "assets/",
               ".agents/",
