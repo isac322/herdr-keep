@@ -1178,6 +1178,10 @@ const EN = {
   "settings.lcDeleteConfirmMsg":
     "This change lets cleanup delete settled threads that it keeps today, with their worktrees. Deleted threads cannot be restored.",
   "settings.lcDeleteConfirmYes": "Delete automatically",
+  "settings.locConfirmTitle": "Use this worktree folder?",
+  "settings.locConfirmMsg":
+    "Closing a tab will also remove its worktree when it is in {folder}, even one that was there before.",
+  "settings.locConfirmYes": "Use folder",
   "settings.lcRemoveConfirmTitle": "Remove more worktrees automatically?",
   "settings.lcRemoveConfirmMsg":
     "This change lets Keep remove worktrees that it keeps today. Files in them that are not committed cannot be recovered.",
@@ -2414,6 +2418,10 @@ const KO = {
   "settings.lcDeleteConfirmMsg":
     "이렇게 바꾸면 지금은 남겨 두는 정리된 스레드도 워크트리와 함께 자동으로 삭제합니다. 삭제한 스레드는 되돌릴 수 없습니다.",
   "settings.lcDeleteConfirmYes": "자동 삭제",
+  "settings.locConfirmTitle": "이 폴더를 워크트리 위치로 쓸까요?",
+  "settings.locConfirmMsg":
+    "탭을 닫으면 {folder} 안에 있는 그 탭의 워크트리도 제거합니다. 이 폴더에 전부터 있던 워크트리도 마찬가지입니다.",
+  "settings.locConfirmYes": "이 폴더 사용",
   "settings.lcRemoveConfirmTitle": "워크트리를 더 많이 자동으로 제거할까요?",
   "settings.lcRemoveConfirmMsg":
     "이렇게 바꾸면 지금은 남겨 두는 워크트리도 자동으로 제거합니다. 그 안의 커밋하지 않은 파일은 되돌릴 수 없습니다.",

@@ -14133,7 +14133,19 @@ export function anyCleanupRuleActive(settings: KeepSettings | null | undefined):
   return false;
 }
 
-type CleanupSettings = Pick<KeepSettings, "worktreeCleanup" | "settledThreadCleanupAction" | "projectCleanupOverrides">;
+/** The settings beside the cleanup rules that decide what may be removed, and when. */
+const REMOVAL_KEYS = [
+  "settledThreadCleanupAction",
+  "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleOnMerge",
+  "sidebarAutoSettleKeepPullRequests",
+  "worktreeBaseDir",
+] as const;
+
+type CleanupSettings = Pick<
+  KeepSettings,
+  "worktreeCleanup" | "projectCleanupOverrides" | (typeof REMOVAL_KEYS)[number]
+>;
 
 /** One edit of a scope's settings: values to write, or a key to reset (null: everything of its own). */
 export type ScopeEdit = { patch: Record<string, any> } | { reset: string | null };
@@ -14141,23 +14153,23 @@ export type ScopeEdit = { patch: Record<string, any> } | { reset: string | null 
 /** `edit` as the cleanup values it writes, or null when it touches none. */
 function cleanupPatch(scope: string | null, edit: ScopeEdit): Record<string, any> | null {
   if ("patch" in edit) {
-    const { worktreeCleanup, settledThreadCleanupAction, projectCleanupOverrides } = edit.patch;
-    return worktreeCleanup || settledThreadCleanupAction || projectCleanupOverrides ? edit.patch : null;
+    const { patch } = edit;
+    const touches =
+      patch.worktreeCleanup || patch.projectCleanupOverrides || REMOVAL_KEYS.some((key) => patch[key] !== undefined);
+    return touches ? patch : null;
   }
-  const base = scope ? getFleetSettings() : DEFAULT_SETTINGS;
+  const base: Record<string, any> = scope ? getFleetSettings() : DEFAULT_SETTINGS;
   const rule: Record<string, any> = base.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-  const { worktreeCleanup: _rule, settledThreadCleanupAction } = base;
   switch (edit.reset) {
     case null: {
       const own = getScopeSettings(scope).projectCleanupOverrides || {};
       const projectCleanupOverrides = Object.fromEntries(Object.keys(own).map((key) => [key, null]));
-      return { worktreeCleanup: rule, settledThreadCleanupAction, projectCleanupOverrides };
+      return { ...pickKeys(base, REMOVAL_KEYS), worktreeCleanup: rule, projectCleanupOverrides };
     }
     case "worktreeCleanup":
       return { worktreeCleanup: rule };
-    case "settledThreadCleanupAction":
-      return { settledThreadCleanupAction };
     default: {
+      if ((REMOVAL_KEYS as readonly string[]).includes(edit.reset)) return { [edit.reset]: base[edit.reset] };
       if (!edit.reset.startsWith("worktreeCleanup.")) return null;
       const sub = edit.reset.slice("worktreeCleanup.".length);
       return { worktreeCleanup: { [sub]: rule[sub] } };
@@ -14165,10 +14177,10 @@ function cleanupPatch(scope: string | null, edit: ScopeEdit): Record<string, any
   }
 }
 
-/** A resolved rule and what it does with settled threads: all that decides what may be removed. */
+/** A resolved rule with the settings of its machine: all that decides what may be removed. */
 interface Removal {
   rule: WorktreeCleanupRule;
-  action: string | undefined;
+  settings: CleanupSettings;
 }
 
 /** Worktree protection from strongest to weakest; an unknown value counts as the default, as in the daemon. */
@@ -14196,22 +14208,54 @@ function removalTriggers(rule: WorktreeCleanupRule) {
 }
 
 /**
- * Whether `now` may remove anything `was` would keep: a trigger turned on or waits less, protection got
- * weaker, or settled threads are deleted instead of only losing their worktree (Archive removes it too).
+ * Days until a thread is settled, by hand and, once idle, by the daemon: one without a pull request, with an
+ * open one and with finished ones. Null when it never is.
+ */
+function settleWaits(s: CleanupSettings): Array<number | null> {
+  const days = Number(s.sidebarAutoSettleAfterDays) || null;
+  return [0, days, s.sidebarAutoSettleKeepPullRequests ? null : days, s.sidebarAutoSettleOnMerge ? 0 : days];
+}
+
+/**
+ * Whether closing a tab may remove worktrees under `now` that it leaves alone under `was`. Any other folder
+ * counts, one inside the old included: what `~` and links lead to is known only on each machine.
+ */
+function widensManagedFolder(was: string | undefined, now: string | undefined): boolean {
+  const next = normalizeFolderPath(now);
+  // The daemon never takes the root for a worktree folder.
+  return next !== "" && next !== "/" && next !== normalizeFolderPath(was);
+}
+
+/**
+ * Whether `now` may remove anything `was` would keep: a trigger turned on or waits less, threads settle that
+ * did not or sooner, protection got weaker, more folders count as Keep's own, or settled threads are deleted
+ * instead of only losing their worktree (Archive removes it too).
  */
 function widensRemoval(was: Removal, now: Removal): { threads: boolean; worktrees: boolean } {
   const before = removalTriggers(was.rule);
   const after = removalTriggers(now.rule);
   const weaker = keepWhenRank(now.rule) > keepWhenRank(was.rule);
-  const deletes = (r: Removal) => (r.action ?? "delete_thread") === "delete_thread";
+  const deletes = (r: Removal) => (r.settings.settledThreadCleanupAction ?? "delete_thread") === "delete_thread";
+  const wasSettles = settleWaits(was.settings);
+  const nowSettles = settleWaits(now.settings);
   const out = { threads: false, worktrees: false };
   for (const [name, wait] of Object.entries(after)) {
     if (wait === null) continue;
     const prev = before[name as keyof typeof before];
-    const more = weaker || prev === null || wait < prev;
-    const cleansThreads = name !== "onDelete" && name !== "onClose" && deletes(now);
+    const sweeps = name !== "onDelete" && name !== "onClose";
+    const more =
+      weaker ||
+      prev === null ||
+      wait < prev ||
+      (sweeps &&
+        nowSettles.some((settle, i) => {
+          const before = wasSettles[i];
+          // Sooner by itself is enough: a daemon that was off counts from when it settled the thread.
+          return settle !== null && (before === null || settle < before);
+        })) ||
+      (name === "onClose" && widensManagedFolder(was.settings.worktreeBaseDir, now.settings.worktreeBaseDir));
     if (more) out.worktrees = true;
-    if (cleansThreads && (more || !deletes(was))) out.threads = true;
+    if (sweeps && deletes(now) && (more || !deletes(was))) out.threads = true;
   }
   return out;
 }
@@ -14262,8 +14306,8 @@ export function widenedCleanup(scope: string | null, edit: ScopeEdit): WidenedSc
   const checkRule = (was: CleanupSettings, now: CleanupSettings, place: string, edited: boolean) =>
     add(place, edited, [
       [
-        { rule: ruleOf(was), action: was.settledThreadCleanupAction },
-        { rule: ruleOf(now), action: now.settledThreadCleanupAction },
+        { rule: ruleOf(was), settings: was },
+        { rule: ruleOf(now), settings: now },
       ],
     ]);
   /**
@@ -14277,7 +14321,7 @@ export function widenedCleanup(scope: string | null, edit: ScopeEdit): WidenedSc
     const nowRules = now.projectCleanupOverrides || {};
     const removal = (s: CleanupSettings, key: string | null): Removal => ({
       rule: key === null ? ruleOf(s) : resolveCleanupRule(s as KeepSettings, key),
-      action: s.settledThreadCleanupAction,
+      settings: s,
     });
     const follows = (rule: Record<string, any>) => !rule.mode || rule.mode === "inherit";
     for (const key of new Set([...Object.keys(wasRules), ...Object.keys(nowRules)])) {
@@ -14301,8 +14345,9 @@ export function widenedCleanup(scope: string | null, edit: ScopeEdit): WidenedSc
   const stored = getScopeSettings(scope);
   const before: CleanupSettings = { ...stored, projectCleanupOverrides: projectsOf(stored, scope) };
   const after: CleanupSettings = {
+    ...before,
+    ...pickKeys(patch, REMOVAL_KEYS),
     worktreeCleanup: { ...ruleOf(before), ...patch.worktreeCleanup },
-    settledThreadCleanupAction: patch.settledThreadCleanupAction ?? before.settledThreadCleanupAction,
     projectCleanupOverrides: patch.projectCleanupOverrides
       ? mergeProjectOverrideMap(
           "projectCleanupOverrides",
@@ -14325,19 +14370,18 @@ export function widenedCleanup(scope: string | null, edit: ScopeEdit): WidenedSc
     const kept = Object.keys(ruleOf(after)).filter(
       (sub) => hasScopeOverride(target, `worktreeCleanup.${sub}`) && ruleOf(was)[sub] !== ruleOf(before)[sub]
     );
-    const ownAction =
-      hasScopeOverride(target, "settledThreadCleanupAction") &&
-      was.settledThreadCleanupAction !== before.settledThreadCleanupAction;
+    const ownKeys = REMOVAL_KEYS.filter((key) => hasScopeOverride(target, key) && was[key] !== before[key]);
     const now: CleanupSettings = {
+      ...after,
+      ...pickKeys(was, ownKeys),
       worktreeCleanup: {
         ...ruleOf(after),
         ...Object.fromEntries(kept.map((sub) => [sub, ruleOf(was)[sub]])),
       },
-      settledThreadCleanupAction: ownAction ? was.settledThreadCleanupAction : after.settledThreadCleanupAction,
       projectCleanupOverrides: was.projectCleanupOverrides,
     };
     // A machine without values of its own is part of "All machines".
-    if (kept.length > 0 || ownAction) checkRule(was, now, machineName(target), false);
+    if (kept.length > 0 || ownKeys.length > 0) checkRule(was, now, machineName(target), false);
     checkProjects(was, now, target);
   }
   return out;
@@ -14368,16 +14412,24 @@ export function changeScopeSettings(
   }
   const threads = widened.some((w) => w.threads);
   const unprotected = always || widened.some((w) => w.unprotected);
+  // An edit of the folder alone says which folder it is about.
+  const patch = cleanupPatch(scope, edit) || {};
+  const folder = Object.keys(patch).length === 1 ? patch.worktreeBaseDir : null;
   const [title, message, confirmLabel] = threads
     ? ["settings.lcDeleteConfirmTitle", "settings.lcDeleteConfirmMsg", "settings.lcDeleteConfirmYes"]
     : unprotected
       ? ["settings.lcNeverConfirmTitle", "settings.lcNeverConfirmMsg", "settings.lcNeverConfirmYes"]
-      : ["settings.lcRemoveConfirmTitle", "settings.lcRemoveConfirmMsg", "settings.lcRemoveConfirmYes"];
+      : folder
+        ? ["settings.locConfirmTitle", "settings.locConfirmMsg", "settings.locConfirmYes"]
+        : ["settings.lcRemoveConfirmTitle", "settings.lcRemoveConfirmMsg", "settings.lcRemoveConfirmYes"];
   const shown = widened.slice(0, 3).map((w) => w.place);
   if (widened.length > shown.length) shown.push(t("settings.lcConfirmMore", { count: widened.length - shown.length }));
   openConfirmDialog({
     title: t(title),
-    message: threads && unprotected ? `${t(message)} ${t("settings.lcNeverConfirmMsg")}` : t(message),
+    message:
+      threads && unprotected
+        ? `${t(message)} ${t("settings.lcNeverConfirmMsg")}`
+        : t(message, { folder: folder || "" }),
     note: shown.length > 0 ? { text: t("settings.lcConfirmPlaces", { places: shown.join(", ") }) } : null,
     confirmLabel: t(confirmLabel),
     cancelLabel: unprotected && !threads ? t("settings.lcNeverConfirmNo") : null,

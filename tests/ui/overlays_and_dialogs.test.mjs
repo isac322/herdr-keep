@@ -1098,10 +1098,21 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           stIds.includes("set-loc-scratch-pick"),
         "Storage tab renders pick buttons for projects, worktrees, and scratch locations"
       );
+      // Closing a tab removes the worktrees in this folder, so a new one is a question first.
+      const confirmFolder = () => {
+        const { action } = host.overlays.pop().spec.props;
+        assert.equal(action.type, "scopeEdit");
+        core.applyScopeEdit(action.scope, action.edit);
+      };
       setView.worktreeDirInput.set_value("/Volumes/FastSSD/wt");
       setView.worktreeDirInput.emit("change", {}, setCx);
       await flushAsync();
+      assert.equal(core.getSettings().worktreeBaseDir, "");
+      confirmFolder();
       assert.equal(core.getSettings().worktreeBaseDir, "/Volumes/FastSSD/wt");
+      setView.render(setCx);
+      await flushAsync();
+      assert.equal(setView.worktreeDirInput.value(), "/Volumes/FastSSD/wt");
       const modifiedLocTree = setView.render(setCx);
       assert.ok(
         collectIds(modifiedLocTree).includes("set-loc-worktrees-reset"),
@@ -1247,6 +1258,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.ok(Boolean(pickedRemotePath), "Remote folder browser resolves cwd on devbox");
       clickElement(setView.render(setCx), "fb-select");
       assert.equal(setView.browsingLoc, null, "fb-select closes folder browser");
+      confirmFolder();
+      setView.render(setCx);
+      await flushAsync();
       assert.equal(
         core.getMachineSettings("devbox").worktreeBaseDir,
         pickedRemotePath,
@@ -1493,6 +1507,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       setView.worktreeDirInput.set_value("/srv/devbox-wt");
       setView.worktreeDirInput.emit("change", {}, setCx);
       await flushAsync();
+      confirmFolder();
       assert.equal(core.getMachineSettings("devbox").worktreeBaseDir, "/srv/devbox-wt");
       assert.equal(
         core.getSettings().worktreeBaseDir,

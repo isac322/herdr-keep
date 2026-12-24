@@ -57,6 +57,8 @@ import {
   getKeyScopeOverridesMap,
   updateSettings as _updateSettings,
   changeScopeSettings,
+  widenedCleanup,
+  isInputFocused,
   cleanupRuleActs,
   resetSettingKey as _resetSettingKey,
   projectCleanupFieldPatch,
@@ -1187,6 +1189,8 @@ export default class KeepSettings extends View {
   ddScroll!: ScrollHandle | null;
   /** The machine whose ‘Clear all’ waits for an answer. */
   _locResetScope!: string | null;
+  /** A folder that waits for its question to be answered; its field shows the one in force. */
+  _locAsked!: { scope: string | null; key: string; value: string } | null;
   /** Lifecycle tab: the edge whose settings the detail pane shows (null = empty pane). */
   _lcSel!: LcEdgeId | null;
   /** Lifecycle tab: the edge the pointer is over (chip or line), drawn thicker. */
@@ -1301,9 +1305,26 @@ export default class KeepSettings extends View {
     this._syncingLocInputs = false;
 
     this._locResetScope = null;
+    this._locAsked = null;
     const initMs = getScopeSettings(this._targetScope);
     const mkLocInput = (key: string, placeholder: string, val: string = initMs[key] || ""): InputState => {
-      const inp = newTextInput({ value: val, placeholder });
+      const inp = newTextInput(
+        { value: val, placeholder },
+        {
+          // Later than a click on this row's buttons, which drop or replace what was typed.
+          onBlur: () => {
+            const entry = this._pendingLocEdits.get(key);
+            if (!entry) return;
+            this._scope?.after(200, () => {
+              if (this._pendingLocEdits.get(key) !== entry || isInputFocused(inp)) return;
+              this._pendingLocEdits.delete(key);
+              entry.cancel();
+              this.commitLocation(entry.targetScope, key, entry.value);
+              this._scope?.notify?.();
+            });
+          },
+        }
+      );
       const flushLocInput = (notifyCx: KeepCx | Record<string, any> | null) => {
         if (this._syncingLocInputs || this._closed) return;
         if (!isKeepLayoutActive()) {
@@ -1313,7 +1334,7 @@ export default class KeepSettings extends View {
           return;
         }
         this.cancelPendingLocEdit(key);
-        updateScopeSettings(this._targetScope, { [key]: inp.value().trim() });
+        this.commitLocation(this._targetScope, key, inp.value().trim());
         notifyCx?.notify?.();
       };
       onInputChange(inp, (_e, c2) => {
@@ -1337,13 +1358,15 @@ export default class KeepSettings extends View {
             300,
             () => {
               if (this._pendingLocEdits.get(key) !== pendingEntry) return;
+              // A folder that needs a question waits until the user is done typing.
+              if (isInputFocused(inp) && widenedCleanup(targetScope, { patch: { [key]: value } }).length > 0) return;
               this._pendingLocEdits.delete(key);
               if (!isKeepLayoutActive()) {
                 this._keepLayoutRequired = true;
                 if (!this._closed) this._scope?.notify?.();
                 return;
               }
-              updateScopeSettings(targetScope, { [key]: value });
+              this.commitLocation(targetScope, key, value);
               if (!this._closed) this._scope?.notify?.();
             },
             c2
@@ -1352,7 +1375,7 @@ export default class KeepSettings extends View {
           pendingEntry.cancel = cancel;
           this._pendingLocEdits.set(key, pendingEntry);
         } else {
-          updateScopeSettings(targetScope, { [key]: value });
+          this.commitLocation(targetScope, key, value);
         }
         c2?.notify?.();
       });
@@ -1468,6 +1491,7 @@ export default class KeepSettings extends View {
 
   /** Switch tab the way the tab bar does (the system tab refreshes machines and agents). */
   selectTab(id: TabDef["id"], c2: Context | null): void {
+    if (id !== this._tab) this.flushPendingLocEdits();
     this.scopeMenu = null;
     this._tab = id;
     if (id === "system") {
@@ -1531,8 +1555,18 @@ export default class KeepSettings extends View {
     this.scrollToTop(handle, idx, order.length - 1);
   }
 
-  /** After ‘Clear all’ was confirmed in its dialog: the folder fields still hold the cleared values. */
-  syncClearedLocations(): void {
+  /** After a question about folders or ‘Clear all’ was confirmed: the fields still hold the values before it. */
+  syncAnsweredLocations(): void {
+    const asked = this._locAsked;
+    if (asked && String((getScopeSettings(asked.scope) as Record<string, any>)[asked.key] || "") === asked.value) {
+      this._locAsked = null;
+      this._scope?.spawn(async (c2, isClosed) => {
+        // Whatever scope is shown now may follow the one that was changed.
+        if (isClosed() || this._pendingLocEdits.has(asked.key)) return;
+        this.syncLocationInputsForScope(asked.key);
+        c2.notify();
+      });
+    }
     const scope = this._locResetScope;
     if (!scope || scope !== this._targetScope || this._pendingLocEdits.size > 0 || hasScopeOverride(scope)) return;
     this._locResetScope = null;
@@ -1586,7 +1620,7 @@ export default class KeepSettings extends View {
     this._pendingLocEdits.clear();
     for (const [key, entry] of entries) {
       entry.cancel?.();
-      updateScopeSettings(entry.targetScope, { [key]: entry.value });
+      this.commitLocation(entry.targetScope, key, entry.value);
     }
     notifyCx?.notify?.();
   }
@@ -1624,6 +1658,13 @@ export default class KeepSettings extends View {
     this.selectTargetScope(machineName || null, cx);
   }
 
+  /** Writes a folder, or asks first when Keep may then remove worktrees in it. */
+  commitLocation(scope: string | null, key: string, value: string): void {
+    if (updateScopeSettings(scope, { [key]: value }) || !isKeepLayoutActive()) return;
+    this._locAsked = { scope, key, value };
+    if (scope === this._targetScope) this.syncLocationInputsForScope(key);
+  }
+
   setLocationSetting(
     key: string,
     inputRef: InputState | null | undefined,
@@ -1632,10 +1673,10 @@ export default class KeepSettings extends View {
   ): void {
     this.cancelPendingLocEdit(key);
     const clean = String(val || "").trim();
-    updateScopeSettings(this._targetScope, { [key]: clean });
     this._syncingLocInputs = true;
     inputRef?.set_value(clean);
     this._syncingLocInputs = false;
+    this.commitLocation(this._targetScope, key, clean);
     cx?.notify?.();
   }
 
@@ -2319,9 +2360,10 @@ export default class KeepSettings extends View {
                 size: "xs",
                 flush: true,
                 onClick: (_e, c2) => {
-                  this.flushPendingLocEdits();
-                  if (resetScopeSettings(this._targetScope, null)) this.syncLocationInputsForScope();
-                  else this._locResetScope = this._targetScope;
+                  // What was just typed belongs to the values that go.
+                  this.cancelPendingLocEdit();
+                  if (!resetScopeSettings(this._targetScope, null)) this._locResetScope = this._targetScope;
+                  this.syncLocationInputsForScope();
                   c2?.notify?.();
                 },
               })
@@ -4980,7 +5022,7 @@ export default class KeepSettings extends View {
 
   /** Storage tab blocks, keyed by card id; the scope banners ride on top of the first block. */
   storageSections(c: ThemePalette, s: KeepSettingsData, cx: Context): TabSection[] {
-    this.syncClearedLocations();
+    this.syncAnsweredLocations();
     const hl = Boolean(s.uxHighlightNeedsYou);
     const ms = this.getScopeSettingsCached(this._targetScope);
     const fleet = this._rc?.fleet || getFleetSettings();
@@ -5054,6 +5096,11 @@ export default class KeepSettings extends View {
                 }
                 const targetMachine = this.targetMachine;
                 const clickedScope = this._targetScope;
+                // What was typed gives way to the folder that is picked now.
+                if (this._pendingLocEdits.has(key)) {
+                  this.cancelPendingLocEdit(key);
+                  this.syncLocationInputsForScope(key);
+                }
                 if (!targetMachine) {
                   this._scope?.spawn?.(async (c3) => {
                     const picked = await pickFolder({ prompt: t("settings.locPickPrompt") }).catch(() => null);
@@ -5088,10 +5135,9 @@ export default class KeepSettings extends View {
           resetAction: isMod
             ? (_e, c2) => {
                 this.cancelPendingLocEdit(key);
-                if (inMachineScope) {
-                  resetScopeSettings(this._targetScope, key);
-                } else {
-                  resetScopeSettings(null, key);
+                if (!resetScopeSettings(this._targetScope, key)) {
+                  const base: Record<string, any> = inMachineScope ? getFleetSettings() : DEFAULT_SETTINGS;
+                  this._locAsked = { scope: this._targetScope, key, value: String(base[key] || "") };
                 }
                 this.syncLocationInputsForScope(key);
                 (c2 || cx)?.notify?.();
