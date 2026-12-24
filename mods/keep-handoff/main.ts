@@ -850,6 +850,7 @@ export default class KeepHandoff extends View {
               title: t("handoff.pickerTitle"),
               onClose: () => closePopupAction(this.liveProps(), "cancel"),
               closeId: "ho-close",
+              h: UI.dlgHeadH,
             })
           )
           .child(
@@ -1239,6 +1240,7 @@ export default class KeepHandoff extends View {
           )
           .child(
             zedDlgFoot(c, {
+              h: UI.dlgFootH,
               rightEl: [
                 zedBtn(c, {
                   id: "ho-cancel",

@@ -1822,6 +1822,26 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.ok(cardH(view, cx) <= 300 - 48, "Resizing the window with the launcher open refits the card");
         viewportH = 680;
         assert.equal(cardH(view, cx), h0, "Growing the window back restores the frozen content height");
+
+        // The list follows the arrow keys, and "Add project" stays under it.
+        const tree = view.render(cx);
+        assert.ok(findById(tree, "nt-add-proj-link").node, "Add project is in the card");
+        assert.equal(
+          findById(findById(tree, "nt-list").node, "nt-add-proj-link")?.node ?? null,
+          null,
+          "Add project does not scroll away with the projects"
+        );
+        const at = () => view.getTargetItems().findIndex((it) => it.key === view.selectedProjKey);
+        const start = at();
+        for (const [key, step] of [
+          ["down", 1],
+          ["down", 2],
+          ["up", 1],
+        ]) {
+          pressKey(view.render(cx), "keep-new-thread-card-wrap", key, {}, cx);
+          assert.equal(at(), start + step);
+          assert.equal(view.listScroll.scrollToCalls.at(-1), at(), `The list scrolls to the project ${key} picked`);
+        }
         view.close();
       }
 
@@ -2225,7 +2245,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
         // Fixed geometry invariants across online/offline/mode switches
         const rowH = nodeProps(findById(phTree, "ph-input-row")?.node)?.h;
-        assert.equal(rowH, 32, "(22): ph-input-row keeps the input bar height");
+        assert.equal(rowH, core.UI.modalBarH, "(22): ph-input-row is as tall as the launch bar's rows");
 
         phView.close?.();
         core.closeProjectHome();
@@ -2858,8 +2878,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         assert.equal(
           nodeProps(findById(phTree, "ph-input-row")?.node)?.h,
-          32,
-          "needs_login notice keeps the input bar height"
+          core.UI.modalBarH,
+          "needs_login notice keeps the input row's height"
         );
 
         // Switch back to online local binding, open agent popover and press "2" (Codex) and "Alt+W"
@@ -3362,7 +3382,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         phU2View.agentsProbed = true;
         phU2View._viewW = 400; // the agent control is a dropdown
-        phU2View._viewH = 353; // 152px are left under the launch bar, less Shell or the fetch row
+        phU2View._viewH = 377; // 152px are left under the launch bar, less Shell or the fetch row
         phU2View.popover = "agent";
         const shortAgTree = phU2View.render(phU2Cx);
         const shortAgContent = nodeProps(findById(shortAgTree, "ph-agent-pop").node)?.content;

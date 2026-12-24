@@ -1460,7 +1460,7 @@ export default class KeepProjectHome extends View {
       const padTop = hEff < 700 ? 24 : 48;
       // Space under the launch bar at the top scroll position: masthead, name field and the bar are above.
       // 16 leaves the popup's gap and a margin.
-      const popMaxH = hEff - (padTop + MASTHEAD_H + 16 + UI.inputH + 1 + LAUNCH_BAR_H) - 16;
+      const popMaxH = hEff - (padTop + MASTHEAD_H + 16 + UI.modalBarH + 1 + LAUNCH_BAR_H) - 16;
       const baseSelectable = effIsGit && isWt && !existingWt && !existingLocalRef;
       const machinePopOpen = isMultiMachine && this.popover === "machine";
       const { chips, complete } = this.launchAgents(binding);
@@ -1845,7 +1845,7 @@ export default class KeepProjectHome extends View {
         h_flex()
           .id("ph-input-row")
           .w_full()
-          .h(UI.inputH)
+          .h(UI.modalBarH)
           .items_center()
           .when(!isOnline, (row) => row.child(inputLabel()))
           .child(
@@ -1854,7 +1854,7 @@ export default class KeepProjectHome extends View {
                   id: "ph-active-input",
                   input: activeInput,
                   cx,
-                  h: UI.inputH,
+                  h: UI.modalBarH,
                   flush: true,
                   flex: true,
                   // The page is `canvas`, which in dark is also the fill of a field.
@@ -1863,7 +1863,7 @@ export default class KeepProjectHome extends View {
                   inputPadX: 10,
                   // Always reserved, so typing never changes the field's width.
                   trailing: h_flex()
-                    .w(UI.inputH)
+                    .w(UI.modalBarH)
                     .h_full()
                     .flex_none()
                     .when(hasTyped, (el) =>
@@ -1873,7 +1873,7 @@ export default class KeepProjectHome extends View {
                           icon: "x",
                           tip: t("projectHome.clearInput"),
                           flush: true,
-                          size: UI.inputH,
+                          size: UI.modalBarH,
                           onClick: (_e, c2) => {
                             activeInput.set_value("");
                             activeInput.focus();

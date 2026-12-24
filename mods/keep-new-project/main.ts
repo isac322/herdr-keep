@@ -70,9 +70,6 @@ import {
 } from "../../src/keep_core.ts";
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
 
-/** Card height bounds; between them the card fits the longest list it has shown. */
-const CARD_MAX_H = 480;
-
 type NewProjectItem =
   | {
       kind: "clone";
@@ -771,15 +768,16 @@ export default class KeepNewProject extends View {
         ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
         : this.fallbackNotice;
       this.rowsSeen = Math.max(this.rowsSeen, items.length, this.discoveredRepos.length);
-      const searchH = UI.inputH + 1;
-      // Title and machine tabs, then the search row.
-      const chromeH = 2 * UI.dlgHeadH + searchH + UI.dlgFootH + UI.menuPadY + UI.listEndPad + 2;
+      const searchH = UI.modalBarH + 1;
+      // Title and machine tabs, then the search row and the foot.
+      const chromeH = 3 * UI.modalBarH + searchH + UI.menuPadY + UI.listEndPad + 2;
 
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
         width: UI.dialogW,
         captureEscape: Boolean(this.query),
-        height: launchDialogHeight(chromeH + this.rowsSeen * UI.listRowH, chromeH + 4 * UI.listRowH, CARD_MAX_H),
+        // The card fits the longest list it has shown.
+        height: launchDialogHeight(chromeH + this.rowsSeen * UI.modalRowH, UI.dialogMinH, UI.dialogH),
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
@@ -820,6 +818,7 @@ export default class KeepNewProject extends View {
           )
           .child(
             zedTabStrip(c, {
+              h: UI.modalBarH,
               tabs: machineOpts.map((m) => ({
                 value: m.name ?? "",
                 id: `np-m-${m.name || "local"}`,
@@ -853,6 +852,7 @@ export default class KeepNewProject extends View {
               .child(
                 zedSearchBar(c, {
                   id: "np-query-bar",
+                  h: UI.modalBarH,
                   input: this.queryInput,
                   cx,
                   flex: true,
@@ -906,7 +906,7 @@ export default class KeepNewProject extends View {
                       h_flex()
                         .w_full()
                         .flex_none()
-                        .h(UI.listRowH)
+                        .h(UI.modalRowH)
                         .px(UI.inset)
                         .gap(8)
                         .items_center()

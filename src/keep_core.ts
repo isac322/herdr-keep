@@ -1593,7 +1593,7 @@ const LAUNCH_MENU_W = 2 * UI.inset + UI.icon;
 /** What the menu button grows by when it names the chosen agent. */
 const LAUNCH_NAMED_MENU_W = 119;
 /** Height of `renderLaunchBar`: two rows of flush controls. */
-export const LAUNCH_BAR_H = 2 * UI.dlgFootH;
+export const LAUNCH_BAR_H = 2 * UI.modalBarH;
 
 /**
  * Agents of a launch bar `width` wide. Chips are the first ones that fit with their full names; the menu
@@ -1792,7 +1792,7 @@ export function renderLaunchBar(
       h_flex()
         .w_full()
         .min_w(0)
-        .h(UI.dlgFootH)
+        .h(UI.modalBarH)
         .border_b(1)
         .border_color(c.border)
         .items_center()
@@ -1830,7 +1830,7 @@ export function renderLaunchBar(
       h_flex()
         .w_full()
         .min_w(0)
-        .h(UI.dlgFootH)
+        .h(UI.modalBarH)
         .items_center()
         // No track, like the checkout choice above: the name field and Start lead here.
         .child(

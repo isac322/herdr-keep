@@ -205,6 +205,7 @@ export default class KeepFilePicker extends View {
           .when(mode !== "secondary" && files.length > 1, (el) =>
             el.child(
               zedDlgFoot(c, {
+                h: UI.dlgFootH,
                 rightEl: zedBtn(c, {
                   id: "fp-close-all",
                   label: t("files.pickerCloseAll"),

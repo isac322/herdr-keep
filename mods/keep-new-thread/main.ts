@@ -107,10 +107,10 @@ import type {
 const LAUNCH_BAR_W = UI.dialogW - 2;
 /** The launch bar's surface under the list, with its top line. */
 const CONTROLS_H = 1 + LAUNCH_BAR_H;
-/** Everything around the project rows: card border, search bar with its line, list padding, controls. */
-const LAUNCH_CHROME_H = 2 + UI.dlgHeadH + 1 + UI.menuPadY + UI.listEndPad + CONTROLS_H;
-/** Launch card height bounds; the card sizes to the project count once per opening. */
-const LAUNCH_MIN_H = LAUNCH_CHROME_H + 3 * UI.listRowH;
+/** "Add project" under the list, with its top line: always in view, however long the list is. */
+const ADD_ROW_H = 1 + UI.modalRowH;
+/** Everything around the project rows: card border, search bar with its line, list padding, the add row, controls. */
+const LAUNCH_CHROME_H = 2 + UI.modalBarH + 1 + UI.menuPadY + UI.listEndPad + ADD_ROW_H + CONTROLS_H;
 /** Band pickers never show fewer rows than this before scrolling, nor more than the max. */
 const PICK_MIN_ROWS = 3;
 const PICK_MAX_ROWS = 10;
@@ -279,6 +279,7 @@ export default class KeepNewThread extends View {
       this.query = this.searchInput.value();
       this.error = null;
       this.ensureValidSelection(c2);
+      this.revealSelected();
       c2.notify();
     });
     this.searchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
@@ -658,6 +659,12 @@ export default class KeepNewThread extends View {
     if (filtered.length > 0 && !filtered.some((it) => it.key === this.selectedProjKey)) {
       this.selectItem(filtered[0], cx, { skipNotify: true });
     }
+  }
+
+  /** Scrolls the list just far enough to show the selected project. */
+  private revealSelected(): void {
+    const at = this.getTargetItems().findIndex((it) => it.key === this.selectedProjKey);
+    if (at >= 0) this.listScroll?.scroll_to_item(at);
   }
 
   selectItem(
@@ -1119,6 +1126,7 @@ export default class KeepNewThread extends View {
     this.error = null;
     this.searchInput.set_value("");
     this.ensureValidSelection(cx);
+    this.revealSelected();
     this.searchInput.focus();
     cx.notify();
   }
@@ -1297,11 +1305,15 @@ export default class KeepNewThread extends View {
       const st = getState();
       this.enterCommitted = false;
       const filtered = this.getTargetItems();
-      // Content need (every project row plus "Add project") is frozen per opening so filtering never
-      // moves Start. The window cap is re-read each frame: at least LAUNCH_MIN_H, at most 75% of the
-      // window, never past its edge, so a resize with the launcher open refits it.
-      this.launchNeed ||= LAUNCH_CHROME_H + (filtered.length + 1) * UI.listRowH;
-      this.launchHeight = launchDialogHeight(this.launchNeed, LAUNCH_MIN_H, UI.dialogH);
+      // Content need (every project row) is frozen per opening so filtering never moves Start. The window
+      // cap is re-read each frame: at least UI.dialogMinH, at most 75% of the window, never past its edge,
+      // so a resize with the launcher open refits it.
+      if (!this.launchNeed) {
+        this.launchNeed = LAUNCH_CHROME_H + filtered.length * UI.modalRowH;
+        // The project of the open thread may be far down the list.
+        this.revealSelected();
+      }
+      this.launchHeight = launchDialogHeight(this.launchNeed, UI.dialogMinH, UI.dialogH);
       const noMatches = filtered.length === 0;
       const machineOpts = getMachineOptions();
       const agentBuckets = this.getLauncherAgentBuckets();
@@ -1402,6 +1414,7 @@ export default class KeepNewThread extends View {
             );
             const next = (idx + 1) % filtered.length;
             this.selectItem(filtered[next], c2);
+            this.revealSelected();
           } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified && filtered.length > 0) {
             if (inBranchField) return;
             c2?.stop_propagation?.();
@@ -1411,6 +1424,7 @@ export default class KeepNewThread extends View {
             );
             const prev = (idx - 1 + filtered.length) % filtered.length;
             this.selectItem(filtered[prev], c2);
+            this.revealSelected();
           } else if (nk.key === "tab" && !nk.hasModifier) {
             c2?.stop_propagation?.();
             this.cycleAgent(nk.shift ? -1 : 1);
@@ -1434,7 +1448,7 @@ export default class KeepNewThread extends View {
                   id: "nt-search-bar",
                   input: this.searchInput,
                   cx,
-                  h: UI.dlgHeadH,
+                  h: UI.modalBarH,
                   flush: true,
                   inputPadX: UI.inset,
                   placeholderIcon: "search",
@@ -1444,7 +1458,7 @@ export default class KeepNewThread extends View {
                           id: "nt-search-bar-clear",
                           icon: "x",
                           flush: true,
-                          size: UI.dlgHeadH,
+                          size: UI.modalBarH,
                           tip: t("common.clearSearch"),
                           onClick: (_e, c2) => this.clearSearch(c2),
                         })
@@ -1455,7 +1469,7 @@ export default class KeepNewThread extends View {
                       icon: "x",
                       tip: t("common.close"),
                       flush: true,
-                      size: UI.dlgHeadH,
+                      size: UI.modalBarH,
                       onClick: () => safeCloseOverlay(this.liveProps().overlay),
                     }),
                   ],
@@ -1494,7 +1508,7 @@ export default class KeepNewThread extends View {
                         h_flex()
                           .w_full()
                           .flex_none()
-                          .h(UI.listRowH)
+                          .h(UI.modalRowH)
                           .relative()
                           .px(UI.inset)
                           .when(on, (el) => activeRowLook(c, el))
@@ -1561,29 +1575,33 @@ export default class KeepNewThread extends View {
                         }
                       );
                     }),
-                    zedInteractive(
-                      h_flex()
-                        .w_full()
-                        .flex_none()
-                        .h(UI.listRowH)
-                        .px(UI.inset)
-                        .items_center()
-                        .gap(8)
-                        .hover((sh) => sh.bg(c.hover))
-                        .child(svg(I("plus")).size(UI.icon).flex_none().text_color(c.muted))
-                        .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("newThread.addProjectRow"))),
-                      {
-                        id: "nt-add-proj-link",
-                        role: "button",
-                        label: t("newThread.addProjectRow"),
-                        onClick: () => {
-                          safeCloseOverlay(this.liveProps().overlay);
-                          openNewProjectDialog({});
-                        },
-                      }
-                    ),
                   ],
                 })
+              )
+              .child(
+                zedInteractive(
+                  h_flex()
+                    .w_full()
+                    .flex_none()
+                    .h(ADD_ROW_H)
+                    .px(UI.inset)
+                    .border_t(1)
+                    .border_color(c.ruleOnPopover)
+                    .items_center()
+                    .gap(8)
+                    .hover((sh) => sh.bg(c.hover))
+                    .child(svg(I("plus")).size(UI.icon).flex_none().text_color(c.muted))
+                    .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("newThread.addProjectRow"))),
+                  {
+                    id: "nt-add-proj-link",
+                    role: "button",
+                    label: t("newThread.addProjectRow"),
+                    onClick: () => {
+                      safeCloseOverlay(this.liveProps().overlay);
+                      openNewProjectDialog({});
+                    },
+                  }
+                )
               )
               .when(Boolean(this.error), (el) =>
                 el.child(zedNotice(c, { id: "nt-error", tone: "error", text: this.error! }))
@@ -1946,7 +1964,7 @@ export default class KeepNewThread extends View {
                                   shortcut: (id) => slotKeyById.get(id) || null,
                                   scrollId: "nt-agent-pop-scroll",
                                   scroll: this.agentPopScroll,
-                                  maxH: Math.min(300, menuBelow ? roomBelow : bodyH - UI.dlgFootH - 12),
+                                  maxH: Math.min(300, menuBelow ? roomBelow : bodyH - UI.modalBarH - 12),
                                   onPick: (id, c2) => this.closeAgents(c2, id),
                                 }),
                               })

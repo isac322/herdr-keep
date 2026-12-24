@@ -958,11 +958,17 @@ export const UI = {
   /** Overlay bars: dialog head, bands, notice, toast, undo strip, banner, dormant bar. Their controls
    *  are flush: they fill the bar's height and touch each other and its edges. */
   dlgHeadH: 32,
+  /** Bars of a dialog: its head, tabs, search row and foot, and each row of a launch bar. */
+  modalBarH: 40,
+  /** One row of a list in a dialog. */
+  modalRowH: 36,
+  /** Shortest list dialog, so that a short list does not leave a flat strip. */
+  dialogMinH: 400,
   /** Tallest dialog. Every dialog but a confirmation keeps the top edge this height gives. */
   dialogH: 640,
   /** Width of a list dialog: New thread, Add project, Pull requests and Archive. */
   dialogW: 680,
-  /** Foot of a dialog or popup, and one row of a launch bar. */
+  /** Foot of a popup. */
   dlgFootH: 32,
   sectionHeadH: 28,
   /** Space above every group head after the first, so that it reads with its own rows. */
@@ -3570,6 +3576,7 @@ export function zedSearchBar(
     input,
     cx = null,
     size = "bar",
+    h = UI.inputH,
     px = UI.inset,
     onChrome = false,
     label = null,
@@ -3588,6 +3595,8 @@ export function zedSearchBar(
     input: InputState;
     cx?: KeepCx | Context | null;
     size?: "bar" | "compact";
+    /** `UI.modalBarH` in a dialog. */
+    h?: number;
     /** Space before the icon, when the field does not share its left edge with the list below. */
     px?: number;
     /** The field sits on `chrome`, where the usual fill would not show. */
@@ -3614,7 +3623,7 @@ export function zedSearchBar(
     cx,
     label,
     placeholder,
-    h: UI.inputH,
+    h,
     // Flush: 6px after the icon, and the field insets its text by 2px, so the text starts where the
     // labels of a list below do.
     flush: true,
@@ -3637,7 +3646,7 @@ export function zedSearchBar(
       id: `${id}-clear`,
       icon: "x",
       flush: true,
-      size: UI.inputH,
+      size: h,
       tip: t("common.clearSearch"),
       onClick: (_ev, c2) => clear(c2),
     })
@@ -4231,6 +4240,7 @@ export function zedDlgHead(
     rightEl = null,
     onClose = null,
     closeId = "dlg-close",
+    h = UI.modalBarH,
   }: {
     icon?: string | null;
     iconColor?: Color | null;
@@ -4239,13 +4249,15 @@ export function zedDlgHead(
     rightEl?: BarItems;
     onClose?: ((ev: ClickEvent, cx: Context) => void) | null;
     closeId?: string;
+    /** A popup passes the smaller `UI.dlgHeadH`. */
+    h?: number;
   }
 ): Element {
   return h_flex()
     .flex_none()
     .w_full()
     .min_w(0)
-    .h(UI.dlgHeadH)
+    .h(h)
     .pl(12)
     .pr(0)
     .items_stretch()
@@ -4290,7 +4302,7 @@ export function zedDlgHead(
               id: closeId,
               icon: "x",
               tip: t("common.close"),
-              size: UI.dlgHeadH,
+              size: h,
               flush: true,
               onClick: onClose!,
             })
@@ -4302,13 +4314,22 @@ export function zedDlgHead(
 /** The foot of a dialog or popup: text at the inset on the left, flush buttons up to the right edge. */
 export function zedDlgFoot(
   c: ThemePalette,
-  { leftEl = null, rightEl = null }: { leftEl?: Element | null; rightEl?: BarItems }
+  {
+    leftEl = null,
+    rightEl = null,
+    h = UI.modalBarH,
+  }: {
+    leftEl?: Element | null;
+    rightEl?: BarItems;
+    /** A popup passes the smaller `UI.dlgFootH`. */
+    h?: number;
+  }
 ): Element {
   return h_flex()
     .flex_none()
     .w_full()
     .min_w(0)
-    .h(UI.dlgFootH)
+    .h(h)
     .pl(UI.inset)
     .border_t(1)
     .border_color(c.ruleOnPopover)

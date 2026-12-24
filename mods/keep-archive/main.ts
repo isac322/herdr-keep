@@ -63,7 +63,7 @@ type SortMode = "recent" | "project";
 
 /** Room for the message of an empty list. */
 const EMPTY_H = 104;
-const TOOLBAR_H = UI.inputH;
+const TOOLBAR_H = UI.modalBarH;
 
 type ArchiveRow = {
   id: string;
@@ -335,7 +335,7 @@ export default class KeepArchive extends View {
       h_flex()
         .flex_none()
         .w_full()
-        .h(UI.listRowH)
+        .h(UI.modalRowH)
         .pl(UI.inset)
         .gap(8)
         .items_center()
@@ -393,7 +393,7 @@ export default class KeepArchive extends View {
                 tip: t("archive.deleteThread", { title: row.title }),
                 flush: true,
                 // Under Close in the head.
-                size: UI.dlgHeadH,
+                size: UI.modalBarH,
                 disabled: this.busy,
                 onClick: (_ev, cx) => this.confirmDelete([row], cx),
               })
@@ -410,7 +410,7 @@ export default class KeepArchive extends View {
       h_flex()
         .flex_none()
         .w_full()
-        .h(UI.listRowH)
+        .h(UI.modalRowH)
         .px(UI.inset)
         .gap(8)
         .items_center()
@@ -520,14 +520,14 @@ export default class KeepArchive extends View {
     const toast = this.toast;
     const showSelectAll = visible.length > 1 || (visible.length === 1 && picked.length > 0);
     const listH =
-      (showSelectAll ? UI.listRowH : 0) +
-      visible.length * UI.listRowH +
+      (showSelectAll ? UI.modalRowH : 0) +
+      visible.length * UI.modalRowH +
       groups * UI.sectionHeadH +
       Math.max(0, groups - 1) * UI.groupGap +
       UI.menuPadY +
       UI.listEndPad;
-    const footH = ((picked.length ? 1 : 0) + (toast ? 1 : 0)) * UI.dlgFootH;
-    this.fitH = UI.dlgHeadH + TOOLBAR_H + 1 + (items.length ? listH : EMPTY_H) + footH + 2;
+    const footH = ((picked.length ? 1 : 0) + (toast ? 1 : 0)) * UI.modalBarH;
+    this.fitH = UI.modalBarH + TOOLBAR_H + 1 + (items.length ? listH : EMPTY_H) + footH + 2;
     const undo = t("common.undo");
     const search = t("archive.search");
 
@@ -555,6 +555,7 @@ export default class KeepArchive extends View {
           .child(
             zedSearchBar(c, {
               id: "archive-search",
+              h: TOOLBAR_H,
               input: this.search,
               label: search,
               placeholder: search,
@@ -655,7 +656,7 @@ export default class KeepArchive extends View {
       id: "keep-archive-card",
       width: this.confirming ? 420 : UI.dialogW,
       captureEscape: Boolean(this.confirming || this.search.value()),
-      height: this.confirming ? null : Math.min(UI.dialogH, this.fitH),
+      height: this.confirming ? null : Math.max(UI.dialogMinH, Math.min(UI.dialogH, this.fitH)),
       centered: Boolean(this.confirming),
       focusHandle: this.focus,
       onClose: (cx) => this.dismiss(cx),

@@ -857,12 +857,14 @@ const LC_ACTIONS: Record<string, readonly [string, string]> = {
 };
 
 /** Between settings sections. */
-const SECTION_GAP = 12;
+const SECTION_GAP = 28;
+/** Space above and below the text of a settings row. */
+const ROW_PAD_Y = 10;
 /** Tallest the settings dialog gets: the lifecycle graph and a pane under it need more than `UI.dialogH`. */
 const SETTINGS_DIALOG_MAX_H = 1000;
 /** The tab bar with its bottom line. */
-const SETTINGS_TAB_H = 31;
-const SETTINGS_CHROME_FALLBACK_H = UI.dlgHeadH + SETTINGS_TAB_H;
+const SETTINGS_TAB_H = UI.modalBarH;
+const SETTINGS_CHROME_FALLBACK_H = UI.modalBarH + SETTINGS_TAB_H;
 /** A section title or foot with buttons, which fill it. */
 const SECTION_BAR_H = 44;
 
@@ -890,19 +892,23 @@ function flushSeg<T extends string = string>(
   onSelect: (value: T, cx: Context) => void,
   opts: { enabled?: boolean } = {}
 ): Element {
-  return zedSeg(c, id, options, value, onSelect, { ...opts, flush: true });
+  // Only the choice has a fill: tracks down the right edge would weigh more than the settings.
+  return zedSeg(c, id, options, value, onSelect, { ...opts, flush: true, plain: true });
 }
 
-const flushStepper = (...args: Parameters<typeof zedStepper>): Element => zedStepper(...args).h_full();
+const flushStepper = (...args: Parameters<typeof zedStepper>): Element =>
+  zedStepper(...args)
+    .h_full()
+    .bg("#00000000");
 
 /** Controls that touch each other, parted by hairlines of the surface under them. */
 function joined(bg: Color, items: Element[]): Element[] {
   return items.map((el, i) => (i > 0 ? el.border_l(1).border_color(bg) : el));
 }
 
-/** Flush controls at the end of a row. The rule above the row has their tone, so there it takes the row's. */
+/** Flush controls at the end of a row, from the rule above it down. */
 function flushEnd(bg: Color, ...items: Element[]): Element {
-  return h_flex().flex_none().min_h(UI.btnH).items_stretch().border_t(1).border_color(bg).children(joined(bg, items));
+  return h_flex().flex_none().min_h(UI.btnH).items_stretch().pt(1).children(joined(bg, items));
 }
 
 /** Rows on one surface without an outline: the step from the page is its edge. */
@@ -1900,7 +1906,7 @@ export default class KeepSettings extends View {
         v_flex()
           .flex_1()
           .min_w(0)
-          .py(6)
+          .py(ROW_PAD_Y)
           .gap(2)
           .justify_center()
           .child(flexTruncateText(title, { size: UI.fsControl, weight: "semibold", color: c.fg, flex: false }))
@@ -2080,7 +2086,7 @@ export default class KeepSettings extends View {
     const text = v_flex()
       .flex_1()
       .min_w(0)
-      .py(6)
+      .py(ROW_PAD_Y)
       .gap(2)
       .justify_center()
       .child(titleLine)
@@ -5055,6 +5061,7 @@ export default class KeepSettings extends View {
               id: `${idPrefix}-pick`,
               label: t("newProject.browse"),
               icon: "folder",
+              variant: "ghost",
               flush: true,
               onClick: (_e, c2) => {
                 if (!isKeepLayoutActive()) {
@@ -6738,6 +6745,7 @@ export default class KeepSettings extends View {
       .child(
         zedSearchBar(c, {
           id: "set-search",
+          h: UI.modalBarH,
           size: "compact",
           input: this.searchInput,
           label,

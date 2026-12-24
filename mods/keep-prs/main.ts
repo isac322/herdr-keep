@@ -63,12 +63,12 @@ import {
 type PrFilter = "YOURS" | "OPEN" | "MERGED" | "CLOSED" | "ALL";
 
 /** A pull request with a thread behind it has a second line that names the thread. */
-const LINKED_ROW_H = 44;
+const LINKED_ROW_H = 52;
 /** Room for the message of an empty list. */
 const EMPTY_H = 72;
 const ERROR_STRIP_H = 80;
 /** The two buttons at the right end of a row, under Refresh and Close in the head. */
-const ROW_ACTIONS_W = 2 * UI.dlgHeadH;
+const ROW_ACTIONS_W = 2 * UI.modalBarH;
 
 interface PullRequestItem {
   number: number;
@@ -304,7 +304,7 @@ export default class KeepPullRequests extends View {
         v_flex()
           .flex_none()
           .w_full()
-          .h(threadId != null ? LINKED_ROW_H : UI.listRowH)
+          .h(threadId != null ? LINKED_ROW_H : UI.modalRowH)
           .pl(UI.inset)
           .justify_center()
           .relative()
@@ -400,7 +400,7 @@ export default class KeepPullRequests extends View {
                       icon: ACTION_ICON.settle,
                       tip: t("sidebar.settleThread"),
                       flush: true,
-                      size: UI.dlgHeadH,
+                      size: UI.modalBarH,
                       onClick: (_e, c2) => {
                         if (this.needsKeepLayout(c2)) return;
                         requestSettleThread(threadId!, true, "pr_dialog");
@@ -414,7 +414,7 @@ export default class KeepPullRequests extends View {
                     icon: "external-link",
                     tip: t("prs.openPr"),
                     flush: true,
-                    size: UI.dlgHeadH,
+                    size: UI.modalBarH,
                     onClick: (_e, c2) => openExternalUrl(pr.url, c2),
                   })
                 )
@@ -488,14 +488,14 @@ export default class KeepPullRequests extends View {
       }
       const failed = this.prErrors.length > 0 && this.prs.length === 0;
       const showErrors = !this.loading && this.prErrors.length > 0;
-      const barH = UI.inputH + 1;
+      const barH = UI.modalBarH + 1;
       const wantH =
-        UI.dlgHeadH +
+        UI.modalBarH +
         barH +
         (showErrors ? ERROR_STRIP_H : 0) +
         (shown.length
           ? linked.length * LINKED_ROW_H +
-            others.length * UI.listRowH +
+            others.length * UI.modalRowH +
             (linked.length ? UI.sectionHeadH : 0) +
             (linked.length && others.length ? UI.groupGap + UI.sectionHeadH : 0) +
             UI.menuPadY +
@@ -503,7 +503,7 @@ export default class KeepPullRequests extends View {
           : failed && !this.loading
             ? 0
             : EMPTY_H) +
-        (failed && !this.loading ? UI.dlgFootH : 0) +
+        (failed && !this.loading ? UI.modalBarH : 0) +
         2;
       const rows = this.renderRows(c, shown, linked, st, allSpaces);
       const items =
@@ -529,7 +529,7 @@ export default class KeepPullRequests extends View {
       return zedDialogFrame(c, {
         id: "keep-prs-card",
         width: UI.dialogW,
-        height: Math.min(UI.dialogH, wantH),
+        height: Math.max(UI.dialogMinH, Math.min(UI.dialogH, wantH)),
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
@@ -561,7 +561,7 @@ export default class KeepPullRequests extends View {
                 icon: "refresh-cw",
                 tip: t("prs.refreshTip"),
                 flush: true,
-                size: UI.dlgHeadH,
+                size: UI.modalBarH,
                 disabled: this.loading,
                 onClick: refresh,
               }),

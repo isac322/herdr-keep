@@ -168,7 +168,8 @@ describe("Archived threads", () => {
     await drv.flushAsync();
     const restored = m.render();
     const cardH = (frame) => nodeProps(drv.findById(frame.tree, "keep-archive-card").node).h;
-    const restoredH = cardH(restored);
+    const restoredFit = m.view.fitH;
+    assert.equal(cardH(restored), drv.core.UI.dialogMinH, "a short list keeps the shortest dialog height");
     assert.equal(drv.core.getState().sessions["arch-api"].shelf, "active");
     assert.equal(restored.has("archive-row-arch-api"), false);
     assert.match(restored.text(), /Restored “API notes” to the sidebar/);
@@ -179,7 +180,8 @@ describe("Archived threads", () => {
     assert.equal(undone.has("archive-row-arch-api"), true);
     assert.equal(undone.has("archive-toast"), false);
     const { UI } = drv.core;
-    assert.equal(cardH(undone) - restoredH, UI.listRowH - UI.dlgFootH, "undo has its own strip, off the rows");
+    assert.equal(m.view.fitH - restoredFit, UI.modalRowH - UI.modalBarH, "undo has its own strip, off the rows");
+    assert.equal(cardH(undone), UI.dialogMinH);
     assert.equal(drv.host.overlays.length, 0);
   });
 
@@ -509,12 +511,14 @@ describe("pull request list", () => {
       view.filter = filter;
       return nodeProps(drv.findById(view.render(drv.makeCx()), "keep-prs-card").node)?.h;
     };
-    assert.equal(height("ALL") - height("OPEN"), 7 * drv.core.UI.listRowH);
+    const { UI } = drv.core;
+    assert.equal(height("OPEN"), UI.dialogMinH, "a short list keeps the shortest dialog height");
+    assert.ok(height("ALL") > UI.dialogMinH && height("ALL") <= UI.dialogH, "a longer one grows the dialog");
+    height("OPEN");
     const openTexts = drv.collectText(view.render(drv.makeCx()));
     view.filter = "MERGED";
     assert.ok(!drv.collectText(view.render(drv.makeCx())).includes("Thread branches"), "no head without a thread");
     assert.ok(openTexts.includes("Thread branches"));
-    assert.ok(height("OPEN") > 2 * drv.core.UI.listRowH);
     view.close();
     const badge = drv.mountView("keep-prs", { filter: "yours" }).view;
     badge.loading = false;
