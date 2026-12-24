@@ -25,25 +25,34 @@ function mountLifecycle(opts = {}) {
   return { drv, view, cx, core: drv.core };
 }
 
-/** Every lifecycle setting, by the card that holds it. */
-const GROUPS = {
-  "set-lc-settle": ["set-as-days-row", "set-as-merge-row", "set-as-keeppr-row"],
-  "set-lc-sleep": ["set-mem-unload-row", "set-mem-snz-row", "set-mem-grace-row", "set-mem-res-row"],
-  "set-lc-snooze": ["set-lc-snooze-times", "set-snooze-wake-policy-row"],
-  "set-lc-cleanup": [
+/** Every lifecycle control, by the graph edge whose pane holds it. */
+const PANES = {
+  snztimes: ["set-lc-snooze-times"],
+  wake: ["set-snooze-wake-policy-row"],
+  snzsleep: ["set-mem-snz-row"],
+  sleep: ["set-mem-unload-row", "set-mem-grace-row"],
+  resume: ["set-mem-res-row"],
+  settle: ["set-as-days-row", "set-as-merge-row", "set-as-keeppr-row", "set-child-await-row"],
+  cleanup: [
     "set-wcmode-row",
     "set-wc-act-row",
     "set-wc-stld-row",
     "set-wc-mrg-row",
     "set-wc-unch-row",
-    "set-wc-del-row",
-    "set-wc-close-row",
-    "set-wc-keep-row",
-    "set-delete-now",
+    "set-wc-go-protect",
     "set-wc-go-archive",
+    "set-delete-now",
   ],
-  "set-lc-children": ["set-child-await-row"],
+  worktree: ["set-wc-del-row", "set-wc-close-row", "set-wc-keep-row"],
 };
+const NODES = ["act", "snz", "set", "slp", "arc", "del", "wt"];
+
+const box = (tree, id) => {
+  const { left, top, w, h } = nodeProps(findById(tree, id).node);
+  return { left, top, w, h };
+};
+const chipText = (tree, edge) => collectText(findById(tree, `set-lc-chip-${edge}`).node);
+
 describe("Settings thread lifecycle (round 2)", () => {
   test("the default sidebar layout is a choice of its own, and changing a value leaves every card", () => {
     const { drv, view, cx, core } = mountLifecycle({ tab: "display" });
@@ -76,6 +85,7 @@ describe("Settings thread lifecycle (round 2)", () => {
       core.updateSettings({ boringSidebarEnabled: true });
       assert.equal(typeof nodeHandler(findById(view.render(cx), "set-boring-ml").node, "click"), "function");
       view.tab = "automation";
+      view._lcSel = "settle";
       core.updateFleetSettings({ sidebarAutoSettleAfterDays: null });
       assert.equal(nodeHandler(findById(view.render(cx), "set-as-keeppr").node, "click"), undefined);
     } finally {
@@ -83,46 +93,133 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("every lifecycle setting is a row in its group, at every width, with nothing to pick first", () => {
+  test("a click on a chip or its line opens the pane with that condition's settings", () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
       core.updateFleetSettings({
         settledThreadCleanupAction: "archive_thread",
         worktreeCleanup: { ...core.getFleetSettings().worktreeCleanup, worktreeSettledAfterDays: 7 },
       });
-      for (const width of [1440, 900, 640]) {
-        drv.host.gpuiWindow = { viewport_size: () => ({ width, height: 640 }) };
+      const all = Object.values(PANES).flat();
+      const empty = view.render(cx);
+      assert.ok(findById(empty, "set-lc-detail-empty").node);
+      assert.ok(collectText(empty).includes(core.t("settings.lcDetailEmpty")));
+      for (const id of all) assert.ok(!findById(empty, id).node, `${id} needs a pane`);
+      for (const [edge, controls] of Object.entries(PANES)) {
+        drv.clickElement(view.render(cx), `set-lc-chip-${edge}`);
         const tree = view.render(cx);
-        for (const [group, controls] of Object.entries(GROUPS)) {
-          const ids = collectIds(findById(tree, group).node);
-          for (const id of controls) assert.ok(ids.includes(id), `${id} in ${group} at ${width}px`);
-        }
+        const pane = collectIds(findById(tree, `set-lc-detail-${edge}`).node);
+        assert.deepEqual(
+          all.filter((id) => pane.includes(id)),
+          controls,
+          edge
+        );
+        assert.ok(findById(tree, "set-lc-graph").node, "the graph stays");
+        // The chosen chip again closes the pane; its line opens it too.
+        drv.clickElement(tree, `set-lc-chip-${edge}`);
+        const closed = view.render(cx);
+        assert.ok(findById(closed, "set-lc-detail-empty").node);
+        drv.clickElement(
+          closed,
+          collectIds(closed).find((id) => id.startsWith(`set-lc-hit-${edge}-`))
+        );
+        assert.ok(findById(view.render(cx), `set-lc-detail-${edge}`).node, `${edge} line`);
       }
+      drv.clickElement(view.render(cx), "set-lc-detail-close");
+      assert.equal(view._lcSel, null);
     } finally {
-      drv.host.gpuiWindow = undefined;
       view.close?.();
     }
   });
 
-  test("search finds every lifecycle row and lands on its group", () => {
+  test("graph layout does not depend on setting values and stays inside its frame", () => {
+    const { view, cx, core } = mountLifecycle();
+    try {
+      const boxes = (tree) => NODES.map((k) => box(tree, `set-lc-node-${k}`));
+      const before = boxes(view.render(cx));
+      for (const action of ["worktree_only", "archive_thread", "delete_thread"]) {
+        core.updateFleetSettings({
+          settledThreadCleanupAction: action,
+          sidebarAutoSettleAfterDays: 30,
+          worktreeCleanup: {
+            ...core.getFleetSettings().worktreeCleanup,
+            mode: "custom",
+            worktreeSettledAfterDays: 30,
+          },
+        });
+        assert.deepEqual(boxes(view.render(cx)), before, `nodes keep their place for ${action}`);
+      }
+      // Anything past the right edge would make the graph scroll and cut its last column.
+      const graph = findById(view.render(cx), "set-lc-graph").node;
+      const { w } = nodeProps(graph);
+      for (const child of nodeChildren(graph)) {
+        const p = nodeProps(child);
+        if (p?.w != null && p.left != null) assert.ok(p.left >= 0 && p.left + p.w <= w + 0.5, JSON.stringify(p));
+      }
+    } finally {
+      view.close?.();
+    }
+  });
+
+  test("a hovered preset previews its values on the graph and changes nothing", () => {
+    const { drv, view, cx, core } = mountLifecycle();
+    try {
+      drv.clickElement(view.render(cx), "set-preset-policy-balanced");
+      const hover = (on) => nodeHandler(findById(view.render(cx), "set-preset-policy-lean").node, "hover")(on, cx);
+      const before = view.render(cx);
+      const settings = JSON.stringify(core.getFleetSettings());
+      hover(true);
+      const peek = view.render(cx);
+      assert.notDeepEqual(chipText(peek, "settle"), chipText(before, "settle"));
+      assert.ok(chipText(peek, "cleanup").includes(core.t("settings.lcChipCleanupArchive")));
+      const name = core.t("settings.presetPolicyLeanTitle");
+      const hint = core.t("settings.lcPeekChanges", { name, n: "#" }).split("#")[0];
+      assert.ok(collectText(peek).some((text) => text.startsWith(hint)));
+      hover(false);
+      const after = view.render(cx);
+      assert.deepEqual(chipText(after, "settle"), chipText(before, "settle"));
+      assert.ok(collectText(after).includes(core.t("settings.lcPeekHint")));
+      assert.equal(JSON.stringify(core.getFleetSettings()), settings);
+    } finally {
+      view.close?.();
+    }
+  });
+
+  test("the cleanup and worktree panes lead to each other", () => {
+    const { drv, view, cx, core } = mountLifecycle();
+    try {
+      view._lcSel = "cleanup";
+      drv.clickElement(view.render(cx), "set-wc-go-protect");
+      assert.equal(view._lcSel, "worktree");
+      assert.ok(!collectIds(view.render(cx)).includes("set-wc-go-cleanup"));
+      core.updateFleetSettings({ worktreeCleanup: { ...core.getFleetSettings().worktreeCleanup, mode: "off" } });
+      drv.clickElement(view.render(cx), "set-wc-go-cleanup");
+      assert.equal(view._lcSel, "cleanup", "the switch that stops the worktree rules");
+    } finally {
+      view.close?.();
+    }
+  });
+
+  test("search finds every lifecycle row and lands on its edge and pane", () => {
     const { drv, view, cx } = mountLifecycle({ tab: "display" });
     try {
-      const rows = Object.entries(GROUPS).flatMap(([group, ids]) =>
-        ids.filter((id) => id.endsWith("-row")).map((id) => [group, id.slice(0, -4)])
+      const rows = Object.entries(PANES).flatMap(([edge, ids]) =>
+        ids.filter((id) => id.endsWith("-row")).map((id) => [edge, id.slice(0, -4)])
       );
       view.searchInput.set_value("thread lifecycle");
       const count = collectIds(view.render(cx)).filter((id) => /^set-search-result-\d+$/.test(id)).length;
       const landed = new Map();
       for (let i = 0; i < count; i++) {
+        view._lcSel = null;
         view.searchInput.set_value("thread lifecycle");
         drv.clickElement(view.render(cx), `set-search-result-${i}`);
-        if (view.tab === "automation") landed.set(view._flash ?? `group:${view._reveal}`, view._reveal);
-        view.render(cx);
+        if (view.tab !== "automation" || !view._lcSel) continue;
+        landed.set(view._flash ?? `edge:${view._lcSel}`, view._lcSel);
+        const pane = collectIds(findById(view.render(cx), `set-lc-detail-${view._lcSel}`).node);
+        if (view._flash) assert.ok(pane.includes(`${view._flash}-row`), view._flash);
       }
-      for (const [group, id] of rows) {
-        assert.equal(landed.get(id), group, id);
-      }
-      assert.ok(landed.has("group:set-lc-snooze"), "snooze times");
+      for (const [edge, id] of rows) assert.equal(landed.get(id), edge, id);
+      assert.ok(landed.has("edge:snztimes"), "snooze times");
     } finally {
       view.close?.();
     }
@@ -131,6 +228,7 @@ describe("Settings thread lifecycle (round 2)", () => {
   test("the sub-agent row writes childAwaitMode", () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
+      view._lcSel = "settle";
       assert.equal(core.getFleetSettings().childAwaitMode, "auto", "default is auto");
       drv.clickElement(view.render(cx), "set-child-await-manual");
       assert.equal(core.getFleetSettings().childAwaitMode, "manual");
@@ -142,6 +240,7 @@ describe("Settings thread lifecycle (round 2)", () => {
   test("‘always remove’ asks before it changes protection", async () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
+      view._lcSel = "worktree";
       const before = drv.host.overlays.length;
       drv.clickElement(view.render(cx), "set-wc-keep-never");
       assert.equal(
@@ -174,6 +273,7 @@ describe("Settings thread lifecycle (round 2)", () => {
     try {
       drv.clickElement(view.render(cx), "set-preset-policy-balanced");
       core.updateFleetSettings({ sidebarAutoSettleAfterDays: 14 });
+      view._lcSel = "settle";
       const tree = view.render(cx);
       const name = core.t("settings.presetPolicyBalancedTitle");
       const want = core.t("settings.lcInPreset", { name, value: core.t("time.daysCount", { n: 7 }) });
@@ -185,7 +285,7 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("preset cards name their values as text, and custom values in full on hover", () => {
+  test("four preset cards show their values as pills, Custom only while no preset applies", () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
       for (const choice of ["safe", "balanced", "lean", "custom"]) {
@@ -194,23 +294,18 @@ describe("Settings thread lifecycle (round 2)", () => {
         const asked = drv.host.overlays.pop();
         if (asked) core.applyScopeEdit(null, asked.spec.props.action.edit);
         const tree = view.render(cx);
-        for (const id of ["safe", "balanced", "lean"]) {
-          const card = findById(tree, `set-preset-policy-${id}`).node;
-          assert.equal(nodeChildren(card).length, 2, `${id} is a title over its values`);
-          assert.ok(!collectText(card).some((text) => /undefined|settings\./.test(text)), `${id} names its values`);
-          const fields = collectText(card)
-            .at(-1)
-            .split(" · ")
-            .map((field) => field.split(" ")[0]);
-          assert.deepEqual(fields, ["Settle", "Sleep", "Cleanup"], `${id} compares with the others`);
+        const ids = collectIds(tree);
+        for (const id of ["safe", "balanced", "lean", "custom"]) {
+          const [title, values] = nodeChildren(findById(tree, `set-preset-policy-${id}`).node);
+          assert.equal(nodeProps(values).h, nodeProps(title).h, `${id} uses one line below the title`);
+          const pills = ids.filter((x) => new RegExp(`^set-preset-${id}-\\d$`).test(x)).length;
+          assert.equal(pills, id !== "custom" || choice === "custom" ? 3 : 0, `${id} with ${choice} on`);
         }
-        assert.equal(collectIds(tree).includes("set-preset-custom"), choice === "custom", `${choice}: custom line`);
-        assert.equal(collectIds(tree).includes("set-preset-policy-revert"), choice === "custom", `${choice}: revert`);
+        assert.equal(ids.includes("set-preset-policy-revert"), choice === "custom", `${choice}: revert`);
         if (choice === "custom") {
-          assert.ok(
-            collectTooltips(tree)
-              .get("set-preset-custom")
-              .includes(core.t("settings.lcPillSleepSecs", { n: 3600 }))
+          assert.equal(
+            collectTooltips(tree).get("set-preset-custom-1"),
+            core.t("settings.lcPillSleepSecs", { n: 3600 })
           );
         }
       }
@@ -219,7 +314,7 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("preset cards share a row only when three fit at the current font size", () => {
+  test("preset pairs share a row only when four cards fit at the current font size", () => {
     const { drv, view, cx } = mountLifecycle();
     try {
       for (const [width, font, stacked] of [
@@ -229,9 +324,8 @@ describe("Settings thread lifecycle (round 2)", () => {
       ]) {
         drv.host.gpuiWindow = { viewport_size: () => ({ width, height: 820 }) };
         drv.host.settings.ui_font_size = font;
-        const tree = view.render(cx);
-        const cards = nodeProps(findById(tree, "set-preset-cards").node);
-        assert.equal(Object.hasOwn(cards, "items_stretch"), !stacked, `width ${width}, font ${font}`);
+        const { path } = findById(view.render(cx), "set-preset-policy-custom");
+        assert.equal(Object.hasOwn(nodeProps(path.at(-2)), "w_full"), stacked, `width ${width}, font ${font}`);
       }
     } finally {
       view.close();
@@ -243,8 +337,8 @@ describe("Settings thread lifecycle (round 2)", () => {
     try {
       drv.host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
       for (const [height, expected] of [
-        [1400, 640],
-        [820, 640],
+        [1400, 1000],
+        [820, Math.floor((820 - 48) * 0.92)],
         [640, Math.floor((640 - 48) * 0.92)],
       ]) {
         drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height }) };
@@ -268,7 +362,7 @@ describe("Settings thread lifecycle (round 2)", () => {
     try {
       drv.host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
       for (const [tab, section] of [
-        ["automation", "set-lc-presets"],
+        ["automation", "set-lc-main"],
         ["storage", "set-card-paths-git"],
         ["system", "set-card-handoff"],
       ]) {
@@ -305,6 +399,7 @@ describe("Settings thread lifecycle (round 2)", () => {
   test("another machine starts from the default snooze times, and adding one keeps them", () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
+      view._lcSel = "snztimes";
       const defaults = core.DEFAULT_SETTINGS.snoozePresets.length;
       drv.host.shared.set("keep.remoteV2Peers", { "gpu-box": true });
       view.selectTargetScope("gpu-box", cx);

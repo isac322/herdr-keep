@@ -2,6 +2,7 @@ import {
   View,
   div,
   svg,
+  PathBuilder,
   type AsyncContext,
   type ClickEvent,
   type Color,
@@ -109,6 +110,7 @@ import {
   zedListRow,
   zedDisclosureBody,
   zedScrollRegion,
+  zedScrollThumb,
   withAlpha,
   setQaScopeMeta,
   withFrameSnapshot,
@@ -385,14 +387,12 @@ function sameSnoozePreset(a: SnoozePreset, b: SnoozePreset): boolean {
 
 /* ---------- Thread lifecycle (스레드 수명주기 탭) ---------- */
 
-const LC_PRESETS = "set-lc-presets";
-const LC_SETTLE = "set-lc-settle";
-const LC_SLEEP = "set-lc-sleep";
-const LC_SNOOZE = "set-lc-snooze";
-const LC_CLEANUP = "set-lc-cleanup";
-const LC_CHILDREN = "set-lc-children";
+type ToneKind = "blue" | "indigo" | "cyan" | "amber" | "emerald" | "violet" | "blocked";
+type LcEdgeId = "snztimes" | "wake" | "snzsleep" | "sleep" | "resume" | "settle" | "cleanup" | "worktree";
+type LcNodeId = "snz" | "act" | "slp" | "set" | "arc" | "del" | "wt";
+type LcKind = "on" | "off" | "manual";
 
-/** The lifecycle values the preset cards and the rows read. */
+/** The lifecycle values the graph, the preset cards and the edge panes read. */
 interface LcVals {
   settleDays: number | null;
   settleOnMerge: boolean;
@@ -402,9 +402,9 @@ interface LcVals {
   grace: number;
   autoResume: boolean;
   wakeEarly: boolean;
-  action: string;
-  /** Master switch of cleanup: nothing below it runs while it is off. */
+  snoozeCount: number;
   wcOn: boolean;
+  action: string;
   wcSettledDays: number | null;
   wcOnMerge: boolean;
   wcUnchanged: boolean;
@@ -414,7 +414,7 @@ interface LcVals {
   childAuto: boolean;
 }
 
-function lcVals(ms: Record<string, any>): LcVals {
+function lcVals(ms: Record<string, any>, snoozeCount: number): LcVals {
   const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
   return {
     settleDays: ms.sidebarAutoSettleAfterDays ?? null,
@@ -425,6 +425,7 @@ function lcVals(ms: Record<string, any>): LcVals {
     grace: Number(ms.unloadGraceSeconds ?? 10),
     autoResume: ms.autoResumeOnUnsettle !== false,
     wakeEarly: ms.snoozeWakePolicy === "on_escalation",
+    snoozeCount,
     wcOn: wc.mode === "custom",
     action: ms.settledThreadCleanupAction || "delete_thread",
     wcSettledDays: wc.worktreeSettledAfterDays ?? null,
@@ -465,73 +466,384 @@ function lcPresetValue(patch: Record<string, any>, key: string): any {
 }
 
 const lcCleanupOn = (v: LcVals): boolean => v.wcOn && (v.wcSettledDays != null || v.wcOnMerge || v.wcUnchanged);
-/** The line of a preset card: Settle · Sleep · Cleanup, the same on every card so they compare. */
-function lcPresetLine(v: LcVals): string {
-  const off = t("settings.lcValOff");
-  const settle = v.settleDays != null ? t("settings.lcValDays", { n: v.settleDays }) : v.settleOnMerge ? "PR" : off;
-  const sleep = v.unloadSettled ? t("settings.lcSecs", { n: v.grace }) : off;
-  const cleanup = !v.wcOn
-    ? off
-    : v.wcSettledDays != null
-      ? t("settings.lcValDays", { n: v.wcSettledDays })
-      : v.wcOnMerge
-        ? "PR"
-        : v.wcOnDelete || v.wcOnClose
-          ? t("settings.lcValOnClose")
-          : off;
-  return [
-    t("settings.lcPillSettleShort", { value: settle }),
-    t("settings.lcPillSleepShort", { value: sleep }),
-    t("settings.lcPillCleanupShort", { value: cleanup }),
-  ].join(" · ");
+const lcTarget = (v: LcVals): LcNodeId =>
+  v.action === "archive_thread" ? "arc" : v.action === "worktree_only" ? "wt" : "del";
+
+function lcEdgeOn(id: LcEdgeId, v: LcVals): boolean {
+  switch (id) {
+    case "snztimes":
+    case "wake":
+      return true;
+    case "snzsleep":
+      return v.unloadSnoozed;
+    case "sleep":
+      return v.unloadSettled;
+    case "resume":
+      return v.autoResume;
+    case "settle":
+      return v.settleDays != null || v.settleOnMerge;
+    case "cleanup":
+      return lcCleanupOn(v);
+    case "worktree":
+      return v.wcOn && (v.wcOnDelete || v.wcOnClose);
+  }
 }
 
+function lcEdgeKind(id: LcEdgeId, v: LcVals): LcKind {
+  return lcEdgeOn(id, v) ? "on" : "off";
+}
+
+/** Name of the cleanup chip: what the rule does with a matching thread. */
+function lcCleanupName(action: string): string {
+  return action === "archive_thread"
+    ? t("settings.lcChipCleanupArchive")
+    : action === "worktree_only"
+      ? t("settings.lcChipCleanupWorktree")
+      : t("settings.lcChipCleanupDelete");
+}
+
+/**
+ * A chip's rule name and current value: ‘자동 정리’ + ‘7일 · PR 종료’. `full` spells out every cleanup
+ * condition; without it the cleanup chip shows the first one and a count, so compare and announce with
+ * `full`, never with the shortened text.
+ */
+function lcChipLabel(id: LcEdgeId, v: LcVals, full = false): [string, string] {
+  const off = t("settings.lcValOff");
+  switch (id) {
+    case "snztimes":
+      return [t("settings.lcChipSnooze"), t("settings.lcValTimes", { n: v.snoozeCount })];
+    case "wake":
+      return [t("settings.lcChipWake"), v.wakeEarly ? t("settings.lcValScheduledOrNew") : t("settings.lcValScheduled")];
+    case "snzsleep":
+      return [t("settings.lcChipSleep"), v.unloadSnoozed ? t("settings.lcValAfterSecs", { n: v.grace }) : off];
+    case "sleep":
+      return [t("settings.lcChipSleep"), v.unloadSettled ? t("settings.lcValAfterSecs", { n: v.grace }) : off];
+    case "resume":
+      return [
+        t("settings.lcChipResume"),
+        v.autoResume ? t("settings.lcValAgentRestarts") : t("settings.lcValRunButtonOnly"),
+      ];
+    case "settle": {
+      const parts = [
+        v.settleDays != null ? t("settings.lcValDays", { n: v.settleDays }) : "",
+        v.settleOnMerge ? t("settings.lcValPrEnded") : "",
+      ].filter(Boolean);
+      return [t("settings.lcChipSettle"), lcEdgeOn("settle", v) ? parts.join(" · ") : off];
+    }
+    case "cleanup": {
+      if (!lcCleanupOn(v)) return [t("settings.lcChipCleanupOff"), off];
+      const parts = [
+        v.wcSettledDays != null
+          ? v.wcSettledDays === 0
+            ? t("settings.lcValNow")
+            : t("settings.lcValDays", { n: v.wcSettledDays })
+          : "",
+        v.wcOnMerge ? t("settings.lcValMerged") : "",
+        v.wcUnchanged ? t("settings.lcValUnchanged") : "",
+      ].filter(Boolean);
+      // The chip sits in the gap between Settled and the results and must never be cut off: the first
+      // condition and a count of the rest always fit; the pane lists them all.
+      const value =
+        full || parts.length < 2
+          ? parts.join(" · ")
+          : `${parts[0]} ${t("settings.lcValMore", { n: parts.length - 1 })}`;
+      return [lcCleanupName(v.action), value];
+    }
+    case "worktree": {
+      if (!lcEdgeOn("worktree", v)) return [t("settings.lcChipWorktree"), t("settings.lcValKept")];
+      const list = [v.wcOnDelete ? t("settings.lcValOnDelete") : "", v.wcOnClose ? t("settings.lcValOnClose") : ""]
+        .filter(Boolean)
+        .join("·");
+      return [t("settings.lcChipWorktree"), t("settings.lcValOnWhen", { list })];
+    }
+  }
+}
+
+/** The widest value a chip can ever show, so the graph keeps one size whatever the settings are. */
+function lcWidestChip(id: "sleep" | "cleanup" | "settle"): Array<[string, string]> {
+  if (id === "sleep") return [[t("settings.lcChipSleep"), t("settings.lcValAfterSecs", { n: 300 })]];
+  if (id === "settle")
+    return [[t("settings.lcChipSettle"), `${t("settings.lcValDays", { n: 30 })} · ${t("settings.lcValPrEnded")}`]];
+  const values = [t("settings.lcValMerged"), t("settings.lcValUnchanged"), t("settings.lcValDays", { n: 30 })].map(
+    (first) => `${first} ${t("settings.lcValMore", { n: 2 })}`
+  );
+  return ["archive_thread", "delete_thread", "worktree_only"].flatMap((a) =>
+    values.map((value): [string, string] => [lcCleanupName(a), value])
+  );
+}
+
+/** The three value pills a preset card shows: settle · sleep · removal. */
+function lcPresetPills(v: LcVals) {
+  const settle =
+    v.settleDays != null
+      ? t("settings.lcPillSettleDays", { n: v.settleDays })
+      : v.settleOnMerge
+        ? t("settings.lcPillSettlePr")
+        : t("settings.lcPillSettleOff");
+  const sleep = v.unloadSettled ? t("settings.lcPillSleepSecs", { n: v.grace }) : t("settings.lcPillSleepOff");
+  const rules = lcCleanupOn(v);
+  const [act, icon] =
+    v.action === "archive_thread"
+      ? [t("settings.lcActArchive"), LC_NODE_META.arc.icon]
+      : v.action === "worktree_only"
+        ? [t("settings.lcActWorktree"), LC_NODE_META.wt.icon]
+        : [t("settings.lcActDelete"), LC_NODE_META.del.icon];
+  const gone = rules
+    ? v.wcSettledDays != null
+      ? t("settings.lcPillGoneDays", { n: v.wcSettledDays, act })
+      : t("settings.lcPillGoneRules", { act })
+    : t("settings.lcPillGoneOff");
+  return [
+    {
+      icon: LC_NODE_META.set.icon,
+      label:
+        v.settleDays != null
+          ? t("settings.lcValDays", { n: v.settleDays })
+          : v.settleOnMerge
+            ? "PR"
+            : t("settings.lcOff"),
+      tooltip: settle,
+      on: v.settleDays != null || v.settleOnMerge,
+    },
+    {
+      icon: LC_NODE_META.slp.icon,
+      label: v.unloadSettled ? t("settings.lcSecs", { n: v.grace }) : t("settings.lcOff"),
+      tooltip: sleep,
+      on: v.unloadSettled,
+    },
+    {
+      icon: rules ? icon : "hard-drive",
+      label:
+        rules && v.wcSettledDays != null
+          ? t("settings.lcValDays", { n: v.wcSettledDays })
+          : rules
+            ? t("settings.lcOn")
+            : t("settings.lcValKept"),
+      tooltip: gone,
+      on: rules,
+    },
+  ];
+}
+
+/**
+ * Graph geometry (px). The layout never depends on setting values: every node in a column is as wide
+ * as the longest title or subtitle that column can show in this locale, and the gaps between columns
+ * leave room for the widest chip value. Only the locale or the host font size changes it.
+ */
+const LC_W = 880;
 // The worktree "settled for" steppers can show "0 days (now)", wider than the default value well.
 const WC_DAYS_STEPPER_W = 96;
+const LC_H = 264;
+const LC_NODE_H = 40;
+const LC_GROUP_TOP = 24;
+const LC_GROUP_H = 236;
+const LC_Y_TOP = 60;
+const LC_Y_MID = 142;
+const LC_Y_BOTTOM = 224;
+/** Icon inset on the left (12 + 24 icon + 8 gap); the same inset is kept on the right so text centres. */
+const LC_NODE_INSET = 44;
+/** Room a between-node chip keeps from the nodes on its sides, both sides together. */
+const LC_CHIP_MARGIN = 12;
+const LC_COLUMN_OF: Record<LcNodeId, 0 | 1 | 2> = { act: 0, snz: 0, set: 1, slp: 1, arc: 2, del: 2, wt: 2 };
+const LC_NODE_META: Record<LcNodeId, { key: string; sub: string | null; icon: string; tone: ToneKind }> = {
+  act: { key: "settings.lcNodeActive", sub: null, icon: "play", tone: "blue" },
+  snz: { key: "settings.lcNodeSnoozed", sub: null, icon: ACTION_ICON.snooze, tone: "indigo" },
+  set: { key: "settings.lcNodeSettled", sub: null, icon: ACTION_ICON.settle, tone: "emerald" },
+  slp: { key: "settings.lcNodeAsleep", sub: null, icon: ACTION_ICON.sleep, tone: "cyan" },
+  arc: { key: "settings.lcNodeArchived", sub: "settings.lcSubArchived", icon: ACTION_ICON.archive, tone: "violet" },
+  del: { key: "settings.lcNodeDeleted", sub: "settings.lcSubDeleted", icon: ACTION_ICON.delete, tone: "blocked" },
+  wt: { key: "settings.lcNodeWorktree", sub: "settings.lcSubWorktree", icon: "git-branch", tone: "amber" },
+};
+const LC_GROUP_KEYS = ["settings.lcGroupVisible", "settings.lcGroupAway", "settings.lcGroupGone"] as const;
 
-/** Every effect of these values in words, one per line, for a tooltip. */
-function lcAllValues(v: LcVals): string {
-  const out: string[] = [];
-  if (v.settleDays != null) out.push(t("settings.lcPillSettleDays", { n: v.settleDays }));
-  if (v.settleOnMerge) out.push(t("settings.lcPillSettlePr"));
-  if (out.length === 0) out.push(t("settings.lcPillSettleOff"));
-  if (v.settleDays != null && v.keepPr) out.push(t("settings.lcKeepPrTitle"));
-  out.push(v.unloadSettled ? t("settings.lcPillSleepSecs", { n: v.grace }) : t("settings.lcPillSleepOff"));
-  if (v.unloadSnoozed) out.push(t("settings.lcSnzSleepTitle"));
-  if (lcCleanupOn(v)) {
-    const act =
-      v.action === "archive_thread"
-        ? "settings.lcActArchive"
-        : v.action === "worktree_only"
-          ? "settings.lcActWorktree"
-          : "settings.lcActDelete";
-    const when = [
-      v.wcSettledDays != null && t("settings.lcWhenDays", { n: v.wcSettledDays }),
-      v.wcOnMerge && t("settings.lcWhenMerged"),
-      // Behind a wait it reaches only archived threads earlier than the days do.
-      v.wcUnchanged && t(v.wcSettledDays ? "settings.lcWhenArchivedUnchanged" : "settings.lcWhenUnchanged"),
-    ];
-    out.push(`${t(act)}: ${when.filter(Boolean).join(", ")}`);
-  } else out.push(t("settings.lcPillGoneOff"));
-  const del = v.wcOn && v.wcOnDelete;
-  const close = v.wcOn && v.wcOnClose;
-  if (del || close) {
-    out.push(t(del && close ? "settings.lcWtOnDeleteOrClose" : del ? "settings.lcWtOnDelete" : "settings.lcWtOnClose"));
-  }
-  if (del || close || lcCleanupOn(v)) {
-    out.push(t("settings.lcPillProtect", { value: t(LC_KEEP_SHORT[v.keepWhen] || "settings.lcKeepUncommShort") }));
-  } else out.push(t("settings.lcWtKept"));
-  return out.join("\n");
+/** Text widths the layout needs, measured once per locale/font size by hidden probes in the graph. */
+interface LcMeasure {
+  /** Widest title or subtitle per column. */
+  col: [number, number, number];
+  /** Widest chip (padding and icon included) for these edges. */
+  sleep: number;
+  cleanup: number;
+  settle: number;
 }
 
-/** What cleanup can do with a settled thread: its short label and what it means. */
-const LC_ACTIONS: Record<string, readonly [string, string]> = {
-  archive_thread: ["settings.wcActArch", "settings.lcOutcomeArchive"],
-  delete_thread: ["settings.wcActDel", "settings.lcOutcomeDelete"],
-  worktree_only: ["settings.wcActWtOnly", "settings.lcOutcomeWorktree"],
+interface LcLine {
+  id: LcEdgeId | null;
+  kind: LcKind;
+  pts: ReadonlyArray<readonly [number, number]>;
+  arrow: boolean;
+}
+
+interface LcGeom {
+  W: number;
+  groups: Array<{ x: number; w: number; key: string }>;
+  nodes: Record<LcNodeId, { x: number; y: number; w: number }>;
+  chips: Array<{ id: LcEdgeId; x: number; y: number; maxW: number | null }>;
+  junction: readonly [number, number];
+  note: readonly [number, number];
+}
+
+function lcGeom(m: LcMeasure): LcGeom {
+  const nw = m.col.map((w) => Math.max(140, Math.ceil(w) + 2 * LC_NODE_INSET)) as [number, number, number];
+  const cw = [Math.max(216, nw[0] + 76), Math.max(170, nw[1] + 30), Math.max(162, nw[2] + 22)];
+  // Inset of a node inside its column frame, on each side.
+  const ins = cw.map((w, i) => (w - nw[i]) / 2);
+  // The settle and cleanup chips sit between two nodes, so each gap is at least its chip's widest value
+  // plus a small margin: no value is ever cut off, whatever the locale or setting.
+  const fit0 = Math.ceil(m.settle + LC_CHIP_MARGIN - ins[0] - ins[1]);
+  const fit1 = Math.ceil(m.cleanup + LC_CHIP_MARGIN - ins[1] - ins[2]);
+  let gap0 = Math.max(164, fit0);
+  let gap1 = Math.max(Math.ceil(m.sleep / 2 + m.cleanup / 2 + 36 - cw[1] / 2), fit1, 80);
+  let W = Math.max(LC_W, cw[0] + gap0 + cw[1] + gap1 + cw[2]);
+  // Too wide for the stage (long locale strings): give back room between the columns down to each
+  // chip's fit. Whatever is left scrolls sideways behind an edge fade.
+  const shrink = (gap: number, floor: number): number => {
+    const d = Math.max(0, Math.min(gap - floor, W - LC_W));
+    W -= d;
+    return gap - d;
+  };
+  gap1 = shrink(gap1, Math.max(80, fit1));
+  gap0 = shrink(gap0, Math.max(96, fit0));
+  const xs = [0, cw[0] + gap0, W - cw[2]];
+  const cx = xs.map((x, i) => x + cw[i] / 2);
+  const node = (k: LcNodeId, y: number) => ({ x: cx[LC_COLUMN_OF[k]], y, w: nw[LC_COLUMN_OF[k]] });
+  const nodes = {
+    act: node("act", LC_Y_TOP),
+    snz: node("snz", LC_Y_BOTTOM),
+    set: node("set", LC_Y_TOP),
+    slp: node("slp", LC_Y_BOTTOM),
+    arc: node("arc", LC_Y_TOP),
+    del: node("del", LC_Y_MID),
+    wt: node("wt", LC_Y_BOTTOM),
+  };
+  const right = (n: { x: number; w: number }) => n.x + n.w / 2;
+  const left = (n: { x: number; w: number }) => n.x - n.w / 2;
+  const bx = Math.round((right(nodes.set) + left(nodes.arc)) / 2);
+  const mid0 = (xs[0] + cw[0] + xs[1]) / 2;
+  const gapNodes0 = left(nodes.set) - right(nodes.act);
+  const gapNodes1 = left(nodes.arc) - right(nodes.set);
+  return {
+    W,
+    groups: xs.map((x, i) => ({ x, w: cw[i], key: LC_GROUP_KEYS[i] })),
+    nodes,
+    chips: [
+      { id: "snztimes", x: cx[0] - 40, y: 112, maxW: null },
+      { id: "wake", x: cx[0] + 40, y: 172, maxW: null },
+      { id: "snzsleep", x: mid0 + 6, y: LC_Y_BOTTOM - 17, maxW: null },
+      { id: "resume", x: mid0, y: LC_Y_MID, maxW: null },
+      { id: "sleep", x: cx[1], y: 110, maxW: null },
+      { id: "settle", x: (right(nodes.act) + left(nodes.set)) / 2, y: LC_Y_TOP - 25, maxW: gapNodes0 - 8 },
+      { id: "cleanup", x: bx, y: LC_Y_TOP - 17, maxW: gapNodes1 - 8 },
+      { id: "worktree", x: cx[2], y: (LC_Y_MID + LC_Y_BOTTOM) / 2, maxW: null },
+    ],
+    junction: [bx, LC_Y_TOP],
+    note: [mid0, LC_Y_TOP + 24],
+  };
+}
+
+/** Every line of the graph for the given values (the cleanup branch ends at the rule's target). */
+function lcLines(g: LcGeom, v: LcVals): LcLine[] {
+  const n = g.nodes;
+  const cx0 = n.act.x;
+  const cx1 = n.set.x;
+  const top = (k: LcNodeId) => n[k].y - LC_NODE_H / 2;
+  const bottom = (k: LcNodeId) => n[k].y + LC_NODE_H / 2;
+  const right = (k: LcNodeId) => n[k].x + n[k].w / 2;
+  const left = (k: LcNodeId) => n[k].x - n[k].w / 2;
+  const tgt = lcTarget(v);
+  const [bx, by] = g.junction;
+  const ty = n[tgt].y;
+  const line = (id: LcEdgeId | null, kind: LcKind, pts: Array<[number, number]>, arrow = true): LcLine => ({
+    id,
+    kind,
+    pts,
+    arrow,
+  });
+  return [
+    line("snztimes", "manual", [
+      [cx0 - 40, bottom("act")],
+      [cx0 - 40, top("snz")],
+    ]),
+    line("wake", lcEdgeKind("wake", v), [
+      [cx0 + 40, top("snz")],
+      [cx0 + 40, bottom("act")],
+    ]),
+    line("snzsleep", lcEdgeKind("snzsleep", v), [
+      [right("snz"), LC_Y_BOTTOM],
+      [left("slp"), LC_Y_BOTTOM],
+    ]),
+    line("sleep", lcEdgeKind("sleep", v), [
+      [cx1, bottom("set")],
+      [cx1, top("slp")],
+    ]),
+    line("resume", lcEdgeKind("resume", v), [
+      [cx1 - 30, top("slp")],
+      [cx1 - 30, LC_Y_MID],
+      [cx0 + 64, LC_Y_MID],
+      [cx0 + 64, bottom("act")],
+    ]),
+    line("settle", lcEdgeKind("settle", v), [
+      [right("act"), LC_Y_TOP - 8],
+      [left("set"), LC_Y_TOP - 8],
+    ]),
+    line(null, "manual", [
+      [right("act"), LC_Y_TOP + 10],
+      [left("set"), LC_Y_TOP + 10],
+    ]),
+    line(
+      "cleanup",
+      lcEdgeKind("cleanup", v),
+      [
+        [right("set"), LC_Y_TOP],
+        [bx, by],
+      ],
+      false
+    ),
+    line("cleanup", lcEdgeKind("cleanup", v), [
+      [bx, by],
+      [bx, ty],
+      [left(tgt), ty],
+    ]),
+    line("worktree", lcEdgeKind("worktree", v), [
+      [n.del.x, bottom("del")],
+      [n.del.x, top("wt")],
+    ]),
+  ];
+}
+
+const LC_EDGE_ENDS: Record<LcEdgeId, [string, string | null]> = {
+  snztimes: ["settings.lcNodeActive", "settings.lcNodeSnoozed"],
+  wake: ["settings.lcNodeSnoozed", "settings.lcNodeActive"],
+  snzsleep: ["settings.lcNodeSnoozed", "settings.lcNodeAsleep"],
+  resume: ["settings.lcNodeAsleep", "settings.lcNodeActive"],
+  sleep: ["settings.lcNodeSettled", "settings.lcNodeAsleep"],
+  settle: ["settings.lcNodeActive", "settings.lcNodeSettled"],
+  cleanup: ["settings.lcNodeSettled", null],
+  worktree: ["settings.lcNodeDeleted", "settings.lcNodeWorktree"],
 };
 
-/** Keep levels, short, for the note that names a preset value. */
+const LC_EDGE_Q: Record<LcEdgeId, string> = {
+  snztimes: "settings.lcQSnoozeTimes",
+  wake: "settings.lcQWake",
+  snzsleep: "settings.lcQSnzSleep",
+  resume: "settings.lcQResume",
+  sleep: "settings.lcQSleep",
+  settle: "settings.lcQSettle",
+  cleanup: "settings.lcQCleanup",
+  worktree: "settings.lcQWorktree",
+};
+
+function lcEdgeEnds(id: LcEdgeId, v: LcVals): [string, string] {
+  const [from, to] = LC_EDGE_ENDS[id];
+  return [t(from), t(to ?? LC_NODE_META[lcTarget(v)].key)];
+}
+
+/** Keep-level labels for the protection list and the cleanup pane's link to it. */
+const LC_KEEP_LONG: Record<string, string> = {
+  "any-local-files": "settings.lcKeepAnyTitle",
+  "uncommitted-changes": "settings.lcKeepUncommTitle",
+  "tracked-changes": "settings.lcKeepTrackedTitle",
+  never: "settings.lcKeepNeverLink",
+};
 const LC_KEEP_SHORT: Record<string, string> = {
   "any-local-files": "settings.lcKeepAnyShort",
   "uncommitted-changes": "settings.lcKeepUncommShort",
@@ -539,8 +851,19 @@ const LC_KEEP_SHORT: Record<string, string> = {
   never: "settings.lcKeepNeverTitle",
 };
 
+/** Below this much room for the detail pane (heading + four rows) the whole tab scrolls instead. */
+const LC_DETAIL_MIN = 260;
+/** What cleanup can do with a settled thread: its short label and what it means. */
+const LC_ACTIONS: Record<string, readonly [string, string]> = {
+  archive_thread: ["settings.wcActArch", "settings.lcOutcomeArchive"],
+  delete_thread: ["settings.wcActDel", "settings.lcOutcomeDelete"],
+  worktree_only: ["settings.wcActWtOnly", "settings.lcOutcomeWorktree"],
+};
+
 /** Between settings sections. At the usual window sizes it leaves the bottom edge clear of a line of text. */
 const SECTION_GAP = 20;
+/** Tallest the settings dialog gets: the lifecycle graph and a pane under it need more than `UI.dialogH`. */
+const SETTINGS_DIALOG_MAX_H = 1000;
 /** The tab bar with its bottom line. */
 const SETTINGS_TAB_H = 31;
 const SETTINGS_CHROME_FALLBACK_H = UI.dlgHeadH + SETTINGS_TAB_H;
@@ -569,7 +892,7 @@ function settingsDialogW(): number {
  * One searchable setting. `title`, `desc`, `alias` are i18n keys; the search matches them in every
  * locale, so a Korean word finds a setting while the UI is English and the other way round.
  * `section` is the card the setting lives in (scrolled to and expanded), `row` the row it flashes,
- * `adv` an inner disclosure that must open.
+ * `edge` the lifecycle edge whose pane holds it, `adv` an inner disclosure that must open.
  */
 interface SearchEntry {
   tab: TabDef["id"];
@@ -578,17 +901,12 @@ interface SearchEntry {
   alias?: string | null;
   section?: string | null;
   row?: string | null;
+  edge?: LcEdgeId | null;
   adv?: string | null;
 }
 
 /** Card id → title key, for result breadcrumbs. */
 const SEARCH_SECTION_TITLE: Record<string, string> = {
-  [LC_PRESETS]: "settings.lcPresetsTitle",
-  [LC_SETTLE]: "settings.lcGroupSettle",
-  [LC_SLEEP]: "settings.lcGroupSleep",
-  [LC_SNOOZE]: "settings.lcGroupSnooze",
-  [LC_CLEANUP]: "settings.lcGroupCleanup",
-  [LC_CHILDREN]: "settings.lcGroupChildren",
   "set-card-sidebar-mode": "settings.cardSidebarModeTitle",
   "set-card-appearance": "settings.cardAppearanceTitle",
   "set-card-sidebar-org": "settings.cardSidebarOrgTitle",
@@ -615,9 +933,9 @@ function searchEntries(): SearchEntry[] {
     desc: desc ? `settings.${desc}` : null,
     alias: alias ? `settings.${alias}` : null,
   });
-  const a = (section: string, row: string | null, key: string, desc: string | null, alias: string | null) => ({
+  const a = (edge: LcEdgeId | null, row: string | null, key: string, desc: string | null, alias: string | null) => ({
     tab: "automation" as const,
-    section,
+    edge,
     row,
     title: `settings.${key}`,
     desc: desc ? `settings.${desc}` : null,
@@ -682,30 +1000,26 @@ function searchEntries(): SearchEntry[] {
     d(TS, "set-carch", "carchTitle", "carchDesc", "aliasConfirm"),
     d(TS, "set-cdel", "cdelTitle", "cdelDesc", "aliasConfirm"),
     d(TS, "set-reset-remembered", "resetRemembered", "localPrefsDesc", "aliasRemembered"),
-    ...POLICY_PRESETS.map((p) => ({
-      ...a(LC_PRESETS, null, "", null, "aliasPreset"),
-      title: p.titleKey,
-      desc: p.subKey,
-    })),
-    a(LC_SNOOZE, null, "lcSnoozeTimes", null, "aliasSnooze"),
-    a(LC_SNOOZE, "set-snooze-wake-policy", "lcWakeTitle", "lcWakeDesc", "aliasSnooze"),
-    a(LC_SETTLE, "set-as-days", "lcSettleDaysTitle", "lcSettleDaysDesc", "aliasSettle"),
-    a(LC_SETTLE, "set-as-merge", "lcSettlePrTitle", "lcSettlePrDesc", "aliasPr"),
-    a(LC_SETTLE, "set-as-keeppr", "lcKeepPrTitle", "lcKeepPrDesc", "aliasPr"),
-    a(LC_CHILDREN, "set-child-await", "lcChildTitle", "lcChildAutoDesc", "aliasChild"),
-    a(LC_SLEEP, "set-mem-unload", "lcSleepTitle", "lcSleepDesc", "aliasMemory"),
-    a(LC_SLEEP, "set-mem-grace", "lcGraceTitle", "lcGraceDesc", "aliasMemory"),
-    a(LC_SLEEP, "set-mem-snz", "lcSnzSleepTitle", "lcSnzSleepDesc", "aliasMemory"),
-    a(LC_SLEEP, "set-mem-res", "lcResumeTitle", "lcResumeDesc", null),
-    a(LC_CLEANUP, "set-wcmode", "lcCleanupTitle", "lcCleanupDesc", "aliasCleanup"),
-    a(LC_CLEANUP, "set-wc-act", "lcActionTitle", "lcOutcomeArchive", "aliasCleanup"),
-    a(LC_CLEANUP, "set-wc-stld", "lcSettledDaysTitle", "lcSettledDaysDesc", "aliasCleanup"),
-    a(LC_CLEANUP, "set-wc-mrg", "lcMergedTitle", "lcMergedDesc", "aliasPr"),
-    a(LC_CLEANUP, "set-wc-unch", "lcUnchangedTitle", "lcUnchangedDesc", "aliasCleanup"),
-    a(LC_CLEANUP, null, "lcRunRules", null, "aliasCleanup"),
-    a(LC_CLEANUP, "set-wc-del", "lcWtDeleteTitle", null, "aliasCleanup"),
-    a(LC_CLEANUP, "set-wc-close", "lcWtCloseTitle", "lcWtCloseDesc", "aliasCleanup"),
-    a(LC_CLEANUP, "set-wc-keep", "lcProtectTitle", "lcProtectDesc", "aliasCleanup"),
+    ...POLICY_PRESETS.map((p) => ({ ...a(null, null, "", null, "aliasPreset"), title: p.titleKey, desc: p.subKey })),
+    { ...a("snztimes", null, "", null, "aliasSnooze"), title: LC_EDGE_Q.snztimes },
+    a("wake", "set-snooze-wake-policy", "lcWakeTitle", "lcWakeDesc", "aliasSnooze"),
+    a("settle", "set-as-days", "lcSettleDaysTitle", "lcSettleDaysDesc", "aliasSettle"),
+    a("settle", "set-as-merge", "lcSettlePrTitle", "lcSettlePrDesc", "aliasPr"),
+    a("settle", "set-as-keeppr", "lcKeepPrTitle", "lcKeepPrDesc", "aliasPr"),
+    a("settle", "set-child-await", "lcChildTitle", "lcChildAutoDesc", "aliasChild"),
+    a("sleep", "set-mem-unload", "lcSleepTitle", "lcSleepDesc", "aliasMemory"),
+    a("sleep", "set-mem-grace", "lcGraceTitle", "lcGraceDesc", "aliasMemory"),
+    a("snzsleep", "set-mem-snz", "lcSnzSleepTitle", "lcSnzSleepDesc", "aliasMemory"),
+    a("resume", "set-mem-res", "lcResumeTitle", "lcResumeDesc", null),
+    a("cleanup", "set-wcmode", "lcCleanupTitle", "lcCleanupDesc", "aliasCleanup"),
+    a("cleanup", "set-wc-act", "lcActionTitle", "lcActionDesc", "aliasCleanup"),
+    a("cleanup", "set-wc-stld", "lcSettledDaysTitle", "lcSettledDaysDesc", "aliasCleanup"),
+    a("cleanup", "set-wc-mrg", "lcMergedTitle", "lcMergedDesc", "aliasPr"),
+    a("cleanup", "set-wc-unch", "lcUnchangedTitle", "lcUnchangedDesc", "aliasCleanup"),
+    a("cleanup", null, "lcRunRules", null, "aliasCleanup"),
+    a("worktree", "set-wc-del", "lcWtDeleteTitle", "lcWtDeleteDesc", "aliasCleanup"),
+    a("worktree", "set-wc-close", "lcWtCloseTitle", "lcWtCloseDesc", "aliasCleanup"),
+    a("worktree", "set-wc-keep", "lcProtectTitle", "lcProtectDesc", "aliasCleanup"),
     st("set-card-paths-git", "set-loc-projects", "locProjectsTitle", "locProjectsDesc", "aliasFolders"),
     st("set-card-paths-git", "set-loc-worktrees", "locWorktreesTitle", "locWorktreesDesc", "aliasFolders"),
     st("set-card-paths-git", "set-loc-scratch", "locScratchTitle", "locScratchDesc", "aliasFolders"),
@@ -747,6 +1061,7 @@ function buildSearchDocs(): SearchDoc[] {
   return searchEntries().map((e) => {
     const tabKey = SETTINGS_TABS.find((tb) => tb.id === e.tab)?.labelKey;
     const place = [...both(tabKey), ...both(e.section ? SEARCH_SECTION_TITLE[e.section] : null)];
+    if (e.edge) for (const k of LC_EDGE_ENDS[e.edge]) place.push(...both(k));
     return { e, title: both(e.title), alias: both(e.alias), place, desc: both(e.desc) };
   });
 }
@@ -847,6 +1162,12 @@ export default class KeepSettings extends View {
   ddScroll!: ScrollHandle | null;
   /** The machine whose ‘Clear all’ waits for an answer. */
   _locResetScope!: string | null;
+  /** Lifecycle tab: the edge whose settings the detail pane shows (null = empty pane). */
+  _lcSel!: LcEdgeId | null;
+  /** Lifecycle tab: the edge the pointer is over (chip or line), drawn thicker. */
+  _lcHot!: LcEdgeId | null;
+  /** Lifecycle tab: the preset card the pointer is over, previewed on the graph. */
+  _lcPeek!: string | null;
   /** Lifecycle tab: the ‘applied · undo’ toast after a preset click. */
   _lcToast!: {
     text: string;
@@ -861,8 +1182,14 @@ export default class KeepSettings extends View {
   _lcToastWaits!: Omit<NonNullable<KeepSettings["_lcToast"]>, "stamp"> | null;
   /** Counts scrolls that finish after a layout; a newer one drops the one still pending. */
   _scrollTurn!: number;
+  /** Lifecycle tab measurements: `top` (presets + graph + legend), `body` (area below the chrome). */
+  _lcH!: Record<string, number>;
+  /** Lifecycle graph probe widths (`col0..2`, `sleep`, `cleanup`), in logical px. */
+  _lcTW!: Record<string, number>;
   /** One-shot enter transitions armed by `kickEnter` (true for the first frame only). */
   _enter!: Record<string, boolean>;
+  lcGraphScroll!: ScrollHandle | null;
+  lcDetailScroll!: ScrollHandle | null;
   /** Settings search: the always-visible field in the dialog head and its result list. */
   searchInput!: InputState;
   searchScroll!: ScrollHandle | null;
@@ -1023,6 +1350,13 @@ export default class KeepSettings extends View {
     this.handle = cx.focus_handle();
     this._revealH = {};
     this._chromeH = {};
+    this._lcSel = null;
+    this._lcHot = null;
+    this._lcPeek = null;
+    this._lcH = {};
+    this._lcTW = {};
+    this.lcGraphScroll = ScrollHandle.new();
+    this.lcDetailScroll = ScrollHandle.new();
     this._lcToast = null;
     this._lcToastWaits = null;
     this._scrollTurn = 0;
@@ -1145,6 +1479,8 @@ export default class KeepSettings extends View {
     if (e.section) this._open[e.section] = true;
     if (e.adv) this._open[e.adv] = true;
     this._reveal = e.section || null;
+    if (e.edge) this.openLcEdge(e.edge);
+    else if (e.tab === "automation") this.tabScrolls.automation?.scroll_to_item?.(0);
     this._flashCancel?.();
     this._flash = e.row || null;
     this._flashCancel = this._flash
@@ -1355,6 +1691,10 @@ export default class KeepSettings extends View {
     this.handle?.release?.();
     this.ddScroll?.release?.();
     this.ddScroll = null;
+    this.lcGraphScroll?.release?.();
+    this.lcGraphScroll = null;
+    this.lcDetailScroll?.release?.();
+    this.lcDetailScroll = null;
     this._flashCancel?.();
     this._flashCancel = null;
     this.searchInput?.release?.();
@@ -2762,96 +3102,118 @@ export default class KeepSettings extends View {
     ];
   }
 
-  /** Lifecycle presets: three cards, each a sentence and the same three values. */
-  renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
-    const active = this.getActivePolicyPreset(ms);
-    const line = () => h_flex().w_full().text_size(UI.fsSub).line_height("18px");
-    const lines = (id: string, sentence: string, values: LcVals) =>
-      v_flex()
-        .id(`set-preset-${id}-values`)
-        .w_full()
-        .flex_1()
-        .justify_between()
-        .gap(8)
-        .tooltip(lcAllValues(values))
-        .child(
-          // The host breaks Korean between any two letters, so the words wrap as boxes.
-          line()
-            .flex_wrap()
-            .gap_x(3)
-            .text_color(c.fg)
-            .children(sentence.split(" ").map((word) => div().flex_none().child(word)))
-        )
-        .child(line().text_color(c.muted).child(lcPresetLine(values)));
-    const cards = POLICY_PRESETS.map((p) => {
-      const on = active === p.id;
-      const pv = lcVals(lcWithPatch(ms, p.patch));
-      return zedTile(
-        c,
-        v_flex()
-          .flex_1()
-          .min_w(0)
-          .p(UI.inset)
-          .gap(4)
-          .child(
-            h_flex()
-              .w_full()
-              .h(18)
-              .items_center()
-              .justify_between()
-              .gap(6)
-              .child(
-                flexTruncateText(t(p.titleKey), {
-                  size: UI.fsControl,
-                  weight: on ? "semibold" : "medium",
-                  color: on ? c.accentText : c.fg,
-                })
-              )
-              .when(on, (el) => el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText)))
-          )
-          .child(lines(p.id, t(p.subKey), pv)),
-        {
-          id: `set-preset-policy-${p.id}`,
-          on,
-          label: t(p.titleKey),
-          onClick: (_e, c2) => this.applyLcPreset(p.id, ms, c2),
-        }
-      );
-    });
-    // Allow for the padding of the card and a line of about 36 letters.
-    const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 20) / 3 < 2 * UI.inset + 2 + 18 * UI.fsSub;
-    return (narrow ? v_flex() : h_flex().items_stretch()).id("set-preset-cards").w_full().gap(10).children(cards);
+  /** Values the lifecycle tab reads for the active scope (snooze times come from the fleet unless a machine is targeted). */
+  lcScopeVals(ms: Record<string, any>): LcVals {
+    const fleet = this._rc?.fleet || getFleetSettings();
+    const presets = (this._targetScope ? ms.snoozePresets : fleet.snoozePresets) || [];
+    return lcVals(ms, presets.length);
   }
 
-  /** The first title of the tab: the machine it applies to, and the nearest preset while none applies. */
-  renderLcHead(c: ThemePalette, ms: Record<string, any>): Element {
-    const base =
-      this.getActivePolicyPreset(ms) === null ? POLICY_PRESETS.find((p) => p.id === this.lcNearestPreset(ms))! : null;
-    const custom =
-      base &&
+  /** Lifecycle preset cards: three presets plus ‘사용자 지정’, each with its three value pills. */
+  renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
+    const active = this.getActivePolicyPreset(ms);
+    const cur = this.lcScopeVals(ms);
+    // One value line per card. Match the graph's icons and keep full descriptions on hover.
+    const pillRow = (id: string, values: LcVals) =>
       h_flex()
+        .w_full()
+        .h(18)
+        .overflow_hidden()
+        .items_center()
+        .gap(4)
+        .children(
+          lcPresetPills(values).map((p, index) =>
+            zedPill(c, {
+              id: `set-preset-${id}-${index}`,
+              label: p.label,
+              icon: p.icon,
+              tooltip: p.tooltip,
+              tone: p.on ? "accent" : "neutral",
+              size: "xs",
+            })
+          )
+        );
+    const tile = (titleKey: string, on: boolean, trailing: Element | null, line: Element) =>
+      v_flex()
         .flex_1()
         .min_w(0)
-        .gap(8)
-        .items_center()
+        .px(UI.inset)
+        .py(8)
+        .gap(6)
         .child(
-          div()
-            .id("set-preset-custom")
-            .text_size(UI.fsSub)
-            .text_color(c.muted)
-            .tooltip(lcAllValues(lcVals(ms)))
-            .child(t("settings.lcCustomNear", { name: t(base.titleKey) }))
+          h_flex()
+            .w_full()
+            .h(18)
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .child(
+              flexTruncateText(t(titleKey), {
+                size: UI.fsControl,
+                weight: on ? "semibold" : "medium",
+                color: on ? c.accentText : c.fg,
+              })
+            )
+            .when(Boolean(trailing), (el) => el.child(trailing!))
         )
-        .child(
-          zedBtn(c, {
-            id: "set-preset-policy-revert",
-            label: t("settings.lcRevert"),
-            icon: "rotate-ccw",
-            size: "xs",
-            onClick: (_e, c2) => this.applyLcPreset(base.id, ms, c2),
-          })
-        );
-    return this.sectionHead(c, t("settings.lcPresetsTitle"), custom || "", this.renderTabScope(c));
+        .child(line);
+    const check = () => svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText);
+    const cards = POLICY_PRESETS.map((p) => {
+      const on = active === p.id;
+      const pv = lcVals(lcWithPatch(ms, p.patch), cur.snoozeCount);
+      return zedTile(c, tile(p.titleKey, on, on ? check() : null, pillRow(p.id, pv)), {
+        id: `set-preset-policy-${p.id}`,
+        on,
+        label: t(p.titleKey),
+        onHover: (hov, c2) => {
+          const next = hov && !on ? p.id : this._lcPeek === p.id ? null : this._lcPeek;
+          if (next !== this._lcPeek) {
+            this._lcPeek = next;
+            c2?.notify?.();
+          }
+        },
+        onClick: (_e, c2) => this.applyLcPreset(p.id, ms, c2),
+      });
+    });
+    const custom = active === null;
+    const revert = custom
+      ? zedBtn(c, {
+          id: "set-preset-policy-revert",
+          label: t("settings.lcRevert"),
+          icon: "rotate-ccw",
+          size: "xs",
+          variant: "ghost",
+          onClick: (_e, c2) => this.applyLcPreset(this.lcNearestPreset(ms), ms, c2),
+        })
+      : null;
+    const customLine = custom
+      ? pillRow("custom", cur)
+      : div()
+          .h(18)
+          .w_full()
+          .flex()
+          .items_center()
+          .child(flexTruncateText(t("settings.lcCustomHint"), { size: UI.fsMeta, color: c.dim }));
+    const customCard = zedTile(c, tile("settings.lcCustom", custom, revert, customLine), {
+      id: "set-preset-policy-custom",
+      on: custom,
+      label: t("settings.lcCustom"),
+      enabled: false,
+      cursorPointer: false,
+    });
+    // Allow for three icons, padding and up to ten em of values per card.
+    // Only the column count changes with the window or font, never the button height.
+    const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 30) / 4 < 106 + 10 * UI.fsMeta;
+    const pair = (first: Element, second: Element) => {
+      const row = h_flex().gap(10).child(first).child(second);
+      return narrow ? row.w_full() : row.flex_1().min_w(0);
+    };
+    return (narrow ? v_flex() : h_flex())
+      .w_full()
+      .pb(10)
+      .gap(10)
+      .child(pair(cards[0], cards[1]))
+      .child(pair(cards[2], customCard));
   }
 
   /** The preset whose values are closest to `ms` (what ‘되돌리기’ goes back to). */
@@ -2874,6 +3236,7 @@ export default class KeepSettings extends View {
       prev[k] = k === "worktreeCleanup" ? { ...(ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP) } : (ms[k] ?? null);
     }
     const scope = this._targetScope;
+    this._lcPeek = null;
     const toast = { text: "", presetId: preset.id, changed, scope, prev, applied: preset.patch };
     if (updateScopeSettings(scope, preset.patch)) this.showLcToast(toast);
     else this._lcToastWaits = toast;
@@ -2931,6 +3294,474 @@ export default class KeepSettings extends View {
     if (Object.keys(patch).length > 0) updateScopeSettings(toast.scope, patch);
   }
 
+  toneColors(c: ThemePalette, tone: ToneKind): { bg: Color; fg: Color } {
+    if (tone === "indigo") return { bg: c.indigoSurface, fg: c.indigo };
+    if (tone === "cyan") return { bg: c.sleepingSurface, fg: c.sleeping };
+    if (tone === "amber") return { bg: c.workingSurface, fg: c.working };
+    if (tone === "emerald") return { bg: c.doneSurface, fg: c.done };
+    if (tone === "violet") return { bg: c.violetSurface, fg: c.violet };
+    if (tone === "blocked") return { bg: c.blockedSurface, fg: c.blocked };
+    return { bg: c.accentSurface, fg: c.accentText };
+  }
+
+  sectionIcon(c: ThemePalette, icon: string, tone: ToneKind): Element {
+    const tc = this.toneColors(c, tone);
+    return div()
+      .w(24)
+      .h(24)
+      .flex_none()
+      .rounded(0)
+      .bg(tc.bg)
+      .flex()
+      .items_center()
+      .justify_center()
+      .child(svg(I(icon)).size(UI.icon).text_color(tc.fg));
+  }
+
+  /** One graph line as a native path: on = solid accent, off = dashed, manual = dotted. */
+  lcPathEl(line: LcLine, c: ThemePalette, sel: boolean, hot: boolean): Element[] {
+    const pb = PathBuilder as any;
+    const win = (globalThis as any).window;
+    if (typeof pb?.stroke !== "function" || typeof win?.paint_path !== "function") return [];
+    const color: Color = sel || line.kind === "on" ? c.accentText : c.dim;
+    const width = sel || hot ? 2.5 : 1.5;
+    let b = pb.stroke(width);
+    // Selection recolors and thickens the line but keeps its dash, so an off rule still reads as off.
+    if (line.kind === "off") b = b.dash_array([5, 4]);
+    else if (line.kind === "manual") b = b.dash_array([1.5, 3]);
+    b = b.move_to(line.pts[0][0], line.pts[0][1]);
+    for (const [x, y] of line.pts.slice(1)) b = b.line_to(x, y);
+    const out: Element[] = [win.paint_path(b.build(), color)];
+    if (line.arrow) {
+      const [x1, y1] = line.pts[line.pts.length - 2];
+      const [x2, y2] = line.pts[line.pts.length - 1];
+      const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+      const dx = (x2 - x1) / len;
+      const dy = (y2 - y1) / len;
+      const tip: [number, number] = [x2 + dx * 0.5, y2 + dy * 0.5];
+      const bx = x2 - dx * 7.5;
+      const by = y2 - dy * 7.5;
+      const head = pb
+        .fill()
+        .add_polygon([tip, [bx - dy * 4, by + dx * 4], [bx + dy * 4, by - dx * 4]], true)
+        .build();
+      out.push(win.paint_path(head, color));
+    }
+    return out;
+  }
+
+  /** Text widths the graph layout needs: probe measurements, estimated until the first layout. */
+  lcMeasure(): LcMeasure {
+    const est = (str: string, fs: number) =>
+      [...str].reduce((w, ch) => w + (ch.charCodeAt(0) >= 0x2e80 ? fs : fs * 0.6), 0);
+    const colEst = (col: 0 | 1 | 2) =>
+      Math.max(
+        ...(Object.keys(LC_NODE_META) as LcNodeId[])
+          .filter((k) => LC_COLUMN_OF[k] === col)
+          .flatMap((k) => {
+            const m = LC_NODE_META[k];
+            return [est(t(m.key), UI.fsControl), m.sub ? est(t(m.sub), UI.fsMeta) : 0];
+          })
+      );
+    const chipEst = (id: "sleep" | "cleanup" | "settle") =>
+      Math.max(...lcWidestChip(id).map(([n, v]) => est(`${n} ${v}`, UI.fsSub) + 33));
+    const tw = this._lcTW;
+    return {
+      col: [tw.col0 ?? colEst(0), tw.col1 ?? colEst(1), tw.col2 ?? colEst(2)],
+      sleep: tw.sleep ?? chipEst("sleep"),
+      cleanup: tw.cleanup ?? chipEst("cleanup"),
+      settle: tw.settle ?? chipEst("settle"),
+    };
+  }
+
+  /** One chip's body: rule name, value and a pencil (▾ on the cleanup chip, whose target is a choice). */
+  lcChipBody(
+    c: ThemePalette,
+    id: LcEdgeId,
+    name: string,
+    value: string,
+    look: { bg: Color; fg: Color; sel: boolean },
+    maxW: number | null
+  ): Element {
+    let el = h_flex()
+      .h(22)
+      .px(7)
+      .gap(4)
+      .rounded(2)
+      .items_center()
+      .flex_none()
+      .bg(look.bg)
+      .text_color(look.fg)
+      .text_size(UI.fsSub)
+      .whitespace_nowrap();
+    if (maxW != null) el = el.max_w(maxW).overflow_hidden();
+    return (
+      el
+        .child(
+          div()
+            .flex_none()
+            .font_weight(400)
+            .opacity(look.sel ? 0.85 : 0.78)
+            .child(name)
+        )
+        // Only a capped chip may shrink its value; the probe (no cap) must report the full text width, or
+        // the layout reserves too little room and the real chip is cut off.
+        .child(
+          maxW != null
+            ? div()
+                .min_w(0)
+                .overflow_hidden()
+                .text_ellipsis()
+                .font_weight(look.sel ? 600 : 500)
+                .child(value)
+            : div()
+                .flex_none()
+                .font_weight(look.sel ? 600 : 500)
+                .child(value)
+        )
+        .child(
+          svg(I(id === "cleanup" ? "chevron-down" : "pencil"))
+            .size(UI.iconXs)
+            .flex_none()
+            .opacity(look.sel ? 1 : 0.6)
+            .text_color(look.fg)
+        )
+    );
+  }
+
+  /**
+   * Hidden probes: the longest node text per column and the widest sleep/cleanup chip, measured with
+   * the real fonts so the layout can size itself once per locale and font size.
+   */
+  lcProbes(c: ThemePalette): Element {
+    const store = this._lcTW;
+    const probe = (key: string, el: Element) =>
+      el.on_size_change((sz, cx) => {
+        if (this._closed || !sz) return;
+        const w = sz.width / hostZoom();
+        if (!(w > 0) || Math.abs(w - (store[key] ?? -1)) < 0.5) return;
+        store[key] = w;
+        cx?.notify?.();
+      });
+    const col = (n: 0 | 1 | 2) =>
+      probe(
+        `col${n}`,
+        v_flex()
+          .flex_none()
+          .items_start()
+          .children(
+            (Object.keys(LC_NODE_META) as LcNodeId[])
+              .filter((k) => LC_COLUMN_OF[k] === n)
+              .flatMap((k) => {
+                const m = LC_NODE_META[k];
+                const out = [div().text_size(UI.fsControl).font_medium().whitespace_nowrap().child(t(m.key))];
+                if (m.sub) out.push(div().text_size(UI.fsMeta).whitespace_nowrap().child(t(m.sub)));
+                return out;
+              })
+          )
+      );
+    // Bold, as a chosen chip is: the widest it gets.
+    const look = { bg: c.raised, fg: c.muted, sel: true };
+    const chips = (id: "sleep" | "cleanup" | "settle") =>
+      probe(
+        id,
+        v_flex()
+          .flex_none()
+          .items_start()
+          .children(lcWidestChip(id).map(([n, v]) => this.lcChipBody(c, id, n, v, look, null)))
+      );
+    return div()
+      .id("set-lc-probes")
+      .absolute()
+      .left(0)
+      .top(0)
+      .opacity(0)
+      .flex()
+      .flex_col()
+      .items_start()
+      .children([col(0), col(1), col(2), chips("sleep"), chips("cleanup"), chips("settle")]);
+  }
+
+  /** The graph: column frames, lines, nodes, notes and value chips. */
+  renderLcGraph(c: ThemePalette, v: LcVals, peekVals: LcVals | null, g: LcGeom): Element {
+    const shown = peekVals || v;
+    const lines = lcLines(g, shown);
+    const target = lcTarget(shown);
+    const rulesOn = lcCleanupOn(shown);
+    const layer = () => div().absolute().top(0).left(0).w(g.W).h(LC_H);
+    const centered = (x: number, y: number, h: number, w: number, child: Element) =>
+      div()
+        .absolute()
+        .left(x - w / 2)
+        .top(y - h / 2)
+        .w(w)
+        .h(h)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(child);
+    const pick = (id: LcEdgeId, c2: Context | null) => this.pickLcEdge(id, c2);
+    const hover = (id: LcEdgeId) => (hov: boolean, c2: Context) => {
+      const next = hov ? id : this._lcHot === id ? null : this._lcHot;
+      if (next !== this._lcHot) {
+        this._lcHot = next;
+        c2?.notify?.();
+      }
+    };
+
+    const root = div().id("set-lc-graph").relative().w(g.W).h(LC_H).flex_none();
+    root.child(this.lcProbes(c));
+    for (const grp of g.groups) {
+      root.child(div().absolute().left(grp.x).top(LC_GROUP_TOP).w(grp.w).h(LC_GROUP_H).bg(c.popover));
+      root.child(
+        div()
+          .absolute()
+          .left(grp.x)
+          .top(0)
+          .text_size(UI.fsMeta)
+          .font_medium()
+          .text_color(c.muted)
+          .whitespace_nowrap()
+          .child(t(grp.key))
+      );
+    }
+    const paths = layer();
+    lines.forEach((line) => {
+      const sel = Boolean(line.id && this._lcSel === line.id);
+      const hot = Boolean(line.id && this._lcHot === line.id);
+      paths.children(this.lcPathEl(line, c, sel, hot));
+    });
+    root.child(paths);
+    root.child(
+      div()
+        .absolute()
+        .left(g.junction[0] - 3)
+        .top(g.junction[1] - 3)
+        .w(6)
+        .h(6)
+        .rounded_full()
+        .bg(rulesOn ? c.accentText : c.dim)
+    );
+    // Wide invisible strips over each segment: a line is clickable along its length, like its chip.
+    lines.forEach((line, li) => {
+      if (!line.id) return;
+      const id = line.id;
+      for (let si = 0; si < line.pts.length - 1; si++) {
+        const [x1, y1] = line.pts[si];
+        const [x2, y2] = line.pts[si + 1];
+        const left = Math.min(x1, x2) - 7;
+        const top = Math.min(y1, y2) - 7;
+        root.child(
+          zedInteractive(
+            div()
+              .absolute()
+              .left(left)
+              .top(top)
+              .w(Math.abs(x2 - x1) + 14)
+              .h(Math.abs(y2 - y1) + 14),
+            {
+              id: `set-lc-hit-${id}-${li}-${si}`,
+              role: "button",
+              // The chip is the same control for the keyboard.
+              tabStop: false,
+              label: lcChipLabel(id, v, true).join(" "),
+              onHover: hover(id),
+              onClick: (_e, c2) => pick(id, c2),
+            }
+          )
+        );
+      }
+    });
+    for (const key of Object.keys(LC_NODE_META) as LcNodeId[]) {
+      const n = g.nodes[key];
+      const meta = LC_NODE_META[key];
+      const tgt = rulesOn && target === key;
+      const showSub = Boolean(meta.sub) && (key !== "wt" || target === "wt");
+      root.child(
+        h_flex()
+          .id(`set-lc-node-${key}`)
+          .absolute()
+          .left(n.x - n.w / 2)
+          .top(n.y - LC_NODE_H / 2)
+          .w(n.w)
+          .h(LC_NODE_H)
+          .px(LC_NODE_INSET)
+          .items_center()
+          .justify_center()
+          .bg(tgt ? c.accentSurface : c.popover)
+          .border_1()
+          .border_color(c.ruleOnPopover)
+          .child(
+            div()
+              .absolute()
+              .left(12)
+              .top((LC_NODE_H - 2 - 24) / 2)
+              .child(this.sectionIcon(c, meta.icon, meta.tone))
+          )
+          .child(
+            v_flex()
+              .min_w(0)
+              .items_center()
+              .child(
+                div().text_size(UI.fsControl).font_medium().text_color(c.fg).whitespace_nowrap().child(t(meta.key))
+              )
+              .when(showSub, (el) =>
+                el.child(div().text_size(UI.fsMeta).text_color(c.dim).whitespace_nowrap().child(t(meta.sub!)))
+              )
+          )
+      );
+    }
+    root.child(
+      centered(
+        g.note[0],
+        g.note[1],
+        16,
+        200,
+        div().text_size(UI.fsMeta).text_color(c.dim).whitespace_nowrap().child(t("settings.lcNoteManualSettle"))
+      )
+    );
+    for (const ch of g.chips) {
+      const id = ch.id;
+      const [name, value] = lcChipLabel(id, shown);
+      const fullValue = lcChipLabel(id, shown, true)[1];
+      const kind = lcEdgeKind(id, shown);
+      const sel = this._lcSel === id;
+      const hot = this._lcHot === id && !sel;
+      const peek =
+        Boolean(peekVals) && lcChipLabel(id, v, true).join("|") + lcEdgeKind(id, v) !== `${name}|${fullValue}${kind}`;
+      const bg = sel || peek ? c.selected : hot ? c.hover : kind === "on" ? c.accentSurface : c.raised;
+      const fg = sel || peek || hot ? c.fg : kind === "on" ? c.accentText : c.muted;
+      const [from, to] = lcEdgeEnds(id, shown);
+      const chip = zedInteractive(this.lcChipBody(c, id, name, value, { bg, fg, sel }, ch.maxW), {
+        id: `set-lc-chip-${id}`,
+        role: "button",
+        label: t("settings.lcChipTip", { from, to, name, value: fullValue }),
+        selected: sel,
+        onHover: hover(id),
+        onClick: (_e, c2) => pick(id, c2),
+      });
+      // A slot past the graph's edge would count as content to scroll to.
+      root.child(centered(ch.x, ch.y, 22, 2 * Math.min(180, ch.x, g.W - ch.x), chip));
+    }
+    return root;
+  }
+
+  /** Select (or clear) an edge: its settings open below and, if the tab scrolls as a page, come into view. */
+  pickLcEdge(id: LcEdgeId, c2: Context | null): void {
+    this._lcHot = null;
+    if (this._lcSel === id) this._lcSel = null;
+    else this.openLcEdge(id);
+    c2?.notify?.();
+  }
+
+  openLcEdge(id: LcEdgeId): void {
+    this._lcSel = id;
+    this._lcHot = null;
+    this.lcDetailScroll?.scroll_to_item?.(0);
+    this.kickEnter("lcPane");
+    // The page's children: top, separator, pane, end.
+    if (this.lcFlowMode()) this.scrollToTop(this.tabScrolls.automation, 2, 3);
+  }
+
+  /** Legend under the graph, with the preset-preview hint on the right. */
+  renderLcLegend(c: ThemePalette, peekHint: string, width: number): Element {
+    const pb = PathBuilder as any;
+    const win = (globalThis as any).window;
+    const sample = (kind: LcKind) => {
+      const color: Color = kind === "on" ? c.accentText : c.dim;
+      const box = div().w(16).h(8).flex_none().relative();
+      if (typeof pb?.stroke !== "function" || typeof win?.paint_path !== "function") return box;
+      let b = pb.stroke(1.5);
+      if (kind === "off") b = b.dash_array([5, 4]);
+      else if (kind === "manual") b = b.dash_array([1.5, 3]);
+      return box.child(win.paint_path(b.move_to(0, 4).line_to(16, 4).build(), color));
+    };
+    const item = (kind: LcKind, key: string, first: boolean) =>
+      h_flex()
+        .gap(4)
+        .items_center()
+        .when(!first, (el) => el.ml(8))
+        .child(sample(kind))
+        .child(div().text_size(UI.fsMeta).text_color(c.dim).whitespace_nowrap().child(t(key)));
+    return h_flex()
+      .id("set-lc-legend")
+      .w(width)
+      .min_h(18)
+      .mt(6)
+      .items_center()
+      .justify_between()
+      .gap(16)
+      .child(
+        h_flex()
+          .items_center()
+          .child(item("on", "settings.lcLegendAuto", true))
+          .child(item("off", "settings.lcLegendOff", false))
+          .child(item("manual", "settings.lcLegendManual", false))
+      )
+      .child(div().text_size(UI.fsMeta).text_color(c.dim).whitespace_nowrap().child(peekHint));
+  }
+
+  /** Presets, graph heading, graph and legend: the part of the tab that stays put. */
+  renderLcTop(c: ThemePalette, ms: Record<string, any>): Element {
+    const v = this.lcScopeVals(ms);
+    const peek = this._lcPeek ? POLICY_PRESETS.find((p) => p.id === this._lcPeek) : null;
+    const peekVals = peek ? lcVals(lcWithPatch(ms, peek.patch), v.snoozeCount) : null;
+    const g = lcGeom(this.lcMeasure());
+    let peekHint = t("settings.lcPeekHint");
+    if (peek && peekVals) {
+      const n = g.chips.filter(
+        (ch) =>
+          lcChipLabel(ch.id, v, true).join("|") + lcEdgeKind(ch.id, v) !==
+          lcChipLabel(ch.id, peekVals, true).join("|") + lcEdgeKind(ch.id, peekVals)
+      ).length;
+      const name = t(peek.titleKey);
+      peekHint = n > 0 ? t("settings.lcPeekChanges", { name, n }) : t("settings.lcPeekSame", { name });
+    }
+    // A graph wider than the page (long locale strings, narrow window) keeps its size and layout and
+    // scrolls sideways inside its own frame. The legend and the hint stay in view.
+    const room = settingsDialogW() - 2 - 2 * UI.inset;
+    const graph = this.renderLcGraph(c, v, peekVals, g);
+    const stage =
+      g.W > room
+        ? div()
+            .relative()
+            .w_full()
+            .pb(8)
+            .child(
+              zedScrollRegion(
+                div().w_full().flex().overflow_x_scroll().child(graph),
+                "set-lc-graph-scroll",
+                this.lcGraphScroll,
+                { trackScroll: true }
+              )
+            )
+            .child(zedScrollThumb("set-lc-graph-scroll", "horizontal"))
+        : graph;
+    return v_flex()
+      .w_full()
+      .flex_none()
+      .child(this.renderLcPresets(c, ms))
+      .child(this.renderLcGraphHead(c, t("settings.lcGraphHint")))
+      .child(
+        v_flex()
+          .w_full()
+          .items_center()
+          .pb(8)
+          .child(stage)
+          .child(this.renderLcLegend(c, peekHint, Math.min(g.W, room)))
+      );
+  }
+
+  /** The heading of the graph, with the machine the tab applies to. */
+  renderLcGraphHead(c: ThemePalette, hint: string): Element {
+    return div()
+      .w_full()
+      .pt(8)
+      .border_t(1)
+      .border_color(c.borderSubtle)
+      .child(this.sectionHead(c, t("settings.lcGraphTitle"), hint, this.renderTabScope(c)));
+  }
+
   /** A title on the page with its hint: one line height for both, so their text shares a baseline. */
   sectionHead(
     c: ThemePalette,
@@ -2956,10 +3787,22 @@ export default class KeepSettings extends View {
     );
   }
 
-  /** 92% of the window inside its 24px margins, at most UI.dialogH: one height on every tab. */
+  /** 92% of the window inside its 24px margins, at most SETTINGS_DIALOG_MAX_H: one height on every tab. */
   settingsDialogH(): number {
     const vh = Number(settingsViewport()?.height) / hostZoom();
-    return vh > 0 ? Math.min(UI.dialogH, Math.floor((vh - 48) * 0.92)) : UI.dialogH;
+    return vh > 0 ? Math.min(SETTINGS_DIALOG_MAX_H, Math.floor((vh - 48) * 0.92)) : SETTINGS_DIALOG_MAX_H;
+  }
+
+  /**
+   * Whether the tab is too short to pin the presets and graph, so the whole body scrolls. Decided from
+   * the fixed dialog height and the presets + graph block (banners excluded), so a machine banner
+   * appearing never flips the layout.
+   */
+  lcFlowMode(): boolean {
+    const top = measuredHeight(this._lcH, "top", -1);
+    if (top < 0) return false;
+    const body = this.settingsDialogH() - measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
+    return body - 2 - UI.inset - top - 1 < LC_DETAIL_MIN;
   }
 
   /** Banners (machine scope, offline) open inside the body over 240 ms, push the content down and close over 150 ms. */
@@ -3068,7 +3911,7 @@ export default class KeepSettings extends View {
       return zedInteractive(
         h_flex()
           .w_full()
-          .px(10)
+          .px(UI.inset)
           .py(6)
           .gap(10)
           .items_start()
@@ -3076,13 +3919,6 @@ export default class KeepSettings extends View {
           .hover((sh) => {
             if (!on && enabled) sh.bg(c.hover);
           })
-          .child(
-            div()
-              .w(2)
-              .flex_none()
-              .self_stretch()
-              .bg(on ? tone : "#00000000")
-          )
           .child(
             div()
               .w(14)
@@ -3106,6 +3942,7 @@ export default class KeepSettings extends View {
                 div()
                   .text_size(UI.fsControl)
                   .text_color(!enabled ? c.disabled : danger ? c.blocked : c.fg)
+                  .when(on, (el) => el.font_medium())
                   .child(t(titleKey))
               )
               .child(
@@ -3139,29 +3976,12 @@ export default class KeepSettings extends View {
       .child(opt("never", "settings.lcKeepNeverTitle", "settings.lcKeepNeverDesc", true));
   }
 
-  /**
-   * The lifecycle tab: the presets, then one card per thing that happens to a thread. Every setting is a row
-   * in place, at every width. A card with no row left under ‘only overrides’ is dropped.
-   */
-  lifecycleSections(c: ThemePalette): TabSection[] {
-    const ms: Record<string, any> = this.getScopeSettingsCached(this._targetScope);
-    const waits = this._lcToastWaits;
-    if (waits && waits.scope === this._targetScope && this.getActivePolicyPreset(ms) === waits.presetId) {
-      this.showLcToast(waits);
-    }
-    const { banners, empty } = this.renderLcBanners(c);
-    const sections: TabSection[] = [
-      [
-        LC_PRESETS,
-        v_flex()
-          .id(LC_PRESETS)
-          .w_full()
-          .child(this.renderLcHead(c, ms))
-          .child(this.bannerReveal("set-lc-banners", banners))
-          .child(empty || this.renderLcPresets(c, ms)),
-      ],
-    ];
-    if (empty) return sections;
+  /** Rows for one edge, in the order the preview shows them. */
+  renderLcEdgeRows(
+    c: ThemePalette,
+    id: LcEdgeId,
+    ms: Record<string, any>
+  ): { rows: Element[]; footer: Element | null } {
     const fleet = this._rc?.fleet || getFleetSettings();
     const inMachineScope = Boolean(this._targetScope);
     const baseRef = inMachineScope ? fleet : DEFAULT_SETTINGS;
@@ -3191,7 +4011,7 @@ export default class KeepSettings extends View {
     const sw = (rowId: string, title: string, on: boolean, toggle: () => void, enabled = true) =>
       zedSwitch(c, rowId, on, toggle, { label: title, disabled: !enabled });
     const stepperOff = { value: 0, min: 0, max: 0, enabled: false };
-    const v = lcVals(ms);
+    const v = this.lcScopeVals(ms);
     // ‘사용자 지정’: a row whose value differs from the preset the values started from says so, and its
     // reset goes back to that preset's value rather than the app default.
     const base =
@@ -3214,324 +4034,279 @@ export default class KeepSettings extends View {
       }
       return { scopeKey: key, ...extra, resetAction };
     };
-    let rows: Element[] = [];
-    const push = (key: string, el: () => Element) => {
-      if (showKey(key)) rows.push(el());
-    };
-    const close = (id: string) => {
-      if (rows.length)
-        sections.push([
-          id,
-          this.section(c, { id, title: t(SEARCH_SECTION_TITLE[id]), bodyEl: v_flex().w_full().children(rows) }),
-        ]);
-      rows = [];
-    };
-
-    const settleDayOpts: Array<number | null> = [null, 1, 3, 7, 14, 30];
-    push("sidebarAutoSettleAfterDays", () =>
-      this.row(
-        c,
-        "set-as-days",
-        t("settings.lcSettleDaysTitle"),
-        t("settings.lcSettleDaysDesc"),
-        zedStepper(
-          c,
-          "set-as-days",
-          days(v.settleDays),
-          () => set({ sidebarAutoSettleAfterDays: stepList(settleDayOpts, v.settleDays, -1) }),
-          () => set({ sidebarAutoSettleAfterDays: stepList(settleDayOpts, v.settleDays, 1) })
-        ),
-        opts("sidebarAutoSettleAfterDays", v.settleDays)
-      )
-    );
-    push("sidebarAutoSettleOnMerge", () =>
-      this.row(
-        c,
-        "set-as-merge",
-        t("settings.lcSettlePrTitle"),
-        t("settings.lcSettlePrDesc"),
-        sw("set-as-merge", t("settings.lcSettlePrTitle"), v.settleOnMerge, () =>
-          set({ sidebarAutoSettleOnMerge: !v.settleOnMerge })
-        ),
-        opts("sidebarAutoSettleOnMerge", v.settleOnMerge)
-      )
-    );
-    push("sidebarAutoSettleKeepPullRequests", () =>
-      this.row(
-        c,
-        "set-as-keeppr",
-        t("settings.lcKeepPrTitle"),
-        t("settings.lcKeepPrDesc"),
-        sw(
-          "set-as-keeppr",
-          t("settings.lcKeepPrTitle"),
-          v.keepPr,
-          () => set({ sidebarAutoSettleKeepPullRequests: !v.keepPr }),
-          v.settleDays != null
-        ),
-        opts("sidebarAutoSettleKeepPullRequests", v.keepPr, { dimOff: v.settleDays == null })
-      )
-    );
-    close(LC_SETTLE);
-
-    const graceOff = !v.unloadSettled && !v.unloadSnoozed;
-    const graceOpts = [3, 5, 10, 30, 60, 120, 300];
-    // A stored value outside the list steps from the default (10s), like the old Automation tab.
-    const stepGrace = (cur: number, dir: number): number => {
-      const i = graceOpts.indexOf(cur);
-      const idx = i === -1 ? graceOpts.indexOf(10) : i;
-      return graceOpts[Math.max(0, Math.min(graceOpts.length - 1, idx + dir))];
-    };
-    push("unloadSettledWhenIdle", () =>
-      this.row(
-        c,
-        "set-mem-unload",
-        t("settings.lcSleepTitle"),
-        t("settings.lcSleepDesc"),
-        sw("set-mem-unload", t("settings.lcSleepTitle"), v.unloadSettled, () =>
-          set({ unloadSettledWhenIdle: !v.unloadSettled })
-        ),
-        opts("unloadSettledWhenIdle", v.unloadSettled)
-      )
-    );
-    push("unloadSnoozedWhenIdle", () =>
-      this.row(
-        c,
-        "set-mem-snz",
-        t("settings.lcSnzSleepTitle"),
-        t("settings.lcSnzSleepDesc"),
-        sw("set-mem-snz", t("settings.lcSnzSleepTitle"), v.unloadSnoozed, () =>
-          set({ unloadSnoozedWhenIdle: !v.unloadSnoozed })
-        ),
-        opts("unloadSnoozedWhenIdle", v.unloadSnoozed)
-      )
-    );
-    push("unloadGraceSeconds", () =>
-      this.row(
-        c,
-        "set-mem-grace",
-        t("settings.lcGraceTitle"),
-        t("settings.lcGraceDesc"),
-        zedStepper(
-          c,
-          "set-mem-grace",
-          t("settings.lcSecs", { n: v.grace }),
-          () => set({ unloadGraceSeconds: stepGrace(v.grace, -1) }),
-          () => set({ unloadGraceSeconds: stepGrace(v.grace, 1) }),
-          undefined,
-          graceOff ? stepperOff : undefined
-        ),
-        opts("unloadGraceSeconds", v.grace, { dimOff: graceOff })
-      )
-    );
-    push("autoResumeOnUnsettle", () =>
-      this.row(
-        c,
-        "set-mem-res",
-        t("settings.lcResumeTitle"),
-        t("settings.lcResumeDesc"),
-        sw("set-mem-res", t("settings.lcResumeTitle"), v.autoResume, () =>
-          set({ autoResumeOnUnsettle: !v.autoResume })
-        ),
-        opts("autoResumeOnUnsettle", v.autoResume)
-      )
-    );
-    close(LC_SLEEP);
-
-    if (showKey("snoozePresets")) {
-      rows.push(this.cardSubhead(c, { label: t("settings.lcSnoozeTimes") }));
-      rows.push(this.renderLcSnoozeTimes(c, ms));
-    }
-    push("snoozeWakePolicy", () =>
-      this.row(
-        c,
-        "set-snooze-wake-policy",
-        t("settings.lcWakeTitle"),
-        t("settings.lcWakeDesc"),
-        zedSeg(
-          c,
-          "set-snooze-wake-policy",
-          [
-            { value: "never", label: t("settings.snoozeWakeNever") },
-            { value: "on_escalation", label: t("settings.snoozeWakeOnEscalation") },
-          ],
-          v.wakeEarly ? "on_escalation" : "never",
-          (val) => set({ snoozeWakePolicy: val })
-        ),
-        opts("snoozeWakePolicy", ms.snoozeWakePolicy)
-      )
-    );
-    close(LC_SNOOZE);
-
-    const settledDayOpts: Array<number | null> = [null, 0, 1, 3, 7, 14, 30];
     // Everything under the master switch shows its stored value and stops working while the switch is off.
     const wcOff = !v.wcOn;
     const wcOpts = (key: string, cur: any, extra: Record<string, any> = {}) =>
-      opts(key, cur, { indent: 20, dimOff: wcOff, ...extra });
-    // A label shows only with a row under it.
-    const group = (label: string, keys: string[], build: () => void) => {
-      if (!showKey(...keys)) return;
-      rows.push(this.cardSubhead(c, { label }));
-      build();
+      opts(key, cur, { dimOff: wcOff, ...extra });
+    const rows: Element[] = [];
+    let footer: Element | null = null;
+    const push = (key: string, el: () => Element) => {
+      if (showKey(key)) rows.push(el());
     };
-    push("worktreeCleanup.mode", () =>
-      this.row(
-        c,
-        "set-wcmode",
-        t("settings.lcCleanupTitle"),
-        t("settings.lcCleanupDesc"),
-        sw("set-wcmode", t("settings.lcCleanupTitle"), v.wcOn, () => setCondition({ mode: v.wcOn ? "off" : "custom" })),
-        opts("worktreeCleanup.mode", wc.mode)
-      )
-    );
-    const ownRules = wcOff ? this.countProjectCleanupRules() : 0;
-    if (ownRules > 0) {
-      rows.push(
-        this.lcLinkRow(c, "set-wc-go-projects", "info", t("settings.lcProjectRules", { count: ownRules }), (_e, c2) => {
-          this.scopeOnlyOverrides = false;
-          this._reveal = "set-card-project-rules";
-          this.selectTab("storage", c2);
-        })
-      );
-    }
-    push("settledThreadCleanupAction", () =>
-      this.row(
-        c,
-        "set-wc-act",
-        t("settings.lcActionTitle"),
-        t(LC_ACTIONS[v.action][1]),
-        zedSeg(
+    if (id === "snztimes") {
+      push("snoozePresets", () => this.renderLcSnoozeTimes(c, ms));
+    } else if (id === "wake") {
+      push("snoozeWakePolicy", () =>
+        this.row(
           c,
-          "wcact",
-          Object.entries(LC_ACTIONS).map(([value, [label]]) => ({ value, label: t(label) })),
-          v.action,
-          (val) => set({ settledThreadCleanupAction: val }),
-          { enabled: v.wcOn }
-        ),
-        wcOpts("settledThreadCleanupAction", v.action)
-      )
-    );
-    group(
-      t("settings.lcRunsIfAny"),
-      [
-        "worktreeCleanup.worktreeSettledAfterDays",
-        "worktreeCleanup.worktreeOnMerge",
-        "worktreeCleanup.worktreeUnchanged",
-      ],
-      () => {
-        push("worktreeCleanup.worktreeSettledAfterDays", () =>
-          this.row(
+          "set-snooze-wake-policy",
+          t("settings.lcWakeTitle"),
+          t("settings.lcWakeDesc"),
+          zedSeg(
+            c,
+            "set-snooze-wake-policy",
+            [
+              { value: "never", label: t("settings.snoozeWakeNever") },
+              { value: "on_escalation", label: t("settings.snoozeWakeOnEscalation") },
+            ],
+            v.wakeEarly ? "on_escalation" : "never",
+            (val) => set({ snoozeWakePolicy: val })
+          ),
+          opts("snoozeWakePolicy", ms.snoozeWakePolicy)
+        )
+      );
+    } else if (id === "settle") {
+      const settleDayOpts: Array<number | null> = [null, 1, 3, 7, 14, 30];
+      push("sidebarAutoSettleAfterDays", () =>
+        this.row(
+          c,
+          "set-as-days",
+          t("settings.lcSettleDaysTitle"),
+          t("settings.lcSettleDaysDesc"),
+          zedStepper(
+            c,
+            "set-as-days",
+            days(v.settleDays),
+            () => set({ sidebarAutoSettleAfterDays: stepList(settleDayOpts, v.settleDays, -1) }),
+            () => set({ sidebarAutoSettleAfterDays: stepList(settleDayOpts, v.settleDays, 1) })
+          ),
+          opts("sidebarAutoSettleAfterDays", v.settleDays)
+        )
+      );
+      push("sidebarAutoSettleOnMerge", () =>
+        this.row(
+          c,
+          "set-as-merge",
+          t("settings.lcSettlePrTitle"),
+          t("settings.lcSettlePrDesc"),
+          sw("set-as-merge", t("settings.lcSettlePrTitle"), v.settleOnMerge, () =>
+            set({ sidebarAutoSettleOnMerge: !v.settleOnMerge })
+          ),
+          opts("sidebarAutoSettleOnMerge", v.settleOnMerge)
+        )
+      );
+      push("sidebarAutoSettleKeepPullRequests", () =>
+        this.row(
+          c,
+          "set-as-keeppr",
+          t("settings.lcKeepPrTitle"),
+          t("settings.lcKeepPrDesc"),
+          sw(
+            "set-as-keeppr",
+            t("settings.lcKeepPrTitle"),
+            v.keepPr,
+            () => set({ sidebarAutoSettleKeepPullRequests: !v.keepPr }),
+            v.settleDays != null
+          ),
+          opts("sidebarAutoSettleKeepPullRequests", v.keepPr, { dimOff: v.settleDays == null })
+        )
+      );
+      if (showKey("childAwaitMode")) rows.push(this.cardSubhead(c, { label: t("settings.lcChildSub") }));
+      push("childAwaitMode", () =>
+        this.row(
+          c,
+          "set-child-await",
+          t("settings.lcChildTitle"),
+          v.childAuto ? t("settings.lcChildAutoDesc") : t("settings.lcChildManualDesc"),
+          zedSeg(
+            c,
+            "set-child-await",
+            [
+              { value: "auto", label: t("settings.lcChildAuto") },
+              { value: "manual", label: t("settings.lcChildManual") },
+            ],
+            v.childAuto ? "auto" : "manual",
+            (val) => set({ childAwaitMode: val })
+          ),
+          opts("childAwaitMode", ms.childAwaitMode ?? "auto")
+        )
+      );
+    } else if (id === "sleep") {
+      push("unloadSettledWhenIdle", () =>
+        this.row(
+          c,
+          "set-mem-unload",
+          t("settings.lcSleepTitle"),
+          t("settings.lcSleepDesc"),
+          sw("set-mem-unload", t("settings.lcSleepTitle"), v.unloadSettled, () =>
+            set({ unloadSettledWhenIdle: !v.unloadSettled })
+          ),
+          opts("unloadSettledWhenIdle", v.unloadSettled)
+        )
+      );
+      const graceOff = !v.unloadSettled && !v.unloadSnoozed;
+      const graceOpts = [3, 5, 10, 30, 60, 120, 300];
+      // A stored value outside the list steps from the default (10s), like the old Automation tab.
+      const stepGrace = (cur: number, dir: number): number => {
+        const i = graceOpts.indexOf(cur);
+        const idx = i === -1 ? graceOpts.indexOf(10) : i;
+        return graceOpts[Math.max(0, Math.min(graceOpts.length - 1, idx + dir))];
+      };
+      push("unloadGraceSeconds", () =>
+        this.row(
+          c,
+          "set-mem-grace",
+          t("settings.lcGraceTitle"),
+          t("settings.lcGraceDesc"),
+          zedStepper(
+            c,
+            "set-mem-grace",
+            t("settings.lcSecs", { n: v.grace }),
+            () => set({ unloadGraceSeconds: stepGrace(v.grace, -1) }),
+            () => set({ unloadGraceSeconds: stepGrace(v.grace, 1) }),
+            undefined,
+            graceOff ? stepperOff : undefined
+          ),
+          opts("unloadGraceSeconds", v.grace, { dimOff: graceOff })
+        )
+      );
+    } else if (id === "snzsleep") {
+      push("unloadSnoozedWhenIdle", () =>
+        this.row(
+          c,
+          "set-mem-snz",
+          t("settings.lcSnzSleepTitle"),
+          t("settings.lcSnzSleepDesc"),
+          sw("set-mem-snz", t("settings.lcSnzSleepTitle"), v.unloadSnoozed, () =>
+            set({ unloadSnoozedWhenIdle: !v.unloadSnoozed })
+          ),
+          opts("unloadSnoozedWhenIdle", v.unloadSnoozed)
+        )
+      );
+    } else if (id === "resume") {
+      rows.push(this.lcInfoRow(c, t("settings.lcResumeInfo")));
+      push("autoResumeOnUnsettle", () =>
+        this.row(
+          c,
+          "set-mem-res",
+          t("settings.lcResumeTitle"),
+          t("settings.lcResumeDesc"),
+          sw("set-mem-res", t("settings.lcResumeTitle"), v.autoResume, () =>
+            set({ autoResumeOnUnsettle: !v.autoResume })
+          ),
+          opts("autoResumeOnUnsettle", v.autoResume)
+        )
+      );
+    } else if (id === "cleanup") {
+      const settledDayOpts: Array<number | null> = [null, 0, 1, 3, 7, 14, 30];
+      push("worktreeCleanup.mode", () =>
+        this.row(
+          c,
+          "set-wcmode",
+          t("settings.lcCleanupTitle"),
+          t("settings.lcCleanupDesc"),
+          sw("set-wcmode", t("settings.lcCleanupTitle"), v.wcOn, () =>
+            setCondition({ mode: v.wcOn ? "off" : "custom" })
+          ),
+          opts("worktreeCleanup.mode", wc.mode)
+        )
+      );
+      const ownRules = wcOff ? this.countProjectCleanupRules() : 0;
+      if (ownRules > 0) {
+        rows.push(
+          this.lcLinkRow(
+            c,
+            "set-wc-go-projects",
+            "info",
+            t("settings.lcProjectRules", { count: ownRules }),
+            (_e, c2) => {
+              this.scopeOnlyOverrides = false;
+              this._reveal = "set-card-project-rules";
+              this.selectTab("storage", c2);
+            }
+          )
+        );
+      }
+      push("settledThreadCleanupAction", () =>
+        this.row(
+          c,
+          "set-wc-act",
+          t("settings.lcActionTitle"),
+          t(LC_ACTIONS[v.action][1]),
+          zedSeg(
+            c,
+            "wcact",
+            Object.entries(LC_ACTIONS).map(([value, [label]]) => ({ value, label: t(label) })),
+            v.action,
+            (val) => set({ settledThreadCleanupAction: val }),
+            { enabled: v.wcOn }
+          ),
+          wcOpts("settledThreadCleanupAction", v.action)
+        )
+      );
+      rows.push(this.cardSubhead(c, { label: t("settings.lcRunsIfAny") }));
+      push("worktreeCleanup.worktreeSettledAfterDays", () =>
+        this.row(
+          c,
+          "set-wc-stld",
+          t("settings.lcSettledDaysTitle"),
+          t("settings.lcSettledDaysDesc"),
+          zedStepper(
             c,
             "set-wc-stld",
-            t("settings.lcSettledDaysTitle"),
-            t("settings.lcSettledDaysDesc"),
-            zedStepper(
-              c,
-              "set-wc-stld",
-              days(v.wcSettledDays, true),
-              () => setCondition({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, -1) }),
-              () => setCondition({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, 1) }),
-              WC_DAYS_STEPPER_W,
-              wcOff ? stepperOff : undefined
-            ),
-            wcOpts("worktreeCleanup.worktreeSettledAfterDays", v.wcSettledDays)
-          )
-        );
-        push("worktreeCleanup.worktreeOnMerge", () =>
-          this.row(
-            c,
+            days(v.wcSettledDays, true),
+            () => setCondition({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, -1) }),
+            () => setCondition({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, 1) }),
+            WC_DAYS_STEPPER_W,
+            wcOff ? stepperOff : undefined
+          ),
+          wcOpts("worktreeCleanup.worktreeSettledAfterDays", v.wcSettledDays)
+        )
+      );
+      push("worktreeCleanup.worktreeOnMerge", () =>
+        this.row(
+          c,
+          "set-wc-mrg",
+          t("settings.lcMergedTitle"),
+          t("settings.lcMergedDesc"),
+          sw(
             "set-wc-mrg",
             t("settings.lcMergedTitle"),
-            t("settings.lcMergedDesc"),
-            sw(
-              "set-wc-mrg",
-              t("settings.lcMergedTitle"),
-              v.wcOnMerge,
-              () => setCondition({ worktreeOnMerge: !v.wcOnMerge }),
-              v.wcOn
-            ),
-            wcOpts("worktreeCleanup.worktreeOnMerge", v.wcOnMerge)
-          )
-        );
-        push("worktreeCleanup.worktreeUnchanged", () =>
-          this.row(
-            c,
+            v.wcOnMerge,
+            () => setCondition({ worktreeOnMerge: !v.wcOnMerge }),
+            v.wcOn
+          ),
+          wcOpts("worktreeCleanup.worktreeOnMerge", v.wcOnMerge)
+        )
+      );
+      push("worktreeCleanup.worktreeUnchanged", () =>
+        this.row(
+          c,
+          "set-wc-unch",
+          t("settings.lcUnchangedTitle"),
+          v.wcSettledDays != null && v.wcSettledDays > 0
+            ? t("settings.lcUnchangedDescWait", { n: v.wcSettledDays })
+            : t("settings.lcUnchangedDescNow"),
+          sw(
             "set-wc-unch",
             t("settings.lcUnchangedTitle"),
-            v.wcSettledDays != null && v.wcSettledDays > 0
-              ? t("settings.lcUnchangedDescWait", { n: v.wcSettledDays })
-              : t("settings.lcUnchangedDescNow"),
-            sw(
-              "set-wc-unch",
-              t("settings.lcUnchangedTitle"),
-              v.wcUnchanged,
-              () => setCondition({ worktreeUnchanged: !v.wcUnchanged }),
-              v.wcOn
-            ),
-            wcOpts("worktreeCleanup.worktreeUnchanged", v.wcUnchanged)
-          )
-        );
-      }
-    );
-    group(
-      t("settings.lcGroupWorktrees"),
-      ["worktreeCleanup.worktreeOnDelete", "worktreeCleanup.worktreeOnClose", "worktreeCleanup.worktreeKeepWhen"],
-      () => {
-        push("worktreeCleanup.worktreeOnDelete", () =>
-          this.row(
-            c,
-            "set-wc-del",
-            t("settings.lcWtDeleteTitle"),
-            null,
-            sw(
-              "set-wc-del",
-              t("settings.lcWtDeleteTitle"),
-              v.wcOnDelete,
-              () => setCondition({ worktreeOnDelete: !v.wcOnDelete }),
-              v.wcOn
-            ),
-            wcOpts("worktreeCleanup.worktreeOnDelete", v.wcOnDelete)
-          )
-        );
-        push("worktreeCleanup.worktreeOnClose", () =>
-          this.row(
-            c,
-            "set-wc-close",
-            t("settings.lcWtCloseTitle"),
-            t("settings.lcWtCloseDesc"),
-            sw(
-              "set-wc-close",
-              t("settings.lcWtCloseTitle"),
-              v.wcOnClose,
-              () => setCondition({ worktreeOnClose: !v.wcOnClose }),
-              v.wcOn
-            ),
-            wcOpts("worktreeCleanup.worktreeOnClose", v.wcOnClose)
-          )
-        );
-        push("worktreeCleanup.worktreeKeepWhen", () =>
-          this.row(
-            c,
-            "set-wc-keep",
-            t("settings.lcProtectTitle"),
-            t("settings.lcProtectDesc"),
-            this.renderLcProtect(
-              c,
-              v.keepWhen,
-              (val) =>
-                // ‘Always remove’ never takes effect on one click (AGENTS.md contract).
-                set({ worktreeCleanup: { worktreeKeepWhen: val } }, { always: val === "never" }),
-              v.wcOn
-            ),
-            wcOpts("worktreeCleanup.worktreeKeepWhen", v.keepWhen, {
-              stacked: true,
-              warn: v.keepWhen === "never" && v.wcOn,
-            })
-          )
-        );
-      }
-    );
-    if (rows.length > 0) {
+            v.wcUnchanged,
+            () => setCondition({ worktreeUnchanged: !v.wcUnchanged }),
+            v.wcOn
+          ),
+          wcOpts("worktreeCleanup.worktreeUnchanged", v.wcUnchanged)
+        )
+      );
+      rows.push(this.cardSubhead(c, { label: t("settings.lcSkipsIf") }));
+      rows.push(
+        this.lcLinkRow(
+          c,
+          "set-wc-go-protect",
+          "info",
+          t("settings.lcProtectLink", { value: t(LC_KEEP_LONG[v.keepWhen] || "settings.lcKeepUncommTitle") }),
+          (_e, c2) => this.pickLcEdge("worktree", c2)
+        )
+      );
       if (v.wcOn && v.action === "archive_thread") {
         rows.push(
           this.lcLinkRow(c, "set-wc-go-archive", "archive", t("settings.lcArchiveLink"), () => {
@@ -3540,36 +4315,76 @@ export default class KeepSettings extends View {
           })
         );
       }
-      // Project and machine rules run too, so their last run and the button show even while this switch is off.
       const runs = this.renderLcCleanupRuns(c, ms);
-      if (v.wcOn || runs.relevant) {
-        if (runs.entries) rows.push(runs.entries);
-        rows.push(h_flex().relative().w_full().px(12).py(10).items_center().child(runs.footer).child(topRule(c)));
+      if (runs.entries) rows.push(runs.entries);
+      footer = runs.footer;
+    } else if (id === "worktree") {
+      // The switch that stops these rows is in another pane.
+      if (wcOff) {
+        rows.push(
+          this.lcLinkRow(
+            c,
+            "set-wc-go-cleanup",
+            "info",
+            `${t("settings.lcCleanupTitle")}: ${t("settings.lcOff")}`,
+            (_e, c2) => this.pickLcEdge("cleanup", c2)
+          )
+        );
       }
-    }
-    close(LC_CLEANUP);
-
-    push("childAwaitMode", () =>
-      this.row(
-        c,
-        "set-child-await",
-        t("settings.lcChildTitle"),
-        v.childAuto ? t("settings.lcChildAutoDesc") : t("settings.lcChildManualDesc"),
-        zedSeg(
+      push("worktreeCleanup.worktreeOnDelete", () =>
+        this.row(
           c,
-          "set-child-await",
-          [
-            { value: "auto", label: t("settings.lcChildAuto") },
-            { value: "manual", label: t("settings.lcChildManual") },
-          ],
-          v.childAuto ? "auto" : "manual",
-          (val) => set({ childAwaitMode: val })
-        ),
-        opts("childAwaitMode", ms.childAwaitMode ?? "auto")
-      )
-    );
-    close(LC_CHILDREN);
-    return sections;
+          "set-wc-del",
+          t("settings.lcWtDeleteTitle"),
+          t("settings.lcWtDeleteDesc"),
+          sw(
+            "set-wc-del",
+            t("settings.lcWtDeleteTitle"),
+            v.wcOnDelete,
+            () => setCondition({ worktreeOnDelete: !v.wcOnDelete }),
+            v.wcOn
+          ),
+          wcOpts("worktreeCleanup.worktreeOnDelete", v.wcOnDelete)
+        )
+      );
+      push("worktreeCleanup.worktreeOnClose", () =>
+        this.row(
+          c,
+          "set-wc-close",
+          t("settings.lcWtCloseTitle"),
+          t("settings.lcWtCloseDesc"),
+          sw(
+            "set-wc-close",
+            t("settings.lcWtCloseTitle"),
+            v.wcOnClose,
+            () => setCondition({ worktreeOnClose: !v.wcOnClose }),
+            v.wcOn
+          ),
+          wcOpts("worktreeCleanup.worktreeOnClose", v.wcOnClose)
+        )
+      );
+      push("worktreeCleanup.worktreeKeepWhen", () =>
+        this.row(
+          c,
+          "set-wc-keep",
+          t("settings.lcProtectTitle"),
+          t("settings.lcProtectDesc"),
+          this.renderLcProtect(
+            c,
+            v.keepWhen,
+            (val) =>
+              // ‘Always remove’ never takes effect on one click (AGENTS.md contract).
+              set({ worktreeCleanup: { worktreeKeepWhen: val } }, { always: val === "never" }),
+            v.wcOn
+          ),
+          wcOpts("worktreeCleanup.worktreeKeepWhen", v.keepWhen, {
+            stacked: true,
+            warn: v.keepWhen === "never" && v.wcOn,
+          })
+        )
+      );
+    }
+    return { rows, footer };
   }
 
   /** The snooze times: one row per time, then the quick-add buttons. */
@@ -3707,8 +4522,6 @@ export default class KeepSettings extends View {
   ): {
     entries: Element | null;
     footer: Element;
-    /** Something can run now or has run. */
-    relevant: boolean;
   } {
     const inMachineScope = Boolean(this._targetScope);
     const isRemote = Boolean(this.targetMachine);
@@ -3869,7 +4682,62 @@ export default class KeepSettings extends View {
           },
         })
       );
-    return { entries, footer, relevant: canCleanupNow || running || lastRun != null };
+    return { entries, footer };
+  }
+
+  /** The detail pane under the separator: an empty hint, or the chosen edge's header and settings. */
+  renderLcDetail(c: ThemePalette, ms: Record<string, any>): Element {
+    const id = this._lcSel;
+    if (!id) {
+      return v_flex()
+        .id("set-lc-detail-empty")
+        .w_full()
+        .flex_1()
+        .min_h(96)
+        .items_center()
+        .justify_center()
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(svg(I("pencil")).size(UI.iconSm).flex_none().text_color(c.dim))
+            .child(div().text_size(UI.fsControl).text_color(c.dim).child(t("settings.lcDetailEmpty")))
+        );
+    }
+    const v = this.lcScopeVals(ms);
+    const [from, to] = lcEdgeEnds(id, v);
+    const { rows, footer } = this.renderLcEdgeRows(c, id, ms);
+    return v_flex()
+      .id(`set-lc-detail-${id}`)
+      .w_full()
+      .child(
+        this.sectionHead(
+          c,
+          `${from} → ${to}`,
+          t(LC_EDGE_Q[id]),
+          zedBtn(c, {
+            id: "set-lc-detail-close",
+            label: t("common.close"),
+            icon: "x",
+            size: "xs",
+            onClick: (_e, c2) => {
+              this._lcSel = null;
+              c2?.notify?.();
+            },
+          })
+        )
+      )
+      .child(
+        card(
+          c,
+          v_flex()
+            .w_full()
+            .children(rows)
+            .when(Boolean(footer), (el) =>
+              el.child(h_flex().relative().w_full().px(UI.inset).py(10).items_center().child(topRule(c)).child(footer!))
+            )
+        )
+      );
   }
 
   /** The ‘applied · undo’ toast that follows a preset click. */
@@ -3963,6 +4831,75 @@ export default class KeepSettings extends View {
     const tabOvCount = this._targetScope ? countScopeOverrides(this._targetScope, AUTOMATION_OVERRIDE_KEYS) : 0;
     if (!(this._targetScope && this.scopeOnlyOverrides && tabOvCount === 0)) return { banners, empty: null };
     return { banners, empty: this.renderScopeEmpty(c, t("settings.scopeEmptyAutomation")) };
+  }
+
+  /**
+   * Presets and graph stay put and only the detail pane scrolls, unless the dialog leaves the pane less
+   * than LC_DETAIL_MIN px, when the whole tab scrolls as a page.
+   */
+  renderLifecycleTab(c: ThemePalette): Element {
+    const ms: Record<string, any> = this.getScopeSettingsCached(this._targetScope);
+    const waits = this._lcToastWaits;
+    if (waits && waits.scope === this._targetScope && this.getActivePolicyPreset(ms) === waits.presetId) {
+      this.showLcToast(waits);
+    }
+    const { banners, empty } = this.renderLcBanners(c);
+    const main = empty
+      ? v_flex().w_full().child(this.renderLcGraphHead(c, "")).child(empty)
+      : measureHeight(
+          v_flex().id("set-lc-main").w_full().flex_none().child(this.renderLcTop(c, ms)),
+          this._lcH,
+          "top",
+          () => Boolean(this._closed)
+        );
+    // Banners slide open inside the body and push the content down; the dialog keeps its size.
+    const top = v_flex()
+      .id("set-lc-top")
+      .w_full()
+      .flex_none()
+      .child(this.bannerReveal("set-lc-banners", banners))
+      .child(main);
+    const page = (children: Element[]) =>
+      zedScrollRegion(v_flex().px(UI.inset), "set-body-scroll-automation", this.tabScrolls.automation, {
+        trackScroll: true,
+        bar: "fill",
+        children,
+        padY: [UI.inset, empty ? 16 : 0],
+      });
+    if (empty) return page([top]);
+
+    const sep = div().w_full().flex_none().border_t(1).border_color(c.borderStrong);
+    const pane = v_flex()
+      .w_full()
+      .relative()
+      .top(this._enter.lcPane ? 6 : 0)
+      .opacity(this._enter.lcPane ? 0 : 1)
+      .transition("opacity", { duration: 150, easing: "ease-out" })
+      .transition("top", { duration: 150, easing: "ease-out" })
+      .child(this.renderLcDetail(c, ms));
+    if (this.lcFlowMode()) {
+      return page([
+        top,
+        sep,
+        v_flex().w_full().min_h(160).pt(10).pb(14).child(pane),
+        div().id("set-lc-flow-end").w_full().h(1).flex_none(),
+      ]);
+    }
+    return v_flex()
+      .id("set-body-scroll-automation")
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .overflow_hidden()
+      .child(v_flex().w_full().flex_none().px(UI.inset).pt(UI.inset).child(top).child(sep))
+      .child(
+        zedScrollRegion(v_flex().px(UI.inset), "set-lc-detail-scroll", this.lcDetailScroll, {
+          trackScroll: true,
+          bar: "fill",
+          children: [pane],
+          padY: [10, 14],
+        })
+      );
   }
 
   renderStorageTab(c: ThemePalette, s: KeepSettingsData, cx: Context): Element {
@@ -5861,10 +6798,11 @@ export default class KeepSettings extends View {
   }
 
   /** Where a result lives: ‘Tab › Card’. */
-  searchPlace(e: SearchEntry): string {
+  searchPlace(e: SearchEntry, ms: Record<string, any>): string {
     const tabDef = SETTINGS_TABS.find((tb) => tb.id === e.tab) || SETTINGS_TABS[0];
     const parts = [t(tabDef.labelKey)];
-    if (e.section && SEARCH_SECTION_TITLE[e.section]) parts.push(t(SEARCH_SECTION_TITLE[e.section]));
+    if (e.edge) parts.push(lcEdgeEnds(e.edge, this.lcScopeVals(ms)).join(" → "));
+    else if (e.section && SEARCH_SECTION_TITLE[e.section]) parts.push(t(SEARCH_SECTION_TITLE[e.section]));
     if (e.adv) parts.push(t("settings.advancedOptions"));
     return parts.join(" › ");
   }
@@ -5899,6 +6837,7 @@ export default class KeepSettings extends View {
           })
         );
     }
+    const ms = this.getScopeSettingsCached(this._targetScope);
     const rows = results.map((e, i) => {
       const sel = i === this._searchSel;
       const tabDef = SETTINGS_TABS.find((tb) => tb.id === e.tab) || SETTINGS_TABS[0];
@@ -5921,7 +6860,7 @@ export default class KeepSettings extends View {
             .min_w(0)
             .gap(2)
             .child(flexTruncateText(title, { size: UI.fsControl, color: c.fg, flex: false }))
-            .child(flexTruncateText(this.searchPlace(e), { size: UI.fsSub, color: c.dim, flex: false }))
+            .child(flexTruncateText(this.searchPlace(e, ms), { size: UI.fsSub, color: c.dim, flex: false }))
         )
         .child(svg(I("chevron-right")).size(UI.iconSm).flex_none().text_color(c.dim));
       return zedListRow(sel ? activeRowLook(c, row) : row, {
@@ -6060,15 +6999,15 @@ export default class KeepSettings extends View {
         if (this._searchSel >= results.length) this._searchSel = Math.max(0, results.length - 1);
         if (query) {
           bodyRegion = this.renderSearchResults(c, query, results, compact);
+        } else if (this._tab === "automation") {
+          bodyRegion = this.renderLifecycleTab(c);
         } else {
           const sections =
             this._tab === "display"
               ? this.displaySections(c, s)
-              : this._tab === "automation"
-                ? this.lifecycleSections(c)
-                : this._tab === "storage"
-                  ? this.storageSections(c, s, cx)
-                  : this.systemSections(c);
+              : this._tab === "storage"
+                ? this.storageSections(c, s, cx)
+                : this.systemSections(c);
           // Cards are the scroll list's own items, so a search result can scroll one into view.
           bodyRegion = zedScrollRegion(
             v_flex().px(UI.inset).gap(SECTION_GAP),
@@ -6107,6 +7046,8 @@ export default class KeepSettings extends View {
           width: 940,
           // Set by the window alone, so nothing moves between tabs, machines or languages.
           height: this.settingsDialogH(),
+          // Taller than `UI.dialogH`, the edge the other dialogs share.
+          centered: true,
           captureEscape: Boolean(this.scopeMenu || this.searchInput.value()),
           onClose: () => safeCloseOverlay(this.liveProps().overlay),
           focusHandle: this.handle,

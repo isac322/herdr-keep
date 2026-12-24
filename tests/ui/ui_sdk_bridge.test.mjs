@@ -1468,9 +1468,12 @@ describe("UI SDK primitives & QA bridge", () => {
       assert.equal((await m.act({ id: "set-nav-automation", action: "click" })).ok, true);
       m.render();
       m.render();
+      assert.equal((await m.act({ id: "set-lc-chip-settle", action: "click" })).ok, true);
+      m.render();
       assert.equal((await m.act({ id: "set-as-days-plus", action: "click" })).ok, true);
+      assert.equal((await m.act({ id: "set-lc-chip-cleanup", action: "click" })).ok, true);
 
-      // set-delete-now shows once a cleanup rule is on; it asks first (CONFIRM_REQUIRED).
+      // set-delete-now works once a cleanup rule is on; it asks first (CONFIRM_REQUIRED).
       drv.core.updateSettings({
         settledThreadCleanupAction: "delete",
         worktreeCleanup: { mode: "custom", worktreeOnDelete: true },

@@ -2694,6 +2694,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           return {};
         };
         setCleanView.targetMachine = "gpu-box";
+        setCleanView._lcSel = "cleanup";
         const setTreeClean = setCleanView.render(setCleanCx);
         clickElement(setTreeClean, "set-delete-now");
         setCleanView.targetMachine = null;

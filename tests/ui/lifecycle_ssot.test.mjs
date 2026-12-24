@@ -82,6 +82,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           worktreeKeepWhen: "never",
         },
       });
+      setView._lcSel = "cleanup";
       const setOffTree = setView.render(setCx);
       assert.equal(
         nodeHandler(findById(setOffTree, "set-delete-now")?.node, "click"),
@@ -98,6 +99,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           worktreeKeepWhen: "never",
         },
       });
+      setView._lcSel = "worktree";
       const setStIds = collectIds(setView.render(setCx));
       assert.ok(
         setStIds.includes("set-wc-keep-never") && setStIds.includes("set-wc-keep-uncommitted-changes"),
@@ -113,6 +115,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       // @peer settings baseline compares against DEFAULT_SETTINGS (10), never local (33)
       setView.targetMachine = "gpu-box";
       setView.tab = "memory";
+      setView._lcSel = "sleep";
       const setRemMemTree = setView.render(setCx);
       assert.ok(
         collectIds(setRemMemTree).includes("set-mem-unload"),

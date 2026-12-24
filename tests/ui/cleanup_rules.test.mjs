@@ -23,6 +23,12 @@ const OFF = {
 };
 const ON = { ...OFF, mode: "custom" };
 
+/** The graph edge whose pane holds a lifecycle control. */
+function edgeOf(id) {
+  if (/^set-wc-(del|close|keep)/.test(id)) return "worktree";
+  return /^(set-wc|wcact-)/.test(id) ? "cleanup" : null;
+}
+
 /** The mods run in their own realm, so their objects have another prototype. */
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
@@ -47,14 +53,21 @@ function mount(state) {
   seed(core, host, state);
   const { view, cx } = drv.mountView("keep-settings", { tab: "automation" });
   const tree = () => view.render(cx);
+  /** The tab with the pane of `id` open, reached by its chip. */
+  const at = (id) => {
+    const edge = view.tab === "automation" ? edgeOf(id) : null;
+    if (edge && view._lcSel !== edge) drv.clickElement(tree(), `set-lc-chip-${edge}`);
+    return tree();
+  };
   return {
     host,
     core,
     view,
     cx,
     tree,
-    click: (id) => drv.clickElement(tree(), id),
-    enabled: (id) => typeof nodeHandler(findById(tree(), id).node, "click") === "function",
+    at,
+    click: (id) => drv.clickElement(at(id), id),
+    enabled: (id) => typeof nodeHandler(findById(at(id), id).node, "click") === "function",
     fleet: () => core.getFleetSettings(),
     wc: () => core.getFleetSettings().worktreeCleanup,
     /** The question on screen, or null. Answering it runs the real dialog's action. */
@@ -124,7 +137,7 @@ describe("Automatic cleanup settings", () => {
       projects: { [LOCAL_PROJECT]: { mode: "custom", worktreeSettledAfterDays: 0 } },
     });
     try {
-      assert.equal(nodeProps(findById(m.tree(), "wcact-archive_thread").node).aria_selected, true);
+      assert.equal(nodeProps(findById(m.at("wcact-archive_thread"), "wcact-archive_thread").node).aria_selected, true);
       m.click("wcact-delete_thread");
       assert.ok(m.question().note.text.includes("api"), "names the project");
       assert.equal(m.fleet().settledThreadCleanupAction, "archive_thread");
@@ -140,7 +153,7 @@ describe("Automatic cleanup settings", () => {
           "local::/r/off": { mode: "off", worktreeOnMerge: true },
         },
       });
-      const line = findById(m.tree(), "set-wc-go-projects").node;
+      const line = findById(m.at("set-wc-go-projects"), "set-wc-go-projects").node;
       assert.ok(collectText(line).includes(m.core.t("settings.lcProjectRules", { count: 1 })));
       m.click("set-wc-go-projects");
       assert.equal(m.view.tab, "storage");
@@ -772,8 +785,13 @@ describe("Automatic cleanup settings", () => {
               );
             }
 
-            const card = findById(m.tree(), "set-lc-cleanup").node;
-            const get = (id) => findById(card, id)?.node;
+            const panes = Object.fromEntries(
+              ["cleanup", "worktree"].map((edge) => {
+                m.view._lcSel = edge;
+                return [edge, findById(m.tree(), `set-lc-detail-${edge}`).node];
+              })
+            );
+            const get = (id) => findById(panes[edgeOf(id)], id)?.node;
             const live = want.rule.mode === "custom";
             assert.equal(on(get("set-wcmode")), live, at);
             assert.ok(usable(get("set-wcmode")), at);

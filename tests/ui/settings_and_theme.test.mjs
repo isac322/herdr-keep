@@ -338,11 +338,28 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         );
 
         clickElement(stTree4, "set-nav-automation");
+        // Presets and graph stay put and only the pane scrolls; a short window scrolls the whole tab.
+        clickElement(stAView.render(stACx), "set-lc-chip-snztimes");
         assert.equal(
-          nodeProps(findById(stAView.render(stACx), "set-body-scroll-automation").node)?.track_scroll,
-          stAView.tabScrolls.automation,
-          "The lifecycle tab scrolls as one page with its own ScrollHandle"
+          nodeProps(findById(stAView.render(stACx), "set-lc-detail-scroll").node)?.track_scroll,
+          stAView.lcDetailScroll,
+          "Tall window: only the lifecycle edge pane scrolls"
         );
+        stAView._lcH = { ...stAView._lcH, top: 410 };
+        drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 900 }) };
+        try {
+          assert.ok(findById(stAView.render(stACx), "set-lc-detail-scroll").node, "900px still pins the graph");
+          drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 700 }) };
+          const short = stAView.render(stACx);
+          assert.equal(findById(short, "set-lc-detail-scroll").node ?? null, null);
+          assert.equal(
+            nodeProps(findById(short, "set-body-scroll-automation").node)?.track_scroll,
+            stAView.tabScrolls.automation,
+            "Short window: the whole lifecycle tab scrolls with its own ScrollHandle"
+          );
+        } finally {
+          drv.host.gpuiWindow = undefined;
+        }
 
         console.log("PASS (17): keep-header title shrink & keep-settings ScrollHandle + animatedReveal transitions");
       } finally {
@@ -522,6 +539,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
         const { view: b1OvView, cx: b1OvCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        b1OvView._lcSel = "sleep";
         const t1Ov = b1OvView.render(b1OvCx);
         assert.ok(
           collectIds(t1Ov).includes("set-scope-dd-btn"),
@@ -557,6 +575,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), true);
         const { view: b1SnzView, cx: b1SnzCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        b1SnzView._lcSel = "snztimes";
         assert.ok(
           collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-dd-btn"),
           "24 (R3-1): persisted snoozePresets override alone exposes scope switcher"
@@ -583,6 +602,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         host.shared.delete("keep.localSettingsOverrides");
         const { view: snzPolView, cx: snzPolCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        snzPolView._lcSel = "wake";
         const snzPolTree = snzPolView.render(snzPolCx);
         const snzPolIds = collectIds(snzPolTree);
         assert.ok(
@@ -609,6 +629,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         });
         const { view: lcFixView, cx: lcFixCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        lcFixView._lcSel = "sleep";
         clickElement(lcFixView.render(lcFixCx), "set-mem-grace-plus");
         assert.equal(core.getFleetSettings().unloadGraceSeconds, 30, "grace 33s (off-list) steps up from 10s to 30s");
         // Undo keeps an edit made after applying the preset and restores the rest.
@@ -626,6 +647,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         );
         lcFixView.selectTargetScope("__local__", lcFixCx);
         clickElement(lcFixView.render(lcFixCx), "set-scope-only-ov");
+        lcFixView._lcSel = "snztimes";
         assert.equal(
           collectIds(lcFixView.render(lcFixCx)).includes("set-lc-snooze-times"),
           false,
@@ -680,6 +702,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         ];
         const { view: b2View, cx: b2Cx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        b2View._lcSel = "sleep";
         clickElement(b2View.render(b2Cx), "set-scope-dd-btn");
         const ids2A = collectIds(b2View.render(b2Cx));
         assert.ok(
@@ -709,7 +732,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         clickElement(b2View.render(b2Cx), "set-scope-only-ov");
         const ovOnlyIds = collectIds(b2View.render(b2Cx));
         assert.ok(ovOnlyIds.includes("set-mem-grace-row"), "24: Overrides only keeps overridden grace row");
-        assert.equal(ovOnlyIds.includes("set-as-merge-row"), false, "24: Overrides only hides inherited settle row");
+        assert.equal(ovOnlyIds.includes("set-mem-unload-row"), false, "24: Overrides only hides an inherited row");
 
         clickElement(b2View.render(b2Cx), "set-scope-reset");
         const afterResetIds = collectIds(b2View.render(b2Cx));
@@ -822,14 +845,15 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         host.shared.set("keep.fleetSettings", prevFleetPerf);
 
         // E1: All-scope Run cleanup button (lifecycle cleanup pane) enabled when a project custom rule or machine cleanup is active while fleet=off
-        const lcTree = () => {
+        const lcTree = (edge) => {
           perfView._tab = "automation";
+          perfView._lcSel = edge;
           const tree = perfView.render(perfCx);
           perfView._tab = "storage";
           return tree;
         };
         assert.equal(
-          nodeHandler(findById(lcTree(), "set-delete-now").node, "click"),
+          nodeHandler(findById(lcTree("cleanup"), "set-delete-now").node, "click"),
           undefined,
           "24 (E1): Run cleanup disabled when all rules are off"
         );
@@ -837,7 +861,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         clickElement(perfView.render(perfCx), "pcmode-0-custom");
         clickElement(perfView.render(perfCx), "pc-mrg-0");
         assert.equal(
-          typeof nodeHandler(findById(lcTree(), "set-delete-now").node, "click"),
+          typeof nodeHandler(findById(lcTree("cleanup"), "set-delete-now").node, "click"),
           "function",
           "24 (E1): active project custom rule enables All-scope Run cleanup"
         );
@@ -864,7 +888,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "toggling pc-close-0 from off sets project override worktreeOnClose=true"
         );
         host.shared.set("keep.fleetSettings", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
-        const customGlobalTree = lcTree();
+        const customGlobalTree = lcTree("worktree");
         assert.ok(
           collectIds(customGlobalTree).includes("set-wc-close"),
           "Lifecycle worktree pane renders set-wc-close"
@@ -875,7 +899,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           false,
           "set-wc-close toggles worktreeOnClose"
         );
-        clickElement(lcTree(), "set-wc-close");
+        clickElement(lcTree("worktree"), "set-wc-close");
         assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, true, "set-wc-close restores true");
 
         // Policy presets (safe/balanced/lean) set worktreeOnClose appropriately
@@ -915,7 +939,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
             },
           };
         });
-        const aggTree = lcTree();
+        const aggTree = lcTree("cleanup");
         const aggText = collectText(aggTree).join(" ");
         assert.ok(
           aggText.includes(core.t("settings.cleanupRunning")),
@@ -973,6 +997,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         host.shared.set("keep.fleetSettings", { snoozePresets: [...core.DEFAULT_SNOOZE_PRESETS] });
         const { view: snzView, cx: snzCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        snzView._lcSel = "snztimes";
         assert.equal(
           findById(snzView.render(snzCx), "snz-add-q-tom-09").node ?? null,
           null,
@@ -1041,6 +1066,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         });
         const { view: rrView, cx: rrCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        rrView._lcSel = "cleanup";
         const rrText = collectText(rrView.render(rrCx)).join(" ");
         assert.ok(rrText.includes("local-task-0"), "24 (All-lastRun-fairness): keeps newest local entries");
         assert.ok(
