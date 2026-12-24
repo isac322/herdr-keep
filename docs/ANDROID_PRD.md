@@ -96,6 +96,7 @@ The daemon owns thread state. The app never keeps its own version of it.
 | W5 | Desktop is the reference for grouping and order wherever section 3 says nothing. | I3 |
 | W6 | Settling or snoozing the open thread from its own header or menu opens the next thread that needs you, or the focus home when none is left. Undo puts the thread back on the shelf it came from and returns to it. A failed action, or the menu of a row in the list, leaves the open thread in place. | Moving threads between states is the main job of the app (section 1), and the next one should not need a search. |
 | W7 | While no thread is open, the session area is the focus home: the threads that need you in the order of S1, including working threads whose helper asks, then up to three recent unsettled threads. A thread whose helper asks opens at that helper. Without a live machine it shows the connection state and calls the rest the last known state. It is the empty state, not a screen or tab of its own. | What waits is visible as soon as the app opens (I2). A separate Inbox screen stays rejected (section 5). |
+| W8 | An open shelf is as tall as its threads. When space runs out, the list above keeps its rows or 35% of the space (at least 168dp), and the open shelves share the rest: a short one takes only what it needs. | No free space is wasted, and what needs you stays in view. The shelves follow the same sharing rule as on desktop. |
 
 ## 5. Rejected directions
 

@@ -39,10 +39,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
@@ -187,17 +189,58 @@ internal fun InboxScreen(
         val workingOpen = showWorking && SidebarShelf.Working.setting !in settings.collapsedShelves
         val snoozedOpen = showSnoozed && SidebarShelf.Snoozed.setting !in settings.collapsedShelves
         val settledOpen = showSettled && SidebarShelf.Settled.setting !in settings.collapsedShelves
-        val headerHeight = ShelfHeaderDp *
-            ((if (showWorking) 1 else 0) + (if (showSnoozed) 1 else 0) + (if (showSettled) 1 else 0))
-        val openShelves = ((if (workingOpen) 1 else 0) + (if (snoozedOpen) 1 else 0) +
-            (if (settledOpen) 1 else 0)).coerceAtLeast(1)
-        val filterHeight = if (filter == null) 0 else 44
-        val shelfTargetLimit = ((maxHeight - (SidebarToolbarDp + FooterHeightDp + headerHeight + filterHeight + ThreadRowDp).dp) /
-            openShelves).coerceAtLeast(0.dp)
-        val shelfLimit = if (animateShelves) {
-            animateDpAsState(shelfTargetLimit, motion.spatial(), label = "Dock shelf limit")
-        } else rememberUpdatedState(shelfTargetLimit)
         val expandedControls = Modifier.graphicsLayer { alpha = smoothstep(0.3f, 0.8f, presentation.fraction) }
+        val density = LocalDensity.current
+        var noticeHeight by remember { mutableIntStateOf(with(density) { ListFloorDp.dp.roundToPx() }) }
+        val noticeModifier = expandedControls.onSizeChanged { noticeHeight = it.height }
+        val listEmpty = pinned.isEmpty() && active.isEmpty()
+        val notice: (@Composable () -> Unit)? = when {
+            !expandedMode || searching -> null
+            locked -> { {
+                InboxEmpty(R.string.inbox_locked, R.string.inbox_unlock, noticeModifier, R.string.inbox_locked_detail, app.hub::unlockKey)
+            } }
+            usableCores.isEmpty() -> { {
+                InboxEmpty(noCoreLabel(state.machines.map { it.snap.status }), R.string.sb_machines, noticeModifier, action = onMachines)
+            } }
+            listEmpty && working.isEmpty() && snoozed.isEmpty() && settled.isEmpty() -> when {
+                byProject && projects.isNotEmpty() -> null
+                filter != null -> { {
+                    InboxEmpty(R.string.sb_no_matching_threads, R.string.j_clear_project_filter, noticeModifier) { setFilter(null) }
+                } }
+                else -> { {
+                    InboxEmpty(R.string.sb_no_threads, R.string.sb_new_thread, noticeModifier, R.string.inbox_no_threads_detail) { onNewThread(null) }
+                } }
+            }
+            // Only the shelves have threads, and none of the working ones asks for the user.
+            !byProject && filter == null && listEmpty && mostUrgentMark(working) == null -> { {
+                InboxEmpty(R.string.sb_sidebar_nothing, R.string.sb_new_thread, noticeModifier, R.string.inbox_nothing_detail) { onNewThread(null) }
+            } }
+            else -> null
+        }
+
+        val shelvesOpen = listOf(workingOpen, snoozedOpen, settledOpen)
+        val shelfTargets = with(density) {
+            val row = threadRowHeight()
+            val pageButton = 48.dp.roundToPx()
+            val list = (if (notice != null) noticeHeight else 0) + if (byProject) {
+                val shown = orderedProjects.filter { filter == null || it.key == filter.key }
+                shown.size * 48.dp.roundToPx() + row * (byProjectRows[null].orEmpty().size +
+                    shown.sumOf { if (it.key in settings.collapsedProjectKeys) 0 else byProjectRows[it.key].orEmpty().size })
+            } else row * (pinned.size + active.size) + 1.dp.roundToPx()
+            val contents = listOf(
+                if (showWorking) row * working.size else 0,
+                row * snoozed.size,
+                row * minOf(settled.size, settledLimit) +
+                    pageButton * ((if (settled.size > settledLimit) 1 else 0) + (if (settledLimit > 10) 1 else 0)),
+            )
+            val fixed = SidebarToolbarDp.dp.roundToPx() + FooterHeightDp.dp.roundToPx() + if (filter == null) 0 else 44.dp.roundToPx()
+            val headers = ShelfHeaderDp.dp.roundToPx() * listOf(showWorking, showSnoozed, showSettled).count { it }
+            val shared = shelfSpace(constraints.maxHeight - fixed, headers, list, ListFloorDp.dp.roundToPx())
+            contents.indices.map { shelfLimit(it, contents, shelvesOpen, shared).toDp() }
+        }
+        val (workingLimit, snoozedLimit, settledLimitHeight) = shelfTargets.map { target ->
+            if (animateShelves) animateDpAsState(target, motion.spatial(), label = "Shelf limit") else rememberUpdatedState(target)
+        }
 
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().height(SidebarToolbarDp.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -280,31 +323,7 @@ internal fun InboxScreen(
                 }
             }
             LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
-                if (expandedMode && !searching) {
-                    when {
-                        locked -> item("inbox-locked") {
-                            InboxEmpty(R.string.inbox_locked, R.string.inbox_unlock, expandedControls,
-                                R.string.inbox_locked_detail, app.hub::unlockKey)
-                        }
-                        usableCores.isEmpty() -> item("inbox-no-machine") {
-                            InboxEmpty(noCoreLabel(state.machines.map { it.snap.status }), R.string.sb_machines, expandedControls,
-                                action = onMachines)
-                        }
-                        !byProject && pinned.isEmpty() && active.isEmpty() && working.isEmpty() && snoozed.isEmpty() && settled.isEmpty() ->
-                            item("inbox-empty") {
-                                if (filter != null) InboxEmpty(R.string.sb_no_matching_threads, R.string.j_clear_project_filter,
-                                    expandedControls) { setFilter(null) }
-                                else InboxEmpty(R.string.sb_no_threads, R.string.sb_new_thread, expandedControls,
-                                    R.string.inbox_no_threads_detail) { onNewThread(null) }
-                            }
-                        // Only the shelves have threads, and none of the working ones asks for the user.
-                        !byProject && filter == null && pinned.isEmpty() && active.isEmpty() && mostUrgentMark(working) == null ->
-                            item("inbox-nothing") {
-                                InboxEmpty(R.string.sb_sidebar_nothing, R.string.sb_new_thread, expandedControls,
-                                    R.string.inbox_nothing_detail) { onNewThread(null) }
-                            }
-                    }
-                }
+                if (notice != null) item("inbox-notice") { notice() }
                 when {
                     searching -> {
                         rows(matches)
@@ -313,12 +332,6 @@ internal fun InboxScreen(
                         }
                     }
                     byProject -> {
-                        if (projects.isEmpty() && pinned.isEmpty() && active.isEmpty() && working.isEmpty() && snoozed.isEmpty() &&
-                            settled.isEmpty() && usableCores.isNotEmpty()
-                        ) item("inbox-empty-projects") {
-                            InboxEmpty(R.string.sb_no_threads, R.string.sb_new_thread, expandedControls,
-                                R.string.inbox_no_threads_detail) { onNewThread(null) }
-                        }
                         for (p in orderedProjects) {
                             // By key: while the list is touched, p can be older than filter.
                             if (filter != null && p.key != filter.key) continue
@@ -369,7 +382,7 @@ internal fun InboxScreen(
                     ShelfHeader(label, working.size, workingOpen, !presentation.moving, presentation, animateShelves, first = true,
                         working = true, angle = angle, asking = mostUrgentMark(working)) { toggleShelf(SidebarShelf.Working, !workingOpen) }
                     ShelfBody(workingOpen, animateShelves) {
-                        ShelfRows(working, minOf((ThreadRowDp * 3).dp, shelfLimit.value), listState, presentation, workingOpen, rowContent)
+                        ShelfRows(working, workingLimit.value, listState, presentation, workingOpen, rowContent)
                     }
                 }
                 if (showSnoozed) {
@@ -380,7 +393,7 @@ internal fun InboxScreen(
                             toggleShelf(SidebarShelf.Snoozed, !snoozedOpen)
                         }
                         ShelfBody(snoozedOpen, animateShelves) {
-                            ShelfRows(snoozed, minOf((ThreadRowDp * 4).dp, shelfLimit.value), listState, presentation, snoozedOpen && atRest, rowContent)
+                            ShelfRows(snoozed, snoozedLimit.value, listState, presentation, snoozedOpen && atRest, rowContent)
                         }
                     }
                 }
@@ -394,7 +407,7 @@ internal fun InboxScreen(
                         ShelfBody(settledOpen, animateShelves) {
                             val visible = remember(settled, settledLimit) { settled.take(settledLimit) }
                             val enabled = settledOpen && atRest
-                            ShelfRows(visible, minOf((ThreadRowDp * 4).dp, shelfLimit.value), listState, presentation, enabled, rowContent) {
+                            ShelfRows(visible, settledLimitHeight.value, listState, presentation, enabled, rowContent) {
                                 if (settled.size > settledLimit) item("settled-more") {
                                     val count = minOf(25, settled.size - settledLimit)
                                     ShelfPageButton(pluralStringResource(R.plurals.sb_sidebar_show_more, count, count), enabled) { settledLimit += 25 }

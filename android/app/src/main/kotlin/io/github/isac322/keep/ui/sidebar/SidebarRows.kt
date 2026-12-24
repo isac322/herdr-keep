@@ -79,6 +79,7 @@ import io.github.isac322.keep.ui.MachineTag
 import io.github.isac322.keep.ui.Mono
 import io.github.isac322.keep.ui.keepClickable
 import kotlinx.coroutines.CancellationException
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 internal data class SidebarAssets(val agents: SidebarAgents, private val files: Set<String>) {
@@ -314,6 +315,11 @@ private fun Modifier.rowSurface(presentation: SidebarPresentation?, color: State
 private fun Modifier.cutout(surface: State<Color>): Modifier = drawBehind { drawCircle(surface.value) }
 
 internal const val ThreadRowDp = 60
+
+/** The height of a [SidebarThreadRow] with a title of one line, which grows with the font scale. */
+internal fun Density.threadRowHeight(): Int =
+    maxOf(ThreadRowDp.dp.roundToPx(), ceil((15.sp.toPx() + 12.sp.toPx()) * 1.25f).toInt() + 10.dp.roundToPx())
+
 private const val MarkRingDp = 2
 
 @Composable

@@ -142,6 +142,25 @@ class ProductDecisionTest(qualifiers: String) : KeepAppTest(qualifiers) {
         assertEquals("after closing it", emptyList<String>(), open())
     }
 
+    @Test
+    fun anOpenShelfUsesTheFreeSpaceAndLeavesRoomForTheList() {
+        fun working(count: Int) = List(count) { thread("w$it", ""","isWorkingEffective":true,"workingSince":1""") }
+        fun shown(id: String) = rule.onAllNodes(hasContentDescription("Thread $id ·", substring = true))
+            .fetchSemanticsNodes().any { it.boundsInRoot.height >= 59 * density }
+        keep.addMachine("a", working(6) + thread("one"))
+        keep.launch()
+        expand(true)
+        shelves().first().click()
+        repeat(6) { assertTrue("w$it shows without scrolling", shown("w$it")) }
+        assertTrue(shown("one"))
+
+        keep.update("a", working(30) + List(30) { thread("idle$it") })
+        keep.settle()
+        val list = shelves().first().bounds().top - rule.onAllNodes(hasContentDescription("Thread idle", substring = true))
+            .fetchSemanticsNodes().minOf { it.boundsInRoot.top }
+        assertTrue("the list keeps its floor: ${list / density}dp", list >= 167 * density)
+    }
+
     // Guards: S4
     @Test
     fun theWideSidebarStartsCollapsedAndSurvivesARestart() {
