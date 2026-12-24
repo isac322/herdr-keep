@@ -9438,6 +9438,20 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     cancelTimer();
     assert.equal(afterTaskCanceled, true, "scheduleSafeTimer invokes cancel() on provider.after task handle");
 
+    // The host shell defines a global setTimeout that only throws; with no live view it must cancel, not throw.
+    {
+      const freshClient = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaMod });
+      let cancelled = 0;
+      freshClient.__sandbox.setTimeout = () => {
+        throw new Error("`setTimeout` is not available in the shell");
+      };
+      freshClient.scheduleSafeTimer(10, () => {}, {
+        provider: { after: () => null, isDisposed: () => true },
+        onCancel: () => cancelled++,
+      });
+      assert.equal(cancelled, 1, "scheduleSafeTimer cancels when the host's setTimeout throws");
+    }
+
     let spawnTaskCanceled = false;
     const view = {};
     const scope = core.createViewScope(view, {

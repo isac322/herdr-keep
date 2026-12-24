@@ -261,9 +261,15 @@ export function scheduleSafeTimer(
 
     const g = typeof globalThis !== "undefined" ? (globalThis as Record<string, any>) : null;
     if (g && typeof g.setTimeout === "function") {
-      const id = g.setTimeout(() => {
-        if (!cancelled) fn();
-      }, delay);
+      let id: unknown;
+      try {
+        id = g.setTimeout(() => {
+          if (!cancelled) fn();
+        }, delay);
+      } catch {
+        // The host defines a setTimeout that only throws.
+        return false;
+      }
       activeCancel = () => {
         if (typeof g.clearTimeout === "function") {
           g.clearTimeout(id);
