@@ -1839,6 +1839,76 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
     view.close();
   });
 
+  test("keep-new-thread draws a long thread list in steps and still counts all of it", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, clickElement, flushAsync } = drv;
+    drv.seedWorkspace();
+    const ids = Array.from({ length: 70 }, (_, i) => `tb-many-${i}`);
+    const space = host.spaces.find((s) => s.folder === "/tmp/alpha");
+    space.tabs = ids.map((id, index) => ({ id, index, name: id, named: true, active: false, settled: false }));
+    core.mutateState((d) => {
+      d.sessions = Object.fromEntries(
+        ids.map((id, i) => [
+          id,
+          drv.mkSessionView({ id, title: id, lastActivityAt: 1000 - i, ...(i === 69 && { ownActivity: "working" }) }),
+        ])
+      );
+    });
+    const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/alpha" });
+    await flushAsync();
+    const shown = () => collectIds(view.render(cx)).filter((id) => id.startsWith("nt-thread-"));
+    const text = (id) => collectText(findById(view.render(cx), id).node);
+    assert.equal(shown().length, 30);
+    assert.equal(shown()[0], "nt-thread-tb-many-69", "The order covers threads that are not drawn");
+    assert.ok(text("nt-preview").includes("70"));
+    clickElement(view.render(cx), "nt-threads-more");
+    assert.equal(shown().length, 60);
+    assert.ok(text("nt-threads-more").includes(core.t("sidebar.showMore", { n: 10 })));
+    clickElement(view.render(cx), "nt-threads-more");
+    assert.equal(shown().length, 70);
+    assert.ok(!collectIds(view.render(cx)).includes("nt-threads-more"));
+    view.close();
+  });
+
+  test("keep-new-thread reads a remote thread from its own machine, not from a local one with the same id", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, flushAsync } = drv;
+    drv.seedWorkspace();
+    host.spaces.push({
+      id: "sp-far",
+      name: "far",
+      folder: "/srv/far",
+      machine: "gpu-box",
+      active: false,
+      tabs: [{ id: "tb1", index: 0, name: "1", named: false, active: false, settled: false }],
+    });
+    core.mutateState((d) => {
+      d.sessions = {
+        tb1: drv.mkSessionView({ id: "tb1", title: "Local one" }),
+        "gpu-box/tb1": drv.mkSessionView({
+          id: "gpu-box/tb1",
+          machine: "gpu-box",
+          title: "Remote one",
+          ownActivity: "pending_approval",
+        }),
+      };
+    });
+    const { view, cx } = mountView("keep-new-thread", { folder: "/srv/far", machine: "gpu-box" });
+    await flushAsync();
+    const far = view.getTargetItems().find((it) => it.root === "/srv/far" || it.folder === "/srv/far");
+    view.selectItem(far, cx);
+    const preview = () => collectText(findById(view.render(cx), "nt-preview").node);
+    assert.ok(preview().includes("Remote one"));
+    assert.ok(!preview().includes("Local one"));
+    core.mutateState((d) => {
+      d.sessions["gpu-box/tb1"] = drv.mkSessionView({ id: "gpu-box/tb1", machine: "gpu-box", archivedAt: Date.now() });
+    });
+    assert.ok(!collectIds(view.render(cx)).some((id) => id.startsWith("nt-thread-")), "An archived one is not listed");
+    view.close();
+  });
+
   test("3-(10c): keep-new-thread target viewport height, 55-host picker, plain branch field & Enter safety", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

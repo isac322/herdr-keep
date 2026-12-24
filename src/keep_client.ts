@@ -829,7 +829,10 @@ export class KeepClient {
             cancelTimer = scheduleSafeTimer(
               writeTimeoutMs,
               () => reject(new KeepClientError("disconnected", "Socket write timed out")),
-              this.timerProvider
+              {
+                provider: this.timerProvider,
+                onCancel: () => reject(new KeepClientError("cancelled", "Socket write cancelled on teardown")),
+              }
             );
           }),
         ]);
@@ -854,20 +857,29 @@ export class KeepClient {
     const addWaiter = (): Promise<KeepClientStatusInfo> =>
       new Promise((resolve, reject) => {
         const waiter: ConnectWaiterEntry = { resolve, reject, cancelTimer: null };
+        this._connectWaiters.push(waiter);
+        const drop = (): void => {
+          const idx = this._connectWaiters.indexOf(waiter);
+          if (idx >= 0) this._connectWaiters.splice(idx, 1);
+        };
         waiter.cancelTimer = scheduleSafeTimer(
           timeoutMs,
           () => {
-            const idx = this._connectWaiters.indexOf(waiter);
-            if (idx >= 0) this._connectWaiters.splice(idx, 1);
+            drop();
             if (this._connectingGen === this._gen && this._connectWaiters.length === 0) {
               this._connectingGen = null;
               this._notifyPendingWaiters();
             }
             reject(new KeepClientError("timeout", `Daemon connect timed out after ${timeoutMs}ms`));
           },
-          this.timerProvider
+          {
+            provider: this.timerProvider,
+            onCancel: () => {
+              drop();
+              reject(new KeepClientError("cancelled", "Daemon connect cancelled on teardown"));
+            },
+          }
         );
-        this._connectWaiters.push(waiter);
       });
     if (
       this.statusInfo.status === "connecting" &&
@@ -1572,20 +1584,26 @@ export class KeepClient {
                 return true;
               },
             };
+            this._wsSlotWaiters.push(waiter);
+            const giveUp = (err: KeepClientError): void => {
+              if (settled) return;
+              settled = true;
+              const idx = this._wsSlotWaiters.indexOf(waiter);
+              if (idx >= 0) this._wsSlotWaiters.splice(idx, 1);
+              reject(err);
+            };
             cancelSlotTimer = scheduleSafeTimer(
               timeoutMs,
               () => {
-                if (settled) return;
-                settled = true;
-                const idx = this._wsSlotWaiters.indexOf(waiter);
-                if (idx >= 0) this._wsSlotWaiters.splice(idx, 1);
                 const slotErr = new KeepClientError("timeout", `Request ${method} timed out waiting for WS slot`);
                 (slotErr as any).isSlotAdmissionTimeout = true;
-                reject(slotErr);
+                giveUp(slotErr);
               },
-              this.timerProvider
+              {
+                provider: this.timerProvider,
+                onCancel: () => giveUp(new KeepClientError("cancelled", `Request ${method} cancelled on teardown`)),
+              }
             );
-            this._wsSlotWaiters.push(waiter);
           });
         }
       }

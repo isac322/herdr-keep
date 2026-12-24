@@ -9516,6 +9516,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         onCancel: () => cancelled++,
       });
       assert.equal(cancelled, 1, "scheduleSafeTimer cancels when the host's setTimeout throws");
+
+      // No timer can bound the wait for a connection, so it ends instead of hanging.
+      const stuck = new freshClient.KeepClient({
+        wsFactory: () => new Promise(() => {}),
+        autoReconnect: false,
+        timerProvider: { after: () => null, isDisposed: () => true },
+      });
+      stuck._startLifecycle = () => {};
+      await assert.rejects(stuck.connect({ timeoutMs: 10 }), (err) => err.code === "cancelled");
+      assert.equal(stuck._connectWaiters.length, 0, "a cancelled wait leaves the queue");
+      await stuck.disconnect();
     }
 
     let spawnTaskCanceled = false;

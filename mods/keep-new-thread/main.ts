@@ -95,7 +95,6 @@ import {
   lookupSessionView,
   resolveSessionView,
   isTabPendingDeletion,
-  activeUrgency,
   formatRelativeAge,
   renderThreadStatus,
   renderThreadRowStatus,
@@ -111,6 +110,7 @@ import type {
   ProjectMeta,
   ResolvedMachineAgent,
   ResolvedSession,
+  SessionView,
   ThemePalette,
   ViewScope,
 } from "../../src/keep_types.ts";
@@ -127,6 +127,8 @@ const LAUNCH_CHROME_H = 2 + UI.modalBarH + 1 + UI.menuPadY + UI.listEndPad + ADD
 const LIST_W = 236;
 /** The preview's head: a large icon with the name and folder. */
 const PREVIEW_HEAD_H = 62;
+/** Threads the preview draws at first, and how many "Show more" adds: resolving one costs about 0.15 ms per frame. */
+const PREVIEW_ROWS = 30;
 /** Band pickers never show fewer rows than this before scrolling, nor more than the max. */
 const PICK_MIN_ROWS = 3;
 const PICK_MAX_ROWS = 10;
@@ -155,7 +157,17 @@ type NewThreadTargetItem = ProjectMeta & {
 };
 
 /** The threads of a project, and how many of them wait for the user or work. */
-type ProjectThreads = { rows: ResolvedSession[]; waiting: number; working: number };
+/** A thread as stored: enough to count and order it. Only the rows on screen are resolved. */
+type ThreadRef = {
+  tab: any;
+  space: SpaceInfo;
+  session: SessionView | null;
+  dormant: boolean;
+  urgency: number;
+  working: boolean;
+  at: number;
+};
+type ProjectThreads = { rows: ThreadRef[]; waiting: number; working: number };
 
 const isDormant = (v: ResolvedSession): boolean => Boolean(v.settled || v.snoozedActive);
 
@@ -204,6 +216,7 @@ export default class KeepNewThread extends View {
   hostInput!: InputState;
   listScroll!: ScrollHandle | null;
   previewScroll!: ScrollHandle | null;
+  previewLimit!: number;
   agentPopScroll!: ScrollHandle | null;
   /** Row count frozen at first render so filtering never resizes; the window cap is live. */
   private launchNeed = 0;
@@ -247,6 +260,7 @@ export default class KeepNewThread extends View {
     });
     this.listScroll = ScrollHandle.new();
     this.previewScroll = ScrollHandle.new();
+    this.previewLimit = PREVIEW_ROWS;
     this.agentPopScroll = ScrollHandle.new();
     this.basePopScroll = ScrollHandle.new();
     this.hostPopScroll = ScrollHandle.new();
@@ -704,6 +718,7 @@ export default class KeepNewThread extends View {
   ): void {
     if (!item || item.key === this.selectedProjKey) return;
     this.previewScroll?.scroll_to_item(0);
+    this.previewLimit = PREVIEW_ROWS;
     const prevMachine = this.machine ?? null;
     this.dismissBasePicker();
     this.dismissHostPicker();
@@ -1319,9 +1334,47 @@ export default class KeepNewThread extends View {
   }
 
   /** Threads by project: what waits for the user first, then the working ones, the recent, and the dormant. */
-  private threadsByProject(c: ThemePalette, items: NewThreadTargetItem[]): Map<string, ProjectThreads> {
+  private threadsByProject(items: NewThreadTargetItem[]): Map<string, ProjectThreads> {
     const owner = new Map<string, string>();
     for (const it of items) for (const id of it.spaceIds || []) owner.set(id, it.key);
+    const { sessions } = getState();
+    const out = new Map<string, ProjectThreads>();
+    for (const space of spaces()) {
+      const key = owner.get(space.id);
+      if (!key) continue;
+      let threads = out.get(key);
+      if (!threads) {
+        threads = { rows: [], waiting: 0, working: 0 };
+        out.set(key, threads);
+      }
+      for (const tab of space.tabs || []) {
+        const id = space.machine && !tab.id.includes("/") ? `${space.machine}/${tab.id}` : tab.id;
+        if (isTabPendingDeletion(id)) continue;
+        const session = lookupSessionView(sessions, id);
+        const shelf = session?.shelf ?? (tab.settled ? "settled" : "active");
+        if (shelf === "archived") continue;
+        const dormant = shelf === "settled" || shelf === "snoozed";
+        const attention = dormant ? null : session?.primaryAttention;
+        const urgency = attention?.elevatesInActive ? attention.urgencyRank : 0;
+        const working = !dormant && Boolean(session?.isWorkingEffective);
+        threads.rows.push({ tab, space, session, dormant, urgency, working, at: session?.lastActivityAt || 0 });
+        if (urgency > 0) threads.waiting++;
+        else if (working) threads.working++;
+      }
+    }
+    for (const { rows } of out.values()) {
+      rows.sort(
+        (a, b) =>
+          Number(a.dormant) - Number(b.dormant) ||
+          b.urgency - a.urgency ||
+          Number(b.working) - Number(a.working) ||
+          b.at - a.at
+      );
+    }
+    return out;
+  }
+
+  private resolveThreads(c: ThemePalette, rows: ThreadRef[]): ResolvedSession[] {
     const st = getState();
     const settings = getSettings();
     const termMap = new Map(terminals().map((x) => [x.address, x]));
@@ -1333,45 +1386,9 @@ export default class KeepNewThread extends View {
       if (list) list.push(p);
       else panesByTab.set(p.tab, [p]);
     }
-    const out = new Map<string, ProjectThreads>();
-    for (const sp of spaces()) {
-      const key = owner.get(sp.id);
-      if (!key) continue;
-      let threads = out.get(key);
-      if (!threads) {
-        threads = { rows: [], waiting: 0, working: 0 };
-        out.set(key, threads);
-      }
-      for (const tab of sp.tabs || []) {
-        if (isTabPendingDeletion(tab.id)) continue;
-        const v = resolveSessionView(
-          tab,
-          sp,
-          lookupSessionView(st.sessions, tab.id),
-          settings,
-          st,
-          panesByTab.get(tab.id) || [],
-          termMap,
-          agentMap,
-          c
-        );
-        if (v.archived) continue;
-        threads.rows.push(v);
-        if (isDormant(v)) continue;
-        if (activeUrgency(v) > 0) threads.waiting++;
-        else if (v.isWorkingNow) threads.working++;
-      }
-    }
-    for (const { rows } of out.values()) {
-      rows.sort(
-        (a, b) =>
-          Number(isDormant(a)) - Number(isDormant(b)) ||
-          activeUrgency(b) - activeUrgency(a) ||
-          Number(b.isWorkingNow) - Number(a.isWorkingNow) ||
-          (Number(b.lastActivityAt) || 0) - (Number(a.lastActivityAt) || 0)
-      );
-    }
-    return out;
+    return rows.map(({ tab, space, session }) =>
+      resolveSessionView(tab, space, session, settings, st, panesByTab.get(tab.id) || [], termMap, agentMap, c)
+    );
   }
 
   private itemIcon(c: ThemePalette, item: NewThreadTargetItem, size: number): Element {
@@ -1455,6 +1472,7 @@ export default class KeepNewThread extends View {
   /** The selected project and its threads: an existing one opens from here instead of starting another. */
   private renderPreview(c: ThemePalette, item: NewThreadTargetItem, threads: ProjectThreads | undefined): Element {
     const rows = threads?.rows ?? [];
+    const hidden = rows.length - this.previewLimit;
     const binding = this.itemBinding(item);
     const where = item.isScratch
       ? t("newThread.scratchPill")
@@ -1501,10 +1519,39 @@ export default class KeepNewThread extends View {
             trackScroll: true,
             bar: "fill",
             padY: [0, UI.listEndPad],
-            children: rows.map((v) => this.renderThreadRow(c, v)),
+            children: [
+              ...this.resolveThreads(c, rows.slice(0, this.previewLimit)).map((v) => this.renderThreadRow(c, v)),
+              ...(hidden > 0 ? [this.renderMoreRow(c, Math.min(PREVIEW_ROWS, hidden))] : []),
+            ],
           })
         )
       );
+  }
+
+  private renderMoreRow(c: ThemePalette, n: number): Element {
+    const label = t("sidebar.showMore", { n });
+    return zedInteractive(
+      h_flex()
+        .w_full()
+        .flex_none()
+        .h(UI.listRowH)
+        .pl(UI.inset + UI.icon + 8)
+        .pr(UI.inset)
+        .items_center()
+        .text_size(UI.fsSub)
+        .text_color(c.muted)
+        .hover((sh) => sh.bg(c.hover))
+        .child(label),
+      {
+        id: "nt-threads-more",
+        role: "button",
+        label,
+        onClick: (_e, c2) => {
+          this.previewLimit += PREVIEW_ROWS;
+          c2?.notify?.();
+        },
+      }
+    );
   }
 
   private renderThreadRow(c: ThemePalette, v: ResolvedSession): Element {
@@ -1562,7 +1609,7 @@ export default class KeepNewThread extends View {
       }
       this.launchHeight = launchDialogHeight(this.launchNeed, UI.dialogMinH, UI.dialogH);
       const noMatches = filtered.length === 0;
-      const threads = this.threadsByProject(c, filtered);
+      const threads = this.threadsByProject(filtered);
       const previewed = filtered.find((it) => it.key === this.selectedProjKey) || filtered[0];
       const machineOpts = getMachineOptions();
       const agentBuckets = this.getLauncherAgentBuckets();

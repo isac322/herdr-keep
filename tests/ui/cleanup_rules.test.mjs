@@ -297,6 +297,22 @@ describe("Automatic cleanup settings", () => {
     }
   });
 
+  test("a machine value equal to a queued shared value no longer protects that machine", () => {
+    const m = mount({
+      action: "archive_thread",
+      gpu: { settledThreadCleanupAction: "archive_thread", worktreeCleanup: { worktreeSettledAfterDays: 0 } },
+    });
+    try {
+      const asked = m.core.widenedCleanup(null, { patch: { settledThreadCleanupAction: "delete_thread" } });
+      assert.deepEqual(
+        Array.from(asked, (w) => [w.place, w.threads]),
+        [[`@${GPU}`, true]]
+      );
+    } finally {
+      m.view.close();
+    }
+  });
+
   test("re-review 2: the project editor shows what its conditions lead to, and only then acts at once", () => {
     const m = mount({ rule: OFF });
     try {

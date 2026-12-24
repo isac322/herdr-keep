@@ -14312,8 +14312,13 @@ export function widenedCleanup(scope: string | null, edit: ScopeEdit): WidenedSc
   for (const target of [LOCAL_SCOPE_ID, ...remoteScopeNames()]) {
     const own = getScopeSettings(target);
     const was: CleanupSettings = { ...own, projectCleanupOverrides: projectsOf(own, target) };
-    const kept = Object.keys(ruleOf(after)).filter((sub) => hasScopeOverride(target, `worktreeCleanup.${sub}`));
-    const ownAction = hasScopeOverride(target, "settledThreadCleanupAction");
+    // The daemon drops a machine value equal to Fleet Common, so one that matches a queued Fleet edit follows it too.
+    const kept = Object.keys(ruleOf(after)).filter(
+      (sub) => hasScopeOverride(target, `worktreeCleanup.${sub}`) && ruleOf(was)[sub] !== ruleOf(before)[sub]
+    );
+    const ownAction =
+      hasScopeOverride(target, "settledThreadCleanupAction") &&
+      was.settledThreadCleanupAction !== before.settledThreadCleanupAction;
     const now: CleanupSettings = {
       worktreeCleanup: {
         ...ruleOf(after),
