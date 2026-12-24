@@ -311,12 +311,9 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(nodeProps(findById(stTree2, "set-body-scroll-storage").node)?.track_scroll, stHandle);
 
         // Measure & toggle first per-project cleanup override while open->inherit->custom
-        assert.ok(!collectIds(stTree2).includes("pcmode-0-custom"), "A closed project row builds no controls");
-        clickElement(stTree2, "pc-proj-0-toggle");
-        const stTreeOpen = stAView.render(stACx);
-        const pcRevId = collectIds(stTreeOpen).find((id) => id.startsWith("set-pc-reveal-") && !id.endsWith("-inner"));
+        const pcRevId = collectIds(stTree2).find((id) => id.startsWith("set-pc-reveal-") && !id.endsWith("-inner"));
         assert.ok(pcRevId, "Storage tab mounts per-project animatedReveal");
-        nodeHandler(findById(stTreeOpen, `${pcRevId}-inner`).node, "size_change")({ width: 560, height: 270 }, stACx);
+        nodeHandler(findById(stTree2, `${pcRevId}-inner`).node, "size_change")({ width: 560, height: 270 }, stACx);
         const stTree3 = stAView.render(stACx);
         assert.equal(
           nodeProps(findById(stTree3, pcRevId).node)?.h,
@@ -857,7 +854,6 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           undefined,
           "24 (E1): Run cleanup disabled when all rules are off"
         );
-        clickElement(perfView.render(perfCx), "pc-proj-0-toggle");
         clickElement(perfView.render(perfCx), "pcmode-0-custom");
         clickElement(perfView.render(perfCx), "pc-mrg-0");
         assert.equal(

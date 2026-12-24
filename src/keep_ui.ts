@@ -4129,20 +4129,16 @@ export function zedEmpty(
 
 /**
  * A tile that turns a setting on. One choice of several: the chosen one has the `selected` fill, and
- * its title and check are `accentText`. `multi`, for tiles that are on independently: the tile stays
- * plain and carries a `zedCheckbox`.
+ * its title and check are `accentText`.
  */
 export function zedTile(
   c: ThemePalette,
   el: Element,
-  { on, multi = false, ...spec }: Omit<ZedInteractiveSpec, "selected" | "checked"> & { on: boolean; multi?: boolean }
+  { on, ...spec }: Omit<ZedInteractiveSpec, "selected" | "checked"> & { on: boolean }
 ): Element {
-  const filled = on && !multi;
   return zedInteractive(
-    el
-      .bg(filled ? c.selected : c.popover)
-      .when(!filled && spec.enabled !== false, (x) => x.hover((sh) => sh.bg(c.hover))),
-    { role: multi ? "toggle" : "button", ...spec, selected: on, ...(multi ? { checked: on } : {}) }
+    el.bg(on ? c.selected : c.popover).when(!on && spec.enabled !== false, (x) => x.hover((sh) => sh.bg(c.hover))),
+    { ...spec, selected: on }
   );
 }
 

@@ -4467,7 +4467,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         "28e: keep-settings System renders set-card-handoff"
       );
       const storage28 = () => st28.view.renderStorageTab(core.C(), core.getSettings(), st28.cx);
-      clickElement(storage28(), "pc-proj-0-toggle");
       assert.ok(
         collectIds(storage28()).includes("pc-handoff-mode-0-inherit"),
         "28e: keep-settings Storage Project Rules renders per-project handoff override"

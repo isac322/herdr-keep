@@ -2451,12 +2451,6 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           assert.deepEqual(params.patch.projectGitAutoFetchOverrides[alphaKey], expected ?? undefined);
         };
 
-        const closed = render();
-        const cardText = collectText(findById(closed, "set-card-project-rules").node);
-        for (const key of ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"]) {
-          assert.equal(cardText.filter((text) => text === core.t(key)).length, 1, "One header row names each column");
-        }
-        for (const id of collectIds(closed).filter((x) => /^pc-proj-\d+-toggle$/.test(x))) clickElement(closed, id);
         const tree = render();
         assert.ok(collectText(tree).includes("old-repo"), "Orphan auto-fetch overrides remain editable");
         selected(tree, "git-auto-fetch-7");
@@ -2495,7 +2489,6 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         view.targetMachine = peer;
         clickElement(render(), "git-auto-fetch-15");
         assert.deepEqual(latestMutation().params, { machine: peer, patch: { gitAutoFetchMinutes: 15 } });
-        clickElement(render(), "pc-proj-0-toggle");
         clickElement(render(), "pc-fetch-mode-0-off");
         assert.deepEqual(latestMutation().params, {
           machine: peer,

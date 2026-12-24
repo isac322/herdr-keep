@@ -88,7 +88,6 @@ import {
   zedEmpty,
   zedMenuRow,
   zedNotice,
-  zedCheckbox,
   zedTile,
   zedMenuList,
   zedFloatCard,
@@ -209,23 +208,20 @@ const AUTOMATION_OVERRIDE_KEYS = [
 
 const STORAGE_OVERRIDE_KEYS = ["gitAutoFetchMinutes", "projectsBaseDir", "worktreeBaseDir", "scratchBaseDir"] as const;
 
+/** The layout before any preset is picked. It has no card: a button in the section head restores it. */
+const SIDEBAR_DEFAULT_PATCH = {
+  uxGroupAttention: DEFAULT_SETTINGS.uxGroupAttention,
+  uxHighlightNeedsYou: DEFAULT_SETTINGS.uxHighlightNeedsYou,
+  sidebarWorkingShelfEnabled: DEFAULT_SETTINGS.sidebarWorkingShelfEnabled,
+  boringSidebarEnabled: DEFAULT_SETTINGS.boringSidebarEnabled,
+  boringSidebarMultilineRows: DEFAULT_SETTINGS.boringSidebarMultilineRows,
+  uxCompactRows: DEFAULT_SETTINGS.uxCompactRows,
+  uxCompactShelfRows: DEFAULT_SETTINGS.uxCompactShelfRows,
+  uxQuietChrome: DEFAULT_SETTINGS.uxQuietChrome,
+  uxSelectionStyle: DEFAULT_SETTINGS.uxSelectionStyle,
+};
+
 const SIDEBAR_PRESETS = [
-  {
-    id: "default",
-    titleKey: "settings.presetSidebarDefaultTitle",
-    subKey: "settings.presetSidebarDefaultSub",
-    patch: {
-      uxGroupAttention: DEFAULT_SETTINGS.uxGroupAttention,
-      uxHighlightNeedsYou: DEFAULT_SETTINGS.uxHighlightNeedsYou,
-      sidebarWorkingShelfEnabled: DEFAULT_SETTINGS.sidebarWorkingShelfEnabled,
-      boringSidebarEnabled: DEFAULT_SETTINGS.boringSidebarEnabled,
-      boringSidebarMultilineRows: DEFAULT_SETTINGS.boringSidebarMultilineRows,
-      uxCompactRows: DEFAULT_SETTINGS.uxCompactRows,
-      uxCompactShelfRows: DEFAULT_SETTINGS.uxCompactShelfRows,
-      uxQuietChrome: DEFAULT_SETTINGS.uxQuietChrome,
-      uxSelectionStyle: DEFAULT_SETTINGS.uxSelectionStyle,
-    },
-  },
   {
     id: "inbox",
     titleKey: "settings.presetSidebarInboxTitle",
@@ -860,8 +856,8 @@ const LC_ACTIONS: Record<string, readonly [string, string]> = {
   worktree_only: ["settings.wcActWtOnly", "settings.lcOutcomeWorktree"],
 };
 
-/** Between settings sections. At the usual window sizes it leaves the bottom edge clear of a line of text. */
-const SECTION_GAP = 20;
+/** Between settings sections. */
+const SECTION_GAP = 12;
 /** Tallest the settings dialog gets: the lifecycle graph and a pane under it need more than `UI.dialogH`. */
 const SETTINGS_DIALOG_MAX_H = 1000;
 /** The tab bar with its bottom line. */
@@ -920,9 +916,9 @@ const SEARCH_SECTION_TITLE: Record<string, string> = {
   "set-host-utility-bar": "settings.cardHostTitle",
 };
 
-const AGENT_TILE_H = 44;
+const AGENT_TILE_H = 58;
+const PROJECT_ICON = 22;
 const HO_ADV = "set-ho-adv";
-const AG_MISSING = "set-ag-missing";
 
 function searchEntries(): SearchEntry[] {
   const d = (section: string, row: string | null, key: string, desc: string | null, alias: string | null = null) => ({
@@ -973,16 +969,17 @@ function searchEntries(): SearchEntry[] {
   const HO = "set-card-handoff";
   return [
     d(SM, null, "cardSidebarModeTitle", "cardSidebarModeSub", "aliasSidebarMode"),
+    d(SM, null, "presetSidebarDefaultTitle", "presetSidebarDefaultSub", "aliasSidebarMode"),
     ...SIDEBAR_PRESETS.map((p) => ({
       ...d(SM, null, "", null, "aliasSidebarMode"),
       title: p.titleKey,
       desc: p.subKey,
     })),
-    d(AP, "set-appearance", "appearanceTitle", null, "aliasAppearance"),
-    d(AP, "set-language", "languageTitle", null, "aliasLanguage"),
+    d(AP, "set-appearance", "appearanceTitle", "appearanceDesc", "aliasAppearance"),
+    d(AP, "set-language", "languageTitle", "languageDesc", "aliasLanguage"),
     d(AP, "set-fav", "favTitle", "favDesc", "aliasFav"),
     d(AP, "set-subtabs-placement", "subtabsPlacementTitle", "subtabsPlacementDesc", "aliasFileOpen"),
-    d(AP, "set-file-open-mode", "fileOpenModeTitle", null, "aliasFileOpen"),
+    d(AP, "set-file-open-mode", "fileOpenModeTitle", "fileOpenModeDesc", "aliasFileOpen"),
     d(SO, "set-boring", "boringTitle", "boringDesc", "aliasGrouping"),
     d(SO, "set-pgroup", "pgroupTitle", "pgroupDesc", "aliasGrouping"),
     d(SO, "set-boring-ml", "mlTitle", "mlDesc", "aliasDensity"),
@@ -1029,7 +1026,7 @@ function searchEntries(): SearchEntry[] {
     { ...sy("set-card-machines", null, "", null, "aliasMachines"), title: "projectHome.addMachine" },
     sy(HO, null, "cardHandoffTitle", null, "aliasHandoff"),
     sy(HO, "set-ho-mode", "handoffMode", "handoffModeDesc", "aliasHandoff"),
-    sy(HO, "set-ho-disp", "handoffDisposition", null, "aliasHandoff"),
+    sy(HO, "set-ho-disp", "handoffDisposition", "handoffDispositionDesc", "aliasHandoff"),
     sy(HO, "set-ho-scope", "handoffCodeScope", "handoffCodeScopeDesc", "aliasHandoff", HO_ADV),
     sy(HO, "set-ho-cross-agent", "handoffCrossAgent", "handoffCrossAgentDesc", "aliasAgents", HO_ADV),
     sy(HO, "set-ho-gitignored", "handoffGitignoredPolicy", "handoffGitignoredDesc", "aliasHandoff", HO_ADV),
@@ -1818,35 +1815,32 @@ export default class KeepSettings extends View {
     return formatHostLabel(scope);
   }
 
-  /** One settings section: its title on the page, its rows in a card under it. */
+  /** One settings section: a card headed by its icon, title and description, with its rows below. */
   section(
     c: ThemePalette,
     {
       id,
+      icon,
+      tone = "blue",
       title,
-      hint = "",
+      hint,
       rightEl = null,
-      note = null,
-      bodyEl = null,
-      banner = null,
-      grouped = true,
+      bodyEl,
+      footerEl = null,
       collapse = null,
     }: {
       id: string;
+      icon: string;
+      tone?: ToneKind;
       title: string;
-      hint?: string | Element;
-      /** Buttons at the end of the title. */
+      hint: string;
+      /** Status and controls at the end of the head. */
       rightEl?: Element | null;
-      /** Plain text in their place. */
-      note?: Element | null;
       /** A section that folds passes a function, so Tab skips its controls while it is closed. */
-      bodyEl?: Element | (() => Element) | null;
-      /** Notices about the machine it applies to, between the title and the card. */
-      banner?: Element | null;
-      /** False when the body is a set of cards itself. */
-      grouped?: boolean;
+      bodyEl: Element | (() => Element);
+      footerEl?: Element | null;
       /**
-       * An advanced section folds to its title: `summary` stands beside it while folded, and
+       * An advanced section folds to its head: `summary` replaces the description while folded, and
        * `initial` is the open state the first time the section shows in this dialog.
        */
       collapse?: { summary: string; initial: boolean } | null;
@@ -1854,25 +1848,46 @@ export default class KeepSettings extends View {
   ): Element {
     if (collapse && !(id in this._open)) this._open[id] = collapse.initial;
     const open = !collapse || this._open[id];
-    const body = () => {
-      const el = typeof bodyEl === "function" ? bodyEl() : bodyEl!;
-      return grouped ? card(c, el) : el;
-    };
-    const chevron = () =>
-      svg(I(open ? "chevron-down" : "chevron-right"))
-        .size(UI.iconSm)
-        .flex_none()
-        .text_color(c.muted);
-    const head = this.sectionHead(
-      c,
-      title,
-      collapse && !open ? collapse.summary : hint,
-      collapse ? chevron() : (rightEl ?? note),
-      rightEl !== null
-    );
+    const body = () => card(c, typeof bodyEl === "function" ? bodyEl() : bodyEl);
+    const head = h_flex()
+      .w_full()
+      .px(UI.inset)
+      .py(6)
+      .gap(10)
+      .items_center()
+      .bg(c.chrome)
+      .when(open, (el) => el.border_b(1).border_color(c.borderSubtle))
+      .child(this.sectionIcon(c, icon, tone))
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(2)
+          .child(flexTruncateText(title, { size: UI.fsControl, weight: "semibold", color: c.fg, flex: false }))
+          .child(
+            div()
+              .text_size(UI.fsSub)
+              .text_color(c.dim)
+              .child(collapse && !open ? collapse.summary : hint)
+          )
+      )
+      .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().gap(8).items_center().child(rightEl!)))
+      .when(Boolean(collapse), (el) =>
+        el
+          .hover((sh) => sh.bg(c.hover))
+          .child(
+            svg(I(open ? "chevron-down" : "chevron-right"))
+              .size(UI.iconSm)
+              .flex_none()
+              .text_color(c.muted)
+          )
+      );
     return v_flex()
       .id(id)
       .w_full()
+      .border_1()
+      .border_color(c.borderSubtle)
+      .overflow_hidden()
       .child(
         collapse
           ? zedDisclosureHeader(head, {
@@ -1886,12 +1901,24 @@ export default class KeepSettings extends View {
             })
           : head
       )
-      .when(Boolean(banner), (el) => el.child(banner!))
-      .when(Boolean(bodyEl), (el) =>
+      .child(
+        collapse
+          ? zedDisclosureBody(open, () => this.animatedReveal(`${id}-body`, open, body()), `${id}-toggle`)
+          : body()
+      )
+      .when(Boolean(footerEl), (el) =>
         el.child(
-          collapse
-            ? zedDisclosureBody(open, () => this.animatedReveal(`${id}-body`, open, body()), `${id}-toggle`)
-            : body()
+          h_flex()
+            .w_full()
+            .px(UI.inset)
+            .py(8)
+            .gap(10)
+            .items_center()
+            .justify_between()
+            .bg(c.chrome)
+            .border_t(1)
+            .border_color(c.borderSubtle)
+            .child(footerEl!)
         )
       );
   }
@@ -2310,11 +2337,9 @@ export default class KeepSettings extends View {
   }
 
   getActiveSidebarPreset(s: KeepSettingsData): string | null {
-    for (const p of SIDEBAR_PRESETS) {
-      const ok = Object.entries(p.patch).every(([k, v]) => s[k] === v);
-      if (ok) return p.id;
-    }
-    return null;
+    const matches = (patch: Record<string, any>) => Object.entries(patch).every(([k, v]) => s[k] === v);
+    if (matches(SIDEBAR_DEFAULT_PATCH)) return "default";
+    return SIDEBAR_PRESETS.find((p) => matches(p.patch))?.id ?? null;
   }
 
   getActivePolicyPreset(ms: KeepSettingsData): string | null {
@@ -2376,7 +2401,6 @@ export default class KeepSettings extends View {
     ];
 
     const rows: Record<typeof id, () => Element[]> = {
-      default: () => [open({ card: true }), waits({ card: true }), ...shelf(40, 30)],
       inbox: () => [attention(), waits({ card: true, fill: true }), open({ card: true }), ...shelf(40)],
       projects: () => [
         attention(),
@@ -2436,18 +2460,6 @@ export default class KeepSettings extends View {
       );
   }
 
-  /** Four choice cards in one row, or in two rows of two. */
-  pairedCards(cards: Element[], narrow: boolean): Element {
-    const pair = (from: number) => {
-      const row = h_flex()
-        .gap(10)
-        .items_stretch()
-        .children(cards.slice(from, from + 2));
-      return narrow ? row.w_full() : row.flex_1().min_w(0);
-    };
-    return (narrow ? v_flex() : h_flex()).w_full().gap(10).child(pair(0)).child(pair(2));
-  }
-
   renderDisplayTab(c: ThemePalette, s: KeepSettingsData): Element {
     return sectionsColumn(this.displaySections(c, s));
   }
@@ -2461,61 +2473,236 @@ export default class KeepSettings extends View {
 
     const sidebarModeCard = this.section(c, {
       id: "set-card-sidebar-mode",
+      icon: "sidebar",
       title: t("settings.cardSidebarModeTitle"),
       hint: t("settings.cardSidebarModeSub"),
-      rightEl: activeSidebarPreset
-        ? null
-        : zedPill(c, {
-            id: "set-preset-sidebar-state",
-            label: t("settings.presetSidebarCustom"),
-            size: "xs",
-          }),
-      grouped: false,
-      bodyEl: this.pairedCards(
-        SIDEBAR_PRESETS.map((p) => {
-          const on = activeSidebarPreset === p.id;
-          return zedTile(
-            c,
-            v_flex()
-              .relative()
-              .flex_1()
-              .min_w(0)
-              .p(8)
-              .gap(8)
-              .child(this.renderMiniSidebarPreview(c, p.id))
-              .child(
-                v_flex()
-                  .w_full()
-                  .gap(1)
-                  .child(
-                    h_flex()
-                      .w_full()
-                      .gap(6)
-                      .items_center()
-                      .child(
-                        flexTruncateText(t(p.titleKey), {
-                          size: UI.fsControl,
-                          weight: on ? "semibold" : "medium",
-                          color: on ? c.accentText : c.fg,
-                        })
-                      )
-                      .when(on, (el) => el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText)))
-                  )
-                  .child(flexTruncateText(t(p.subKey), { size: UI.fsSub, color: c.dim, flex: false }))
-              ),
-            {
-              id: `set-preset-sidebar-${p.id}`,
-              on,
-              label: t(p.titleKey),
+      // The cards show a chosen preset. The default and a mix of values have no card, so the head names them.
+      rightEl: h_flex()
+        .gap(8)
+        .items_center()
+        .when(activeSidebarPreset === "default" || !activeSidebarPreset, (el) =>
+          el.child(
+            zedPill(c, {
+              id: "set-preset-sidebar-state",
+              label: t(activeSidebarPreset ? "settings.presetSidebarDefaultTitle" : "settings.presetSidebarCustom"),
+              size: "xs",
+            })
+          )
+        )
+        .when(activeSidebarPreset !== "default", (el) =>
+          el.child(
+            zedBtn(c, {
+              id: "set-preset-sidebar-default",
+              label: t("common.resetToDefault"),
+              icon: "rotate-ccw",
               onClick: (_e, c2) => {
-                updateSettings(p.patch);
+                updateSettings(SIDEBAR_DEFAULT_PATCH);
                 c2.notify();
               },
+            })
+          )
+        ),
+      bodyEl: h_flex()
+        .w_full()
+        .p(UI.inset)
+        .gap(10)
+        .items_stretch()
+        .children(
+          SIDEBAR_PRESETS.map((p) => {
+            const on = activeSidebarPreset === p.id;
+            return zedTile(
+              c,
+              v_flex()
+                .relative()
+                .flex_1()
+                .min_w(0)
+                .p(8)
+                .gap(8)
+                .child(this.renderMiniSidebarPreview(c, p.id))
+                .child(
+                  v_flex()
+                    .w_full()
+                    .gap(1)
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .gap(6)
+                        .items_center()
+                        .child(
+                          flexTruncateText(t(p.titleKey), {
+                            size: UI.fsControl,
+                            weight: on ? "semibold" : "medium",
+                            color: on ? c.accentText : c.fg,
+                          })
+                        )
+                        .when(on, (el) =>
+                          el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText))
+                        )
+                    )
+                    .child(flexTruncateText(t(p.subKey), { size: UI.fsSub, color: c.dim, flex: false }))
+                ),
+              {
+                id: `set-preset-sidebar-${p.id}`,
+                on,
+                label: t(p.titleKey),
+                onClick: (_e, c2) => {
+                  updateSettings(p.patch);
+                  c2.notify();
+                },
+              }
+            ).when(!on, (el) => el.bg(c.chrome));
+          })
+        ),
+    });
+
+    const appearanceCard = this.section(c, {
+      id: "set-card-appearance",
+      icon: "palette",
+      tone: "violet",
+      title: t("settings.cardAppearanceTitle"),
+      hint: t("settings.cardAppearanceSub"),
+      bodyEl: v_flex()
+        .w_full()
+        .gap(0)
+        .child(
+          this.row(
+            c,
+            "set-appearance",
+            t("settings.appearanceTitle"),
+            t("settings.appearanceDesc"),
+            zedSeg(
+              c,
+              "appearance",
+              [
+                { value: "system", label: t("lang.system") },
+                { value: "dark", label: t("settings.appearanceDark") },
+                { value: "light", label: t("settings.appearanceLight") },
+              ],
+              appearance,
+              (v, c2) => {
+                c2.spawn(async (c3) => {
+                  await setHerdrAppearance(v);
+                  c3.notify();
+                });
+              }
+            ),
+            {
+              highlightNeeds: hl,
+              resetAction:
+                appearance !== "system"
+                  ? (_e, c2) => {
+                      c2.spawn(async (c3) => {
+                        await setHerdrAppearance("system");
+                        c3.notify();
+                      });
+                    }
+                  : null,
             }
-          );
-        }),
-        settingsDialogW() < 760
-      ),
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-language",
+            t("settings.languageTitle"),
+            t("settings.languageDesc"),
+            zedSeg(
+              c,
+              "lang",
+              [
+                { value: "system", label: t("lang.system") },
+                { value: "en", label: t("lang.en") },
+                { value: "ko", label: t("lang.ko") },
+              ],
+              getLanguageSetting(),
+              (v) => updateSettings({ language: v })
+            ),
+            {
+              highlightNeeds: hl,
+              resetAction:
+                getLanguageSetting() !== DEFAULT_SETTINGS.language ? () => resetSettingKey("language") : null,
+            }
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-fav",
+            t("settings.favTitle"),
+            t("settings.favDesc"),
+            zedSwitch(
+              c,
+              "set-fav",
+              s.showRepoFavicons !== false,
+              () => updateSettings({ showRepoFavicons: !(s.showRepoFavicons !== false) }),
+              { label: t("settings.favTitle") }
+            ),
+            {
+              highlightNeeds: hl,
+              resetAction:
+                (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons
+                  ? () => resetSettingKey("showRepoFavicons")
+                  : null,
+            }
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-subtabs-placement",
+            t("settings.subtabsPlacementTitle"),
+            t("settings.subtabsPlacementDesc"),
+            zedSeg(
+              c,
+              "set-subtabs-placement-seg",
+              [
+                { value: "auto", label: t("settings.subtabsPlacementAuto") },
+                { value: "header", label: t("settings.subtabsPlacementHeader") },
+                { value: "overlay", label: t("settings.subtabsPlacementOverlay") },
+              ],
+              s.subtabsPlacement === "header" || s.subtabsPlacement === "overlay" ? s.subtabsPlacement : "auto",
+              (v: string) =>
+                updateSettings({
+                  subtabsPlacement: v === "header" || v === "overlay" ? v : "auto",
+                })
+            ),
+            {
+              highlightNeeds: hl,
+              resetAction:
+                (s.subtabsPlacement || "auto") !== DEFAULT_SETTINGS.subtabsPlacement
+                  ? () => resetSettingKey("subtabsPlacement")
+                  : null,
+            }
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-file-open-mode",
+            t("settings.fileOpenModeTitle"),
+            t("settings.fileOpenModeDesc"),
+            zedSeg(
+              c,
+              "set-file-open-mode-seg",
+              [
+                { value: "full", label: t("settings.fileOpenModeFull") },
+                { value: "split", label: t("settings.fileOpenModeSplit") },
+              ],
+              s.fileOpenMode === "split" ? "split" : "full",
+              (v: string) =>
+                updateSettings({
+                  fileOpenMode: v === "split" ? "split" : "full",
+                })
+            ),
+            {
+              highlightNeeds: hl,
+              resetAction:
+                (s.fileOpenMode || "full") !== DEFAULT_SETTINGS.fileOpenMode
+                  ? () => resetSettingKey("fileOpenMode")
+                  : null,
+            }
+          )
+        ),
     });
 
     const needsGrouping = () =>
@@ -2527,7 +2714,9 @@ export default class KeepSettings extends View {
             .child(`· ${t("settings.needsGrouping")}`);
     const sidebarOrgCard = this.section(c, {
       id: "set-card-sidebar-org",
+      icon: "sidebar",
       title: t("settings.cardSidebarOrgTitle"),
+      hint: t("settings.cardSidebarOrgSub"),
       bodyEl: v_flex()
         .w_full()
         .gap(0)
@@ -2696,7 +2885,10 @@ export default class KeepSettings extends View {
     };
     const visualCard = this.section(c, {
       id: "set-card-visual-density",
+      icon: "eye",
+      tone: "violet",
       title: t("settings.cardVisualDensityTitle"),
+      hint: t("settings.cardVisualDensitySub"),
       collapse: foldOf([
         ["settings.attnTitle", "uxGroupAttention"],
         ["settings.hlTitle", "uxHighlightNeedsYou"],
@@ -2823,156 +3015,12 @@ export default class KeepSettings extends View {
           ),
     });
 
-    const appearanceCard = this.section(c, {
-      id: "set-card-appearance",
-      title: t("settings.cardAppearanceTitle"),
-      bodyEl: v_flex()
-        .w_full()
-        .gap(0)
-        .child(
-          this.row(
-            c,
-            "set-appearance",
-            t("settings.appearanceTitle"),
-            null,
-            zedSeg(
-              c,
-              "appearance",
-              [
-                { value: "system", label: t("lang.system") },
-                { value: "dark", label: t("settings.appearanceDark") },
-                { value: "light", label: t("settings.appearanceLight") },
-              ],
-              appearance,
-              (v, c2) => {
-                c2.spawn(async (c3) => {
-                  await setHerdrAppearance(v);
-                  c3.notify();
-                });
-              }
-            ),
-            {
-              highlightNeeds: hl,
-              resetAction:
-                appearance !== "system"
-                  ? (_e, c2) => {
-                      c2.spawn(async (c3) => {
-                        await setHerdrAppearance("system");
-                        c3.notify();
-                      });
-                    }
-                  : null,
-            }
-          )
-        )
-        .child(
-          this.row(
-            c,
-            "set-language",
-            t("settings.languageTitle"),
-            null,
-            zedSeg(
-              c,
-              "lang",
-              [
-                { value: "system", label: t("lang.system") },
-                { value: "en", label: t("lang.en") },
-                { value: "ko", label: t("lang.ko") },
-              ],
-              getLanguageSetting(),
-              (v) => updateSettings({ language: v })
-            ),
-            {
-              highlightNeeds: hl,
-              resetAction:
-                getLanguageSetting() !== DEFAULT_SETTINGS.language ? () => resetSettingKey("language") : null,
-            }
-          )
-        )
-        .child(
-          this.row(
-            c,
-            "set-fav",
-            t("settings.favTitle"),
-            t("settings.favDesc"),
-            zedSwitch(
-              c,
-              "set-fav",
-              s.showRepoFavicons !== false,
-              () => updateSettings({ showRepoFavicons: !(s.showRepoFavicons !== false) }),
-              { label: t("settings.favTitle") }
-            ),
-            {
-              highlightNeeds: hl,
-              resetAction:
-                (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons
-                  ? () => resetSettingKey("showRepoFavicons")
-                  : null,
-            }
-          )
-        )
-        .child(
-          this.row(
-            c,
-            "set-subtabs-placement",
-            t("settings.subtabsPlacementTitle"),
-            t("settings.subtabsPlacementDesc"),
-            zedSeg(
-              c,
-              "set-subtabs-placement-seg",
-              [
-                { value: "auto", label: t("settings.subtabsPlacementAuto") },
-                { value: "header", label: t("settings.subtabsPlacementHeader") },
-                { value: "overlay", label: t("settings.subtabsPlacementOverlay") },
-              ],
-              s.subtabsPlacement === "header" || s.subtabsPlacement === "overlay" ? s.subtabsPlacement : "auto",
-              (v: string) =>
-                updateSettings({
-                  subtabsPlacement: v === "header" || v === "overlay" ? v : "auto",
-                })
-            ),
-            {
-              highlightNeeds: hl,
-              resetAction:
-                (s.subtabsPlacement || "auto") !== DEFAULT_SETTINGS.subtabsPlacement
-                  ? () => resetSettingKey("subtabsPlacement")
-                  : null,
-            }
-          )
-        )
-        .child(
-          this.row(
-            c,
-            "set-file-open-mode",
-            t("settings.fileOpenModeTitle"),
-            null,
-            zedSeg(
-              c,
-              "set-file-open-mode-seg",
-              [
-                { value: "full", label: t("settings.fileOpenModeFull") },
-                { value: "split", label: t("settings.fileOpenModeSplit") },
-              ],
-              s.fileOpenMode === "split" ? "split" : "full",
-              (v: string) =>
-                updateSettings({
-                  fileOpenMode: v === "split" ? "split" : "full",
-                })
-            ),
-            {
-              highlightNeeds: hl,
-              resetAction:
-                (s.fileOpenMode || "full") !== DEFAULT_SETTINGS.fileOpenMode
-                  ? () => resetSettingKey("fileOpenMode")
-                  : null,
-            }
-          )
-        ),
-    });
-
     const safetyCard = this.section(c, {
       id: "set-card-terminal-safety",
+      icon: "alert-triangle",
+      tone: "blocked",
       title: t("settings.cardTerminalSafetyTitle"),
+      hint: t("settings.cardTerminalSafetySub"),
       collapse: foldOf([
         ["settings.fileLinksTitle", "openFileLinksInPanel"],
         ["settings.cunpinTitle", "confirmThreadUnpin"],
@@ -3005,7 +3053,7 @@ export default class KeepSettings extends View {
               }
             )
           )
-          .child(this.cardSubhead(c, { label: t("settings.subheadConfirmActions") }))
+          .child(this.cardSubhead(c, { label: t("settings.subheadConfirmActions"), bg: c.chrome }))
           .child(
             this.row(
               c,
@@ -3094,8 +3142,8 @@ export default class KeepSettings extends View {
 
     // Everyday choices first, the folded advanced cards last.
     return [
-      ["set-card-appearance", appearanceCard],
       ["set-card-sidebar-mode", sidebarModeCard],
+      ["set-card-appearance", appearanceCard],
       ["set-card-sidebar-org", sidebarOrgCard],
       ["set-card-visual-density", visualCard],
       ["set-card-terminal-safety", safetyCard],
@@ -3763,26 +3811,20 @@ export default class KeepSettings extends View {
   }
 
   /** A title on the page with its hint: one line height for both, so their text shares a baseline. */
-  sectionHead(
-    c: ThemePalette,
-    title: string,
-    hint: string | Element,
-    trailing: Element | null = null,
-    buttons = trailing !== null
-  ): Element {
+  sectionHead(c: ThemePalette, title: string, hint: string, trailing: Element | null): Element {
     return (
       h_flex()
         .w_full()
         .min_h(UI.ctlH)
         // Filled buttons need more room over the card than a line of text.
-        .mb(buttons ? 8 : 4)
+        .mb(trailing ? 8 : 4)
         .gap(10)
         .items_center()
         .line_height(`${UI.fsTitle + 5}px`)
         .child(
           div().flex_none().text_size(UI.fsTitle).font_semibold().text_color(c.fg).whitespace_nowrap().child(title)
         )
-        .child(typeof hint === "string" ? flexTruncateText(hint, { size: UI.fsSub, color: c.dim }) : hint)
+        .child(flexTruncateText(hint, { size: UI.fsSub, color: c.dim }))
         .when(Boolean(trailing), (el) => el.child(trailing!))
     );
   }
@@ -5076,9 +5118,10 @@ export default class KeepSettings extends View {
     // Without its own values a machine shows a note here while only overrides are listed.
     const pathsCard = this.section(c, {
       id: "set-card-paths-git",
+      icon: "folder-open",
       title: t("settings.cardPathsGitTitle"),
+      hint: t("settings.cardPathsGitSub"),
       rightEl: this.renderTabScope(c),
-      banner: this.bannerReveal("set-st-banners", [scopeBanner, offlineBanner].filter(Boolean) as Element[]),
       bodyEl: pathsRows.length
         ? v_flex().w_full().gap(0).children(pathsRows)
         : this.renderScopeEmpty(c, t("settings.scopeEmptyStorage")),
@@ -5162,6 +5205,27 @@ export default class KeepSettings extends View {
     const pcInheritLabel = t("settings.pcInherit");
     const pcCustomLabel = t("settings.pcCustom");
     const onOff = (on: boolean) => t(on ? "settings.lcOn" : "settings.lcOff");
+    const hoModeLabel: Record<string, string> = {
+      auto: t("settings.handoffModeAutoShort"),
+      native_only: t("settings.handoffModeNativeShort"),
+      handoff_only: t("settings.handoffModeHandoffShort"),
+      offline_summary: t("settings.handoffModeOfflineShort"),
+    };
+    // `inherited` is what Default stands for on the machine of the project.
+    const ruleGroup = (id: string, label: string, inherited: string, control: Element) =>
+      v_flex()
+        .id(id)
+        .tooltip(`${pcInheritLabel}: ${inherited}`)
+        .flex_none()
+        .gap(4)
+        .child(div().text_size(UI.fsSub).text_color(c.muted).child(label))
+        .child(control);
+    // The rows of a custom rule start under the project name, on the tone of a card's head.
+    const editor = () =>
+      v_flex()
+        .w_full()
+        .bg(c.chrome)
+        .pl(PROJECT_ICON + 10);
     const projWarnNeverLabel = t("settings.projWarnNever");
     const projResetTip = t("settings.projReset");
     const ruleModeOpts = [
@@ -5173,98 +5237,29 @@ export default class KeepSettings extends View {
       { value: "inherit", label: pcInheritLabel },
       { value: "custom", label: pcCustomLabel },
     ];
-    // While no project has an override, one column says so. The first one brings a column per setting, in
-    // which every project shows its values.
-    const pcAnyOwn = customProjCount > 0;
-    const pcNarrow = settingsDialogW() < 700;
-    const pcColW = pcNarrow ? [84, 84, 84] : [124, 124, 148];
-    const pcColsW = pcColW[0] + pcColW[1] + pcColW[2];
-    const pcColumns = ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"];
-    const pcHead = h_flex()
-      .w_full()
-      .h(UI.sectionHeadH)
-      // Starts over the project names: chevron, icon and two gaps in.
-      .pl(UI.inset + UI.iconSm + 8 + 22 + 8)
-      .pr(UI.inset)
-      .relative()
-      .child(topRule(c))
-      .items_center()
-      .child(flexTruncateText(t("common.project"), { size: UI.fsSub, color: c.muted }))
-      .children(
-        (pcAnyOwn ? pcColumns : ["settings.pcOverrides"]).map((key, i) =>
-          div()
-            .flex_none()
-            .w(pcAnyOwn ? pcColW[i] : pcColsW)
-            .pl(8)
-            .flex()
-            .justify_end()
-            .child(flexTruncateText(t(key), { size: UI.fsSub, color: c.muted, flex: false }))
-        )
-      );
-    // An inherited value stays muted, so an override stands out.
-    const pcValues = (idx: number, cells: Array<{ value: string; own: boolean }>) => {
-      const text = (value: string, own: boolean) =>
-        flexTruncateText(value, { size: UI.fsControl, color: own ? c.fg : c.dim, flex: false });
-      if (!pcAnyOwn) {
-        return div()
-          .id(`pc-proj-${idx}-none`)
-          .flex_none()
-          .w(pcColsW)
-          .flex()
-          .justify_end()
-          .tooltip(cells.map(({ value }, i) => `${t(pcColumns[i])}: ${value}`).join("\n"))
-          .child(text(t("settings.pcNoOverrides"), false));
-      }
-      return h_flex()
-        .flex_none()
-        .items_center()
-        .children(
-          cells.map(({ value, own }, i) =>
-            div()
-              .id(`pc-proj-${idx}-value-${i}`)
-              .flex_none()
-              .w(pcColW[i])
-              .pl(8)
-              .flex()
-              .justify_end()
-              .when(!own, (el) => el.tooltip(`${t("settings.pcInherit")}: ${value}`))
-              .child(text(value, own))
-          )
-        );
-    };
-    const hoModeLabel: Record<string, string> = {
-      auto: t("settings.handoffModeAutoShort"),
-      native_only: t("settings.handoffModeNativeShort"),
-      handoff_only: t("settings.handoffModeHandoffShort"),
-      offline_summary: t("settings.handoffModeOfflineShort"),
-    };
-
-    // Which machine a project is on only matters when the table mixes machines.
-    const severalScopes = projList.some((p) => p.scope !== projList[0].scope);
-
     const projCard = this.section(c, {
       id: "set-card-project-rules",
+      icon: "folder",
+      tone: "violet",
       title: t("settings.cardProjectRulesTitle"),
-      note:
+      hint: t("settings.cardProjectRulesSub"),
+      rightEl:
         customProjCount > 0
-          ? div()
-              .flex_none()
-              .text_size(UI.fsSub)
-              .text_color(c.muted)
-              .child(t("settings.scopeBadgeCustomCount", { count: customProjCount }))
+          ? zedPill(c, {
+              label: t("settings.scopeBadgeCustomCount", { count: customProjCount }),
+              tone: "accent",
+              size: "xs",
+            })
           : null,
       bodyEl:
         projList.length === 0
           ? v_flex()
               .w_full()
               .h(96)
-              .relative()
-              .child(topRule(c))
               .child(zedEmpty(c, { title: t("settings.pcEmpty") }))
           : v_flex()
               .w_full()
               .gap(0)
-              .child(pcHead)
               .children(
                 projList.map((proj, idx) => {
                   const pMs = this.getScopeSettingsCached(proj.scope);
@@ -5305,10 +5300,10 @@ export default class KeepSettings extends View {
                   const patchPho = (patch: Record<string, any>) =>
                     setPhoRule({ ...(rawHo && typeof rawHo === "object" ? rawHo : {}), ...patch });
 
-                  const openKey = `pc-${proj.ovKey}`;
-                  const open = Boolean(this._open[openKey]);
                   const hasOwn = cMode !== "inherit" || fMode !== "inherit" || hoProjMode !== "inherit";
-                  const item = v_flex()
+                  const pcRow = (idPrefix: string, title: string, control: Element) =>
+                    this.row(c, idPrefix, title, null, control, { bg: c.chrome });
+                  return v_flex()
                     .id(`pc-proj-${idx}`)
                     .w_full()
                     .relative()
@@ -5316,397 +5311,353 @@ export default class KeepSettings extends View {
                     .child(
                       h_flex()
                         .w_full()
-                        .relative()
+                        .px(UI.inset)
+                        .py(6)
+                        .gap(10)
                         .items_center()
+                        .justify_between()
+                        .flex_wrap()
                         .child(
-                          zedDisclosureHeader(
-                            h_flex()
-                              .flex_1()
-                              .min_w(0)
-                              .px(UI.inset)
-                              .py(6)
-                              .gap(8)
-                              .items_center()
-                              .hover((sh) => sh.bg(c.hover))
-                              .child(
-                                svg(I(open ? "chevron-down" : "chevron-right"))
-                                  .size(UI.iconSm)
-                                  .flex_none()
-                                  .text_color(c.muted)
-                              )
-                              .child(
-                                renderProjectIcon(proj.name, {
-                                  size: 22,
-                                  c,
-                                  color: proj.color || null,
-                                  faviconPath: proj.faviconPath || null,
-                                  faviconMachine: proj.faviconMachine || null,
-                                  icon: proj.icon || null,
-                                  seed: proj.seed || proj.name,
-                                  showFavicons: s.showRepoFavicons !== false,
-                                })
-                              )
-                              .child(
-                                v_flex()
-                                  .flex_1()
-                                  .min_w(0)
-                                  .pr(8)
-                                  .gap(2)
-                                  .child(
-                                    h_flex()
-                                      .gap(6)
-                                      .items_center()
-                                      .flex_wrap()
-                                      .child(div().text_size(UI.fsControl).text_color(c.fg).child(proj.name))
-                                      .when(severalScopes, (el) =>
-                                        el.child(zedPill(c, { label: proj.machineLabel, tone: "neutral", size: "xs" }))
-                                      )
-                                      .when(isNever, (el) =>
-                                        el.child(zedPill(c, { label: projWarnNeverLabel, tone: "error", size: "xs" }))
-                                      )
-                                  )
-                                  .child(
-                                    div()
-                                      .id(`pc-proj-${idx}-folder`)
-                                      .max_w_full()
-                                      .tooltip(proj.folder)
-                                      .child(
-                                        flexTruncateText(
-                                          shortFolder(proj.folder, proj.scope === LOCAL_SCOPE_ID ? null : proj.scope),
-                                          { size: UI.fsSub, color: c.dim, flex: false }
-                                        )
-                                      )
-                                  )
-                              )
-                              // Keeps the project text clear of the reset button.
-                              .when(hasOwn, (el) => el.child(div().w(24).flex_none()))
-                              .child(
-                                pcValues(idx, [
-                                  {
-                                    value:
-                                      cMode === "custom"
-                                        ? pcCustomLabel
-                                        : onOff(cMode === "inherit" && pWc.mode !== "off"),
-                                    own: cMode !== "inherit",
-                                  },
-                                  {
-                                    value:
-                                      fMode === "off" || (fMode === "inherit" && !pFetchDefault)
-                                        ? onOff(false)
-                                        : t("time.min", { n: fMin }),
-                                    own: fMode !== "inherit",
-                                  },
-                                  {
-                                    value: hoProjMode === "custom" ? pcCustomLabel : hoModeLabel[effHo.mode || "auto"],
-                                    own: hoProjMode !== "inherit",
-                                  },
-                                ])
-                              ),
-                            {
-                              id: `pc-proj-${idx}-toggle`,
-                              label: t(open ? "settings.discHide" : "settings.discShow", { name: proj.name }),
-                              expanded: open,
-                              onToggle: (c2) => {
-                                this._open[openKey] = !open;
-                                c2?.notify?.();
-                              },
-                            }
-                          )
-                        )
-                        .when(hasOwn, (el) =>
-                          el.child(
-                            div()
-                              .absolute()
-                              .top(0)
-                              .bottom(0)
-                              .right(UI.inset + pcColsW + 8)
-                              .flex()
-                              .items_center()
-                              .child(
-                                zedIconBtn(c, {
-                                  id: `pc-reset-${idx}`,
-                                  icon: "rotate-ccw",
-                                  tip: projResetTip,
-                                  size: "sm",
-                                  onClick: () => {
-                                    const own = { [proj.ovKey]: null };
-                                    updateScopeSettings(proj.scope, {
-                                      projectCleanupOverrides: own,
-                                      projectGitAutoFetchOverrides: own,
-                                      projectHandoffOverrides: own,
-                                    });
-                                  },
-                                })
-                              )
-                          )
-                        )
-                    );
-                  // Closed rows build no controls: a long project list stays cheap to render.
-                  if (!open) return item;
-                  const pcRow = (idPrefix: string, title: string, control: Element) =>
-                    this.row(c, idPrefix, title, null, control);
-                  // The controls start under the project name, so they read as part of its row.
-                  return item.child(
-                    v_flex()
-                      .w_full()
-                      .pl(UI.iconSm + 8 + 22 + 8)
-                      .child(
-                        pcRow(
-                          `pc-mode-${idx}`,
-                          t("settings.pcCleanup"),
-                          zedSeg(c, `pcmode-${idx}`, ruleModeOpts, cMode, (v) => {
-                            if (v === "inherit") setPcRule(null);
-                            else if (v === "off") setPcRule({ mode: "off" });
-                            else {
-                              // Start from the values in force: what waits behind a switched-off rule stays there.
-                              const base = pWc.mode === "custom" ? pWc : OFF_WORKTREE_CLEANUP_DEFAULTS;
-                              setPcRule({
-                                ...base,
-                                mode: "custom",
-                                worktreeKeepWhen:
-                                  base.worktreeKeepWhen === "never" ? "uncommitted-changes" : base.worktreeKeepWhen,
-                              });
-                            }
-                          })
-                        )
-                      )
-                      .child(
-                        this.animatedReveal(
-                          `set-pc-reveal-${proj.ovKey}`,
-                          cMode === "custom",
-                          cMode === "custom"
-                            ? v_flex()
-                                .w_full()
-                                .pl(12)
-                                .child(
-                                  this.row(
-                                    c,
-                                    `pc-keep-${idx}`,
-                                    t("settings.wcKeepTitle"),
-                                    null,
-                                    isNever
-                                      ? zedBtn(c, {
-                                          id: `pc-keep-restore-${idx}`,
-                                          label: t("settings.restoreSafeProtection"),
-                                          onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
-                                        })
-                                      : zedSeg(
-                                          c,
-                                          `pc-keep-${idx}`,
-                                          [
-                                            { value: "any-local-files", label: t("settings.wcKeepAny") },
-                                            { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
-                                            { value: "tracked-changes", label: t("settings.wcKeepTracked") },
-                                          ],
-                                          effC.worktreeKeepWhen || "uncommitted-changes",
-                                          (v) => patchPc({ worktreeKeepWhen: v })
-                                        ),
-                                    { warn: isNever }
-                                  )
-                                )
-                                .child(
-                                  this.row(
-                                    c,
-                                    `pc-act-${idx}`,
-                                    t("settings.lcActionTitle"),
-                                    t(LC_ACTIONS[pMs.settledThreadCleanupAction || "delete_thread"][1]),
-                                    div()
-                                      .text_size(UI.fsControl)
-                                      .text_color(c.fg)
-                                      .child(t(LC_ACTIONS[pMs.settledThreadCleanupAction || "delete_thread"][0]))
-                                  )
-                                )
-                                .child(
-                                  pcRow(
-                                    `pc-stld-${idx}`,
-                                    t("settings.wcStldTitle"),
-                                    zedStepper(
-                                      c,
-                                      `pc-stld-${idx}`,
-                                      effC.worktreeSettledAfterDays == null
-                                        ? t("common.off")
-                                        : effC.worktreeSettledAfterDays === 0
-                                          ? t("time.zeroDaysNow")
-                                          : t("time.daysCount", { n: effC.worktreeSettledAfterDays }),
-                                      () =>
-                                        setPcCondition({
-                                          worktreeSettledAfterDays: stepList(
-                                            settledDayOpts,
-                                            effC.worktreeSettledAfterDays,
-                                            -1
-                                          ),
-                                        }),
-                                      () =>
-                                        setPcCondition({
-                                          worktreeSettledAfterDays: stepList(
-                                            settledDayOpts,
-                                            effC.worktreeSettledAfterDays,
-                                            1
-                                          ),
-                                        }),
-                                      WC_DAYS_STEPPER_W
-                                    )
-                                  )
-                                )
-                                .child(
-                                  pcRow(
-                                    `pc-del-${idx}`,
-                                    t("settings.wcDelTitle"),
-                                    zedSwitch(
-                                      c,
-                                      `pc-del-${idx}`,
-                                      Boolean(effC.worktreeOnDelete),
-                                      () => setPcCondition({ worktreeOnDelete: !effC.worktreeOnDelete }),
-                                      { label: `${proj.name}: ${t("settings.wcDelTitle")}` }
-                                    )
-                                  )
-                                )
-                                .child(
-                                  pcRow(
-                                    `pc-close-${idx}`,
-                                    t("settings.wcCloseTitle"),
-                                    zedSwitch(
-                                      c,
-                                      `pc-close-${idx}`,
-                                      Boolean(effC.worktreeOnClose),
-                                      () => setPcCondition({ worktreeOnClose: !effC.worktreeOnClose }),
-                                      { label: `${proj.name}: ${t("settings.wcCloseTitle")}` }
-                                    )
-                                  )
-                                )
-                                .child(
-                                  pcRow(
-                                    `pc-mrg-${idx}`,
-                                    t("settings.wcMrgTitle"),
-                                    zedSwitch(
-                                      c,
-                                      `pc-mrg-${idx}`,
-                                      Boolean(effC.worktreeOnMerge),
-                                      () => setPcCondition({ worktreeOnMerge: !effC.worktreeOnMerge }),
-                                      { label: `${proj.name}: ${t("settings.wcMrgTitle")}` }
-                                    )
-                                  )
-                                )
-                                .child(
-                                  pcRow(
-                                    `pc-unch-${idx}`,
-                                    t("settings.wcUnchTitle"),
-                                    zedSwitch(
-                                      c,
-                                      `pc-unch-${idx}`,
-                                      Boolean(effC.worktreeUnchanged),
-                                      () => setPcCondition({ worktreeUnchanged: !effC.worktreeUnchanged }),
-                                      { label: `${proj.name}: ${t("settings.wcUnchTitle")}` }
-                                    )
-                                  )
-                                )
-                            : div(),
-                          { duration: 200, opacityDuration: 150 }
-                        )
-                      )
-                      .child(
-                        pcRow(
-                          `pc-fetch-${idx}`,
-                          t("settings.gitAutoFetchTitle"),
-                          zedSeg(c, `pc-fetch-mode-${idx}`, ruleModeOpts, fMode, (v) => {
-                            if (v === "inherit") setPfRule(null);
-                            else if (v === "off") setPfRule({ mode: "off" });
-                            else setPfRule({ mode: "custom", minutes: fMin });
-                          })
-                        )
-                      )
-                      .child(
-                        this.animatedReveal(
-                          `set-pc-fetch-reveal-${proj.ovKey}`,
-                          fMode === "custom",
-                          fMode === "custom"
-                            ? this.row(
+                          h_flex()
+                            .flex_1()
+                            .min_w(180)
+                            .gap(10)
+                            .items_center()
+                            .child(
+                              renderProjectIcon(proj.name, {
+                                size: PROJECT_ICON,
                                 c,
+                                color: proj.color || null,
+                                faviconPath: proj.faviconPath || null,
+                                faviconMachine: proj.faviconMachine || null,
+                                icon: proj.icon || null,
+                                seed: proj.seed || proj.name,
+                                showFavicons: s.showRepoFavicons !== false,
+                              })
+                            )
+                            .child(
+                              v_flex()
+                                .flex_1()
+                                .min_w(0)
+                                .gap(2)
+                                .child(
+                                  h_flex()
+                                    .gap(6)
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(div().text_size(UI.fsControl).text_color(c.fg).child(proj.name))
+                                    .when(!this._targetScope && machinesUi.length > 1, (el) =>
+                                      el.child(zedPill(c, { label: proj.machineLabel, tone: "neutral", size: "xs" }))
+                                    )
+                                    .when(isNever, (el) =>
+                                      el.child(zedPill(c, { label: projWarnNeverLabel, tone: "error", size: "xs" }))
+                                    )
+                                )
+                                .child(
+                                  div()
+                                    .id(`pc-proj-${idx}-folder`)
+                                    .max_w_full()
+                                    .tooltip(proj.folder)
+                                    .child(
+                                      flexTruncateText(
+                                        shortFolder(proj.folder, proj.scope === LOCAL_SCOPE_ID ? null : proj.scope),
+                                        { size: UI.fsSub, color: c.dim, flex: false }
+                                      )
+                                    )
+                                )
+                            )
+                        )
+                        .child(
+                          h_flex()
+                            .min_w(0)
+                            .max_w_full()
+                            .gap(12)
+                            .items_end()
+                            .flex_wrap()
+                            // Always there, so the first override does not move the choices.
+                            .child(
+                              h_flex()
+                                .w(24)
+                                .h(UI.ctlH)
+                                .flex_none()
+                                .items_center()
+                                .when(hasOwn, (el) =>
+                                  el.child(
+                                    zedIconBtn(c, {
+                                      id: `pc-reset-${idx}`,
+                                      icon: "rotate-ccw",
+                                      tip: projResetTip,
+                                      size: "sm",
+                                      onClick: () => {
+                                        const own = { [proj.ovKey]: null };
+                                        updateScopeSettings(proj.scope, {
+                                          projectCleanupOverrides: own,
+                                          projectGitAutoFetchOverrides: own,
+                                          projectHandoffOverrides: own,
+                                        });
+                                      },
+                                    })
+                                  )
+                                )
+                            )
+                            .child(
+                              ruleGroup(
+                                `pc-cleanup-${idx}`,
+                                t("settings.pcCleanup"),
+                                onOff(pWc.mode !== "off"),
+                                zedSeg(c, `pcmode-${idx}`, ruleModeOpts, cMode, (v) => {
+                                  if (v === "inherit") setPcRule(null);
+                                  else if (v === "off") setPcRule({ mode: "off" });
+                                  else {
+                                    // Start from the values in force: what waits behind a switched-off rule stays there.
+                                    const base = pWc.mode === "custom" ? pWc : OFF_WORKTREE_CLEANUP_DEFAULTS;
+                                    setPcRule({
+                                      ...base,
+                                      mode: "custom",
+                                      worktreeKeepWhen:
+                                        base.worktreeKeepWhen === "never"
+                                          ? "uncommitted-changes"
+                                          : base.worktreeKeepWhen,
+                                    });
+                                  }
+                                })
+                              )
+                            )
+                            .child(
+                              ruleGroup(
+                                `pc-fetch-${idx}`,
+                                t("settings.gitAutoFetchTitle"),
+                                pFetchDefault ? t("time.min", { n: pFetchDefault }) : onOff(false),
+                                zedSeg(c, `pc-fetch-mode-${idx}`, ruleModeOpts, fMode, (v) => {
+                                  if (v === "inherit") setPfRule(null);
+                                  else if (v === "off") setPfRule({ mode: "off" });
+                                  else setPfRule({ mode: "custom", minutes: fMin });
+                                })
+                              )
+                            )
+                            .child(
+                              ruleGroup(
+                                `pc-handoff-${idx}`,
+                                t("settings.pcHandoffLabel"),
+                                hoModeLabel[pMs.sessionHandoff?.mode || "auto"],
+                                zedSeg(c, `pc-handoff-mode-${idx}`, hoProjModeOpts, hoProjMode, (v) => {
+                                  if (v === "inherit") setPhoRule(null);
+                                  else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
+                                })
+                              )
+                            )
+                        )
+                    )
+                    .child(
+                      this.animatedReveal(
+                        `set-pc-reveal-${proj.ovKey}`,
+                        cMode === "custom",
+                        cMode === "custom"
+                          ? editor()
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-keep-${idx}`,
+                                  t("settings.wcKeepTitle"),
+                                  null,
+                                  isNever
+                                    ? zedBtn(c, {
+                                        id: `pc-keep-restore-${idx}`,
+                                        label: t("settings.restoreSafeProtection"),
+                                        onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
+                                      })
+                                    : zedSeg(
+                                        c,
+                                        `pc-keep-${idx}`,
+                                        [
+                                          { value: "any-local-files", label: t("settings.wcKeepAny") },
+                                          { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                                          { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+                                        ],
+                                        effC.worktreeKeepWhen || "uncommitted-changes",
+                                        (v) => patchPc({ worktreeKeepWhen: v })
+                                      ),
+                                  { warn: isNever, bg: c.chrome }
+                                )
+                              )
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-act-${idx}`,
+                                  t("settings.lcActionTitle"),
+                                  t(LC_ACTIONS[pMs.settledThreadCleanupAction || "delete_thread"][1]),
+                                  div()
+                                    .text_size(UI.fsControl)
+                                    .text_color(c.fg)
+                                    .child(t(LC_ACTIONS[pMs.settledThreadCleanupAction || "delete_thread"][0])),
+                                  { bg: c.chrome }
+                                )
+                              )
+                              .child(
+                                pcRow(
+                                  `pc-stld-${idx}`,
+                                  t("settings.wcStldTitle"),
+                                  zedStepper(
+                                    c,
+                                    `pc-stld-${idx}`,
+                                    effC.worktreeSettledAfterDays == null
+                                      ? t("common.off")
+                                      : effC.worktreeSettledAfterDays === 0
+                                        ? t("time.zeroDaysNow")
+                                        : t("time.daysCount", { n: effC.worktreeSettledAfterDays }),
+                                    () =>
+                                      setPcCondition({
+                                        worktreeSettledAfterDays: stepList(
+                                          settledDayOpts,
+                                          effC.worktreeSettledAfterDays,
+                                          -1
+                                        ),
+                                      }),
+                                    () =>
+                                      setPcCondition({
+                                        worktreeSettledAfterDays: stepList(
+                                          settledDayOpts,
+                                          effC.worktreeSettledAfterDays,
+                                          1
+                                        ),
+                                      }),
+                                    WC_DAYS_STEPPER_W
+                                  )
+                                )
+                              )
+                              .child(
+                                pcRow(
+                                  `pc-del-${idx}`,
+                                  t("settings.wcDelTitle"),
+                                  zedSwitch(
+                                    c,
+                                    `pc-del-${idx}`,
+                                    Boolean(effC.worktreeOnDelete),
+                                    () => setPcCondition({ worktreeOnDelete: !effC.worktreeOnDelete }),
+                                    { label: `${proj.name}: ${t("settings.wcDelTitle")}` }
+                                  )
+                                )
+                              )
+                              .child(
+                                pcRow(
+                                  `pc-close-${idx}`,
+                                  t("settings.wcCloseTitle"),
+                                  zedSwitch(
+                                    c,
+                                    `pc-close-${idx}`,
+                                    Boolean(effC.worktreeOnClose),
+                                    () => setPcCondition({ worktreeOnClose: !effC.worktreeOnClose }),
+                                    { label: `${proj.name}: ${t("settings.wcCloseTitle")}` }
+                                  )
+                                )
+                              )
+                              .child(
+                                pcRow(
+                                  `pc-mrg-${idx}`,
+                                  t("settings.wcMrgTitle"),
+                                  zedSwitch(
+                                    c,
+                                    `pc-mrg-${idx}`,
+                                    Boolean(effC.worktreeOnMerge),
+                                    () => setPcCondition({ worktreeOnMerge: !effC.worktreeOnMerge }),
+                                    { label: `${proj.name}: ${t("settings.wcMrgTitle")}` }
+                                  )
+                                )
+                              )
+                              .child(
+                                pcRow(
+                                  `pc-unch-${idx}`,
+                                  t("settings.wcUnchTitle"),
+                                  zedSwitch(
+                                    c,
+                                    `pc-unch-${idx}`,
+                                    Boolean(effC.worktreeUnchanged),
+                                    () => setPcCondition({ worktreeUnchanged: !effC.worktreeUnchanged }),
+                                    { label: `${proj.name}: ${t("settings.wcUnchTitle")}` }
+                                  )
+                                )
+                              )
+                          : div(),
+                        { duration: 200, opacityDuration: 150 }
+                      )
+                    )
+                    .child(
+                      this.animatedReveal(
+                        `set-pc-fetch-reveal-${proj.ovKey}`,
+                        fMode === "custom",
+                        fMode === "custom"
+                          ? editor().child(
+                              pcRow(
                                 `pc-fetch-interval-${idx}`,
                                 t("settings.pcFetchInterval"),
-                                null,
                                 zedSeg(
                                   c,
                                   `pc-fetch-interval-${idx}`,
                                   fetchIntervalOptions(fMin, false),
                                   String(fMin),
                                   (v) => setPfRule({ mode: "custom", minutes: Number(v) })
-                                ),
-                                {}
+                                )
                               )
-                            : div(),
-                          { duration: 200, opacityDuration: 150 }
-                        )
+                            )
+                          : div(),
+                        { duration: 200, opacityDuration: 150 }
                       )
-                      .child(
-                        pcRow(
-                          `pc-handoff-${idx}`,
-                          t("settings.pcHandoffLabel"),
-                          zedSeg(c, `pc-handoff-mode-${idx}`, hoProjModeOpts, hoProjMode, (v) => {
-                            if (v === "inherit") setPhoRule(null);
-                            else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
-                          })
-                        )
-                      )
-                      .child(
-                        this.animatedReveal(
-                          `set-pho-reveal-${proj.ovKey}`,
-                          hoProjMode === "custom",
-                          hoProjMode === "custom"
-                            ? v_flex()
-                                .w_full()
-                                .pl(12)
-                                .child(
-                                  this.row(
+                    )
+                    .child(
+                      this.animatedReveal(
+                        `set-pho-reveal-${proj.ovKey}`,
+                        hoProjMode === "custom",
+                        hoProjMode === "custom"
+                          ? editor()
+                              .child(
+                                pcRow(
+                                  `pc-ho-mode-${idx}`,
+                                  `${t("settings.pcHandoffLabel")} · ${t("settings.handoffMode")}`,
+                                  zedSeg(
                                     c,
                                     `pc-ho-mode-${idx}`,
-                                    t("settings.handoffMode"),
-                                    null,
-                                    zedSeg(
-                                      c,
-                                      `pc-ho-mode-${idx}`,
-                                      [
-                                        { value: "auto", label: t("settings.handoffModeAutoShort") },
-                                        { value: "native_only", label: t("settings.handoffModeNativeShort") },
-                                        { value: "handoff_only", label: t("settings.handoffModeHandoffShort") },
-                                        { value: "offline_summary", label: t("settings.handoffModeOfflineShort") },
-                                      ],
-                                      effHo.mode || "auto",
-                                      (v) => patchPho({ mode: v })
-                                    ),
-                                    {}
+                                    [
+                                      { value: "auto", label: t("settings.handoffModeAutoShort") },
+                                      { value: "native_only", label: t("settings.handoffModeNativeShort") },
+                                      { value: "handoff_only", label: t("settings.handoffModeHandoffShort") },
+                                      { value: "offline_summary", label: t("settings.handoffModeOfflineShort") },
+                                    ],
+                                    effHo.mode || "auto",
+                                    (v) => patchPho({ mode: v })
                                   )
                                 )
-                                .child(
-                                  this.row(
+                              )
+                              .child(
+                                pcRow(
+                                  `pc-ho-disp-${idx}`,
+                                  `${t("settings.pcHandoffLabel")} · ${t("settings.handoffDisposition")}`,
+                                  zedSeg(
                                     c,
                                     `pc-ho-disp-${idx}`,
-                                    t("settings.handoffDisposition"),
-                                    null,
-                                    zedSeg(
-                                      c,
-                                      `pc-ho-disp-${idx}`,
-                                      [
-                                        { value: "settle_unload", label: t("settings.handoffDispSettleShort") },
-                                        { value: "archive", label: t("settings.handoffDispArchiveShort") },
-                                        { value: "keep_live", label: t("settings.handoffDispKeepLiveShort") },
-                                      ],
-                                      effHo.sourceDisposition || "settle_unload",
-                                      (v) => patchPho({ sourceDisposition: v })
-                                    ),
-                                    {}
+                                    [
+                                      { value: "settle_unload", label: t("settings.handoffDispSettleShort") },
+                                      { value: "archive", label: t("settings.handoffDispArchiveShort") },
+                                      { value: "keep_live", label: t("settings.handoffDispKeepLiveShort") },
+                                    ],
+                                    effHo.sourceDisposition || "settle_unload",
+                                    (v) => patchPho({ sourceDisposition: v })
                                   )
                                 )
-                            : div(),
-                          { duration: 200, opacityDuration: 150 }
-                        )
+                              )
+                          : div(),
+                        { duration: 200, opacityDuration: 150 }
                       )
-                  );
+                    );
                 })
               ),
     });
 
-    const sections: TabSection[] = [["set-card-paths-git", pathsCard]];
+    // The banners slide in inside the first block, so no gap opens above them while there are none.
+    const banners = this.bannerReveal(
+      "set-st-banners",
+      [scopeBanner, offlineBanner].filter((el): el is Element => el !== null)
+    );
+    const sections: TabSection[] = [["set-card-paths-git", v_flex().w_full().child(banners).child(pathsCard)]];
     if (!this._targetScope || !this.scopeOnlyOverrides) sections.push(["set-card-project-rules", projCard]);
     return sections;
   }
@@ -5772,19 +5723,20 @@ export default class KeepSettings extends View {
       return String(st || "").replace(/_/g, " ");
     };
 
+    const machineTile = (icon: string, tone: string) =>
+      this.sectionIcon(c, icon, tone === "done" ? "emerald" : tone === "working" ? "amber" : "blocked");
+    const overridesPill = (count: number) =>
+      zedPill(c, {
+        label: count > 0 ? t("settings.scopeBadgeCustomCount", { count }) : t("settings.scopeBadgeCommon"),
+        tone: count > 0 ? "accent" : "neutral",
+        size: "xs",
+      });
     const machinesBody = v_flex()
       .w_full()
       .gap(0)
       .child(
         h_flex()
           .id("set-m-row-local")
-          .tooltip(
-            t("settings.thisComputerVersions", {
-              hc: coreVer || "?",
-              version: dStatus.serverVersion || CLIENT_RELEASE_VERSION,
-              schema: dStatus.negotiatedSchema ?? CLIENT_SCHEMA_VERSION,
-            })
-          )
           .w_full()
           .min_h(44)
           .px(12)
@@ -5800,7 +5752,7 @@ export default class KeepSettings extends View {
               .min_w(0)
               .gap(10)
               .items_center()
-              .child(svg(I("monitor")).size(UI.icon).flex_none().text_color(c.muted))
+              .child(machineTile("monitor", daemonTone))
               .child(
                 v_flex()
                   .flex_1()
@@ -5813,23 +5765,22 @@ export default class KeepSettings extends View {
                       .flex_wrap()
                       .child(div().text_size(UI.fsControl).text_color(c.fg).child(localRowTitle))
                       .child(zedPill(c, { label: localPillLabel, tone: daemonTone, size: "xs", dot: true }))
-                      .when(multiHost && localOvCount > 0, (el) =>
-                        el.child(
-                          zedPill(c, {
-                            label: t("settings.scopeBadgeCustomCount", { count: localOvCount }),
-                            tone: "accent",
-                            size: "xs",
-                          })
-                        )
-                      )
+                      .when(multiHost, (el) => el.child(overridesPill(localOvCount)))
                   )
-                  .when(dStatus.status !== "connected", (el) =>
-                    el.child(
-                      flexTruncateText(`hc ${coreVer || "?"} · ${daemonStatusText}`, {
+                  .child(
+                    flexTruncateText(
+                      dStatus.status === "connected"
+                        ? t("settings.thisComputerVersions", {
+                            hc: coreVer || "?",
+                            version: dStatus.serverVersion || CLIENT_RELEASE_VERSION,
+                            schema: dStatus.negotiatedSchema ?? CLIENT_SCHEMA_VERSION,
+                          })
+                        : `hc ${coreVer || "?"} · ${daemonStatusText}`,
+                      {
                         size: UI.fsSub,
                         color: dStatus.status === "incompatible" ? c.error : c.dim,
                         flex: false,
-                      })
+                      }
                     )
                   )
               )
@@ -5917,7 +5868,6 @@ export default class KeepSettings extends View {
 
           return v_flex()
             .id(`set-m-row-${m.name}`)
-            .when(Boolean(versions), (el) => el.tooltip(versions))
             .w_full()
             .px(12)
             .py(6)
@@ -5934,7 +5884,7 @@ export default class KeepSettings extends View {
                     .min_w(0)
                     .gap(10)
                     .items_center()
-                    .child(svg(I("server")).size(UI.icon).flex_none().text_color(c.muted))
+                    .child(machineTile("server", tone))
                     .child(
                       v_flex()
                         .flex_1()
@@ -5947,25 +5897,14 @@ export default class KeepSettings extends View {
                             .flex_wrap()
                             .child(div().text_size(UI.fsControl).text_color(c.fg).child(`@${m.name}`))
                             .child(zedPill(c, { label: pillLabel, tone, size: "xs", dot: true }))
-                            .when(multiHost && ovCnt > 0, (el) =>
-                              el.child(
-                                zedPill(c, {
-                                  label: t("settings.scopeBadgeCustomCount", { count: ovCnt }),
-                                  tone: "accent",
-                                  size: "xs",
-                                })
-                              )
-                            )
+                            .when(multiHost, (el) => el.child(overridesPill(ovCnt)))
                         )
                         .child(
-                          flexTruncateText(
-                            [m.target || "ssh", protoMismatch ? versions : ""].filter(Boolean).join(" · "),
-                            {
-                              size: UI.fsSub,
-                              color: c.dim,
-                              flex: false,
-                            }
-                          )
+                          flexTruncateText([m.target || "ssh", versions].filter(Boolean).join(" · "), {
+                            size: UI.fsSub,
+                            color: c.dim,
+                            flex: false,
+                          })
                         )
                     )
                 )
@@ -6178,21 +6117,34 @@ export default class KeepSettings extends View {
 
     const machinesCard = this.section(c, {
       id: "set-card-machines",
+      icon: "server",
       title: t("settings.cardMachinesTitle"),
-      rightEl: h_flex()
-        .gap(6)
+      hint: t("settings.cardMachinesSub"),
+      // Built after the rows but above them, so Tab takes it first.
+      rightEl: zedFocusOrder(-1, () =>
+        zedBtn(c, {
+          id: "set-m-refresh",
+          label: t("common.refresh"),
+          icon: "refresh-cw",
+          onClick: () => {
+            this._scope?.spawn(async (c2, isClosed) => {
+              await refreshMachinesList();
+              if (!isClosed()) c2.notify();
+            });
+          },
+        })
+      ),
+      bodyEl: machinesBody,
+      footerEl: h_flex()
+        .w_full()
+        .gap(8)
+        .items_center()
+        .justify_between()
         .child(
-          zedBtn(c, {
-            id: "set-m-refresh",
-            label: t("common.refresh"),
-            icon: "refresh-cw",
-            onClick: () => {
-              this._scope?.spawn(async (c2, isClosed) => {
-                await refreshMachinesList();
-                if (!isClosed()) c2.notify();
-              });
-            },
-          })
+          div()
+            .text_size(UI.fsSub)
+            .text_color(c.dim)
+            .child(t("settings.hostsCount", { count: machinesUi.length }))
         )
         .child(
           zedBtn(c, {
@@ -6205,8 +6157,10 @@ export default class KeepSettings extends View {
             },
           })
         ),
-      bodyEl: machinesBody,
     });
+
+    // Built here, where it shows: Tab follows the build order.
+    const handoffCard = this.renderHandoffCard(c);
 
     // CLI Agents Card
     const activeInspect = machinesUi.some((m) => m.scope === this.agentInspectScope)
@@ -6242,15 +6196,8 @@ export default class KeepSettings extends View {
     const inspectMachine = activeInspect === LOCAL_SCOPE_ID ? null : activeInspect;
     const pinnedCount = rawEntries.filter((e) => e.installed && e.pinned).length;
     const gridCols = 5;
-    // Installed agents lead, in shortcut order; the rest fold away. Before the first probe, and while the
-    // machine is offline, an agent that was not seen is unknown, not missing.
-    const installed = rawEntries.filter((e) => e.installed);
-    const ordered = [
-      ...installed.filter((e) => e.pinned).sort((a, b) => a.pinIndex - b.pinIndex),
-      ...installed.filter((e) => !e.pinned),
-    ];
-    const missing =
-      !offline && (this.agentsLoaded || installed.length > 0) ? rawEntries.filter((e) => !e.installed) : [];
+    const gridRows: ResolvedMachineAgent[][] = [];
+    for (let i = 0; i < rawEntries.length; i += gridCols) gridRows.push(rawEntries.slice(i, i + gridCols));
 
     const selectAgentHost = (nextScope: string, c2: KeepCx | null) => {
       if (nextScope === activeInspect) return;
@@ -6272,182 +6219,141 @@ export default class KeepSettings extends View {
       c2?.notify?.();
     };
 
-    // Each tile is a toggle of its own.
-    const gridCell = (cell: Element) => h_flex().flex_1().min_w(0).child(cell);
-    const agentGrid = (idKey: string, entries: ResolvedMachineAgent[]) => {
-      const gridRows: ResolvedMachineAgent[][] = [];
-      for (let i = 0; i < entries.length; i += gridCols) gridRows.push(entries.slice(i, i + gridCols));
-      return v_flex()
-        .w_full()
-        .gap(8)
-        .children(
-          gridRows.map((rowItems, rowIdx) =>
-            h_flex()
-              .w_full()
-              .gap(8)
-              .children(
-                [
-                  ...rowItems.map((entry) => {
-                    const isReady = !offline && this.agentsLoaded && entry.installed;
-                    const isPinned = isReady && entry.pinned;
-                    const tileTip = offline
-                      ? `${entry.name} · ${t("settings.machineStateOffline")}`
-                      : !this.agentsLoaded
-                        ? `${entry.name} · ${t("settings.agentChecking")}`
-                        : isPinned
-                          ? t("agents.pinnedBadgeTip", { name: entry.name, index: entry.pinIndex + 1 })
-                          : entry.installed
-                            ? t("agents.installedClickPinTip", { name: entry.name })
-                            : t("agents.notInstalledTip", { name: entry.name });
-                    const tileFace = h_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .h(AGENT_TILE_H)
-                      .px(8)
-                      .gap(8)
-                      .items_center()
-                      .tooltip(tileTip)
-                      .when(isReady, (el) => el.child(zedCheckbox(c, { checked: isPinned })))
-                      .child(renderAgentIcon(entry, 20, { c, opacity: isReady ? 1 : 0.55 }))
-                      .child(
-                        v_flex()
-                          .flex_1()
-                          .min_w(0)
-                          .child(
-                            h_flex()
-                              .w_full()
-                              .child(
-                                flexTruncateText(entry.name, {
-                                  size: UI.fsSub,
-                                  color: isReady ? c.fg : c.dim,
-                                })
-                              )
-                          )
-                          .when(isPinned, (el) => el.child(zedKbd(c, formatStroke(`secondary-${entry.pinIndex + 1}`))))
+    const agentHostMenu =
+      machinesUi.length > 1
+        ? this.renderScopeMenu(c, {
+            id: "set-ag-host",
+            label: t("settings.appliesTo"),
+            current: activeInspect,
+            all: false,
+            apart: activeInspect !== this._targetScope,
+            onPick: (scope, c2) => selectAgentHost(scope ?? LOCAL_SCOPE_ID, c2),
+          })
+        : null;
+
+    // Tiles touch each other and the card: no lines or gaps, so the grid reads as one block.
+    const agentGrid = v_flex()
+      .w_full()
+      .children(
+        gridRows.map((rowItems, rowIdx) =>
+          h_flex()
+            .w_full()
+            .children(
+              [
+                ...rowItems.map((entry) => {
+                  const isReady = !offline && this.agentsLoaded && entry.installed;
+                  const isPinned = isReady && entry.pinned;
+                  const tileTip = offline
+                    ? `${entry.name} · ${t("settings.machineStateOffline")}`
+                    : !this.agentsLoaded
+                      ? `${entry.name} · ${t("settings.agentChecking")}`
+                      : isPinned
+                        ? t("agents.pinnedBadgeTip", { name: entry.name, index: entry.pinIndex + 1 })
+                        : entry.installed
+                          ? t("agents.installedClickPinTip", { name: entry.name })
+                          : t("agents.notInstalledTip", { name: entry.name });
+                  const tileFace = v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_w(0)
+                    .h(AGENT_TILE_H)
+                    .px(4)
+                    .gap(5)
+                    .items_center()
+                    .justify_center()
+                    .tooltip(tileTip)
+                    .when(isPinned, (el) =>
+                      el.child(
+                        div()
+                          .absolute()
+                          .top(3)
+                          .right(3)
+                          .px(4)
+                          .bg(c.accent)
+                          .text_size(UI.fsMicro)
+                          .line_height(UI.metaLine)
+                          .font_semibold()
+                          .text_color(c.accentFg)
+                          .child(String(entry.pinIndex + 1))
+                      )
+                    )
+                    .when(isReady && !isPinned, (el) =>
+                      el.child(div().absolute().top(6).right(6).size(5).rounded_full().bg(c.done))
+                    )
+                    .child(renderAgentIcon(entry, 20, { c, opacity: isReady ? 1 : 0.55 }))
+                    .child(
+                      flexTruncateText(entry.name, {
+                        size: UI.fsSub,
+                        weight: isPinned ? "semibold" : "medium",
+                        color: isPinned ? c.accentText : isReady ? c.fg : c.dim,
+                        flex: false,
+                      })
+                    );
+
+                  return zedTile(c, tileFace, {
+                    on: isPinned,
+                    id: `set-ag-tile-${entry.id}`,
+                    label: entry.name,
+                    enabled: isReady,
+                    cursorPointer: isReady,
+                    onClick: (_e, c2) => {
+                      if (!isReady) return;
+                      const res = toggleMachineAgentPin(
+                        inspectMachine,
+                        entry.id,
+                        rawEntries.filter((x) => x.installed).map((x) => x.id)
                       );
+                      this._agentPinLimitHit = res.limitReached;
+                      this.agentEntries = reconcileMachineAgentPins(inspectMachine, rawEntries);
+                      c2.notify();
+                    },
+                  });
+                }),
+                ...Array.from({ length: gridCols - rowItems.length }, (_v, padIdx) =>
+                  div().id(`set-ag-pad-${rowIdx}-${padIdx}`).flex_1().min_w(0).h(AGENT_TILE_H)
+                ),
+              ].map((cell) => h_flex().flex_1().min_w(0).child(cell))
+            )
+        )
+      );
 
-                    return zedTile(c, tileFace, {
-                      multi: true,
-                      on: isPinned,
-                      id: `set-ag-tile-${entry.id}`,
-                      label: entry.name,
-                      enabled: isReady,
-                      cursorPointer: isReady,
-                      onClick: (_e, c2) => {
-                        if (!isReady) return;
-                        const res = toggleMachineAgentPin(
-                          inspectMachine,
-                          entry.id,
-                          installed.map((x) => x.id)
-                        );
-                        this._agentPinLimitHit = res.limitReached;
-                        this.agentEntries = reconcileMachineAgentPins(inspectMachine, rawEntries);
-                        c2.notify();
-                      },
-                    });
-                  }),
-                  ...Array.from({ length: Math.max(0, gridCols - rowItems.length) }, (_v, padIdx) =>
-                    div().id(`set-ag-pad-${idKey}-${rowIdx}-${padIdx}`).flex_1().min_w(0).h(AGENT_TILE_H)
-                  ),
-                ].map(gridCell)
-              )
+    const agentsBody =
+      gridRows.length > 4
+        ? zedScrollRegion(
+            v_flex()
+              .w_full()
+              .h(4.5 * AGENT_TILE_H),
+            "set-ag-grid-scroll",
+            this.agentGridScroll,
+            { trackScroll: true, bar: "fit", children: [agentGrid] }
           )
-        );
-    };
-
-    // The tiles have no edge of their own, so their checkboxes line up with the rows around them.
-    const agentPad = (grid: Element) =>
-      div()
-        .w_full()
-        .p(UI.inset - 8)
-        .child(grid);
-    const installedGrid = agentPad(agentGrid("on", ordered));
-    const missingOpen = Boolean(this._open[AG_MISSING]);
+        : agentGrid;
     const statusBadge = offline
       ? zedPill(c, { label: t("settings.machineStateOffline"), tone: "neutral", size: "xs" })
       : !this.agentsLoaded
         ? zedPill(c, { label: t("settings.agentChecking"), tone: "neutral", size: "xs" })
-        : div()
-            .id("set-ag-pin-count")
-            .flex_none()
-            .text_size(UI.fsSub)
-            .text_color(this._agentPinLimitHit ? c.blocked : c.muted)
-            .whitespace_nowrap()
-            .tooltip(t("agents.pinLimitTip", { max: MAX_PINNED_AGENTS }))
-            .child(t("agents.pinnedCount", { count: pinnedCount, max: MAX_PINNED_AGENTS }));
-
-    const agentsBody = v_flex()
-      .w_full()
-      .relative()
-      .child(topRule(c))
-      .child(h_flex().w_full().h(UI.sectionHeadH).px(UI.inset).items_center().child(statusBadge))
-      .child(
-        ordered.length === 0
-          ? v_flex()
-              .w_full()
-              .h(96)
-              .child(
-                zedEmpty(c, {
-                  title: offline
-                    ? t("settings.machineStateOffline")
-                    : this.agentsLoaded
-                      ? t("settings.agentsNone")
-                      : t("settings.agentChecking"),
-                })
-              )
-          : ordered.length > gridCols * 4
-            ? zedScrollRegion(
-                v_flex()
-                  .w_full()
-                  .h(4.5 * (AGENT_TILE_H + 8)),
-                "set-ag-grid-scroll",
-                this.agentGridScroll,
-                { trackScroll: true, bar: "fit", children: [installedGrid] }
-              )
-            : installedGrid
-      )
-      .when(missing.length > 0, (el) =>
-        el
-          .child(
-            this.cardSubhead(c, {
-              id: `${AG_MISSING}-toggle`,
-              label: t("settings.notInstalledCount", { n: missing.length }),
-              expanded: missingOpen,
-              onToggle: (c2) => {
-                this._open[AG_MISSING] = !missingOpen;
-                c2?.notify?.();
-              },
-            })
-          )
-          .when(missingOpen, (sub) => sub.child(agentPad(agentGrid("off", missing))))
-      );
+        : zedPill(c, {
+            id: "set-ag-pin-count",
+            label: t("agents.pinnedCount", { count: pinnedCount, max: MAX_PINNED_AGENTS }),
+            tone: this._agentPinLimitHit ? "blocked" : "accent",
+            size: "xs",
+            tooltip: t("agents.pinLimitTip", { max: MAX_PINNED_AGENTS }),
+          });
 
     const agentsCard = this.section(c, {
       id: "set-card-agents",
+      icon: "terminal",
+      tone: "indigo",
       title: t("settings.cardAgentsTitle"),
-      // Wraps instead of losing its keys when the row is short.
-      hint: div()
-        .flex_1()
-        .min_w(0)
-        .text_size(UI.fsSub)
-        .text_color(c.dim)
-        .child(
-          t("settings.cardAgentsSub", {
-            first: formatStroke("secondary-1"),
-            last: formatStroke(`secondary-${MAX_PINNED_AGENTS}`),
-          })
-        ),
-      rightEl:
-        machinesUi.length > 1
-          ? this.renderScopeMenu(c, {
-              id: "set-ag-host",
-              label: t("settings.appliesTo"),
-              current: activeInspect,
-              all: false,
-              apart: activeInspect !== this._targetScope,
-              onPick: (scope, c2) => selectAgentHost(scope ?? LOCAL_SCOPE_ID, c2),
-            })
-          : null,
+      hint: t("settings.cardAgentsSub", {
+        first: formatStroke("secondary-1"),
+        last: formatStroke(`secondary-${MAX_PINNED_AGENTS}`),
+      }),
+      rightEl: h_flex()
+        .gap(8)
+        .items_center()
+        .child(statusBadge)
+        .when(agentHostMenu !== null, (el) => el.child(agentHostMenu!)),
       bodyEl: agentsBody,
     });
 
@@ -6462,35 +6368,33 @@ export default class KeepSettings extends View {
           run("app.settings", section);
         },
       });
-    const hostCard = v_flex()
-      .id("set-host-utility-bar")
-      .w_full()
-      .child(
-        card(
-          c,
-          this.row(
-            c,
-            "set-host",
-            t("settings.cardHostTitle"),
-            t("settings.herdrHostDesc"),
-            h_flex()
-              .gap(8)
-              .child(hostBtn("set-host-look", t("settings.herdrLook"), { section: "appearance" }))
-              .child(hostBtn("set-host-alerts", t("settings.herdrAlerts"), { section: "notifications" }))
-              .child(
-                hostBtn(
-                  "set-m-manage-native",
-                  appKey ? t("settings.herdrAllWithKey", { key: appKey }) : t("settings.herdrAll"),
-                  {}
-                )
-              )
+    const hostCard = this.section(c, {
+      id: "set-host-utility-bar",
+      icon: "settings",
+      tone: "cyan",
+      title: t("settings.cardHostTitle"),
+      hint: t("settings.herdrHostDesc"),
+      bodyEl: h_flex()
+        .w_full()
+        .px(UI.inset)
+        .py(8)
+        .gap(8)
+        .items_center()
+        .flex_wrap()
+        .child(hostBtn("set-host-look", t("settings.herdrLook"), { section: "appearance" }))
+        .child(hostBtn("set-host-alerts", t("settings.herdrAlerts"), { section: "notifications" }))
+        .child(
+          hostBtn(
+            "set-m-manage-native",
+            appKey ? t("settings.herdrAllWithKey", { key: appKey }) : t("settings.herdrAll"),
+            {}
           )
-        )
-      );
+        ),
+    });
 
     return [
       ["set-card-machines", machinesCard],
-      ["set-card-handoff", this.renderHandoffCard(c)],
+      ["set-card-handoff", handoffCard],
       ["set-card-agents", agentsCard],
       ["set-host-utility-bar", hostCard],
     ];
@@ -6527,54 +6431,54 @@ export default class KeepSettings extends View {
       };
     };
     // In Fleet Common, machines that keep their own settings are listed with a jump and a revert.
-    const overrideRows = hoScope
-      ? []
-      : this.getKeyScopeOverridesCached("sessionHandoff").map((ov) =>
-          h_flex()
-            .id(`set-ho-ov-${ov.scope}`)
-            .w_full()
-            .px(12)
-            .py(6)
-            .gap(10)
-            .items_center()
-            .justify_between()
-            .bg(c.accentSurface)
-            .relative()
-            .child(topRule(c))
-            .child(
-              h_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(8)
-                .items_center()
-                .child(
-                  zedPill(c, {
-                    id: `set-ho-ov-jump-${ov.scope}`,
-                    label: t("settings.scopeBadgeCustomOn", { host: ov.label }),
-                    size: "xs",
-                    tone: "indigo",
-                    tooltip: t("settings.scopeCustomJumpTip", { host: ov.label }),
-                    onClick: (_e, c2) => this.selectTargetScope(ov.scope, c2),
-                  })
-                )
-                .child(
-                  flexTruncateText(t("settings.handoffMachineOverrideDesc"), {
-                    size: UI.fsSub,
-                    color: c.dim,
-                    flex: false,
-                  })
-                )
-            )
-            .child(
-              zedBtn(c, {
-                id: `set-ho-ov-reset-${ov.scope}`,
-                label: t("settings.scopeRevertToCommon"),
-                icon: "rotate-ccw",
-                size: "xs",
-                onClick: () => resetScopeSettings(ov.scope, "sessionHandoff"),
-              })
-            )
-        );
+    // Built last, where they show: Tab follows the build order.
+    const overrideRows = () =>
+      this.getKeyScopeOverridesCached("sessionHandoff").map((ov) =>
+        h_flex()
+          .id(`set-ho-ov-${ov.scope}`)
+          .w_full()
+          .px(12)
+          .py(6)
+          .gap(10)
+          .items_center()
+          .justify_between()
+          .bg(c.accentSurface)
+          .relative()
+          .child(topRule(c))
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(8)
+              .items_center()
+              .child(
+                zedPill(c, {
+                  id: `set-ho-ov-jump-${ov.scope}`,
+                  label: t("settings.scopeBadgeCustomOn", { host: ov.label }),
+                  size: "xs",
+                  tone: "indigo",
+                  tooltip: t("settings.scopeCustomJumpTip", { host: ov.label }),
+                  onClick: (_e, c2) => this.selectTargetScope(ov.scope, c2),
+                })
+              )
+              .child(
+                flexTruncateText(t("settings.handoffMachineOverrideDesc"), {
+                  size: UI.fsSub,
+                  color: c.dim,
+                  flex: false,
+                })
+              )
+          )
+          .child(
+            zedBtn(c, {
+              id: `set-ho-ov-reset-${ov.scope}`,
+              label: t("settings.scopeRevertToCommon"),
+              icon: "rotate-ccw",
+              size: "xs",
+              onClick: () => resetScopeSettings(ov.scope, "sessionHandoff"),
+            })
+          )
+      );
     const machineBar = hoScope
       ? h_flex()
           .id("set-ho-scope-banner")
@@ -6619,7 +6523,9 @@ export default class KeepSettings extends View {
     const advOpen = this._open[HO_ADV];
     return this.section(c, {
       id: "set-card-handoff",
+      icon: "arrow-up-right",
       title: t("settings.cardHandoffTitle"),
+      hint: t("settings.cardHandoffSub"),
       rightEl: this.renderScopeControl(c),
       bodyEl: v_flex()
         .w_full()
@@ -6651,7 +6557,7 @@ export default class KeepSettings extends View {
             c,
             "set-ho-disp",
             t("settings.handoffDisposition"),
-            null,
+            t("settings.handoffDispositionDesc"),
             zedSeg(
               c,
               "set-ho-disp",
@@ -6670,9 +6576,8 @@ export default class KeepSettings extends View {
           this.cardSubhead(c, {
             id: `${HO_ADV}-toggle`,
             label: t("settings.advancedOptions"),
-            trailing: advOpen
-              ? null
-              : flexTruncateText(disclosureSummary(advItems), { size: UI.fsSub, color: c.dim, align: "right" }),
+            count: advOpen ? null : disclosureSummary(advItems),
+            bg: c.chrome,
             expanded: advOpen,
             onToggle: (c2) => {
               this._open[HO_ADV] = !advOpen;
@@ -6748,7 +6653,7 @@ export default class KeepSettings extends View {
             `${HO_ADV}-toggle`
           )
         )
-        .children(overrideRows),
+        .children(hoScope ? [] : overrideRows()),
     });
   }
 

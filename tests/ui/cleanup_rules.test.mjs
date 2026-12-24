@@ -272,7 +272,6 @@ describe("Automatic cleanup settings", () => {
     const m = mount({ rule: { ...OFF, worktreeOnMerge: true, worktreeSettledAfterDays: 0 } });
     try {
       m.view.tab = "storage";
-      m.click("pc-proj-0-toggle");
       m.click("pcmode-0-custom");
       const [rule] = Object.values(m.core.getSettings().projectCleanupOverrides);
       assert.deepEqual(plain(rule), ON);
@@ -302,7 +301,6 @@ describe("Automatic cleanup settings", () => {
     const m = mount({ rule: OFF });
     try {
       m.view.tab = "storage";
-      m.click("pc-proj-0-toggle");
       m.click("pcmode-0-custom");
       const outcome = collectText(findById(m.tree(), "pc-act-0-row").node);
       assert.ok(outcome.includes(m.core.t("settings.wcActDel")));
@@ -339,7 +337,6 @@ describe("Automatic cleanup settings", () => {
       );
     try {
       m.view.tab = "storage";
-      m.click("pc-proj-0-toggle");
       m.click("pcmode-0-off");
       m.click("pc-fetch-mode-0-off");
       m.click("pc-handoff-mode-0-custom");

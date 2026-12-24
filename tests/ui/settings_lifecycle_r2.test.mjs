@@ -8,7 +8,9 @@ import {
   findById,
   nodeChildren,
   nodeHandler,
+  nodeId,
   nodeProps,
+  walkTree,
 } from "./driver.mjs";
 
 let activeDrv = null;
@@ -54,23 +56,29 @@ const box = (tree, id) => {
 const chipText = (tree, edge) => collectText(findById(tree, `set-lc-chip-${edge}`).node);
 
 describe("Settings thread lifecycle (round 2)", () => {
-  test("the default sidebar layout is a choice of its own, and changing a value leaves every card", () => {
+  test("three sidebar layouts have a card; the head names the default and a mix of values", () => {
     const { drv, view, cx, core } = mountLifecycle({ tab: "display" });
     try {
       const selected = () => {
         const tree = view.render(cx);
-        const cards = ["default", "inbox", "projects", "compact"].filter((id) =>
+        const cards = ["inbox", "projects", "compact"].filter((id) =>
           /icons\/check\b/.test(JSON.stringify(findById(tree, `set-preset-sidebar-${id}`).node))
         );
-        return { cards, custom: collectIds(tree).includes("set-preset-sidebar-state") };
+        const state = findById(tree, "set-preset-sidebar-state")?.node;
+        return {
+          cards,
+          state: state ? collectText(state).join("") : null,
+          reset: collectIds(tree).includes("set-preset-sidebar-default"),
+        };
       };
-      assert.deepEqual(selected(), { cards: ["default"], custom: false });
+      const byDefault = { cards: [], state: core.t("settings.presetSidebarDefaultTitle"), reset: false };
+      assert.deepEqual(selected(), byDefault);
       drv.clickElement(view.render(cx), "set-preset-sidebar-projects");
-      assert.deepEqual(selected(), { cards: ["projects"], custom: false });
+      assert.deepEqual(selected(), { cards: ["projects"], state: null, reset: true });
       core.updateSettings({ uxQuietChrome: true });
-      assert.deepEqual(selected(), { cards: [], custom: true });
+      assert.deepEqual(selected(), { cards: [], state: core.t("settings.presetSidebarCustom"), reset: true });
       drv.clickElement(view.render(cx), "set-preset-sidebar-default");
-      assert.deepEqual(selected(), { cards: ["default"], custom: false });
+      assert.deepEqual(selected(), byDefault);
       assert.equal(core.getSettings().boringSidebarEnabled, core.DEFAULT_SETTINGS.boringSidebarEnabled);
     } finally {
       view.close?.();
@@ -416,7 +424,7 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("the overrides table has one column until a project has an override, then shows every value", () => {
+  test("every project row edits its three rules in place and says what Default stands for", () => {
     const { drv, view, cx, core } = mountLifecycle({ tab: "storage" });
     try {
       core.mutateState((d) => {
@@ -425,31 +433,66 @@ describe("Settings thread lifecycle (round 2)", () => {
           d.projects[key] = { key, machine: null, name, folder: `/r/${name}` };
         }
       });
-      const card = () => findById(view.render(cx), "set-card-project-rules").node;
-      const count = (key) => collectText(card()).filter((text) => text === core.t(key)).length;
-      const tooltip = (id) => collectTooltips(view.render(cx)).get(id);
-      const shown = (idx) =>
-        [0, 1, 2].flatMap((i) => collectText(findById(view.render(cx), `pc-proj-${idx}-value-${i}`).node));
       core.updateFleetSettings({ gitAutoFetchMinutes: 0 });
-      const projects = collectIds(card()).filter((id) => /^pc-proj-\d+$/.test(id)).length;
+      const ids = () => collectIds(view.render(cx));
+      const projects = ids().filter((id) => /^pc-proj-\d+$/.test(id)).length;
       assert.ok(projects >= 2);
-      assert.equal(count("settings.pcOverrides"), 1);
-      assert.equal(count("settings.pcCleanup"), 0);
-      assert.equal(count("settings.pcNoOverrides"), projects);
-      const off = `${core.t("settings.gitAutoFetchTitle")}: ${core.t("settings.lcOff")}`;
-      assert.ok(tooltip("pc-proj-0-none").split("\n").includes(off));
+      for (let i = 0; i < projects; i++) {
+        for (const id of [`pcmode-${i}-off`, `pc-fetch-mode-${i}-off`, `pc-handoff-mode-${i}-custom`]) {
+          assert.ok(ids().includes(id), id);
+        }
+      }
+      const tips = collectTooltips(view.render(cx));
+      const inherited = (value) => `${core.t("settings.pcInherit")}: ${value}`;
+      assert.equal(tips.get("pc-cleanup-0"), inherited(core.t("settings.lcOn")));
+      assert.equal(tips.get("pc-fetch-0"), inherited(core.t("settings.lcOff")));
+      assert.equal(tips.get("pc-handoff-0"), inherited(core.t("settings.handoffModeAutoShort")));
 
-      drv.clickElement(view.render(cx), "pc-proj-0-toggle");
+      assert.ok(!ids().includes("pc-reset-0"));
       drv.clickElement(view.render(cx), "pc-fetch-mode-0-custom");
-      drv.clickElement(view.render(cx), "pc-proj-0-toggle");
-      assert.equal(count("settings.pcOverrides"), 0);
-      assert.equal(count("settings.pcNoOverrides"), 0);
-      assert.equal(count("settings.pcCleanup"), 1);
-      const [on, auto] = [core.t("settings.lcOn"), core.t("settings.handoffModeAutoShort")];
-      assert.deepEqual(shown(0), [on, core.t("time.min", { n: 15 }), auto]);
-      assert.deepEqual(shown(1), [on, core.t("settings.lcOff"), auto], "a project without overrides too");
-      assert.equal(tooltip("pc-proj-0-value-0"), `${core.t("settings.pcInherit")}: ${on}`);
-      assert.equal(tooltip("pc-proj-0-value-1"), undefined, "an override is not a default");
+      assert.ok(ids().includes("pc-reset-0"));
+      assert.ok(ids().includes("pc-fetch-interval-0-15"), "a custom rule opens its editor under the row");
+      assert.ok(!ids().includes("pc-fetch-interval-1-15"));
+    } finally {
+      view.close?.();
+    }
+  });
+
+  test("Tab goes through Display and System from top to bottom", () => {
+    const { drv, view, cx } = mountLifecycle({ tab: "display" });
+    try {
+      drv.host.machines.push({ name: "gpu-box", status: "connected" });
+      const walk = () => {
+        const seen = [];
+        for (let i = 0; i < 120; i++) {
+          drv.pressKey(view.render(cx), null, "tab");
+          walkTree(view.render(cx), (node) => {
+            if ("aria_active_descendant" in (nodeProps(node) ?? {}) && !seen.includes(nodeId(node))) {
+              seen.push(nodeId(node));
+            }
+          });
+        }
+        return seen;
+      };
+      const inOrder = (...wanted) => {
+        const stops = walk();
+        assert.deepEqual(
+          stops.filter((id) => wanted.includes(id)),
+          wanted
+        );
+      };
+      view.render(cx);
+      inOrder("set-preset-sidebar-inbox", "set-fav", "set-boring", "set-card-visual-density-toggle");
+      view.tab = "system";
+      view.render(cx);
+      inOrder(
+        "set-m-refresh",
+        "set-m-rm-gpu-box",
+        "set-m-add",
+        "set-scope-dd-btn",
+        "set-ho-adv-toggle",
+        "set-host-look"
+      );
     } finally {
       view.close?.();
     }

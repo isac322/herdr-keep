@@ -1125,11 +1125,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       );
       assert.equal(setView.agentsLoaded, true, "keep-settings marks agentsLoaded after async env.probe_agents RPC");
 
-      // Installed agents show at once; the rest unfold under their own head.
-      assert.ok(collectIds(agTabTree).includes("set-ag-tile-claude"), "installed agents are listed first");
-      assert.ok(!collectIds(agTabTree).includes("set-ag-tile-goose"), "agents that are not installed start folded");
-      clickElement(agTabTree, "set-ag-missing-toggle");
-
       // 4-tab Bento topbar + Proposal B machine scope bar & override/reset
       const setIds = collectIds(setView.render(setCx));
       for (const expectedId of [
