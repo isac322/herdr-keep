@@ -26,18 +26,25 @@ jobs:
       ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
       HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      EVENT: ${{ github.event.workflow_run.event }}
+      WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
     steps:
       - name: Rerun if every unfinished job got no runner
         run: |
           set -euo pipefail
           jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
-            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+              | if .runner_id == 0 and .steps == [] then .id else "ran" end')
           if [ -z "$jobs" ]; then
             echo "No unfinished job."
             exit 0
           fi
           for job in $jobs; do
+            if [ "$job" = ran ]; then
+              echo "A job failed on a runner."
+              exit 0
+            fi
+            # A job that a newer push cancelled in the queue has no runner either.
             unacquired=$(gh api "repos/$REPO/check-runs/$job/annotations" \
               --jq 'any(.[]; .message | startswith("The job was not acquired by Runner of type hosted"))')
             if [ "$unacquired" != true ]; then
@@ -45,10 +52,13 @@ jobs:
               exit 0
             fi
           done
-          # Rerunning an old commit would cancel the run of a newer one: they share a concurrency group.
-          tip=$(git ls-remote "https://github.com/$HEAD_REPO" "refs/heads/$HEAD_BRANCH" | cut -f1)
-          if [ "$tip" != "$HEAD_SHA" ]; then
-            echo "$HEAD_BRANCH has moved on or is gone."
+          # Runs of a branch share a concurrency group, so rerunning an old one would cancel a newer one.
+          newest=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+            -f branch="$HEAD_BRANCH" -f event="$EVENT" -f per_page=100 \
+            --jq '[.workflow_runs[] | select(.head_repository.full_name == env.HEAD_REPO)]
+              | max_by(.id) | "\(.id) \(.run_attempt) \(.conclusion)"')
+          if [ "$newest" != "$RUN_ID $ATTEMPT failure" ]; then
+            echo "A newer run or attempt exists."
             exit 0
           fi
           gh run rerun "$RUN_ID" --repo "$REPO" --failed
