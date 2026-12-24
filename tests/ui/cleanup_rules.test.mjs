@@ -462,6 +462,165 @@ describe("Automatic cleanup settings", () => {
     }
   });
 
+  test("settling idle threads sooner asks when settled threads are then deleted", async () => {
+    const m = mount({ rule: { ...ON, worktreeSettledAfterDays: 0 } });
+    try {
+      m.core.updateScopeSettings(null, { sidebarAutoSettleAfterDays: null, sidebarAutoSettleOnMerge: false });
+      const days = () => m.core.getFleetSettings().sidebarAutoSettleAfterDays;
+      const settle = (id) => {
+        if (m.view._lcSel !== "settle") drv.clickElement(m.tree(), "set-lc-chip-settle");
+        drv.clickElement(m.tree(), id);
+      };
+      settle("set-as-days-plus");
+      assert.equal(m.question()?.title, m.core.t("settings.lcDeleteConfirmTitle"));
+      assert.equal(days(), null, "nothing is written before the answer");
+      await m.confirm();
+      assert.equal(days(), 1);
+      settle("set-as-days-plus");
+      assert.equal(m.question(), null, "a longer wait keeps more");
+      assert.equal(days(), 3);
+      settle("set-as-merge");
+      assert.equal(m.question()?.title, m.core.t("settings.lcDeleteConfirmTitle"));
+      m.host.overlays.pop();
+      assert.equal(m.core.getFleetSettings().sidebarAutoSettleOnMerge, false);
+    } finally {
+      m.view.close();
+    }
+  });
+
+  test("settling sooner asks although cleanup then waits longer", () => {
+    const m = mount({
+      rule: { ...ON, worktreeSettledAfterDays: 7 },
+      gpu: { sidebarAutoSettleAfterDays: 7, worktreeCleanup: { worktreeSettledAfterDays: 1 } },
+    });
+    try {
+      m.core.updateScopeSettings(null, { sidebarAutoSettleAfterDays: 1 });
+      assert.equal(m.core.widenedCleanup(GPU, { reset: null }).length, 1);
+    } finally {
+      m.view.close();
+    }
+  });
+
+  test("without automatic cleanup, settling and folders change at once", () => {
+    const m = mount();
+    try {
+      for (const patch of [
+        { sidebarAutoSettleAfterDays: 1 },
+        { sidebarAutoSettleOnMerge: true },
+        { worktreeBaseDir: "/data/wt" },
+      ]) {
+        assert.ok(m.core.changeScopeSettings(null, { patch }), JSON.stringify(patch));
+      }
+      assert.equal(m.question(), null);
+    } finally {
+      m.view.close();
+    }
+  });
+
+  test("a worktree folder asks unless it is the one in use", () => {
+    const m = mount({ rule: { ...ON, worktreeOnClose: true } });
+    try {
+      const asks = (from, to) => {
+        m.core.updateScopeSettings(null, { worktreeBaseDir: from });
+        return m.core.widenedCleanup(null, { patch: { worktreeBaseDir: to } }).length > 0;
+      };
+      for (const [from, to, expected] of [
+        ["", "/data/wt", true],
+        ["/data/wt", "", false],
+        ["/data/wt", " /data/wt ", false],
+        ["~//", "~", true],
+        ["/data/wt", "/data/wt/link", true],
+        ["/data/wt", "/data/wt/../src", true],
+        ["~/wt", "/home/bob/wt", true],
+        ["/home/alice/wt", "~/wt", true],
+        ["", "/", false],
+      ]) {
+        assert.equal(asks(from, to), expected, `${from} -> ${to}`);
+      }
+    } finally {
+      m.view.close();
+    }
+  });
+
+  test("the folder field asks once, after typing, and shows what is in force", async () => {
+    drv = createUiDriver({ virtualClock: true });
+    drv.seedWorkspace();
+    const { host, core } = drv;
+    seed(core, host, { rule: { ...ON, worktreeOnClose: true } });
+    const { view, cx } = drv.mountView("keep-settings", { tab: "storage" });
+    try {
+      const input = () => view.worktreeDirInput;
+      const stored = () => core.getFleetSettings().worktreeBaseDir;
+      const type = async (text) => {
+        input().set_value(text);
+        input().emit("change", {}, cx);
+        await drv.clock.advance(400);
+      };
+      input().emit("focus", {}, cx);
+      await type("/da");
+      await type("/data/wt");
+      assert.equal(host.overlays.length, 0, "no question while typing");
+      assert.equal(stored(), "", "and nothing half-typed is written");
+
+      input().emit("blur", {}, cx);
+      await drv.clock.advance(250);
+      assert.equal(host.overlays.length, 1);
+      assert.equal(stored(), "");
+      assert.equal(input().value(), "", "the field shows the folder in force until the answer");
+      const { action, title, message } = host.overlays.pop().spec.props;
+      assert.equal(title, core.t("settings.locConfirmTitle"));
+      assert.ok(message.includes("/data/wt"), "the question names the folder");
+      core.applyScopeEdit(action.scope, action.edit);
+      view.render(cx);
+      await drv.clock.advance(10);
+      assert.equal(input().value(), "/data/wt");
+
+      input().emit("focus", {}, cx);
+      await type("/other");
+      input().emit("submit", {}, cx);
+      assert.equal(host.overlays.length, 1, "Enter asks at once");
+      host.overlays.pop();
+      input().emit("blur", {}, cx);
+      await drv.clock.advance(250);
+      assert.equal(host.overlays.length, 0, "and leaving the field does not ask again");
+      assert.equal(input().value(), "/data/wt");
+      assert.equal(stored(), "/data/wt");
+
+      input().emit("focus", {}, cx);
+      await type("/half");
+      host.pickFolderResult = null;
+      drv.clickElement(view.render(cx), "set-loc-worktrees-pick");
+      input().emit("blur", {}, cx);
+      await drv.clock.advance(400);
+      assert.equal(host.overlays.length, 0, "Browse drops what was typed instead of asking about it");
+      assert.equal(stored(), "/data/wt");
+
+      input().emit("focus", {}, cx);
+      await type("/fleet");
+      view.selectTargetScope(core.LOCAL_SCOPE_ID, cx);
+      const fleet = host.overlays.pop().spec.props.action;
+      core.applyScopeEdit(fleet.scope, fleet.edit);
+      view.render(cx);
+      await drv.clock.advance(10);
+      assert.equal(input().value(), "/fleet", "a machine that follows shows the confirmed folder");
+      view.selectTargetScope(null, cx);
+
+      for (const [leave, how] of [
+        [() => view.selectTab("display", cx), "Another tab"],
+        [() => view.close(), "Closing Settings"],
+      ]) {
+        view.selectTab("storage", cx);
+        input().emit("focus", {}, cx);
+        await type("/last");
+        leave();
+        assert.equal(host.overlays.length, 1, `${how} asks about what was typed`);
+        host.overlays.pop();
+      }
+    } finally {
+      if (!view._closed) view.close();
+    }
+  });
+
   test("an edit asks exactly when a thread or worktree the daemon keeps today could go", () => {
     const m = mount();
     // Deterministic, so a failure names the same case again.
@@ -482,9 +641,25 @@ describe("Automatic cleanup settings", () => {
     };
     const FIELDS = Object.keys(VALUES);
     const ACTIONS = ["archive_thread", "delete_thread", "worktree_only"];
+    // Besides the rule and the action: when idle threads settle, and which folders are Keep's own.
+    const FLAT = {
+      sidebarAutoSettleAfterDays: [null, 1, 3, 7, 14, 30],
+      sidebarAutoSettleOnMerge: [false, true],
+      sidebarAutoSettleKeepPullRequests: [false, true],
+      worktreeBaseDir: ["", "/data/wt", "/data/wt/a", "~/wt"],
+    };
+    const FLAT_KEYS = Object.keys(FLAT);
+    const flat = (chance) =>
+      Object.fromEntries(FLAT_KEYS.filter(() => random() < chance).map((key) => [key, pick(FLAT[key])]));
     const DEFAULTS = {
       rule: { ...ON, worktreeOnDelete: true, worktreeOnClose: true },
       action: "delete_thread",
+      flat: {
+        sidebarAutoSettleAfterDays: 7,
+        sidebarAutoSettleOnMerge: true,
+        sidebarAutoSettleKeepPullRequests: false,
+        worktreeBaseDir: "",
+      },
     };
     const fields = (chance) =>
       Object.fromEntries(FIELDS.filter(() => random() < chance).map((key) => [key, pick(VALUES[key])]));
@@ -513,12 +688,28 @@ describe("Automatic cleanup settings", () => {
       if (keepWhen === "tracked-changes") return files === "tracked";
       return files === "tracked" || files === "untracked" || (keepWhen === "any-local-files" && files === "ignored");
     };
-    const loses = ({ rule, action }, s) => {
+    /** Days until the daemon settles an idle thread (evaluate_deadlines, pr_settle_reason_of); null: never. */
+    const settlesAfter = (own, pr) => {
+      if (pr === "finished" && own.sidebarAutoSettleOnMerge) return 0;
+      return pr === "open" && own.sidebarAutoSettleKeepPullRequests ? null : own.sidebarAutoSettleAfterDays;
+    };
+    // Any folder can be a link, so the worktrees it leads to are its own alone. The default one always counts.
+    const DEFAULT_FOLDER = "/home/qa/.keep-worktrees";
+    const managed = (own, folder) => folder === DEFAULT_FOLDER || own.worktreeBaseDir === folder;
+    const loses = ({ rule, action, flat: own }, sample) => {
+      let s = sample;
       const nothing = { thread: false, worktree: false };
       if (rule.mode !== "custom") return nothing;
       const removable = s.worktree && !guardKeeps(rule.worktreeKeepWhen, s.files);
       if (s.event === "delete") return { thread: false, worktree: rule.worktreeOnDelete && removable };
-      if (s.event === "close") return { thread: false, worktree: rule.worktreeOnClose && removable };
+      if (s.event === "close")
+        return { thread: false, worktree: rule.worktreeOnClose && removable && managed(own, s.folder) };
+      if (s.event === "idle") {
+        const due = settlesAfter(own, s.pr);
+        if (due === null || s.idle < due) return nothing;
+        // A thread due while the daemon was off settles when it is back.
+        s = { ...s, age: (due <= s.offAt ? s.idle - due : 0) + s.skew };
+      }
       const days = rule.worktreeSettledAfterDays;
       const waited = days === null || days <= 0 || s.age >= days || s.archived;
       const matches =
@@ -529,12 +720,25 @@ describe("Automatic cleanup settings", () => {
       return { thread: action === "delete_thread", worktree: s.worktree };
     };
     const samples = [];
+    // Days idle when the daemon went off and when it swept: always on for every sum of waits, or off for long.
+    const WAITS = [0, 1, 3, 7, 14, 30];
+    const IDLE = [
+      ...new Set(WAITS.flatMap((a) => WAITS.map((b) => a + b))).values().map((days) => [days, days]),
+      ...WAITS.map((days) => [days, 61]),
+    ];
     // The last Git scan can be older than the files, so a worktree it found unchanged may hold any of them.
     const contents = [{ worktree: false }];
     for (const files of ["none", "ignored", "untracked", "tracked"])
       for (const scannedUnchanged of [false, true]) contents.push({ worktree: true, files, scannedUnchanged });
     for (const content of contents) {
-      for (const event of ["delete", "close"]) samples.push({ ...content, event });
+      samples.push({ ...content, event: "delete" });
+      for (const folder of [DEFAULT_FOLDER, ...FLAT.worktreeBaseDir.filter(Boolean)])
+        samples.push({ ...content, event: "close", folder });
+      for (const pr of ["none", "open", "finished"])
+        for (const [offAt, idle] of IDLE)
+          for (const skew of [-0.1, 0])
+            for (const merged of [false, true])
+              samples.push({ ...content, event: "idle", pr, offAt, idle, skew, merged });
       // -0.1: settled just before the clock was set back; it matches no number of days.
       for (const age of [-0.1, 0, 1, 3, 7, 14, 30])
         for (const archived of [false, true])
@@ -546,12 +750,13 @@ describe("Automatic cleanup settings", () => {
       for (const own of Object.values(s.machines)) {
         for (const key of Object.keys(own.rule)) if (own.rule[key] === s.rule[key]) delete own.rule[key];
         if (own.action === s.action) delete own.action;
+        for (const key of Object.keys(own.flat)) if (own.flat[key] === s.flat[key]) delete own.flat[key];
       }
       return s;
     };
     const effective = (s, machine) => {
-      const own = s.machines[machine] || { rule: {} };
-      return { rule: { ...s.rule, ...own.rule }, action: own.action ?? s.action };
+      const own = s.machines[machine] || { rule: {}, flat: {} };
+      return { rule: { ...s.rule, ...own.rule }, action: own.action ?? s.action, flat: { ...s.flat, ...own.flat } };
     };
     /** The folder whose rule the daemon finds first (find_project_override). A rule set to Default counts. */
     const firstRule = (s, { machine, chain }) => chain.find((folder) => s.machines[machine]?.projects[folder]) ?? null;
@@ -560,7 +765,8 @@ describe("Automatic cleanup settings", () => {
       const folder = firstRule(s, thread);
       return folder ? { ...eff, rule: daemon.project(eff.rule, s.machines[thread.machine].projects[folder]) } : eff;
     };
-    const hasOwn = (own) => Object.keys(own.rule).length > 0 || own.action !== undefined;
+    const hasOwn = (own) =>
+      Object.keys(own.rule).length > 0 || own.action !== undefined || Object.keys(own.flat).length > 0;
     const names = { [LOCAL]: m.core.formatLocalMachineScope(), [GPU]: `@${GPU}` };
     const projectName = (machine, folder) => folder.slice(3) + (machine === GPU ? ` (@${GPU})` : "");
     // Thread folder, worktree, main repository, space: a thread meets any of the folders in any order.
@@ -590,10 +796,15 @@ describe("Automatic cleanup settings", () => {
       const settings = (own) => ({
         ...(Object.keys(own.rule).length > 0 && { worktreeCleanup: own.rule }),
         ...(own.action && { settledThreadCleanupAction: own.action }),
+        ...own.flat,
       });
       const local = effective(s, LOCAL);
       m.host.shared.set("keep.rpcOutbox", []);
-      m.host.shared.set("keep.fleetSettings", { worktreeCleanup: s.rule, settledThreadCleanupAction: s.action });
+      m.host.shared.set("keep.fleetSettings", {
+        worktreeCleanup: s.rule,
+        settledThreadCleanupAction: s.action,
+        ...s.flat,
+      });
       m.host.shared.set("keep.localSettingsOverrides", settings(s.machines[LOCAL]));
       const projects = (scope) =>
         Object.fromEntries(
@@ -603,6 +814,7 @@ describe("Automatic cleanup settings", () => {
         ...m.core.DEFAULT_SETTINGS,
         worktreeCleanup: local.rule,
         settledThreadCleanupAction: local.action,
+        ...local.flat,
         projectCleanupOverrides: projects(LOCAL),
         machineSettings: { [GPU]: { ...settings(s.machines[GPU]), projectCleanupOverrides: projects(GPU) } },
       });
@@ -617,6 +829,9 @@ describe("Automatic cleanup settings", () => {
         "condition",
         "condition",
         "patch",
+        "flat",
+        "flat",
+        "flatReset",
         "reset",
         ...(scope ? ["project", "projectField", "clear"] : []),
       ]);
@@ -632,9 +847,26 @@ describe("Automatic cleanup settings", () => {
       if (kind === "patch") {
         const rule = fields(0.5);
         const action = pick(ACTIONS);
+        const rest = flat(0.3);
         Object.assign(own.rule, rule);
+        Object.assign(own.flat, rest);
         own.action = action;
-        return { scope, after, edit: { patch: { worktreeCleanup: rule, settledThreadCleanupAction: action } } };
+        return {
+          scope,
+          after,
+          edit: { patch: { worktreeCleanup: rule, settledThreadCleanupAction: action, ...rest } },
+        };
+      }
+      if (kind === "flat") {
+        const key = pick(FLAT_KEYS);
+        own.flat[key] = pick(FLAT[key]);
+        return { scope, after, edit: { patch: { [key]: own.flat[key] } } };
+      }
+      if (kind === "flatReset") {
+        const key = pick(FLAT_KEYS);
+        if (scope) delete own.flat[key];
+        else own.flat[key] = DEFAULTS.flat[key];
+        return { scope, after, edit: { reset: key } };
       }
       if (kind === "reset") {
         const key = pick([...FIELDS, "action"]);
@@ -648,7 +880,7 @@ describe("Automatic cleanup settings", () => {
         return { scope, after, edit: { reset: `worktreeCleanup.${key}` } };
       }
       if (kind === "clear") {
-        after.machines[scope] = { rule: {}, projects: {} };
+        after.machines[scope] = { rule: {}, flat: {}, projects: {} };
         return { scope, after, edit: { reset: null } };
       }
       const folder = pick(FOLDERS);
@@ -666,16 +898,18 @@ describe("Automatic cleanup settings", () => {
 
     try {
       const seen = { asked: 0, exempt: 0, quiet: 0 };
-      for (let n = 0; n < 4000; n++) {
+      for (let n = 0; n < 8000; n++) {
         const before = prune({
           rule: { ...OFF, ...fields(1) },
           action: pick(ACTIONS),
+          flat: flat(1),
           machines: Object.fromEntries(
             [LOCAL, GPU].map((scope) => [
               scope,
               {
                 rule: random() < 0.5 ? fields(0.3) : {},
                 ...(random() < 0.3 && { action: pick(ACTIONS) }),
+                flat: random() < 0.5 ? flat(0.3) : {},
                 projects: projectRules(),
               },
             ])
