@@ -3128,7 +3128,10 @@ pub fn apply_event(
                             next.activity.state = live_act;
                             next.activity.working_since = None;
                             next.activity.working_left_at = None;
-                            next.last_activity_at = now;
+                            // An agent that ends because its thread sleeps has done nothing new.
+                            if !next.dormancy.is_unloaded() {
+                                next.last_activity_at = now;
+                            }
                             clear_shelved_anchor_after_working(
                                 &mut next.shelf,
                                 tick.has_active_children,
@@ -3747,6 +3750,59 @@ mod tests {
         .unwrap();
         assert!(o4.next.wake().is_none());
         let _ = rt_work;
+    }
+
+    #[test]
+    fn sleeping_keeps_the_last_activity() {
+        let tick = |act: ActivityState, live: bool| {
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                live_activity: Some(act),
+                has_live_term: live,
+                has_dormant_pane: !live,
+                has_keep_dormant: !live,
+                all_panes_detached: !live,
+                ..Default::default()
+            }))
+        };
+        for state in [
+            ActivityState::Done,
+            ActivityState::PlanReady,
+            ActivityState::Failed {
+                exit_code: None,
+                msg: None,
+            },
+        ] {
+            let mut live = SessionAggregate::new_default("tb-sleep", 0);
+            live.last_activity_at = 1_000;
+            live.activity.state = state.clone();
+            let snapshot = SessionSnapshot {
+                agent: "codex".into(),
+                ..Default::default()
+            };
+            let slept = apply_event(
+                &live,
+                SessionEvent::Unload {
+                    snapshot,
+                    force: false,
+                    live_activity: Some(state.clone()),
+                    has_live_children: false,
+                },
+                &ctx(50_000),
+            )
+            .unwrap()
+            .next;
+            assert!(slept.is_dormant());
+            let after = apply_event(&slept, tick(ActivityState::Idle, false), &ctx(50_300))
+                .unwrap()
+                .next;
+            assert_eq!(after.activity.state, ActivityState::Idle);
+            assert_eq!(after.last_activity_at, 1_000, "{state:?}");
+
+            let awake = apply_event(&live, tick(ActivityState::Idle, true), &ctx(50_300))
+                .unwrap()
+                .next;
+            assert_eq!(awake.last_activity_at, 50_300, "{state:?} on a live agent");
+        }
     }
 
     #[test]
