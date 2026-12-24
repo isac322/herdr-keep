@@ -1,17 +1,22 @@
 import { View, div, svg } from "gpui-kit";
-import type { AsyncContext, Color, Context, Element, Size } from "gpui-kit";
+import type { AsyncContext, Context, Element, Size } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, settings as hostSettings } from "herdr";
+import { spaces, panes, focused } from "herdr";
 import {
   C,
   I,
   UI,
   t,
+  activityGlyph,
+  zedVRule,
+  branchMark,
   createViewScope,
   zedIconBtn,
   zedBtn,
   zedPill,
   flexTruncateText,
+  estimateTextW,
+  fairTextWidth,
   getState,
   isProjectHomeOpen,
   getSessionView,
@@ -19,7 +24,8 @@ import {
   resolveSubtabChildren,
   showSubAgent,
   detachChild,
-  killChild,
+  stopSubAgent,
+  isSubAgentRunning,
   capturePopupTriggerPress,
   toggleAnchoredPopup,
   getThreadFileStage,
@@ -42,49 +48,7 @@ import {
   withFrameSnapshot,
   hostZoom,
 } from "../../src/keep_core.ts";
-import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
-
-type SubtabChild = {
-  address: string;
-  agent?: string;
-  branch?: string;
-  isCrossProject?: boolean;
-  isCrossWorktree?: boolean;
-  name?: string;
-  projectName?: string;
-  status?: string;
-  termState?: string;
-};
-
-const TRANSPARENT: Color = "#00000000";
-
-function childStatusColor(c: ThemePalette, child: { status?: string } | null | undefined): Color {
-  const st = child?.status || "idle";
-  if (st === "pending_approval") return c.blocked;
-  if (st === "awaiting_input") return c.indigo;
-  if (st === "working") return c.working;
-  if (st === "failed") return c.error;
-  if (st === "completed") return c.done;
-  return c.dim;
-}
-
-function statusDot(c: ThemePalette, status: string | undefined): Element {
-  const st = status || "idle";
-  const dotColor = childStatusColor(c, { status: st });
-  const isPulsing = st === "working" || st === "pending_approval" || st === "awaiting_input";
-  return div()
-    .w(10)
-    .h(10)
-    .flex_none()
-    .relative()
-    .flex()
-    .items_center()
-    .justify_center()
-    .when(isPulsing, (el) =>
-      el.child(div().absolute().inset_0().rounded_full().border_1().border_color(dotColor).opacity(0.45))
-    )
-    .child(div().w(6).h(6).rounded_full().bg(dotColor));
-}
+import type { ChildAgentView, ViewScope } from "../../src/keep_types.ts";
 
 export default class KeepSubtabs extends View {
   _scope!: ViewScope | null;
@@ -198,7 +162,7 @@ export default class KeepSubtabs extends View {
       }
 
       const view = getSessionView(tab.id, st);
-      const children: SubtabChild[] = applySubtabOrder(tab.id, resolveSubtabChildren(tab.id, st));
+      const children: ChildAgentView[] = applySubtabOrder(tab.id, resolveSubtabChildren(tab.id, st));
       const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
       const fileStage = getThreadFileStage(tab.id);
       const openFiles = fileStage.files;
@@ -238,8 +202,6 @@ export default class KeepSubtabs extends View {
         }
       }
 
-      const focusIsTerminal = !(hasFiles && effStageMode !== "terminal_full" && fileStage.focus === "files");
-
       const activeChildIdx = shownAddr ? children.findIndex((child) => child.address === shownAddr) : -1;
       const activeKey = `${tab.id}::${shownAddr || ""}:${activeChildIdx}`;
       let pendingAutoScrollOffX: number | null = null;
@@ -257,7 +219,15 @@ export default class KeepSubtabs extends View {
       const totalItems = children.length;
 
       const mainActive = !shownAddr;
-      const ownStatus = view?.ownStatus || "idle";
+      const ownActivity = view?.ownActivity || "idle";
+      const ownStatus =
+        ownActivity !== "idle"
+          ? ownActivity
+          : view?.isWorkingEffective
+            ? "awaiting_children"
+            : view?.unread
+              ? "completed"
+              : "idle";
       const allPanes = typeof panes === "function" ? panes() : [];
       const parentPane =
         allPanes.find((p) => p?.tab === tab.id && p.terminal && p.branch) ||
@@ -441,15 +411,41 @@ export default class KeepSubtabs extends View {
         if (!showRightFileZone || this._barWidth <= 0) return false;
         let sessChildrenW = 0;
         for (const ch of children) sessChildrenW += this._childWidths[ch.address] || 110;
-        const sessNaturalW = this._mainAnchorWidth + (children.length > 0 ? 13 + sessChildrenW : 0) + 16;
+        const sessNaturalW = this._mainAnchorWidth + (children.length > 0 ? 26 + sessChildrenW : 0);
         let filesNaturalW = 0;
         for (const ft of openFiles) {
-          filesNaturalW += this._fileTabWidths[fileTabKey(ft.path, ft.machine)] || 124;
+          filesNaturalW += this._fileTabWidths[fileTabKey(ft.path, ft.machine)] || 138;
         }
-        const fileZoneNaturalW = 17 + filesNaturalW + Math.max(96, this._fileViewCtrlsWidth) + 12;
+        const fileZoneNaturalW = 1 + filesNaturalW + Math.max(96, this._fileViewCtrlsWidth) + 12;
         const total = sessNaturalW + fileZoneNaturalW;
         return this._compactFiles ? total > this._barWidth - 28 : total > this._barWidth - 8;
       };
+      const tabTexts = children.map((child) => {
+        const label = child.name || child.agent || child.address;
+        const context = child.isCrossProject
+          ? child.projectName || t("subtabs.crossProjectTag")
+          : child.isCrossWorktree
+            ? child.branch || t("subtabs.crossWorktreeTag")
+            : child.branch && child.branch !== parentBranch
+              ? child.branch
+              : null;
+        return { label, context: context !== label ? context : null };
+      });
+      // Names share the strip while it is theirs alone; beside open files they stay short. A tab adds
+      // its padding, dot and context to the name.
+      const nameMaxW =
+        showRightFileZone || this._availSlotWidth <= 0
+          ? 138
+          : fairTextWidth(
+              // One size up, which covers the medium face.
+              tabTexts.map(({ label }) => estimateTextW(label, UI.fsControl)),
+              tabTexts.reduce(
+                (room, { context }) => room - 37 - (context ? 20 + Math.min(96, estimateTextW(context)) : 0),
+                this._availSlotWidth
+              ),
+              138,
+              240
+            );
       const compactFiles = shouldCompactFiles();
       this._compactFiles = compactFiles;
 
@@ -459,34 +455,29 @@ export default class KeepSubtabs extends View {
       };
       const mainAnchor = zedTab(
         h_flex()
+          .relative()
           .h_full()
-          .px(9)
+          .px(UI.inset)
           .gap(6)
           .flex_none()
           .items_center()
-          .bg(mainActive ? c.raised : c.chrome)
-          .border_b(2)
-          .border_color(mainActive ? (focusIsTerminal ? c.accent : c.borderStrong) : TRANSPARENT)
-          .hover((sh) => {
-            if (!mainActive) sh.bg(c.hover);
-          })
           .on_size_change((sz: Size) => {
             if (!sz || sz.width <= 0) return;
             const zoom = hostZoom();
             this._mainAnchorWidth = sz.width / zoom;
           })
-          .child(statusDot(c, ownStatus))
+          .child(activityGlyph(c, ownStatus, { unread: Boolean(view?.unread) }))
           .child(
             flexTruncateText(t("subtabs.parentTab"), {
-              size: UI.fsMeta,
-              weight: mainActive ? "semibold" : "medium",
-              color: mainActive ? c.fg : c.muted,
+              size: UI.fsSub,
+              weight: "medium",
               flex: false,
               maxW: 120,
             })
           ),
         {
           id: "subtab-main",
+          variant: "document",
           label: t("subtabs.parentTab"),
           selected: mainActive,
           onClick: onMainClick,
@@ -507,10 +498,7 @@ export default class KeepSubtabs extends View {
               .flex_none()
               .h_full()
               .items_center()
-              .gap(4)
-              .child(
-                div().id("subtabs-file-zone-divider").flex_none().h(18).mx(4).border_l(1).border_color(c.borderStrong)
-              )
+              .child(zedVRule(c, { mx: 0 }).id("subtabs-file-zone-divider"))
               .when(compactFiles, (el) => {
                 const ext = fileExtensionOf(activeFileEntry.name);
                 const ec = fileExtensionColor(c, ext);
@@ -532,7 +520,7 @@ export default class KeepSubtabs extends View {
                 return el.child(
                   zedInteractive(
                     h_flex()
-                      .h(24)
+                      .h_full()
                       .px(8)
                       .gap(5)
                       .flex_none()
@@ -544,12 +532,12 @@ export default class KeepSubtabs extends View {
                       .child(
                         div()
                           .flex_none()
-                          .text_size(UI.fsMeta)
+                          .text_size(UI.fsSub)
                           .font_medium()
                           .text_color(c.fg)
                           .child(`${activeFileEntry.name}${extra}`)
                       )
-                      .child(svg(I("chevron-down")).w(11).h(11).flex_none().text_color(c.dim)),
+                      .child(svg(I("chevron-down")).size(UI.iconXs).flex_none().text_color(c.dim)),
                     {
                       id: "st-compact-file-picker",
                       role: "button",
@@ -592,12 +580,10 @@ export default class KeepSubtabs extends View {
                             h_flex()
                               .h_full()
                               .flex_none()
-                              .pl(8)
-                              .pr(5)
-                              .gap(5)
+                              .pl(10)
+                              .pr(4)
+                              .gap(6)
                               .items_center()
-                              .bg(c.chrome)
-                              .hover((sh) => sh.bg(c.hover))
                               .on_size_change((sz: Size, c2: Context) => {
                                 if (!sz || sz.width <= 0) return;
                                 const zoom = hostZoom();
@@ -610,16 +596,12 @@ export default class KeepSubtabs extends View {
                               .child(div().flex_none().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
                               .child(
                                 flexTruncateText(ft.name, {
-                                  size: UI.fsMeta,
-                                  weight: "medium",
-                                  color: c.muted,
                                   flex: false,
                                   maxW: 136,
                                   childEl: div()
                                     .when(ft.preview, (el2) => el2.italic())
-                                    .text_size(UI.fsMeta)
+                                    .text_size(UI.fsSub)
                                     .font_medium()
-                                    .text_color(c.muted)
                                     .truncate()
                                     .child(ft.name),
                                 })
@@ -629,9 +611,7 @@ export default class KeepSubtabs extends View {
                                   id: `st-filetab-close-${fIdx}`,
                                   icon: "x",
                                   tip: t("common.close"),
-                                  size: 16,
-                                  iconSize: 10,
-                                  quiet: true,
+                                  size: "sm",
                                   onMouseDown: (_e, c2) => c2.stop_propagation(),
                                   onClick: (_e, c2) => {
                                     c2.stop_propagation();
@@ -642,6 +622,7 @@ export default class KeepSubtabs extends View {
                               ),
                             {
                               id: ftId,
+                              variant: "document",
                               label: ft.name,
                               onClick: onFtClick,
                               onDoubleClick: (_ev, c2) => onFtClick({ click_count: 2 }, c2),
@@ -660,8 +641,7 @@ export default class KeepSubtabs extends View {
                 h_flex()
                   .id("st-file-view-ctrls")
                   .flex_none()
-                  .gap(2)
-                  .items_center()
+                  .h_full()
                   .on_size_change((sz: Size) => {
                     if (!sz || sz.width <= 0 || this._compactFiles) return;
                     const zoom = hostZoom();
@@ -674,6 +654,7 @@ export default class KeepSubtabs extends View {
                       label: compactFiles ? undefined : t("files.splitView"),
                       tooltip: t("files.splitView"),
                       size: "xs",
+                      flush: true,
                       variant: "ghost",
                       onClick: (_ev, c2) => {
                         setFileStageMode(tab.id, "split");
@@ -688,6 +669,7 @@ export default class KeepSubtabs extends View {
                       label: compactFiles ? undefined : t("files.fullView"),
                       tooltip: t("files.fullView"),
                       size: "xs",
+                      flush: true,
                       variant: "ghost",
                       onClick: (_ev, c2) => {
                         setFileStageMode(tab.id, "file_full");
@@ -701,7 +683,6 @@ export default class KeepSubtabs extends View {
       return h_flex()
         .id("keep-subtabs-bar")
         .size_full()
-        .px(8)
         .gap(0)
         .items_center()
         .bg(c.chrome)
@@ -715,14 +696,12 @@ export default class KeepSubtabs extends View {
           }
         })
         .child(mainAnchor)
-        .when(children.length > 0, (el) =>
-          el.child(div().id("subtabs-anchor-divider").flex_none().h(16).mx(6).border_l(1).border_color(c.borderStrong))
-        )
+        .when(children.length > 0, (el) => el.child(branchMark(c, "subtabs-branch")))
         .child(
           zedInteractive(h_flex().flex_1().min_w(0).h_full().items_center().on_size_change(onSlotSize), {
             id: "keep-subtabs-strip-slot",
             role: "region",
-            label: "Subtabs strip",
+            label: t("subtabs.stripLabel"),
             cursorPointer: false,
             onHover: (isOver, c2) => {
               if (isOver) notifyIfOverflowChanged(null, c2);
@@ -835,19 +814,9 @@ export default class KeepSubtabs extends View {
                 }
               ).children(
                 children.map((child, idx) => {
-                  const isCrossProj = Boolean(child.isCrossProject);
-                  const isCrossWt = Boolean(child.isCrossWorktree);
-                  const rawCtx = isCrossProj
-                    ? child.projectName || t("subtabs.crossProjectTag")
-                    : isCrossWt
-                      ? child.branch || t("subtabs.crossWorktreeTag")
-                      : child.branch && child.branch !== parentBranch
-                        ? child.branch
-                        : null;
-                  const label = child.name || child.agent || child.address;
-                  const contextText = rawCtx && rawCtx !== label ? rawCtx : null;
+                  const { label, context: contextText } = tabTexts[idx];
                   const active = shownAddr === child.address;
-                  const hovered = this._hoveredChildAddr === child.address;
+                  const reveal = this._hoveredChildAddr === child.address;
                   const dragLeft = this._dragActive?.targetKey === child.address && !this._dragActive.after;
                   const dragRight = this._dragActive?.targetKey === child.address && this._dragActive.after;
                   const draggingSelf = this._dragActive?.key === child.address;
@@ -856,6 +825,8 @@ export default class KeepSubtabs extends View {
                     .id(`subtab-slot-${tab.id}::${child.address}`)
                     .flex_none()
                     .h_full()
+                    .border_r_1()
+                    .border_color(c.border)
                     .on_size_change((sz, c2) => {
                       if (!sz || sz.width <= 0) return;
                       const zoom = hostZoom();
@@ -886,33 +857,27 @@ export default class KeepSubtabs extends View {
                         };
                         return zedTab(
                           h_flex()
+                            .relative()
                             .h_full()
                             .px(10)
                             .gap(0)
                             .flex_none()
                             .items_center()
-                            .bg(active ? c.raised : c.chrome)
                             .when(draggingSelf, (el) => el.opacity(0.5))
-                            .border_b(2)
-                            .border_color(active ? (focusIsTerminal ? c.accent : c.borderStrong) : TRANSPARENT)
                             .when(dragLeft, (el) => el.border_l(2).border_color(c.accent))
                             .when(dragRight, (el) => el.border_r(2).border_color(c.accent))
-                            .hover((sh) => {
-                              if (!active) sh.bg(c.hover);
-                            })
                             .child(
                               h_flex()
                                 .gap(6)
                                 .items_center()
                                 .flex_none()
-                                .child(statusDot(c, child.status))
+                                .child(activityGlyph(c, child.status))
                                 .child(
                                   flexTruncateText(label, {
-                                    size: UI.fsMeta,
-                                    weight: active ? "semibold" : "medium",
-                                    color: active ? c.fg : c.muted,
+                                    size: UI.fsSub,
+                                    weight: "medium",
                                     flex: false,
-                                    maxW: 138,
+                                    maxW: nameMaxW,
                                   })
                                 )
                                 .when(Boolean(contextText), (el) =>
@@ -923,8 +888,7 @@ export default class KeepSubtabs extends View {
                                       .flex_none()
                                       .child(
                                         svg(I("git-branch"))
-                                          .w(11)
-                                          .h(11)
+                                          .size(UI.iconXs)
                                           .flex_none()
                                           .text_color(active ? c.muted : c.dim)
                                       )
@@ -943,20 +907,19 @@ export default class KeepSubtabs extends View {
                             .child(
                               zedInteractive(
                                 div()
-                                  .flex_none()
-                                  .min_w(0)
-                                  .h(18)
-                                  .w(hovered ? 44 : 0)
-                                  .opacity(hovered ? 1 : 0)
-                                  .overflow_hidden()
-                                  .spring("width", { response: 150, damping: 1 })
+                                  // Over the end of the name so that no tab changes width under the pointer.
+                                  .absolute()
+                                  .top(0)
+                                  .bottom(0)
+                                  .right(0)
+                                  .bg(active ? c.canvas : c.hover)
+                                  .opacity(reveal ? 1 : 0)
                                   .transition("opacity", { duration: 110, easing: "ease-out" })
                                   .child(
                                     h_flex()
                                       .id(`subtab-actions-${idx}`)
-                                      .w(44)
-                                      .h(18)
-                                      .pl(6)
+                                      .h_full()
+                                      .px(4)
                                       .flex_none()
                                       .items_center()
                                       .justify_end()
@@ -967,12 +930,10 @@ export default class KeepSubtabs extends View {
                                             id: `subtab-detach-${idx}`,
                                             icon: "arrow-up-right",
                                             tip: t("subtabs.detachTip"),
-                                            size: 18,
-                                            iconSize: 11,
+                                            size: "xs",
                                             onClick: () => {
-                                              if (this._hoveredChildAddr === child.address) {
+                                              if (this._hoveredChildAddr === child.address)
                                                 detachChild(tab.id, child.address);
-                                              }
                                             },
                                           })
                                         )
@@ -981,15 +942,12 @@ export default class KeepSubtabs extends View {
                                         zedHoverGroup(`subtab-child-${idx}`, () =>
                                           zedIconBtn(c, {
                                             id: `subtab-kill-${idx}`,
-                                            icon: "x",
-                                            tip: t("subtabs.killTip"),
-                                            size: 18,
-                                            iconSize: 11,
+                                            icon: isSubAgentRunning(child) ? "circle-stop" : "x",
+                                            tip: t(isSubAgentRunning(child) ? "subtabs.killTip" : "subtabs.closeTip"),
+                                            size: "xs",
                                             confirmRequired: true,
                                             onClick: () => {
-                                              if (this._hoveredChildAddr === child.address) {
-                                                killChild(tab.id, child.address);
-                                              }
+                                              if (this._hoveredChildAddr === child.address) stopSubAgent(tab.id, child);
                                             },
                                           })
                                         )
@@ -998,7 +956,7 @@ export default class KeepSubtabs extends View {
                                 {
                                   id: `subtab-actions-reveal-${child.address}`,
                                   role: "region",
-                                  label: "Subtab actions",
+                                  label: t("subtabs.actions"),
                                   cursorPointer: false,
                                   stopProp: true,
                                 }
@@ -1006,6 +964,7 @@ export default class KeepSubtabs extends View {
                             ),
                           {
                             id: childTabId,
+                            variant: "document",
                             label,
                             selected: active,
                             onHover: onChildHover,
@@ -1027,18 +986,19 @@ export default class KeepSubtabs extends View {
                   .flex_none()
                   .h_full()
                   .items_center()
-                  .gap(2)
-                  .child(
-                    div().id("subtabs-overflow-divider").flex_none().h(18).mx(4).border_l(1).border_color(c.border)
-                  )
+                  .child(zedVRule(c, { mx: 0 }).id("subtabs-overflow-divider"))
                   .when(ov.estHidden > 0, (e2) =>
                     e2.child(
-                      zedPill(c, {
-                        id: "subtabs-overflow-count",
-                        label: `+${ov.estHidden}`,
-                        size: "xs",
-                        fontWeight: "semibold",
-                      })
+                      div()
+                        .px(6)
+                        .child(
+                          zedPill(c, {
+                            id: "subtabs-overflow-count",
+                            label: `+${ov.estHidden}`,
+                            size: "xs",
+                            fontWeight: "semibold",
+                          })
+                        )
                     )
                   )
                   .child(
@@ -1046,9 +1006,8 @@ export default class KeepSubtabs extends View {
                       id: "subtabs-scroll-left",
                       icon: "chevron-left",
                       tip: t("subtabs.scrollLeftTip"),
-                      size: 20,
-                      iconSize: 12,
-                      quiet: !ov.canScrollLeft,
+                      flush: true,
+                      size: UI.btnSmH,
                       disabled: !ov.canScrollLeft,
                       onClick: (_ev, c2) => {
                         if (computeOverflowMetrics().canScrollLeft) stepScroll(-1, c2);
@@ -1061,9 +1020,8 @@ export default class KeepSubtabs extends View {
                       id: "subtabs-scroll-right",
                       icon: "chevron-right",
                       tip: t("subtabs.scrollRightTip"),
-                      size: 20,
-                      iconSize: 12,
-                      quiet: !ov.canScrollRight,
+                      flush: true,
+                      size: UI.btnSmH,
                       disabled: !ov.canScrollRight,
                       onClick: (_ev, c2) => {
                         if (computeOverflowMetrics().canScrollRight) stepScroll(1, c2);

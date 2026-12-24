@@ -28,8 +28,20 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           });
         }
       });
+      drv.core.setUi({ projectFilter: "local::/tmp/elsewhere" });
       drv.clickElement(view.render(cx), "side-next-waiting");
+      assert.equal(drv.core.getState().ui.projectFilter, null, "A filter that hides the waiting thread is dropped");
       assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === "tb4"));
+
+      const header = drv.mountView("keep-header");
+      const headerIds = () => drv.collectIds(header.view.render(header.cx));
+      assert.ok(!headerIds().includes("hdr-next-waiting"), "The sidebar already shows the button");
+      drv.resetLayout({ sideHidden: true });
+      drv.host.runs.length = 0;
+      drv.clickElement(header.view.render(header.cx), "hdr-next-waiting");
+      assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === "tb4"));
+      drv.resetLayout({ sideHidden: false });
+      header.view.close();
       drv.core.mutateState((d) => {
         d.sessions.tb4 = drv.patchSessionView(d.sessions.tb4, { primaryAttention: null });
       });
@@ -380,8 +392,25 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         ),
         "openProjectHome selects project-home inside work-content"
       );
-      core.closeProjectHome();
-      assert.equal(core.isProjectHomeOpen(), false, "closeProjectHome restores active-tab");
+      // Project home keeps the tabs: the project's is current, and each other one leads back to its content.
+      const selectedTabs = () =>
+        ["hdr-project-crumb", "hdr-thread-title-btn", "hdr-filetab-0"].filter(
+          (id) => nodeProps(findById(getTree(), id).node ?? {})?.aria_selected
+        );
+      core.openFileInStage("tb1", { path: "/tmp/alpha/notes.md", name: "notes.md", machine: null, preview: false });
+      const homeKey = core.getUnifiedProjects().find((p) => !p.isScratch).projectId;
+      core.openProjectHome(homeKey);
+      assert.deepEqual(selectedTabs(), ["hdr-project-crumb"], "only the project tab is current on Project home");
+      assert.ok(!collectIds(getTree()).includes("hdr-settle"), "the thread's buttons are gone while it is covered");
+      clickElement(getTree(), "hdr-filetab-0");
+      assert.equal(core.isProjectHomeOpen(), false, "a file tab leaves Project home");
+      assert.deepEqual(selectedTabs(), ["hdr-filetab-0"], "and shows its file");
+      clickElement(getTree(), "hdr-project-crumb");
+      assert.equal(core.isProjectHomeOpen(), true);
+      clickElement(getTree(), "hdr-thread-title-btn");
+      assert.equal(core.isProjectHomeOpen(), false, "the thread tab leaves Project home");
+      assert.deepEqual(selectedTabs(), ["hdr-thread-title-btn"], "and shows its terminal");
+      core.closeFileTab("tb1", "/tmp/alpha/notes.md", null);
 
       core.updateSettings({ uxGroupAttention: true });
       clickElement(getTree(), "hdr-primary-act");
@@ -607,16 +636,14 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         });
 
         // A legacy peer can retain finished rows; only the live row gets a tab.
-        // Option A animates width 0 <-> 44 on an always-mounted reveal wrapper only when hovered.
+        // The action row lies over the end of the name and fades in on hover.
         const { view: subView, cx: subCx } = mountView("keep-subtabs");
         let subTree = subView.render(subCx);
         const subIds = collectIds(subTree);
         assert.ok(subIds.includes("subtab-main") && subIds.includes("subtab-child-0"));
         assert.ok(subIds.includes("subtab-actions-reveal-sub-a"));
         const revClosed = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
-        assert.equal(nodeProps(revClosed)?.w, 0, "unhovered reveal wrapper starts at w(0)");
         assert.equal(nodeProps(revClosed)?.opacity, 0, "unhovered reveal wrapper starts at opacity(0)");
-        assert.equal(nodeProps(revClosed)?.spring?.[0], "width", "reveal wrapper carries spring('width')");
         assert.ok(
           nodeProps(revClosed)?.transitions?.some((tr) => tr[0] === "opacity"),
           "reveal wrapper carries transition('opacity')"
@@ -630,27 +657,18 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           "clicking child subtab calls terminal.show"
         );
         clickElement(subTree, "subtab-detach-0");
-        assert.ok(
-          !host.runs.some((r) => r.cmd === "terminal.keep"),
-          "unhovered w(0) action button ignores stray clicks"
-        );
+        assert.ok(!host.runs.some((r) => r.cmd === "terminal.keep"), "unhovered action button ignores stray clicks");
         clickElement(subTree, "subtab-main");
         assert.ok(
           host.runs.some((r) => r.cmd === "terminal.show" && !r.args?.terminal),
           "clicking Main subtab restores pane"
         );
 
-        // Hover expands reveal wrapper to w(44) + opacity(1); leaving animates back to w(0) + opacity(0)
+        // Hover shows the row; leaving hides it
         hoverElement(subTree, "subtab-child-0", true);
         subTree = subView.render(subCx);
         const revOpen = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
-        assert.equal(nodeProps(revOpen)?.w, 44, "hovered reveal wrapper expands to w(44)");
         assert.equal(nodeProps(revOpen)?.opacity, 1, "hovered reveal wrapper fades to opacity(1)");
-        assert.equal(
-          nodeProps(findById(subTree, "subtab-actions-0")?.node)?.w,
-          44,
-          "inner action row locks width at 44px"
-        );
         clickElement(subTree, "subtab-detach-0");
         assert.ok(
           host.runs.some((r) => r.cmd === "terminal.keep" && r.args?.terminal === "sub-a" && r.args?.place === "tab"),
@@ -659,7 +677,6 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         hoverElement(subTree, "subtab-child-0", false);
         subTree = subView.render(subCx);
         const revOut = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
-        assert.equal(nodeProps(revOut)?.w, 0, "hover exit shrinks reveal wrapper back to w(0)");
         assert.equal(nodeProps(revOut)?.opacity, 0, "hover exit fades reveal wrapper back to opacity(0)");
 
         // 3-button Cascade Settle confirm modal
@@ -764,13 +781,13 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         );
         assert.equal(compactWithChild.isWorkingNow, true);
         for (const [compact, grouped, multiline, height, shelfCompact] of [
-          [false, false, false, 96, true],
-          [false, false, false, 96, false],
+          [false, false, false, 73, true],
+          [false, false, false, 73, false],
           [true, false, false, 42, true],
           [true, false, false, 42, false],
           [false, true, true, 58, true],
           [true, true, true, 42, false],
-          [false, true, false, 38, false],
+          [false, true, false, 32, false],
         ]) {
           const settings = {
             ...core.getSettings(),
@@ -779,6 +796,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
             boringSidebarEnabled: grouped,
             boringSidebarMultilineRows: multiline,
           };
+          const approval = core.t(compact || grouped ? "badge.shortApprove" : "badge.pendingApproval");
           const waitRow = sbView.rowNodeFor(
             core.C(),
             { ...compactWithChild, badge: { id: "pending_approval" } },
@@ -788,7 +806,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
             Date.now()
           );
           assert.ok(
-            drv.collectText(waitRow).includes(core.t("badge.shortApprove")),
+            drv.collectText(waitRow).some((v) => v.startsWith(approval)),
             "Approval remains visible in every layout"
           );
           sbView.hoveredRow = "tb1";
@@ -802,7 +820,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
             "tb1",
             Date.now()
           );
-          assert.ok(drv.collectText(hovering).includes(core.t("badge.shortApprove")));
+          assert.ok(drv.collectText(hovering).some((v) => v.startsWith(approval)));
           for (const action of ["pin", "snz", "await", "stl"]) assert.ok(findById(hovering, `ra-${action}-tb1`).node);
           if (compact || grouped) {
             sbView.viewW = 220;
@@ -819,7 +837,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
               "tb1",
               Date.now()
             );
-            assert.equal(drv.collectTooltips(narrow).get("ra-status-tb1"), core.t("badge.shortApprove"));
+            assert.equal(drv.collectTooltips(narrow).get("ra-status-tb1"), core.t("badge.pendingApproval"));
             assert.ok(findById(narrow, "ra-stl-tb1").node);
             assert.ok(!drv.collectText(narrow).includes("long-host-name"));
           }
@@ -849,7 +867,13 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
               );
               assert.equal(
                 nodeProps(findById(row, "th-item-tb1").node).h,
-                pinned ? 96 : ["working", "snoozed", "settled"].includes(section) ? (shelfCompact ? 42 : 96) : height,
+                pinned && !grouped
+                  ? 73
+                  : ["working", "snoozed", "settled"].includes(section)
+                    ? shelfCompact
+                      ? 42
+                      : 73
+                    : height,
                 `${section} respects independent list and shelf densities`
               );
             }
@@ -1052,61 +1076,36 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         const strip0 = findById(tree0, "keep-subtabs-strip")?.node;
         assert.ok(!findById(strip0, "subtab-main")?.node, "subtab-main lives outside scrollable keep-subtabs-strip");
         assert.ok(
-          findById(tree0, "subtab-main")?.node && findById(tree0, "subtabs-anchor-divider")?.node,
-          "pinned main anchor + divider exist"
+          findById(tree0, "subtab-main")?.node && findById(tree0, "subtabs-branch")?.node,
+          "pinned main anchor + branch mark exist"
         );
         assert.deepEqual(subView.scroll.scrollToCalls, [], "initial Main render does not scroll child strip");
 
-        // Option A zero-jitter animated hover invariant: uniform LTI spring('width') + single w(44) target regardless of active tab
-        const revealWidths = (tree) =>
-          wtNames.map((_, i) => nodeProps(findById(tree, `subtab-actions-reveal-mbp/t-sub-${i + 1}`)?.node)?.w);
+        // Only the hovered tab shows its actions, over its name
+        const revealed = (tree) =>
+          wtNames.map((_, i) => nodeProps(findById(tree, `subtab-actions-reveal-mbp/t-sub-${i + 1}`)?.node)?.opacity);
         host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-2" };
         const tActiveB = subView.render(subCx);
-        assert.deepEqual(
-          revealWidths(tActiveB),
-          [0, 0, 0, 0, 0, 0],
-          "active tab alone leaves every reveal wrapper at w(0)"
-        );
+        assert.deepEqual(revealed(tActiveB), [0, 0, 0, 0, 0, 0], "the open tab rests without buttons");
         hoverElement(tActiveB, "subtab-child-1", true);
         const tHoverB = subView.render(subCx);
-        assert.deepEqual(
-          revealWidths(tHoverB),
-          [0, 44, 0, 0, 0, 0],
-          "hovering active child B sets only B reveal wrapper to w(44)"
-        );
-        const revB = findById(tHoverB, "subtab-actions-reveal-mbp/t-sub-2")?.node;
-        assert.equal(nodeProps(revB)?.spring?.[0], "width", "B uses unified LTI spring width");
-        assert.equal(nodeProps(revB)?.spring?.[1]?.response, 150, "B spring response = 150");
-        assert.equal(nodeProps(revB)?.spring?.[1]?.damping, 1, "B spring damping = 1");
-        assert.equal(
-          nodeProps(findById(tHoverB, "subtab-actions-1")?.node)?.w,
-          44,
-          "B inner slot has constant width 44px"
-        );
+        assert.deepEqual(revealed(tHoverB), [0, 1, 0, 0, 0, 0], "hovering the open tab shows its buttons");
         hoverElement(tHoverB, "subtab-child-2", true);
         const tHoverC = subView.render(subCx);
-        assert.deepEqual(
-          revealWidths(tHoverC),
-          [0, 0, 44, 0, 0, 0],
-          "moving hover B->C switches target cleanly to [0, 0, 44, ...]"
-        );
-        const revC = findById(tHoverC, "subtab-actions-reveal-mbp/t-sub-3")?.node;
-        assert.equal(nodeProps(revC)?.spring?.[0], "width", "C uses identical LTI spring width");
-        assert.equal(nodeProps(revC)?.spring?.[1]?.response, 150, "C spring response = 150");
-        assert.equal(nodeProps(revC)?.spring?.[1]?.damping, 1, "C spring damping = 1");
+        assert.deepEqual(revealed(tHoverC), [0, 0, 1, 0, 0, 0], "moving hover B->C switches target cleanly");
         // Late leave from B must NOT clear C's active hover slot
         hoverElement(tHoverB, "subtab-child-1", false);
         assert.deepEqual(
-          revealWidths(subView.render(subCx)),
-          [0, 0, 44, 0, 0, 0],
+          revealed(subView.render(subCx)),
+          [0, 0, 1, 0, 0, 0],
           "stale leave from B preserves C hover state"
         );
-        // Leaving C outside closes all reveal wrappers back to w(0)
+        // Leaving C outside hides every button
         hoverElement(tHoverC, "subtab-child-2", false);
         assert.deepEqual(
-          revealWidths(subView.render(subCx)),
+          revealed(subView.render(subCx)),
           [0, 0, 0, 0, 0, 0],
-          "cursor leaving C outside strip closes all reveal wrappers"
+          "the pointer leaves the strip: no tab shows its buttons"
         );
         host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
 
@@ -1636,7 +1635,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     assert.ok(findById(strip(), "hdr-filetab-7").node);
     assert.equal(view._tabScroll.scrollToCalls.at(-1), 7, "the opened file is brought into view");
 
-    // Eight 100px tabs, 256px visible between the arrows, scrolled to 250px: tabs 2 and 5 are cut off.
+    // Eight 100px tabs, 252px visible between the arrows, scrolled to 250px: tabs 2 and 5 are cut off.
     for (const slot of nodeChildren(strip())) nodeHandler(slot, "size_change")({ width: 100, height: 46 }, cx);
     nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 300, height: 46 }, cx);
     view._tabScroll._mockOffset = { x: 250, y: 0 };

@@ -1,15 +1,15 @@
-import { View, div, svg } from "gpui-kit";
+import { View } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props, spaces } from "herdr";
+import { spaces } from "herdr";
 import {
   C,
-  I,
   UI,
   t,
   withFrameSnapshot,
   renderProjectIcon,
   renderHostPill,
+  machineTone,
   formatBindingCountLabel,
   SCRATCH_PROJECT_KEY,
   getState,
@@ -21,8 +21,12 @@ import {
   markPopupOpened,
   markPopupClosed,
   closePopupAction,
-  zedRailRow,
+  zedFocusOrder,
+  zedInertRegion,
   zedIconBtn,
+  zedMenuRow,
+  zedSectionHead,
+  listCursorIndex,
   zedPill,
   zedPopupFrame,
   bindPopupEscapeKey,
@@ -30,9 +34,9 @@ import {
   toggleAnchoredPopup,
   createViewScope,
   normalizeKey,
-  flexTruncateText,
   zedScrollRegion,
   type UnifiedProject,
+  overlayProps,
 } from "../../src/keep_core.ts";
 import type { ViewScope } from "../../src/keep_types.ts";
 
@@ -46,20 +50,10 @@ export default class KeepProjectFilter extends View {
   scroll!: ScrollHandle | null;
   _menuBounds!: AnchorBounds | null;
 
-  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private hovered: string | null = null;
+
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext) {
@@ -137,9 +131,8 @@ export default class KeepProjectFilter extends View {
         closePopupAction(this.liveProps());
       };
 
-      const rowH = 24;
       const pfMaxH = 340;
-      const pfNeedsScroll = entries.length > Math.floor(pfMaxH / rowH);
+      const pfNeedsScroll = entries.length * UI.listRowH + UI.menuPadY * 2 > pfMaxH;
 
       return zedPopupFrame(c, {
         id: "keep-project-filter-popup",
@@ -149,72 +142,45 @@ export default class KeepProjectFilter extends View {
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
           if (nk.key === "escape" && nk.unmodified) return closePopupAction(this.liveProps(), "escape");
-          if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
-            this.at = (this.at + 1) % entries.length;
-            this.scroll?.scroll_to_item?.(this.at);
+          if (!nk.unmodified) return;
+          const next = listCursorIndex(nk.key, this.at, entries.length);
+          if (next !== null) {
+            this.at = next;
+            this.scroll?.scroll_to_item?.(next);
             c2.notify();
-          } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified) {
-            this.at = (this.at - 1 + entries.length) % entries.length;
-            this.scroll?.scroll_to_item?.(this.at);
-            c2.notify();
-          } else if (nk.key === "enter" && nk.unmodified) {
+          } else if (nk.key === "enter") {
             selectFilter(entries[this.at] ?? null);
           }
         },
         child: v_flex()
           .w_full()
           .bg(c.popover)
-          .child(
-            h_flex()
-              .flex_none()
-              .w_full()
-              .h(rowH)
-              .px(8)
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .child(
-                flexTruncateText(String(t("filter.title") || "").toUpperCase(), {
-                  size: UI.fsMeta,
-                  weight: "semibold",
-                  color: c.dim,
-                })
-              )
-              .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(`${projects.length}`))
-          )
+          .child(zedSectionHead(c, { label: t("filter.title"), count: projects.length }))
           .child(
             zedScrollRegion(
               v_flex()
                 .w_full()
-                .when(pfNeedsScroll, (el) => el.h(pfMaxH).overflow_hidden().overflow_y_scrollbar())
-                .child(
-                  zedRailRow(c, {
+                .when(pfNeedsScroll, (el) => el.h(pfMaxH)),
+              "pf-list",
+              this.scroll,
+              {
+                trackScroll: true,
+                bar: "fit",
+                padY: UI.menuPadY,
+                children: [
+                  zedMenuRow(c, {
                     id: "pf-all",
-                    h: rowH,
-                    px: 8,
-                    bg: this.at === 0 ? c.selected : "#00000000",
-                    hoverBg: this.at === 0 ? c.selected : c.hover,
+                    label: t("filter.allProjects"),
+                    icon: "layers",
+                    cursor: this.at === 0,
+                    current: !active,
+                    selectable: true,
                     onClick: () => selectFilter(null),
-                    child: h_flex()
-                      .w_full()
-                      .items_center()
-                      .justify_between()
-                      .child(
-                        div()
-                          .text_size(UI.fsControl)
-                          .font_medium()
-                          .text_color(!active ? c.fg : c.muted)
-                          .child(t("filter.allProjects"))
-                      )
-                      .when(!active, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.done))),
-                  })
-                )
-                .children(
-                  projects.map((up, i) => {
+                  }),
+                  ...projects.map((up, i) => {
                     const pid = projIdOf(up);
                     const defB = up.bindings?.[0] || null;
                     const isSel = active === pid;
-                    const isKey = this.at === i + 1;
                     const isScratchProj = Boolean(up.isScratch || pid === SCRATCH_PROJECT_KEY);
                     const dispName = isScratchProj ? t("common.noProject") : up.name;
                     const menuTriggerId = `pf-menu-${pid}`;
@@ -252,108 +218,88 @@ export default class KeepProjectFilter extends View {
                         },
                       });
                     };
-                    return zedRailRow(c, {
-                      id: `pf-${pid}`,
-                      h: rowH,
-                      px: 8,
-                      bg: isKey ? c.selected : "#00000000",
-                      hoverBg: isKey ? c.selected : c.hover,
-                      onClick: () => selectFilter(pid),
-                      onRightClick: !isScratchProj ? (ev) => openProjMenu(ev) : null,
-                      child: h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(8)
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .gap(8)
-                            .items_center()
-                            .min_w(0)
-                            .child(
-                              renderProjectIcon(dispName, {
-                                isScratch: isScratchProj,
-                                size: 14,
-                                c,
-                                showFavicons: s.showRepoFavicons !== false,
-                                color: up.color as `#${string}` | null,
-                                faviconPath: up.faviconPath,
-                                faviconMachine: up.faviconMachine ?? null,
-                                icon: up.icon || null,
-                                seed: up.repoIdentity || up.projectId || dispName,
-                              })
-                            )
-                            .child(
-                              flexTruncateText(dispName, {
-                                size: UI.fsControl,
-                                weight: "medium",
-                                color: isSel ? c.fg : c.muted,
-                              })
-                            )
-                            .when(Boolean(countTxt), (el) =>
-                              el.child(
-                                zedPill(c, {
-                                  label: countTxt,
-                                  tone: allOffline ? "error" : "neutral",
-                                  dot: allOffline,
-                                  size: "xs",
-                                })
-                              )
-                            )
-                            .when(!countTxt && Boolean(singleMachine), (el) =>
-                              el.child(
-                                renderHostPill(c, { machine: singleMachine, online: !allOffline, size: "xs", maxW: 84 })
-                              )
-                            )
-                        )
-                        .child(
-                          h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(3)
-                            .when(isSel, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.done)))
-                            .when(!isScratchProj, (el) =>
-                              el
-                                .child(
-                                  zedIconBtn(c, {
-                                    id: `pf-home-${pid}`,
-                                    icon: "home",
-                                    tip: t("projectHome.openTip"),
-                                    size: 22,
-                                    iconSize: 12,
-                                    quiet: true,
-                                    onClick: () => {
-                                      openProjectHome(pid);
-                                      closePopupAction(this.liveProps());
-                                    },
-                                  })
-                                )
-                                .child(
-                                  zedIconBtn(c, {
-                                    id: menuTriggerId,
-                                    icon: "more-vertical",
-                                    tip: t("sidebar.projectMenuTip"),
-                                    size: 22,
-                                    iconSize: 13,
-                                    quiet: true,
-                                    onMouseDown: (ev) => {
-                                      this._menuBounds = captureAnchorBounds(ev);
-                                    },
-                                    onClick: (ev) => {
-                                      openProjMenu(ev, this._menuBounds);
-                                      this._menuBounds = null;
-                                    },
-                                  })
-                                )
-                            )
-                        ),
-                    });
-                  })
-                ),
-              "pf-list",
-              this.scroll,
-              { trackScroll: true }
+                    const inUse = this.hovered === pid || this.at === i + 1;
+                    const trailing = countTxt
+                      ? zedPill(c, {
+                          label: countTxt,
+                          tone: allOffline ? machineTone("offline") : "neutral",
+                          dot: allOffline,
+                          size: "xs",
+                        })
+                      : singleMachine
+                        ? renderHostPill(c, { machine: singleMachine, online: !allOffline, size: "xs", maxW: 84 })
+                        : null;
+                    // Their places stay, so nothing moves when they show.
+                    const actions = () =>
+                      zedInertRegion(!inUse, () =>
+                        h_flex()
+                          .flex_none()
+                          .h_full()
+                          .when(!inUse, (x) => x.invisible())
+                          .child(
+                            zedIconBtn(c, {
+                              id: `pf-home-${pid}`,
+                              icon: "home",
+                              tip: t("projectHome.openTip"),
+                              flush: true,
+                              size: UI.listRowH,
+                              onClick: () => {
+                                openProjectHome(pid);
+                                closePopupAction(this.liveProps());
+                              },
+                            })
+                          )
+                          .child(
+                            zedIconBtn(c, {
+                              id: menuTriggerId,
+                              icon: "more-vertical",
+                              tip: t("sidebar.projectMenuTip"),
+                              flush: true,
+                              size: UI.listRowH,
+                              onMouseDown: (ev) => {
+                                this._menuBounds = captureAnchorBounds(ev);
+                              },
+                              onClick: (ev) => {
+                                openProjMenu(ev, this._menuBounds);
+                                this._menuBounds = null;
+                              },
+                            })
+                          )
+                      );
+                    // Tab reaches a row before the buttons on it.
+                    const row = zedFocusOrder(i * 2 + 1, () =>
+                      zedMenuRow(c, {
+                        id: `pf-${pid}`,
+                        label: dispName,
+                        icon: renderProjectIcon(dispName, {
+                          isScratch: isScratchProj,
+                          size: UI.icon,
+                          c,
+                          showFavicons: s.showRepoFavicons !== false,
+                          color: up.color as `#${string}` | null,
+                          faviconPath: up.faviconPath,
+                          faviconMachine: up.faviconMachine ?? null,
+                          icon: up.icon || null,
+                          seed: up.repoIdentity || up.projectId || dispName,
+                        }),
+                        trailing,
+                        cursor: this.at === i + 1,
+                        current: isSel,
+                        selectable: true,
+                        onHover: (hovered, c2) => {
+                          const next = hovered ? pid : this.hovered === pid ? null : this.hovered;
+                          if (next === this.hovered) return;
+                          this.hovered = next;
+                          c2.notify();
+                        },
+                        onClick: () => selectFilter(pid),
+                        onRightClick: !isScratchProj ? (ev) => openProjMenu(ev) : null,
+                      })
+                    );
+                    return isScratchProj ? row : row.pr(0).child(zedFocusOrder(i * 2 + 2, actions));
+                  }),
+                ],
+              }
             )
           ),
       });

@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
+import { v_flex, h_flex, type InputState } from "gpui-base";
 import type { VirtualListScrollHandle } from "gpui-base";
 import * as gpuiBase from "gpui-base";
 import {
@@ -36,13 +36,17 @@ import {
   getMachineHealth,
   formatHostLabel,
   renderHostPill,
+  shortFolder,
   openSettingsDialog,
   isWindowsDriveRoot,
   isWindowVisible,
   zedIconBtn,
   zedBtn,
-  zedInputBar,
-  trackInputFocus,
+  zedEmpty,
+  zedNotice,
+  zedSearchBar,
+  createPlaceholderSync,
+  newTextInput,
   clearFocusedField,
   normalizeKey,
   onInputChange,
@@ -81,7 +85,7 @@ const REVEAL_MAX_PAGES = 10;
 const VListScroll = "VirtualListScrollHandle" in gpuiBase ? gpuiBase.VirtualListScrollHandle : null;
 
 /** Header crumb: the folder name, and the path leading to it relative to the workspace root when inside it. */
-function folderCrumb(cwd: string | null, root: string | null): { trail: string; name: string } {
+function folderCrumb(cwd: string | null, root: string | null, machine: string | null): { trail: string; name: string } {
   if (!cwd) return { trail: "", name: "" };
   if (cwd === "/" || isWindowsDriveRoot(cwd)) return { trail: "", name: cwd };
   const name = basenameOfPath(cwd) || cwd;
@@ -93,8 +97,9 @@ function folderCrumb(cwd: string | null, root: string | null): { trail: string; 
     return { trail: cut < 0 ? `${rootName}/` : `${rootName}/${rel.slice(0, cut)}/`, name };
   }
   if (base && cwd === root) return { trail: "", name };
-  const parent = parentDir(cwd);
-  return { trail: parent.endsWith("/") ? parent : `${parent}/`, name };
+  const short = shortFolder(cwd, machine);
+  const cut = short.lastIndexOf("/") + 1;
+  return { trail: short.slice(0, cut), name: short.slice(cut) };
 }
 
 // The daemon reports `/`-separated paths, so only `/` is a separator here; POSIX names may end in `\`.
@@ -151,10 +156,11 @@ export default class KeepFiles extends View {
   _navGen!: number;
   _lastLinkId!: string | null;
   filterInput!: InputState | null;
+  _syncPlaceholder!: () => void;
   filterQuery!: string;
   _lastClickEntry!: string | null;
   _lastClickAt!: number;
-  /** Holds back the open-file row, which would push the list down between the clicks of a double-click. */
+  /** Holds back the open-file row, which would cover the last rows between the clicks of a double-click. */
   _holdActiveRow!: boolean;
   _cancelHoldActiveRow!: (() => void) | null;
   /** Entry Show-in-tree landed on; highlighted until the folder changes or another row is clicked. */
@@ -198,13 +204,30 @@ export default class KeepFiles extends View {
     this.revealName = null;
     this.listScroll = VListScroll ? VListScroll.new() : null;
 
-    this.filterInput = trackInputFocus(InputState.new({ placeholder: t("files.filterPlaceholder") }), {
-      field: "files-filter",
-    });
-    onInputChange(this.filterInput, (_e, c2) => {
+    this.filterInput = this.makeFilterInput("");
+    this._syncPlaceholder = createPlaceholderSync(this._scope, [
+      {
+        get: () => this.filterInput,
+        make: (value) => this.makeFilterInput(value),
+        set: (next) => {
+          this.filterInput = next;
+        },
+      },
+    ]);
+  }
+
+  makeFilterInput(value: string): InputState {
+    const input = newTextInput(
+      { placeholder: t("files.filterPlaceholder"), value },
+      {
+        field: "files-filter",
+      }
+    );
+    onInputChange(input, (_e, c2) => {
       this.filterQuery = this.filterInput?.value() || "";
       c2.notify();
     });
+    return input;
   }
 
   close(): void | Promise<void> {
@@ -540,6 +563,7 @@ export default class KeepFiles extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      this._syncPlaceholder();
       const lTree = layout() as { root?: unknown } | null;
       const panelActive =
         findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
@@ -611,7 +635,7 @@ export default class KeepFiles extends View {
       const displayEntries = !q && this.hasMore ? [...filteredEntries, "__LOAD_MORE__"] : filteredEntries;
       // The workspace root is where the focused thread works; the tree may have walked below it.
       const root = cwd && (on ?? null) === (this.machine ?? null) ? cwd : null;
-      const crumb = folderCrumb(this.cwd, root);
+      const crumb = folderCrumb(this.cwd, root, this.machine);
       const awayFromRoot = Boolean(root && this.cwd && this.cwd !== root);
       const busy = Boolean(this.loading || this.loadingMore);
       // A folder switch keeps the old rows on screen, dimmed only if it runs long, so quick loads never flicker.
@@ -637,12 +661,33 @@ export default class KeepFiles extends View {
                 .id("files-head")
                 .relative()
                 .flex_none()
-                .h(40)
-                .px(12)
+                .h(UI.dlgHeadH)
+                .pl(this.cwd ? 0 : UI.inset)
                 .bg(c.chrome)
                 .items_center()
                 .justify_between()
-                .gap(8)
+                .gap(2)
+                .when(Boolean(this.cwd), (el) =>
+                  el.child(
+                    // Leads the path it climbs. Its icon stands on the entries' icon column, the path on their names.
+                    zedIconBtn(c, {
+                      id: "files-up",
+                      icon: "arrow-up",
+                      tip: t("files.parentFolder"),
+                      flush: true,
+                      size: UI.inset + UI.icon + 6,
+                      disabled: this.cwd === "/" || isWindowsDriveRoot(this.cwd),
+                      onClick: (_e, c2) => {
+                        c2.spawn(async (c3) => {
+                          await this.loadFiles(parentDir(this.cwd), c3);
+                          c3.notify();
+                        });
+                      },
+                    })
+                      .pl(UI.inset)
+                      .pr(6)
+                  )
+                )
                 .child(
                   h_flex()
                     .id("files-crumb")
@@ -651,13 +696,12 @@ export default class KeepFiles extends View {
                     .gap(8)
                     .items_center()
                     .when(Boolean(this.cwd), (el) => el.tooltip(this.cwd || ""))
-                    .when(Boolean(this.cwd || this.machine), (el) =>
+                    .when(Boolean(this.machine), (el) =>
                       el.child(
                         renderHostPill(c, {
                           id: "files-host-pill",
                           machine: this.machine,
-                          online: getMachineHealth(this.machine).online,
-                          showLocalIcon: true,
+                          health: getMachineHealth(this.machine),
                         })
                       )
                     )
@@ -684,32 +728,14 @@ export default class KeepFiles extends View {
                 .child(
                   h_flex()
                     .flex_none()
-                    .gap(4)
-                    .when(Boolean(this.cwd && this.cwd !== "/" && !isWindowsDriveRoot(this.cwd)), (el) =>
-                      el.child(
-                        zedIconBtn(c, {
-                          id: "files-up",
-                          icon: "arrow-up",
-                          tip: t("files.parentFolder"),
-                          size: 28,
-                          iconSize: 14,
-                          onClick: (_e, c2) => {
-                            c2.spawn(async (c3) => {
-                              await this.loadFiles(parentDir(this.cwd), c3);
-                              c3.notify();
-                            });
-                          },
-                        })
-                      )
-                    )
+                    .h_full()
                     .when(awayFromRoot, (el) =>
                       el.child(
                         zedIconBtn(c, {
                           id: "files-root",
+                          flush: true,
                           icon: "home",
                           tip: t("files.workspaceRoot"),
-                          size: 28,
-                          iconSize: 14,
                           onClick: (_e, c2) => {
                             c2.spawn(async (c3) => {
                               await this.loadFiles(root, c3, on);
@@ -722,10 +748,9 @@ export default class KeepFiles extends View {
                     .child(
                       zedIconBtn(c, {
                         id: "files-refresh",
+                        flush: true,
                         icon: "refresh-cw",
                         tip: t("common.refresh"),
-                        size: 28,
-                        iconSize: 14,
                         onClick: (_e, c2) => {
                           c2.spawn(async (c3) => {
                             await this.loadFiles(this.cwd, c3);
@@ -751,161 +776,62 @@ export default class KeepFiles extends View {
                     )
                 )
             )
-            .when(Boolean(activeFile) && !this._holdActiveRow, (el) => {
-              const af = activeFile as { path: string; machine: string | null };
-              const afName = basenameOfPath(af.path) || af.path;
-              const afDir = folderCrumb(parentDir(af.path), root);
-              return el.child(
-                h_flex()
-                  .id("files-active")
-                  .flex_none()
-                  .w_full()
-                  .min_w(0)
-                  .h(32)
-                  .px(12)
-                  .gap(8)
-                  .bg(c.raised)
-                  .items_center()
-                  .tooltip(af.path)
-                  .child(svg(I("files")).w(14).h(14).flex_none().text_color(c.accentText))
-                  .child(
-                    h_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .gap(8)
-                      .items_center()
-                      .child(flexTruncateText(afName, { size: UI.fsControl, color: c.fg, flex: false }))
-                      .child(
-                        flexTruncateText(`${afDir.trail}${afDir.name}`, { size: UI.fsMeta, color: c.dim, flex: true })
-                      )
-                  )
-                  .child(
-                    h_flex()
-                      .flex_none()
-                      .gap(4)
-                      .child(
-                        zedIconBtn(c, {
-                          id: "files-reveal-active",
-                          icon: "folder-open",
-                          tip: t("files.revealActive"),
-                          size: 24,
-                          iconSize: 13,
-                          onClick: (_e, c2) => {
-                            c2.spawn(async (c3) => {
-                              await this.revealPath(af.path, af.machine, c3);
-                              c3.notify();
-                            });
-                          },
-                        })
-                      )
-                      .child(
-                        zedIconBtn(c, {
-                          id: "files-view-diff",
-                          icon: "file-diff",
-                          tip: t("files.viewDiff"),
-                          size: 24,
-                          iconSize: 13,
-                          onClick: (_e, c2) => this.showDiffFor(af.path, af.machine, c2),
-                        })
-                      )
-                  )
-              );
-            })
             .child(
-              div()
-                .flex_none()
-                .px(10)
-                .pb(6)
-                .child(
-                  zedInputBar(c, {
-                    id: "files-filter-bar",
-                    input: this.filterInput!,
-                    cx,
-                    h: 28,
-                    px: 8,
-                    textSize: UI.fsSub,
-                    quiet: true,
-                    hoverBg: c.hover,
-                    focused: isInputFocused(this.filterInput!, cx),
-                    onKeyDown: (ev, c2) => {
-                      const key = normalizeKey(ev);
-                      if (this.filterQuery && key.unmodified && key.key === "escape") {
-                        c2.stop_propagation();
-                        this.clearFilter(c2);
-                      }
-                    },
-                    placeholderIcon: "search",
-                    trailing: this.filterQuery
-                      ? zedIconBtn(c, {
-                          id: "files-filter-clear",
-                          icon: "x",
-                          tip: t("browser.clearFilterTip"),
-                          size: 24,
-                          iconSize: 12,
-                          quiet: true,
-                          onClick: (_e, c2) => this.clearFilter(c2),
-                        })
-                      : null,
-                  })
-                )
+              zedSearchBar(c, {
+                id: "files-filter-bar",
+                onChrome: true,
+                input: this.filterInput!,
+                cx,
+                label: t("files.filterPlaceholder"),
+                focused: isInputFocused(this.filterInput!, cx),
+                onClear: (c2) => this.clearFilter(c2),
+                onKeyDown: (ev, c2) => {
+                  const key = normalizeKey(ev);
+                  if (this.filterQuery && key.unmodified && key.key === "escape") {
+                    c2.stop_propagation();
+                    this.clearFilter(c2);
+                  }
+                },
+              })
             )
             .when(Boolean(effectiveMachine && mHealth.known && !mHealth.online), (el) =>
               el.child(
-                h_flex()
-                  .id("files-offline-notice")
-                  .flex_none()
-                  .w_full()
-                  .px(14)
-                  .py(10)
-                  .gap(8)
-                  .bg(c.blockedSurface)
-                  .items_center()
-                  .justify_between()
-                  .child(
-                    flexTruncateText(t("files.offlineNotice", { host: formatHostLabel(effectiveMachine) }), {
-                      size: UI.fsControl,
-                      color: c.blocked,
-                    })
-                  )
-                  .child(
-                    zedBtn(c, {
-                      id: "files-open-machines",
-                      label: t("projectHome.openMachines"),
-                      size: "xs",
-                      onClick: () => openSettingsDialog({ tab: "machines" }),
-                    })
-                  )
+                zedNotice(c, {
+                  id: "files-offline-notice",
+                  text: t("files.offlineNotice", { host: formatHostLabel(effectiveMachine) }),
+                  action: zedBtn(c, {
+                    id: "files-open-machines",
+                    label: t("projectHome.openMachines"),
+                    size: "xs",
+                    flush: true,
+                    onClick: () => openSettingsDialog({ tab: "machines" }),
+                  }),
+                })
               )
             )
             .when(Boolean(this.loadError), (el) =>
               el.child(
-                h_flex()
-                  .flex_none()
-                  .w_full()
-                  .px(14)
-                  .py(10)
-                  .gap(8)
-                  .bg(c.errorSurface)
-                  .items_center()
-                  .justify_between()
-                  .child(flexTruncateText(this.loadError, { size: UI.fsControl, color: c.error }))
-                  .child(
-                    zedBtn(c, {
-                      id: "files-retry",
-                      label: t("common.refresh"),
-                      size: "xs",
-                      onClick: (_e, _c2) =>
-                        this._scope?.spawn(async (c3) => {
-                          await (this.entries.length > 0 && this.hasMore
-                            ? this.loadMore(c3)
-                            : this.loadFiles(this.cwd, c3));
-                        }),
-                    })
-                  )
+                zedNotice(c, {
+                  id: "files-error",
+                  tone: "error",
+                  text: this.loadError || "",
+                  action: zedBtn(c, {
+                    id: "files-retry",
+                    label: t("common.refresh"),
+                    size: "xs",
+                    flush: true,
+                    onClick: (_e, _c2) =>
+                      this._scope?.spawn(async (c3) => {
+                        await (this.entries.length > 0 && this.hasMore
+                          ? this.loadMore(c3)
+                          : this.loadFiles(this.cwd, c3));
+                      }),
+                  }),
+                })
               )
             )
             .child(
-              div()
+              v_flex()
                 .id("files-list-wrap")
                 .relative()
                 .flex_1()
@@ -918,19 +844,16 @@ export default class KeepFiles extends View {
                 )
                 .when(!this.loadError && displayEntries.length === 0, (el) =>
                   el.child(
-                    div()
-                      .p(16)
-                      .text_size(UI.fsControl)
-                      .text_color(c.dim)
-                      .child(
-                        this.loading
-                          ? t("files.loadingFiles")
-                          : !this.cwd
-                            ? t("files.noWorkspace")
-                            : q && this.entries.length
-                              ? t(this.hasMore ? "files.noLoadedMatches" : "files.noMatches")
-                              : t("files.emptyFolder")
-                      )
+                    zedEmpty(c, {
+                      id: "files-empty",
+                      title: this.loading
+                        ? t("files.loadingFiles")
+                        : !this.cwd
+                          ? t("files.noWorkspace")
+                          : q && this.entries.length
+                            ? t(this.hasMore ? "files.noLoadedMatches" : "files.noMatches")
+                            : t("files.emptyFolder"),
+                    })
                   )
                 )
                 .when(displayEntries.length > 0, (el) =>
@@ -960,7 +883,7 @@ export default class KeepFiles extends View {
                       return zedVirtualList({
                         id: "keep-files-list",
                         itemCount: displayEntries.length,
-                        rowHeight: 36,
+                        rowHeight: UI.listRowH,
                         keyFn: (i) => displayEntries[i] || String(i),
                         items: displayEntries.map((e) => ({ key: e, id: e, label: e })),
                         selectedKey: this.revealName,
@@ -968,13 +891,12 @@ export default class KeepFiles extends View {
                         scrollbar: true,
                         onSelect: (v, c2) => onItemClick(String(v ?? ""), c2),
                         renderRange: (range) =>
-                          displayEntries.slice(range.start, range.end).map((entry, offset) => {
-                            const idx = range.start + offset;
+                          displayEntries.slice(range.start, range.end).map((entry) => {
                             if (entry === "__LOAD_MORE__") {
                               return h_flex()
                                 .w_full()
-                                .h(36)
-                                .px(14)
+                                .h(UI.listRowH)
+                                .px(UI.inset)
                                 .bg(c.raised)
                                 .items_center()
                                 .justify_center()
@@ -1003,40 +925,23 @@ export default class KeepFiles extends View {
                               .when(dragSafe, (el2) =>
                                 el2.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
                               )
+                              .relative()
                               .w_full()
-                              .h(36)
-                              .pr(12)
-                              .gap(9)
+                              .h(UI.listRowH)
+                              .px(UI.inset)
+                              .gap(8)
                               .items_center()
-                              .bg(isSelected ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
+                              .bg(isSelected ? c.selected : "#00000000")
                               .cursor_pointer()
                               .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
                               .hover((sh) => sh.bg(isSelected ? c.selected : c.hover))
                               .child(
-                                // The rail stays mounted and fades, so moving the selection never pops.
-                                div()
-                                  .id(`${rowId}-rail`)
-                                  .w(3)
-                                  .h_full()
+                                svg(I(isDir ? "folder" : "file"))
+                                  .size(UI.icon)
                                   .flex_none()
-                                  .mr(2)
-                                  .bg(isSelected ? c.selRail : c.borderStrong)
-                                  .opacity(isSelected || isOpenInStage ? 1 : 0)
-                                  .transition("opacity", { duration: 150, easing: "ease-out" })
+                                  .text_color(isSelected ? c.fg : c.muted)
                               )
-                              .child(
-                                svg(I(isDir ? "folder" : "files"))
-                                  .w(15)
-                                  .h(15)
-                                  .flex_none()
-                                  .text_color(isDir ? c.accentText : isSelected ? c.fg : c.muted)
-                              )
-                              .child(
-                                flexTruncateText(entry, {
-                                  size: UI.fsControl,
-                                  color: isSelected ? c.fg : c.muted,
-                                })
-                              )
+                              .child(flexTruncateText(entry, { size: UI.fsControl, color: c.fg }))
                               .when(isOpenInStage && !isActiveInStage, (el2) =>
                                 el2.child(div().w(5).h(5).flex_none().rounded_full().bg(c.accentText))
                               );
@@ -1050,8 +955,8 @@ export default class KeepFiles extends View {
               el.child(
                 h_flex()
                   .flex_none()
-                  .h(36)
-                  .px(14)
+                  .h(UI.listRowH)
+                  .pl(UI.inset)
                   .bg(c.raised)
                   .items_center()
                   .justify_between()
@@ -1071,12 +976,85 @@ export default class KeepFiles extends View {
                       id: "files-load-more",
                       label: this.loadingMore ? t("common.loading") : t("files.loadMore"),
                       size: "xs",
+                      flush: true,
                       disabled: this.loadingMore,
                       onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
                     })
                   )
               )
             )
+            .when(Boolean(activeFile) && !this._holdActiveRow, (el) => {
+              const af = activeFile as { path: string; machine: string | null };
+              const afName = basenameOfPath(af.path) || af.path;
+              // As Changes shows it: relative to the workspace, which the crumb above names.
+              const afParent = parentDir(af.path);
+              const base = root ? root.replace(/\/+$/, "") : "";
+              const afDir =
+                base && (afParent === base || afParent.startsWith(`${base}/`))
+                  ? afParent.slice(base.length + 1)
+                  : shortFolder(afParent, af.machine);
+              return el.child(
+                h_flex()
+                  .id("files-active")
+                  .flex_none()
+                  .w_full()
+                  .min_w(0)
+                  .h(UI.listRowH)
+                  .pl(UI.inset)
+                  .gap(8)
+                  .items_center()
+                  .bg(c.raised)
+                  .border_t(1)
+                  .border_color(c.border)
+                  .tooltip(af.path)
+                  // Under the tree, which stays in place as files open and close. The label leads, so it is no row of it.
+                  .child(
+                    div()
+                      .flex_none()
+                      .whitespace_nowrap()
+                      .text_size(UI.fsMeta)
+                      .text_color(c.dim)
+                      .child(t("files.openTag"))
+                  )
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(8)
+                      .items_center()
+                      .child(flexTruncateText(afName, { size: UI.fsControl, color: c.fg, flex: false }))
+                      .child(flexTruncateText(afDir, { size: UI.fsMeta, color: c.dim, flex: true }))
+                  )
+                  .child(
+                    h_flex()
+                      .flex_none()
+                      .h_full()
+                      .child(
+                        zedIconBtn(c, {
+                          id: "files-reveal-active",
+                          icon: "locate",
+                          tip: t("files.revealActive"),
+                          flush: true,
+                          onClick: (_e, c2) => {
+                            c2.spawn(async (c3) => {
+                              await this.revealPath(af.path, af.machine, c3);
+                              c3.notify();
+                            });
+                          },
+                        })
+                      )
+                      .child(
+                        zedIconBtn(c, {
+                          id: "files-view-diff",
+                          flush: true,
+                          icon: "plus-minus",
+                          tip: t("files.viewDiff"),
+                          onClick: (_e, c2) => this.showDiffFor(af.path, af.machine, c2),
+                        })
+                      )
+                  )
+              );
+            })
         );
     }, this._scope);
   }

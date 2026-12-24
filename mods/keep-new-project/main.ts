@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import { props, pickFolder, run, notify, home, checking } from "herdr";
+import { v_flex, h_flex, type InputState, ScrollHandle } from "gpui-base";
+import { pickFolder, run, notify, home, checking } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -21,7 +21,6 @@ import {
   getRememberedBrowsePath,
   getMachineSettings,
   hasMachineOverride,
-  isMacPlatform,
   renderProjectIcon,
   refreshMachinesList,
   getMachineOptions,
@@ -36,31 +35,38 @@ import {
   cloneGitRepository,
   discoverMachineRepos,
   registerProject,
-  zedIconBtn,
   zedBtn,
-  zedInputBar,
+  zedSearchBar,
+  zedCheckbox,
+  zedEmpty,
+  machineTone,
+  launchDialogHeight,
   zedPill,
-  zedKbd,
   zedDlgFoot,
+  zedNotice,
+  machineIcon,
   zedDialogFrame,
+  zedDlgHead,
   createViewScope,
   AsyncLoader,
   normalizeKey,
   onInputChange,
-  trackInputFocus,
+  newTextInput,
   bindPopupEscapeKey,
   flexTruncateText,
   isKeepLayoutActive,
   renderKeepLayoutRequiredDialog,
   t,
   zedInteractive,
-  zedTab,
+  zedTabStrip,
   zedListRow,
+  activeRowLook,
   zedScrollRegion,
   setQaScopeMeta,
   safeCloseOverlay,
   withFrameSnapshot,
   type UnifiedProject,
+  overlayProps,
 } from "../../src/keep_core.ts";
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
 
@@ -118,22 +124,12 @@ export default class KeepNewProject extends View {
   browser!: FolderBrowserController;
   queryInput!: InputState;
   listScroll!: ScrollHandle | null;
+  /** Longest list so far: filtering or changing machine never shrinks the card. */
+  private rowsSeen = 0;
   handle!: FocusHandle;
 
-  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -193,8 +189,8 @@ export default class KeepNewProject extends View {
     });
 
     const initialQ = linkedUProj?.remote?.url || "";
-    this.queryInput = trackInputFocus(
-      InputState.new({ placeholder: t("newProject.searchPlaceholder"), value: initialQ }),
+    this.queryInput = newTextInput(
+      { placeholder: t("newProject.searchPlaceholder"), value: initialQ },
       { initialFocused: !this.browsing }
     );
     if (initialQ) this.query = initialQ;
@@ -315,6 +311,15 @@ export default class KeepNewProject extends View {
     if (!checking()) {
       this._scope?.spawn(async (c2) => this.loadHostData(c2));
     }
+  }
+
+  private clearQuery(cx: Context): void {
+    this.query = "";
+    this.error = null;
+    this.selectedIdx = 0;
+    this.queryInput.set_value("");
+    this.queryInput.focus();
+    cx.notify();
   }
 
   async finishAdd({
@@ -520,7 +525,7 @@ export default class KeepNewProject extends View {
     } else if (otherHostBindings.length > 0) {
       const firstMachine = otherHostBindings[0].machine ?? null;
       const firstHost = formatHostLabel(firstMachine);
-      const hostIcon = firstMachine ? "server" : "monitor";
+      const hostIcon = machineIcon(firstMachine);
       if (!isGrouped) {
         provenance = { text: t("newProject.onHostSeparate", { host: firstHost }), icon: hostIcon, kind: "separate" };
       } else if (uniqueOtherHosts.length > 1) {
@@ -763,18 +768,17 @@ export default class KeepNewProject extends View {
       const machineNotice = !curHealth.online
         ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
         : this.fallbackNotice;
-      const pickLabel =
-        !this.machine && isMacPlatform()
-          ? t("newProject.finderBtn")
-          : this.machine
-            ? t("newProject.browseRemoteBtn")
-            : t("newProject.browse");
+      this.rowsSeen = Math.max(this.rowsSeen, items.length, this.discoveredRepos.length);
+      const searchH = UI.modalBarH + 1;
+      // Title and machine tabs, then the search row and the foot.
+      const chromeH = 3 * UI.modalBarH + searchH + UI.menuPadY + UI.listEndPad + 2;
 
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
-        width: 520,
+        width: UI.dialogW,
         captureEscape: Boolean(this.query),
-        height: 400,
+        // The card fits the longest list it has shown.
+        height: launchDialogHeight(chromeH + this.rowsSeen * UI.modalRowH, UI.dialogMinH, UI.dialogH),
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
@@ -782,12 +786,7 @@ export default class KeepNewProject extends View {
           if (nk.key === "escape" && nk.unmodified) {
             c2?.stop_propagation?.();
             if (this.query.length > 0) {
-              this.query = "";
-              this.error = null;
-              this.selectedIdx = 0;
-              this.queryInput.set_value("");
-              this.queryInput.focus();
-              c2.notify();
+              this.clearQuery(c2);
             } else {
               safeCloseOverlay(this.liveProps().overlay);
             }
@@ -811,140 +810,62 @@ export default class KeepNewProject extends View {
           .bg(c.popover)
           .overflow_hidden()
           .child(
-            h_flex()
-              .flex_none()
-              .h(UI.dlgHeadH)
-              .items_stretch()
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .h_full()
-                  .overflow_hidden()
-                  .items_center()
-                  .children(
-                    machineOpts.map((m) => {
-                      const on = (this.machine ?? null) === m.name;
-                      const h = getMachineHealth(m.name);
-                      const dotColor = h.online
-                        ? c.done
-                        : h.state === "not_installed" || h.state === "mismatch"
-                          ? c.error
-                          : c.blocked;
-                      const icon = m.name ? "server" : "monitor";
-                      const mId = `np-m-${m.name || "local"}`;
-                      return zedTab(
-                        h_flex()
-                          .h_full()
-                          .px(10)
-                          .gap(6)
-                          .items_center()
-                          .border_b(on ? 2 : 0)
-                          .border_color(c.accent)
-                          .hover((sh) => {
-                            if (!on) sh.bg(c.hover);
-                          })
-                          .child(
-                            svg(I(icon))
-                              .w(13)
-                              .h(13)
-                              .text_color(on ? c.accentText : c.muted)
-                          )
-                          .child(
-                            div()
-                              .text_size(UI.fsControl)
-                              .font_medium()
-                              .text_color(on ? c.fg : c.muted)
-                              .child(formatHostLabel(m.name))
-                          )
-                          .when(Boolean(m.name), (el) => el.child(div().w(5).h(5).rounded_full().bg(dotColor))),
-                        {
-                          id: mId,
-                          label: formatHostLabel(m.name),
-                          selected: on,
-                          onClick: (_e, c2) => this.selectMachine(m.name, c2),
-                        }
-                      );
-                    })
-                  )
-                  .child(
-                    zedInteractive(
-                      h_flex()
-                        .h_full()
-                        .px(8)
-                        .gap(4)
-                        .items_center()
-                        .hover((sh) => sh.bg(c.hover))
-                        .child(svg(I("plus")).w(12).h(12).text_color(c.muted))
-                        .child(
-                          div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(t("newProject.hostShort"))
-                        ),
-                      {
-                        id: "np-m-add",
-                        role: "button",
-                        label: t("newProject.hostShort"),
-                        onClick: () => {
-                          safeCloseOverlay(this.liveProps().overlay);
-                          run("mod.open", { name: "machine-add" });
-                        },
-                      }
-                    )
-                  )
-              )
-              .child(
-                zedIconBtn(c, {
-                  id: "np-close",
-                  icon: "x",
-                  tip: t("common.close"),
-                  flush: true,
-                  size: UI.dlgHeadH,
-                  iconSize: 14,
-                  onClick: () => safeCloseOverlay(this.liveProps().overlay),
-                })
-              )
+            zedDlgHead(c, {
+              icon: "folder-plus",
+              title: t("newProject.title"),
+              closeId: "np-close",
+              onClose: () => safeCloseOverlay(this.liveProps().overlay),
+            })
+          )
+          .child(
+            zedTabStrip(c, {
+              h: UI.modalBarH,
+              tabs: machineOpts.map((m) => ({
+                value: m.name ?? "",
+                id: `np-m-${m.name || "local"}`,
+                label: formatHostLabel(m.name),
+                icon: machineIcon(m.name),
+                dot: m.name ? c[machineTone(getMachineHealth(m.name))] : null,
+              })),
+              current: this.machine ?? "",
+              onSelect: (name, c2) => this.selectMachine(name || null, c2),
+              trailing: zedBtn(c, {
+                id: "np-m-add",
+                label: t("projectHome.addMachine"),
+                icon: "plus",
+                size: "xs",
+                flush: true,
+                onClick: () => {
+                  safeCloseOverlay(this.liveProps().overlay);
+                  run("mod.open", { name: "machine-add" });
+                },
+              }),
+            })
           )
           .child(
             h_flex()
               .flex_none()
-              .p(8)
-              .gap(6)
-              .items_center()
-              .bg(c.chrome)
+              .w_full()
+              .h(searchH)
+              .items_stretch()
               .border_b(1)
-              .border_color(c.borderSubtle)
+              .border_color(c.ruleOnPopover)
               .child(
-                zedInputBar(c, {
+                zedSearchBar(c, {
                   id: "np-query-bar",
+                  h: UI.modalBarH,
                   input: this.queryInput,
                   cx,
                   flex: true,
-                  placeholderIcon: "search",
-                  trailing:
-                    this.query.length > 0
-                      ? zedIconBtn(c, {
-                          id: "np-query-clear",
-                          icon: "x",
-                          tip: t("browser.clearFilterTip"),
-                          size: UI.btnSmH,
-                          iconSize: 12,
-                          onClick: (_e, c2) => {
-                            this.query = "";
-                            this.error = null;
-                            this.selectedIdx = 0;
-                            this.queryInput.set_value("");
-                            this.queryInput.focus();
-                            c2.notify();
-                          },
-                        })
-                      : null,
+                  onClear: (c2) => this.clearQuery(c2),
                 })
               )
               .child(
                 zedBtn(c, {
                   id: "np-browse",
-                  label: pickLabel,
+                  label: t("newProject.browse"),
                   icon: "folder",
-                  minW: 88,
+                  flush: true,
                   onClick: (_e, c2) => {
                     const runBrowse = (c3: AsyncContext) => this.browse(c3);
                     if (this._scope?.spawn) this._scope.spawn(runBrowse);
@@ -954,209 +875,137 @@ export default class KeepNewProject extends View {
               )
           )
           .when(Boolean(machineNotice), (el) =>
-            el.child(
-              h_flex()
-                .id("np-offline-fallback")
-                .flex_none()
-                .w_full()
-                .px(11)
-                .py(5)
-                .gap(6)
-                .bg(c.blockedSurface)
-                .items_center()
-                .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
-                .child(flexTruncateText(machineNotice!, { size: UI.fsMeta, color: c.blocked }))
-            )
+            el.child(zedNotice(c, { id: "np-offline-fallback", text: machineNotice! }))
           )
           .child(
             (() => {
               setQaScopeMeta(this._scope, { busy: Boolean(this._submitting || this.scanning) });
-              return zedScrollRegion(
-                v_flex()
-                  .flex_1()
-                  .min_h(0)
-                  .overflow_y_scrollbar()
-                  .p(0)
-                  .gap(0)
-                  .bg(c.popover)
-                  .when(this.scanning && items.length === 0, (el) =>
-                    el.child(
-                      div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.scanning"))
-                    )
-                  )
-                  .when(!this.scanning && !this.error && items.length === 0, (el) =>
-                    el.child(
-                      v_flex()
+              return zedScrollRegion(v_flex().bg(c.popover), "np-list", this.listScroll, {
+                trackScroll: true,
+                bar: "fill",
+                padY: items.length > 0 ? [UI.menuPadY, UI.listEndPad] : 0,
+                children: [
+                  ...(items.length === 0 && (this.scanning || !this.error)
+                    ? [
+                        this.query.trim() && !this.scanning
+                          ? zedEmpty(c, { title: t("newProject.noMatches"), hint: t("newProject.addHint") })
+                          : zedEmpty(c, {
+                              title: t("newProject.startTitle"),
+                              hint: t(this.scanning ? "newProject.scanning" : "newProject.noRepos"),
+                            }),
+                      ]
+                    : []),
+                  ...items.map((item, i) => {
+                    const on = i === safeIdx;
+                    const match = this.getMatchedItemInfo(item, this.machine ?? null, existingUnified);
+                    const badgeTxt = match.branchBadge;
+                    const prov = match.provenance;
+                    const provColor =
+                      prov?.kind === "merged" ? c.accentText : prov?.kind === "separate" ? c.muted : c.dim;
+                    const displayPath = item.displayPath || (item.kind !== "clone" ? item.path : "") || "";
+                    return zedListRow(
+                      h_flex()
                         .w_full()
-                        .px(16)
-                        .py(24)
-                        .gap(6)
+                        .flex_none()
+                        .h(UI.modalRowH)
+                        .px(UI.inset)
+                        .gap(8)
                         .items_center()
-                        .text_center()
+                        .relative()
+                        .when(on, (el) => activeRowLook(c, el))
+                        .hover((sh) => {
+                          if (!on) sh.bg(c.hover);
+                        })
                         .child(
-                          div()
-                            .text_size(UI.fsControl)
-                            .font_semibold()
-                            .text_color(c.fg)
-                            .child(t(this.query.trim() ? "newProject.noMatches" : "newProject.noRepos"))
+                          item.icon
+                            ? div()
+                                .size(UI.icon)
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(svg(I(item.icon)).size(UI.icon).text_color(c.muted))
+                            : renderProjectIcon(item.name, {
+                                size: UI.icon,
+                                c,
+                                showFavicons,
+                                color: (match.displayProj?.color as `#${string}` | null) || null,
+                                faviconPath: match.displayProj?.faviconPath || null,
+                                faviconMachine: match.displayProj?.faviconMachine ?? null,
+                                icon: match.displayProj?.icon || null,
+                                seed:
+                                  match.itemIdentity || match.displayProj?.repoIdentity || match.canonPath || item.name,
+                              })
                         )
-                        .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("newProject.addHint")))
-                    )
-                  )
-                  .children(
-                    items.map((item, i) => {
-                      const on = i === safeIdx;
-                      const match = this.getMatchedItemInfo(item, this.machine ?? null, existingUnified);
-                      const badgeTxt = match.branchBadge;
-                      const prov = match.provenance;
-                      const provColor =
-                        prov?.kind === "merged" ? c.accentText : prov?.kind === "separate" ? c.muted : c.dim;
-                      const displayPath = item.displayPath || (item.kind !== "clone" ? item.path : "") || "";
-                      return zedListRow(
-                        h_flex()
-                          .w_full()
-                          .flex_none()
-                          .h(UI.listRowH)
-                          .px(8)
-                          .gap(6)
-                          .items_center()
-                          .bg(on ? c.selected : "#00000000")
-                          .hover((sh) => {
-                            if (!on) sh.bg(c.hover);
+                        .child(
+                          flexTruncateText(item.name, {
+                            size: UI.fsControl,
+                            color: c.fg,
+                            flex: false,
                           })
-                          .child(
-                            item.icon
-                              ? div()
-                                  .w(16)
-                                  .h(16)
-                                  .bg(c.raised)
-                                  .flex_none()
-                                  .flex()
-                                  .items_center()
-                                  .justify_center()
-                                  .child(svg(I(item.icon)).w(11).h(11).text_color(c.accentText))
-                              : renderProjectIcon(item.name, {
-                                  size: 16,
-                                  c,
-                                  showFavicons,
-                                  color: (match.displayProj?.color as `#${string}` | null) || null,
-                                  faviconPath: match.displayProj?.faviconPath || null,
-                                  faviconMachine: match.displayProj?.faviconMachine ?? null,
-                                  icon: match.displayProj?.icon || null,
-                                  seed:
-                                    match.itemIdentity ||
-                                    match.displayProj?.repoIdentity ||
-                                    match.canonPath ||
-                                    item.name,
-                                })
+                        )
+                        .child(flexTruncateText(displayPath, { size: UI.fsMeta, color: c.dim }))
+                        .when(Boolean(prov), (el) =>
+                          el.child(
+                            h_flex()
+                              .max_w(120)
+                              .min_w(0)
+                              .overflow_hidden()
+                              .gap(4)
+                              .items_center()
+                              .child(svg(I(prov!.icon)).size(UI.iconXs).flex_none().text_color(provColor))
+                              .child(flexTruncateText(prov!.text, { size: UI.fsMeta, color: provColor, flex: false }))
                           )
-                          .child(
-                            flexTruncateText(item.name, {
-                              size: UI.fsControl,
-                              weight: "medium",
-                              color: c.fg,
-                              flex: false,
+                        )
+                        .when(Boolean(badgeTxt), (el) =>
+                          el.child(
+                            zedPill(c, {
+                              label: badgeTxt!,
+                              icon: item.kind === "repo" || match.branchBadge !== item.badge ? "git-branch" : null,
+                              surface: "raised",
+                              size: "xs",
+                              maxW: 114,
                             })
                           )
-                          .child(flexTruncateText(displayPath, { size: UI.fsMeta, color: c.dim }))
-                          .when(Boolean(prov), (el) =>
-                            el.child(
-                              h_flex()
-                                .max_w(120)
-                                .min_w(0)
-                                .overflow_hidden()
-                                .gap(4)
-                                .items_center()
-                                .child(svg(I(prov!.icon)).w(11).h(11).flex_none().text_color(provColor))
-                                .child(flexTruncateText(prov!.text, { size: UI.fsMeta, color: provColor, flex: false }))
-                            )
-                          )
-                          .when(Boolean(badgeTxt), (el) =>
-                            el.child(
-                              zedPill(c, {
-                                label: badgeTxt!,
-                                tone: item.kind === "repo" || match.branchBadge !== item.badge ? "done" : "neutral",
-                                surface: "raised",
-                                size: "xs",
-                                maxW: 114,
-                              })
-                            )
-                          )
-                          .child(
-                            h_flex()
-                              .w(18)
-                              .flex_none()
-                              .items_center()
-                              .justify_center()
-                              .when(on, (el) => el.child(zedKbd(c, "↵")))
-                          ),
-                        {
-                          id: item.id,
-                          label: item.name,
-                          selected: on,
-                          onClick: (_e, c2) => {
-                            this.selectedIdx = i;
-                            this.error = null;
-                            this.queryInput.focus();
-                            c2.notify();
-                          },
-                          onDoubleClick: (_ev, c2) => {
-                            this.selectedIdx = i;
-                            this.error = null;
-                            this.queryInput.focus();
-                            this.triggerSubmit(c2);
-                          },
-                        }
-                      );
-                    })
-                  ),
-                "np-list",
-                this.listScroll,
-                { trackScroll: true }
-              );
+                        ),
+                      {
+                        id: item.id,
+                        label: item.name,
+                        selected: on,
+                        onClick: (_e, c2) => {
+                          this.selectedIdx = i;
+                          this.error = null;
+                          this.queryInput.focus();
+                          c2.notify();
+                        },
+                        onDoubleClick: (_ev, c2) => {
+                          this.selectedIdx = i;
+                          this.error = null;
+                          this.queryInput.focus();
+                          this.triggerSubmit(c2);
+                        },
+                      }
+                    );
+                  }),
+                ],
+              });
             })()
           )
           // Inline validation / clone error banner
           .when(Boolean(this.error), (el) =>
-            el.child(
-              h_flex()
-                .flex_none()
-                .w_full()
-                .px(11)
-                .py(6)
-                .gap(6)
-                .bg(c.errorSurface)
-                .items_center()
-                .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
-                .child(flexTruncateText(this.error, { size: UI.fsSub, color: c.error }))
-            )
+            el.child(zedNotice(c, { id: "np-error", tone: "error", text: this.error! }))
           )
           .child(
             zedDlgFoot(c, {
               leftEl: zedInteractive(
                 h_flex()
                   .h_full()
-                  .gap(6)
+                  .gap(8)
                   .items_center()
-                  .hover((sh) => sh.bg(c.hover))
-                  .child(
-                    div()
-                      .w(14)
-                      .h(14)
-                      .rounded(0)
-                      .flex_none()
-                      .border_1()
-                      .border_color(this.openTabNow ? c.accent : c.borderStrong)
-                      .bg(this.openTabNow ? c.accent : "#00000000")
-                      .flex()
-                      .items_center()
-                      .justify_center()
-                      .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(12).h(12).text_color(c.accentFg)))
-                  )
+                  .child(zedCheckbox(c, { checked: this.openTabNow }))
                   .child(
                     div()
                       .text_size(UI.fsControl)
-                      .font_medium()
                       .text_color(this.openTabNow ? c.fg : c.muted)
                       .child(t("newProject.openHomeAfterAdd"))
                   ),
@@ -1177,16 +1026,16 @@ export default class KeepNewProject extends View {
                 id: "np-submit",
                 label: selectedAlreadyBound
                   ? t("projectHome.openTip")
-                  : this._submitting
+                  : this._submitting && activeItem?.kind === "clone"
                     ? t("newProject.cloning")
-                    : selectedWillMerge
-                      ? t("newProject.ctaLinkAdd")
-                      : `+ ${t("newProject.addBtn")}`,
-                kbd: noMatches || this._submitting ? null : "↵",
+                    : t(selectedWillMerge ? "newProject.ctaLinkAdd" : "newProject.addBtn"),
+                icon: selectedAlreadyBound ? null : "plus",
+                kbd: noMatches ? null : "↵",
                 variant: "primary",
                 flush: true,
                 minW: 64,
-                disabled: noMatches || this._submitting,
+                busy: this._submitting,
+                disabled: noMatches,
                 onClick: (_e, c2) => this.triggerSubmit(c2),
               }),
             })

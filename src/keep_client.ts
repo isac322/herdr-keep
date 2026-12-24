@@ -261,9 +261,15 @@ export function scheduleSafeTimer(
 
     const g = typeof globalThis !== "undefined" ? (globalThis as Record<string, any>) : null;
     if (g && typeof g.setTimeout === "function") {
-      const id = g.setTimeout(() => {
-        if (!cancelled) fn();
-      }, delay);
+      let id: unknown;
+      try {
+        id = g.setTimeout(() => {
+          if (!cancelled) fn();
+        }, delay);
+      } catch {
+        // The host defines a setTimeout that only throws.
+        return false;
+      }
       activeCancel = () => {
         if (typeof g.clearTimeout === "function") {
           g.clearTimeout(id);
@@ -488,7 +494,7 @@ export class KeepClient {
   private _lifecycle: Promise<void> = Promise.resolve();
   _gen: number;
   _nextId: number;
-  _writeChain: Promise<void>;
+  _writeChain: Promise<void> | null;
   _pending: Map<string, PendingRequestEntry>;
   _pendingWaiters: Array<(idle: boolean) => void>;
   _activeRequestCount: number;
@@ -540,7 +546,7 @@ export class KeepClient {
     this._closed = false;
     this._gen = 0;
     this._nextId = 1;
-    this._writeChain = Promise.resolve();
+    this._writeChain = null;
     this._pending = new Map();
     this._pendingWaiters = [];
     this._activeRequestCount = 0;
@@ -778,7 +784,7 @@ export class KeepClient {
     this._ws = null;
     this._isTcp = false;
     this._eventQueue.length = 0;
-    this._writeChain = Promise.resolve();
+    this._writeChain = null;
     const msg = err?.message || "Connection closed";
     this._rejectAllPending("disconnected", msg);
     this._flushWsSlotWaiters(true);
@@ -805,33 +811,41 @@ export class KeepClient {
     const rawLine = typeof obj === "string" ? obj : JSON.stringify(obj);
     const isTcp = this._isTcp;
     const wireLine = isTcp && !rawLine.endsWith("\n") ? `${rawLine}\n` : rawLine;
-    const next = this._writeChain
-      .catch(() => {})
-      .then(async () => {
-        if (this._ws !== ws) throw new KeepClientError("disconnected", "Socket replaced");
-        if (beforeWrite && !beforeWrite()) return;
-        const writePromise = Promise.resolve(ws.write(wireLine));
-        if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
-          await writePromise;
-          return;
-        }
-        let cancelTimer: (() => void) | null = null;
-        try {
-          await Promise.race([
-            writePromise,
-            new Promise<never>((_, reject) => {
-              cancelTimer = scheduleSafeTimer(
-                writeTimeoutMs,
-                () => reject(new KeepClientError("disconnected", "Socket write timed out")),
-                this.timerProvider
-              );
-            }),
-          ]);
-        } finally {
-          (cancelTimer as (() => void) | null)?.();
-        }
-      });
+    // An idle write starts in the caller's turn. A promise job can run in a later turn that belongs to
+    // another mod; when that mod closes, the host drops the write and its timeout, and neither settles.
+    const start = async (): Promise<void> => {
+      if (this._ws !== ws) throw new KeepClientError("disconnected", "Socket replaced");
+      if (beforeWrite && !beforeWrite()) return;
+      const writePromise = Promise.resolve(ws.write(wireLine));
+      if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
+        await writePromise;
+        return;
+      }
+      let cancelTimer: (() => void) | null = null;
+      try {
+        await Promise.race([
+          writePromise,
+          new Promise<never>((_, reject) => {
+            cancelTimer = scheduleSafeTimer(
+              writeTimeoutMs,
+              () => reject(new KeepClientError("disconnected", "Socket write timed out")),
+              {
+                provider: this.timerProvider,
+                onCancel: () => reject(new KeepClientError("cancelled", "Socket write cancelled on teardown")),
+              }
+            );
+          }),
+        ]);
+      } finally {
+        (cancelTimer as (() => void) | null)?.();
+      }
+    };
+    const next = this._writeChain ? this._writeChain.catch(() => {}).then(start) : start();
     this._writeChain = next;
+    const idle = (): void => {
+      if (this._writeChain === next) this._writeChain = null;
+    };
+    next.then(idle, idle);
     return next;
   }
 
@@ -843,20 +857,29 @@ export class KeepClient {
     const addWaiter = (): Promise<KeepClientStatusInfo> =>
       new Promise((resolve, reject) => {
         const waiter: ConnectWaiterEntry = { resolve, reject, cancelTimer: null };
+        this._connectWaiters.push(waiter);
+        const drop = (): void => {
+          const idx = this._connectWaiters.indexOf(waiter);
+          if (idx >= 0) this._connectWaiters.splice(idx, 1);
+          if (this._connectingGen === this._gen && this._connectWaiters.length === 0) {
+            this._connectingGen = null;
+            this._notifyPendingWaiters();
+          }
+        };
         waiter.cancelTimer = scheduleSafeTimer(
           timeoutMs,
           () => {
-            const idx = this._connectWaiters.indexOf(waiter);
-            if (idx >= 0) this._connectWaiters.splice(idx, 1);
-            if (this._connectingGen === this._gen && this._connectWaiters.length === 0) {
-              this._connectingGen = null;
-              this._notifyPendingWaiters();
-            }
+            drop();
             reject(new KeepClientError("timeout", `Daemon connect timed out after ${timeoutMs}ms`));
           },
-          this.timerProvider
+          {
+            provider: this.timerProvider,
+            onCancel: () => {
+              drop();
+              reject(new KeepClientError("cancelled", "Daemon connect cancelled on teardown"));
+            },
+          }
         );
-        this._connectWaiters.push(waiter);
       });
     if (
       this.statusInfo.status === "connecting" &&
@@ -904,7 +927,7 @@ export class KeepClient {
     this._ws = null;
     this._isTcp = false;
     this._eventQueue.length = 0;
-    this._writeChain = Promise.resolve();
+    this._writeChain = null;
     this._rejectAllPending("disconnected", "Client disconnected");
     this._flushWsSlotWaiters(true);
     this._resolveConnectWaiters(new KeepClientError("disconnected", "Client disconnected"));
@@ -1035,7 +1058,7 @@ export class KeepClient {
     const sendHelloAndSetup = async (sock: KeepSocketLike, tcpMode: boolean): Promise<boolean> => {
       this._ws = sock;
       this._isTcp = tcpMode;
-      this._writeChain = Promise.resolve();
+      this._writeChain = null;
       const replaceSlot = this._replaceSlot;
       const helloId = `hello-${this._nextId++}`;
       const helloPayload: Record<string, any> = {
@@ -1561,20 +1584,26 @@ export class KeepClient {
                 return true;
               },
             };
+            this._wsSlotWaiters.push(waiter);
+            const giveUp = (err: KeepClientError): void => {
+              if (settled) return;
+              settled = true;
+              const idx = this._wsSlotWaiters.indexOf(waiter);
+              if (idx >= 0) this._wsSlotWaiters.splice(idx, 1);
+              reject(err);
+            };
             cancelSlotTimer = scheduleSafeTimer(
               timeoutMs,
               () => {
-                if (settled) return;
-                settled = true;
-                const idx = this._wsSlotWaiters.indexOf(waiter);
-                if (idx >= 0) this._wsSlotWaiters.splice(idx, 1);
                 const slotErr = new KeepClientError("timeout", `Request ${method} timed out waiting for WS slot`);
                 (slotErr as any).isSlotAdmissionTimeout = true;
-                reject(slotErr);
+                giveUp(slotErr);
               },
-              this.timerProvider
+              {
+                provider: this.timerProvider,
+                onCancel: () => giveUp(new KeepClientError("cancelled", `Request ${method} cancelled on teardown`)),
+              }
             );
-            this._wsSlotWaiters.push(waiter);
           });
         }
       }

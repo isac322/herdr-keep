@@ -1,13 +1,15 @@
 import { View, div, svg } from "gpui-kit";
-import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import type { AsyncContext, Context, Element, FocusHandle, Size } from "gpui-kit";
+import { v_flex, h_flex, Popup, ScrollHandle } from "gpui-base";
 import { checking, focused, props, spaces } from "herdr";
-import type { HandoffTransferView, ViewScope } from "../../src/keep_types.ts";
+import type { HandoffTransferView, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
   UI,
   hostCodeFont,
+  hostTerminalLook,
+  mixHex,
   t,
   createViewScope,
   normalizeKey,
@@ -16,11 +18,11 @@ import {
   renderAgentIcon,
   getState,
   getSettings,
-  formatRelativeAge,
+  formatSinceAge,
   formatTimeLeft,
   formatTimeClock,
   resumeThread,
-  deleteThread,
+  unarchiveThread,
   selectThread,
   resolveHandoffTabKey,
   getActiveHandoffForTab,
@@ -31,17 +33,120 @@ import {
   getSessionView,
   fetchSessionPreview,
   normalizeTabId,
+  ACTION_ICON,
+  hostZoom,
+  shortFolder,
+  getMachineHealth,
+  formatHostLabel,
+  localHostTooltip,
+  renderHostPill,
   zedBtn,
+  zedIconBtn,
   zedPill,
   zedInteractive,
+  zedFloatCard,
+  zedMenuList,
+  zedMenuRow,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
+
+/** Characters that a terminal draws over two cells. */
+const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\u{1f300}-\u{1faff}]/u;
+const ZERO_WIDTH = /[\p{Mn}\p{Me}\p{Cf}]/u;
+const DIFF_LINE = /^\s*\d+\s+([+-])(?:\s|$)/;
+
+/** Cells a character takes on a terminal's grid. */
+function cellSpan(chr: string): number {
+  return ZERO_WIDTH.test(chr) ? 0 : WIDE.test(chr) ? 2 : 1;
+}
+
+/** The last stored lines that fit in `fit` rows of `cols` cells, from the first one that begins a step. */
+function snapshotLines(stored: string[], fit: number, cols: number): string[] {
+  let from = stored.length;
+  for (let rows = 0; from > 0; from--) {
+    let width = 0;
+    for (const chr of stored[from - 1]) width += cellSpan(chr);
+    rows += Math.max(1, Math.ceil(width / cols));
+    if (rows > fit && from < stored.length) break;
+  }
+  let last = stored.slice(from);
+  if (last[0]?.trim() === "") last = last.slice(1);
+  const start = last.findIndex((line) => /^\S/.test(line));
+  return start > 0 && start * 2 <= last.length ? last.slice(start) : last;
+}
+
+/** The last lines of a terminal on its own grid, one cell per character, so that nothing moves on resume. */
+function renderSnapshot(c: ThemePalette, lines: string[], cellW: number, cols: number): Element {
+  const { family, size, weight, lineH } = hostTerminalLook();
+  const added = mixHex(c.muted, c.diffAdd, 0.7);
+  const removed = mixHex(c.muted, c.diffDel, 0.7);
+  return v_flex()
+    .id("dormant-snapshot")
+    .w_full()
+    .min_w(0)
+    .overflow_hidden()
+    .text_size(size)
+    .line_height(`${lineH}px`)
+    .font_weight(weight)
+    .text_color(c.muted)
+    .when(Boolean(family), (el) => el.font_family(family!))
+    .children(
+      lines.flatMap((line) => {
+        const sign = DIFF_LINE.exec(line)?.[1];
+        const row = (cells: Element[]): Element =>
+          h_flex()
+            .h(lineH)
+            .flex_none()
+            .when(Boolean(sign), (el) => el.text_color(sign === "+" ? added : removed))
+            .children(cells);
+        const rows: Element[] = [];
+        let cells: Element[] = [];
+        let col = 0;
+        let blank = 0;
+        for (const chr of line) {
+          const span = cellSpan(chr);
+          if (!span) continue;
+          if (col + span > cols) {
+            rows.push(row(cells));
+            cells = [];
+            col = 0;
+            blank = 0;
+          }
+          col += span;
+          if (chr === " ") {
+            blank++;
+            continue;
+          }
+          if (blank)
+            cells.push(
+              div()
+                .w(blank * cellW)
+                .flex_none()
+            );
+          blank = 0;
+          cells.push(
+            div()
+              .w(span * cellW)
+              .flex_none()
+              .child(chr)
+          );
+        }
+        rows.push(row(cells));
+        return rows;
+      })
+    );
+}
 
 export default class KeepDormant extends View {
   _scope!: ViewScope | null;
   handle!: FocusHandle;
   logScroll!: ScrollHandle | null;
   copied!: boolean;
+  /** The menu on the arrow of the Resume button is open. */
+  resumeMenu!: boolean;
+  /** When a press outside closed that menu: a press on the arrow does so too, and must not open it again. */
+  _menuClosedAt!: number;
+  _pressClosedMenu!: boolean;
   _copiedContext!: boolean;
   showLogDrawer!: boolean;
   _lastLogCount!: number;
@@ -52,10 +157,19 @@ export default class KeepDormant extends View {
   _previewLines!: string[];
   _previewReqSeq!: number;
   _closed!: boolean;
+  /** Logical width; 0 until the first layout. */
+  _paneW!: number;
+  /** Logical height, for how many snapshot lines fit; 0 until the first layout. */
+  _paneH!: number;
+  /** Width of one character of the terminal's font, by family and size; the host tells it only by layout. */
+  _advance!: { key: string; w: number } | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-dormant" });
     this.handle = cx.focus_handle();
+    this.resumeMenu = false;
+    this._menuClosedAt = 0;
+    this._pressClosedMenu = false;
     this.logScroll = ScrollHandle.new();
     this.copied = false;
     this._copiedContext = false;
@@ -68,6 +182,9 @@ export default class KeepDormant extends View {
     this._previewLines = [];
     this._previewReqSeq = 0;
     this._closed = false;
+    this._paneW = 0;
+    this._paneH = 0;
+    this._advance = null;
     this._scope.onCommand((cmd, c2) => {
       if (cmd !== "focus") return;
       this.handle.focus();
@@ -102,7 +219,7 @@ export default class KeepDormant extends View {
     if (checking()) return key;
     this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
       let failed = false;
-      const res = await fetchSessionPreview(id, machine, 14).catch(() => {
+      const res = await fetchSessionPreview(id, machine).catch(() => {
         failed = true;
         return null;
       });
@@ -254,42 +371,92 @@ export default class KeepDormant extends View {
       const shelf = sess ? sess.shelf : tabObj?.settled ? "settled" : "active";
       const settled = shelf === "settled";
       const snoozed = shelf === "snoozed";
+      const archived = shelf === "archived";
       const woke = Boolean(sess?.wake?.origin?.kind === "timer_expired" && shelf === "active");
       const isResuming = Boolean(
         sess?.resuming || (tabId && st.ui?.resumingByTab?.[tabId]) || (normId && st.ui?.resumingByTab?.[normId])
       );
       const unloadedAge = sess?.unloadedAt
-        ? formatRelativeAge(sess.unloadedAt, s.timestampFormat, now)
+        ? formatSinceAge(sess.unloadedAt, s.timestampFormat, now)
         : snap.capturedAt
-          ? formatRelativeAge(snap.capturedAt, s.timestampFormat, now)
+          ? formatSinceAge(snap.capturedAt, s.timestampFormat, now)
           : t("common.justNow");
-      const lines = snap.previewLines.slice(-14);
+      const look = hostTerminalLook();
+      const fontKey = `${look.family}/${look.size}/${look.weight}`;
+      const advance = this._advance?.key === fontKey ? this._advance.w : look.size * 0.6;
+      // The terminal's cells are whole pixels.
+      const cellW = (Math.max(1, Math.round(advance * hostZoom())) / hostZoom()) * look.cellScale;
+      const cols = this._paneW > 0 ? Math.max(20, Math.floor((this._paneW - 2 * look.padX) / cellW)) : 200;
+      const snapRoom = this._paneH - UI.dlgHeadH - 2 * look.padY;
+      const lines = snapshotLines(
+        snap.previewLines,
+        this._paneH > 0 ? Math.max(1, Math.floor(snapRoom / look.lineH)) : Number.POSITIVE_INFINITY,
+        cols
+      );
       const snoozedDetail =
         snoozed && sess?.snoozedUntil && sess.snoozedUntil > now
           ? t("dormant.stripSnoozedUntil", {
               left: formatTimeLeft(sess.snoozedUntil - now),
               until: formatTimeClock(sess.snoozedUntil, s.timestampFormat),
             })
-          : t("dormant.stripSnoozed");
+          : null;
       const backup = sess?.handoffLineage?.toMachine ? sess.handoffLineage : null;
+      const narrow = this._paneW > 0 && this._paneW < 520;
       const statusLabel = backup
         ? t("handoff.backupTitle", { target: backup.toMachine })
         : settled
-          ? t("dormant.statusSettled")
+          ? sess?.settledAt
+            ? t("banner.settled", {
+                age: formatSinceAge(sess.settledAt, s.timestampFormat, now),
+                // The moon beside it says that it sleeps.
+                suffix: t("banner.settledSuffixUnloaded"),
+              })
+            : t("dormant.statusSettled")
           : snoozed
             ? t("dormant.statusSnoozed")
             : woke
               ? t("dormant.statusWoke")
-              : t("dormant.statusSleeping");
+              : archived
+                ? t("dormant.statusArchived")
+                : t("dormant.statusSleeping");
       const stripDetail = backup
         ? t("handoff.backupSub", { machine: backup.toMachine, method: backup.method || "auto" })
-        : settled
-          ? t("dormant.stripSettled")
-          : snoozed
-            ? snoozedDetail
-            : woke
-              ? t("dormant.stripWoke")
-              : t("dormant.stripSuspended");
+        : snoozed
+          ? snoozedDetail
+          : settled || woke || archived
+            ? null
+            : t("dormant.stripSuspended");
+      // A settled thread's label already says when.
+      const stripAge =
+        archived && sess?.archivedAt ? formatSinceAge(sess.archivedAt, s.timestampFormat, now) : unloadedAge;
+      const stripText = [
+        stripDetail,
+        // A settled label says when it settled, a snoozed one when it wakes.
+        (settled && !backup && sess?.settledAt) || snoozedDetail ? null : stripAge,
+        // Beside the buttons it has room from about 600px.
+        lines.length > 0 && !(this._paneW > 0 && this._paneW < 600)
+          ? t("dormant.lastOutput", { agent: am.name })
+          : null,
+      ]
+        .filter(Boolean)
+        .map((part) => `· ${part}`)
+        .join(" ");
+      const resumeHint =
+        settled || snoozed
+          ? t("dormant.promptHintActive")
+          : archived
+            ? t("dormant.promptHintArchived")
+            : t("dormant.promptHint");
+      const onPaneSize = (sz: Size, c2: Context) => {
+        const w = Math.round((sz?.width || 0) / hostZoom());
+        const h = Math.round((sz?.height || 0) / hostZoom());
+        if (w <= 0 || h <= 0) return;
+        if (Math.abs(w - this._paneW) < 16 && Math.abs(h - this._paneH) < 8) return;
+        this._paneW = w;
+        this._paneH = h;
+        c2.notify();
+      };
+      const cwd = String(snap.cwd || "—");
       const displayTitle = snap.title || sess?.title || t("common.thread");
       const propHandoff = (p?.handoff as HandoffTransferView | undefined) || null;
       const liveFromProp = propHandoff?.id ? getHandoffTransfer(propHandoff.id, st) : null;
@@ -313,9 +480,63 @@ export default class KeepDormant extends View {
         el.when(Boolean(cf.family), (e2: Element) => e2.font_family(cf.family!));
       const triggerResume = (keepShelf = false): void => {
         if (!tabId || isResuming || isFrozen) return;
-        const opts = !keepShelf ? (settled ? { unsettle: true } : snoozed || woke ? { wake: true } : null) : null;
-        resumeThread(tabId, snap, opts);
+        if (archived && !backup) {
+          void unarchiveThread(tabId);
+          return;
+        }
+        const leaveShelf = settled
+          ? { unsettle: true }
+          : archived
+            ? { unarchive: true }
+            : snoozed || woke
+              ? { wake: true }
+              : null;
+        this.resumeMenu = false;
+        resumeThread(tabId, snap, keepShelf ? null : leaveShelf);
       };
+      // Resuming moves the thread to Active; from a shelf the arrow offers to leave it there.
+      const canKeepShelf = !backup && (settled || snoozed);
+      const menuOpen = this.resumeMenu && canKeepShelf && !isResuming;
+      const resumeMenu = (): Element =>
+        zedInteractive(
+          div()
+            .pt(4)
+            .child(
+              zedFloatCard(c, {
+                id: "dormant-resume-menu",
+                width: 280,
+                elevation: "popup",
+                child: zedMenuList([
+                  zedMenuRow(c, {
+                    id: "dormant-resume-keep",
+                    label: t(settled ? "dormant.resumeKeepSettled" : "dormant.resumeKeepSnoozed"),
+                    icon: settled ? ACTION_ICON.settle : ACTION_ICON.snooze,
+                    cursor: true,
+                    command: true,
+                    onClick: () => triggerResume(true),
+                  }),
+                  div()
+                    .pl(UI.inset + UI.icon + 8)
+                    .pr(UI.inset)
+                    .pb(6)
+                    .text_size(UI.fsSub)
+                    .text_color(c.dim)
+                    .child(t(settled ? "dormant.resumeKeepSettledTip" : "dormant.resumeKeepSnoozedTip")),
+                ]),
+              })
+            ),
+          {
+            id: "dormant-resume-pop",
+            role: "region",
+            label: t("dormant.resumeMore"),
+            cursorPointer: false,
+            onMouseDownOut: (_ev, cx) => {
+              this.resumeMenu = false;
+              this._menuClosedAt = Date.now();
+              cx.notify();
+            },
+          }
+        );
       const renderSpecRow = (label: string, valueEl: Element): Element =>
         h_flex()
           .w_full()
@@ -324,11 +545,14 @@ export default class KeepDormant extends View {
           .child(div().w(72).flex_none().text_size(UI.fsSub).text_color(c.dim).child(label))
           .child(div().flex_1().min_w(0).overflow_hidden().child(valueEl));
 
-      const onPaneKey = (ev: any): void => {
+      const onPaneKey = (ev: any, cx: Context): void => {
         const nk = normalizeKey(ev);
-        if (nk.unmodified && (nk.key === "enter" || nk.key === "r") && tabId && !isResuming && !isFrozen) {
-          triggerResume(false);
-        }
+        if (!nk.unmodified) return;
+        if (menuOpen ? nk.key === "escape" || nk.key === "up" : canKeepShelf && nk.key === "down") {
+          this.resumeMenu = !menuOpen;
+          cx.notify();
+        } else if (menuOpen && nk.key === "enter") triggerResume(true);
+        else if (nk.key === "enter" || nk.key === "r") triggerResume(false);
       };
 
       if (isFrozen && activeHandoff) {
@@ -343,29 +567,28 @@ export default class KeepDormant extends View {
         const isFailed = activeHandoff.status === "failed";
         const canCancel = !isFailed && stageIdx < 3 && !activeHandoff.commitLocked;
 
-        return zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.codeBg), {
+        return zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.canvas).on_size_change(onPaneSize), {
           id: "keep-dormant-pane",
           role: "region",
           label: displayTitle,
           focusHandle: this.handle,
           cx: _cx,
           cursorPointer: false,
-          onKeyDown: (ev) => onPaneKey(ev),
+          onKeyDown: onPaneKey,
         })
           .child(
             v_flex()
               .id("dormant-frozen-strip")
               .flex_none()
               .w_full()
-              .bg(c.chrome)
               .border_b(1)
               .border_color(c.borderSubtle)
               .child(
                 h_flex()
                   .id("dormant-status-strip")
                   .w_full()
-                  .h(UI.btnH)
-                  .pl(8)
+                  .h(UI.dlgHeadH)
+                  .pl(UI.inset)
                   .items_center()
                   .gap(8)
                   .child(
@@ -377,7 +600,7 @@ export default class KeepDormant extends View {
                       .gap(8)
                       .child(
                         svg(I(isFailed ? "alert-circle" : "spinner"))
-                          .size(13)
+                          .size(UI.iconSm)
                           .flex_none()
                           .text_color(isFailed ? c.error : c.accentText)
                           .when(!isFailed, (x) => x.spin(900))
@@ -413,12 +636,14 @@ export default class KeepDormant extends View {
                                       done ? c.done : cur ? c.accent : isFailed && idx === stageIdx ? c.error : c.border
                                     )
                                 )
-                                .child(
-                                  div()
-                                    .text_size(UI.fsMeta)
-                                    .font_medium()
-                                    .text_color(done || cur ? c.fg : c.dim)
-                                    .child(lbl)
+                                .when(!narrow || cur, (el) =>
+                                  el.child(
+                                    div()
+                                      .text_size(UI.fsMeta)
+                                      .font_medium()
+                                      .text_color(done || cur ? c.fg : c.dim)
+                                      .child(lbl)
+                                  )
                                 );
                             })
                           )
@@ -436,6 +661,7 @@ export default class KeepDormant extends View {
                             label: this.showLogDrawer
                               ? t("handoff.logToggleHide")
                               : t("handoff.logToggleShow", { n: logs.length }),
+                            size: "xs",
                             flush: true,
                             onClick: (_e, cx) => {
                               this.showLogDrawer = !this.showLogDrawer;
@@ -452,6 +678,7 @@ export default class KeepDormant extends View {
                             label: t("handoff.retryBtn"),
                             icon: "rotate-ccw",
                             variant: "primary",
+                            size: "xs",
                             flush: true,
                             onClick: () => {
                               void handoffRetry(activeHandoff.id);
@@ -461,12 +688,16 @@ export default class KeepDormant extends View {
                       )
                       .when(!isFailed && !canCancel, (x) =>
                         x.child(
-                          zedPill(c, {
-                            id: "dormant-commit-locked",
-                            label: t("handoff.commitLockedBadge", { target: activeHandoff.targetMachine }),
-                            tone: "accent",
-                            size: "xs",
-                          })
+                          div()
+                            .px(UI.inset)
+                            .child(
+                              zedPill(c, {
+                                id: "dormant-commit-locked",
+                                label: t("handoff.commitLockedBadge", { target: activeHandoff.targetMachine }),
+                                tone: "accent",
+                                size: "xs",
+                              })
+                            )
                         )
                       )
                       .when(canCancel, (x) =>
@@ -475,6 +706,7 @@ export default class KeepDormant extends View {
                             id: "dormant-handoff-cancel",
                             label: t("handoff.cancelBtn"),
                             variant: "dangerGhost",
+                            size: "xs",
                             flush: true,
                             onClick: () => {
                               void handoffCancel(activeHandoff.id);
@@ -502,7 +734,7 @@ export default class KeepDormant extends View {
               h_flex()
                 .flex_none()
                 .w_full()
-                .px(14)
+                .px(UI.inset)
                 .py(8)
                 .bg(c.errorSurface)
                 .border_b(1)
@@ -522,7 +754,7 @@ export default class KeepDormant extends View {
                 .bg(c.surface)
                 .border_b(1)
                 .border_color(c.borderSubtle)
-                .px(14)
+                .px(UI.inset)
                 .py(8)
                 .gap(3)
                 .children(
@@ -557,7 +789,7 @@ export default class KeepDormant extends View {
               .flex_1()
               .min_h(0)
               .w_full()
-              .px(24)
+              .px(UI.inset)
               .py(18)
               .gap(10)
               .overflow_hidden()
@@ -583,82 +815,109 @@ export default class KeepDormant extends View {
                     )
                   )
               )
-              .when(lines.length > 0, (x) =>
-                x.child(
-                  v_flex()
-                    .w_full()
-                    .gap(3)
-                    .children(
-                      lines.map((line: string) =>
-                        flexTruncateText(line, {
-                          flex: false,
-                          childEl: withMonoFont(div())
-                            .text_size(Math.min(cf.size, UI.fsBody))
-                            .text_color(c.muted)
-                            .truncate()
-                            .child(line),
-                        })
-                      )
-                    )
-                )
-              )
+              .when(lines.length > 0, (x) => x.child(renderSnapshot(c, lines, cellW, cols)))
           );
       }
+      // In the bar over a snapshot, else in the row that names the session.
+      const copyIdBtn = snap.transcriptId
+        ? zedIconBtn(c, {
+            id: "dormant-copy-sid",
+            icon: this.copied ? "check" : "copy",
+            tip: this.copied ? t("common.copied") : `${t("dormant.copyId")} · ${snap.transcriptId.slice(0, 8)}…`,
+            ...(lines.length > 0 ? { flush: true } : { size: "sm" as const }),
+            onClick: (_e, cx) => {
+              copyToClipboard(snap.transcriptId, cx);
+              this.copied = true;
+              cx.notify();
+            },
+          })
+        : null;
       return (
-        zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.codeBg), {
+        zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.canvas).on_size_change(onPaneSize), {
           id: "keep-dormant-pane",
           role: "region",
           label: displayTitle,
           focusHandle: this.handle,
           cx: _cx,
           cursorPointer: false,
-          onKeyDown: (ev) => onPaneKey(ev),
+          onKeyDown: onPaneKey,
         })
-          // 1) Top status strip
+          .when(this._advance?.key !== fontKey, (el) =>
+            el.child(
+              div()
+                .absolute()
+                .opacity(0)
+                .whitespace_nowrap()
+                .text_size(look.size)
+                .font_weight(look.weight)
+                .when(Boolean(look.family), (x) => x.font_family(look.family!))
+                .on_size_change((sz: Size, c2: Context) => {
+                  const w = (Number(sz?.width) || 0) / hostZoom() / 100;
+                  if (w <= 0) return;
+                  this._advance = { key: fontKey, w };
+                  c2.notify();
+                })
+                .child("0".repeat(100))
+            )
+          )
+          // The status bar joins the tab above it, on the terminal's own surface.
           .child(
             h_flex()
               .id("dormant-status-strip")
               .flex_none()
               .w_full()
               .min_w(0)
-              .h(UI.btnH)
-              .pl(8)
-              .bg(c.chrome)
+              .h(UI.dlgHeadH)
+              .pl(UI.inset)
+              .border_b(1)
+              .border_color(c.borderSubtle)
               .items_center()
               .gap(8)
               .child(
                 h_flex()
+                  .id("dormant-status")
+                  .tooltip(cwd)
                   .flex_1()
                   .min_w(0)
                   .overflow_hidden()
                   .items_center()
                   .gap(8)
                   .child(
-                    svg(I(snoozed ? "alarm-clock" : woke ? "bell" : "moon"))
-                      .size(13)
+                    svg(
+                      I(
+                        snoozed
+                          ? ACTION_ICON.snooze
+                          : woke
+                            ? "bell"
+                            : archived
+                              ? ACTION_ICON.archive
+                              : settled
+                                ? ACTION_ICON.settle
+                                : ACTION_ICON.sleep
+                      )
+                    )
+                      .size(UI.iconSm)
                       .flex_none()
-                      .text_color(snoozed || woke ? c.blocked : c.dim)
+                      .text_color(woke ? c.blocked : c.dim)
                   )
-                  .child(div().flex_none().text_size(UI.fsSub).font_semibold().text_color(c.fg).child(statusLabel))
-                  .child(flexTruncateText(`· ${stripDetail} · ${unloadedAge}`, { size: UI.fsSub, color: c.dim }))
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(4)
+                      .child(
+                        flexTruncateText(statusLabel, { size: UI.fsSub, weight: "semibold", color: c.fg, flex: false })
+                      )
+                      .when(Boolean(stripText), (el) =>
+                        el.child(flexTruncateText(stripText, { size: UI.fsSub, color: c.dim }))
+                      )
+                  )
               )
               .child(
                 h_flex()
                   .flex_none()
                   .h_full()
-                  .child(
-                    zedBtn(c, {
-                      id: "dormant-delete",
-                      label: t("common.delete"),
-                      icon: "trash",
-                      variant: "dangerGhost",
-                      flush: true,
-                      disabled: isResuming,
-                      onClick: () => {
-                        if (tabId) deleteThread(tabId);
-                      },
-                    })
-                  )
+                  .when(lines.length > 0 && Boolean(copyIdBtn), (el) => el.child(copyIdBtn!))
                   .when(Boolean(backup), (el) =>
                     el
                       .child(
@@ -666,9 +925,9 @@ export default class KeepDormant extends View {
                           id: "dormant-resume-primary",
                           label: t("handoff.resumeLocalCopyBtn"),
                           icon: "play",
-                          variant: "default",
+                          size: "xs",
                           flush: true,
-                          disabled: isResuming,
+                          busy: isResuming,
                           onClick: () => triggerResume(false),
                         })
                       )
@@ -679,6 +938,7 @@ export default class KeepDormant extends View {
                             label: t("handoff.openOnTargetBtn", { target: backup!.toMachine! }),
                             icon: "arrow-up-right",
                             variant: "primary",
+                            size: "xs",
                             flush: true,
                             onClick: () => {
                               if (backup?.toTabId) {
@@ -689,135 +949,70 @@ export default class KeepDormant extends View {
                         )
                       )
                   )
-                  .when(!backup && (settled || snoozed), (el) =>
-                    el.child(
-                      zedBtn(c, {
-                        id: "dormant-resume-keep",
-                        label: t("dormant.resumeHere"),
-                        variant: "default",
-                        flush: true,
-                        disabled: isResuming,
-                        onClick: () => triggerResume(true),
-                      })
-                    )
-                  )
                   .when(!backup, (el) =>
                     el.child(
-                      zedBtn(c, {
-                        id: "dormant-resume-primary",
-                        label: isResuming
-                          ? t("common.loading")
-                          : settled
-                            ? t("dormant.unsettleAndResume")
-                            : snoozed
-                              ? t("dormant.wakeAndResume")
-                              : t("dormant.resumeSession"),
-                        icon: "play",
-                        variant: snoozed ? "warn" : "primary",
-                        flush: true,
-                        disabled: isResuming,
-                        onClick: () => triggerResume(false),
-                      })
+                      h_flex()
+                        .flex_none()
+                        .h_full()
+                        .child(
+                          zedBtn(c, {
+                            id: "dormant-resume-primary",
+                            label: archived ? t("common.restore") : t("common.resume"),
+                            tooltip: resumeHint,
+                            kbd: "↵",
+                            icon: archived ? ACTION_ICON.restore : "play",
+                            variant: "primary",
+                            size: "xs",
+                            flush: true,
+                            busy: isResuming,
+                            onClick: () => triggerResume(false),
+                          })
+                        )
+                        .when(canKeepShelf, (split) =>
+                          split.child(
+                            Popup.new(
+                              "dormant-resume-dd",
+                              zedBtn(c, {
+                                id: "dormant-resume-more",
+                                icon: menuOpen ? "chevron-up" : "chevron-down",
+                                tooltip: t("common.withKey", { name: t("dormant.resumeMore"), key: "↓" }),
+                                variant: "primary",
+                                size: "xs",
+                                flush: true,
+                                open: menuOpen,
+                                disabled: isResuming,
+                                onMouseDown: () => {
+                                  this._pressClosedMenu = Date.now() - this._menuClosedAt < 100;
+                                },
+                                onClick: (_e, cx) => {
+                                  this.resumeMenu = !menuOpen && !this._pressClosedMenu;
+                                  this._pressClosedMenu = false;
+                                  this.handle.focus();
+                                  cx.notify();
+                                },
+                              })
+                                .border_l(1)
+                                .border_color(c.canvas)
+                            )
+                              .flex_none()
+                              .h_full()
+                              .anchor("top_right")
+                              .when(menuOpen, (p) => p.content(resumeMenu()))
+                          )
+                        )
                     )
                   )
               )
           )
-          // 2) Full-bleed terminal viewport canvas
           .child(
             v_flex()
               .flex_1()
               .min_h(0)
               .w_full()
-              .bg(c.codeBg)
-              .px(24)
-              .py(20)
+              .px(lines.length > 0 ? look.padX : UI.inset)
+              .py(lines.length > 0 ? look.padY : 16)
               .overflow_hidden()
-              .when(lines.length > 0, (el) =>
-                el
-                  .child(
-                    h_flex()
-                      .items_center()
-                      .min_w(0)
-                      .gap(8)
-                      .mb(10)
-                      .child(renderAgentIcon(am, 14, { c }))
-                      .child(
-                        div()
-                          .flex_none()
-                          .text_size(UI.fsSub)
-                          .font_medium()
-                          .text_color(c.dim)
-                          .child(`${t("dormant.lastSnapshot")} · ${am.name} · ${unloadedAge}`)
-                      )
-                      .child(flexTruncateText(`· ${displayTitle}`, { size: UI.fsSub, color: c.dim }))
-                  )
-                  .child(
-                    v_flex()
-                      .w_full()
-                      .min_w(0)
-                      .overflow_hidden()
-                      .gap(3)
-                      .children(
-                        lines.map((line: string) =>
-                          flexTruncateText(line, {
-                            flex: false,
-                            childEl: withMonoFont(div())
-                              .text_size(Math.min(cf.size, UI.fsBody))
-                              .text_color(c.muted)
-                              .truncate()
-                              .child(line),
-                          })
-                        )
-                      )
-                  )
-                  .child(
-                    h_flex()
-                      .mt(16)
-                      .pt(12)
-                      .items_center()
-                      .justify_between()
-                      .gap(10)
-                      .child(
-                        h_flex()
-                          .flex_1()
-                          .min_w(0)
-                          .overflow_hidden()
-                          .items_center()
-                          .gap(8)
-                          .child(
-                            withMonoFont(div())
-                              .flex_none()
-                              .text_size(UI.fsSub)
-                              .font_bold()
-                              .text_color(c.accentText)
-                              .child("›")
-                          )
-                          .child(
-                            flexTruncateText(
-                              settled
-                                ? t("dormant.promptHintSettled")
-                                : snoozed
-                                  ? t("dormant.promptHintSnoozed")
-                                  : t("dormant.promptHint"),
-                              { size: UI.fsSub, color: c.dim }
-                            )
-                          )
-                      )
-                      .child(
-                        div()
-                          .flex_none()
-                          .text_size(UI.fsMeta)
-                          .text_color(c.dim)
-                          .child(
-                            settled
-                              ? t("dormant.footerHintSettled")
-                              : snoozed
-                                ? t("dormant.footerHintSnoozed")
-                                : t("dormant.footerHint")
-                          )
-                      )
-                  )
-              )
+              .when(lines.length > 0, (el) => el.child(renderSnapshot(c, lines, cellW, cols)))
               .when(lines.length === 0, (el) =>
                 el.child(
                   v_flex()
@@ -834,7 +1029,7 @@ export default class KeepDormant extends View {
                           h_flex()
                             .items_center()
                             .gap(6)
-                            .child(svg(I("moon")).w(13).h(13).flex_none().text_color(c.dim))
+                            .child(svg(I("moon")).size(UI.iconSm).flex_none().text_color(c.dim))
                             .child(
                               div()
                                 .text_size(UI.fsMeta)
@@ -865,21 +1060,30 @@ export default class KeepDormant extends View {
                           renderSpecRow(
                             t("dormant.specHost"),
                             snap.machine
-                              ? h_flex().child(zedPill(c, { label: `@${snap.machine}`, tone: "accent" }))
-                              : div().text_size(UI.fsControl).text_color(c.fg).child(t("dormant.localHost"))
+                              ? h_flex().child(
+                                  renderHostPill(c, { machine: snap.machine, health: getMachineHealth(snap.machine) })
+                                )
+                              : div()
+                                  .id("dormant-spec-host")
+                                  .text_size(UI.fsControl)
+                                  .text_color(c.fg)
+                                  .when(Boolean(localHostTooltip()), (el) => el.tooltip(localHostTooltip()!))
+                                  .child(formatHostLabel(null))
                           )
                         )
                         .child(
                           renderSpecRow(
                             t("dormant.specPath"),
-                            flexTruncateText(snap.cwd || "—", {
-                              flex: false,
-                              childEl: withMonoFont(div())
-                                .text_size(UI.fsControl)
-                                .text_color(c.fg)
-                                .truncate()
-                                .child(snap.cwd || "—"),
-                            })
+                            div()
+                              .id("dormant-spec-path")
+                              .tooltip(cwd)
+                              .child(
+                                flexTruncateText(shortFolder(snap.cwd, snap.machine) || "—", {
+                                  size: UI.fsControl,
+                                  color: c.fg,
+                                  flex: false,
+                                })
+                              )
                           )
                         )
                         .when(Boolean(snap.branch), (e2) =>
@@ -891,7 +1095,7 @@ export default class KeepDormant extends View {
                                 .overflow_hidden()
                                 .items_center()
                                 .gap(6)
-                                .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
+                                .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
                                 .child(flexTruncateText(snap.branch, { size: UI.fsControl, color: c.fg }))
                             )
                           )
@@ -928,92 +1132,12 @@ export default class KeepDormant extends View {
                                   }
                                 )
                               )
+                              .when(Boolean(copyIdBtn), (x) => x.child(copyIdBtn!))
                           )
                         )
                     )
-                    .child(
-                      div()
-                        .text_size(UI.fsMeta)
-                        .text_color(c.dim)
-                        .child(
-                          settled
-                            ? t("dormant.footerHintSettled")
-                            : snoozed
-                              ? t("dormant.footerHintSnoozed")
-                              : t("dormant.footerHint")
-                        )
-                    )
+                    .child(div().text_size(UI.fsSub).text_color(c.dim).child(resumeHint))
                 )
-              )
-          )
-          // 3) Bottom full-width 28px terminal statusline
-          .child(
-            h_flex()
-              .id("dormant-statusline")
-              .flex_none()
-              .w_full()
-              .h(UI.dlgFootH)
-              .px(14)
-              .bg(c.chrome)
-              .border_t(1)
-              .border_color(c.borderSubtle)
-              .items_center()
-              .justify_between()
-              .gap(10)
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .items_center()
-                  .gap(8)
-                  .when(Boolean(snap.machine), (e2) =>
-                    e2.child(zedPill(c, { label: `@${snap.machine}`, tone: "accent" }))
-                  )
-                  .child(svg(I("folder")).w(13).h(13).flex_none().text_color(c.dim))
-                  .child(
-                    flexTruncateText(snap.cwd || "—", {
-                      childEl: withMonoFont(div())
-                        .text_size(UI.fsMeta)
-                        .text_color(c.muted)
-                        .truncate()
-                        .child(snap.cwd || "—"),
-                    })
-                  )
-                  .when(Boolean(snap.branch), (e2) => e2.child(zedPill(c, { label: snap.branch, icon: "git-branch" })))
-              )
-              .child(
-                h_flex()
-                  .flex_none()
-                  .items_center()
-                  .gap(8)
-                  .child(
-                    div()
-                      .flex_none()
-                      .text_size(UI.fsMeta)
-                      .text_color(c.dim)
-                      .child(
-                        snap.transcriptId
-                          ? `${am.name} · ${snap.transcriptId.slice(0, 8)}…`
-                          : snap.transcriptFile
-                            ? am.name
-                            : t("dormant.fallbackResume")
-                      )
-                  )
-                  .when(Boolean(snap.transcriptId), (e2) =>
-                    e2.child(
-                      zedBtn(c, {
-                        id: "dormant-copy-sid",
-                        label: this.copied ? t("common.copied") : t("dormant.copyId"),
-                        size: "xs",
-                        minW: 66,
-                        onClick: (_e, cx) => {
-                          copyToClipboard(snap.transcriptId, cx);
-                          this.copied = true;
-                          cx.notify();
-                        },
-                      })
-                    )
-                  )
               )
           )
       );

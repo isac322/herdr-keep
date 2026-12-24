@@ -656,9 +656,9 @@ const t0 = 1_700_000_000_000;
   assert.equal(agentOnly.workingSince, t0 - 50_000, "AgentInfo.since fills a missing run start");
   assert.equal(core.threadStateSince(agentOnly), t0 - 50_000, "a working badge is dated by its run start");
 
-  // Sidebar wait age: nothing under a minute or without a time, minutes after that.
+  // Sidebar wait age: nothing without a time, and one form under a minute.
   assert.equal(core.formatStatusAge(null, t0), "");
-  assert.equal(core.formatStatusAge(t0 - 59_000, t0), "");
+  assert.equal(core.formatStatusAge(t0 - 59_000, t0), "<1m");
   assert.equal(core.formatStatusAge(t0 - 240_000, t0), "4m");
   assert.equal(core.formatStatusAge(t0 - 2 * 3_600_000, t0), "2h");
 
@@ -951,6 +951,9 @@ for (const liveSt of ["working", "blocked", "failed"]) {
   assert.equal(core.prVisual(pal, trackedPrs[0]).icon, "git-merge");
   assert.equal(core.prVisual(pal, { ...trackedPrs[2], isDraft: true }).color, "d");
   assert.equal(core.prVisual(pal, trackedPrs[1]).icon, "arrow-up");
+  const prStates = [{ state: "OPEN" }, { state: "OPEN", isDraft: true }, { state: "MERGED" }, { state: "CLOSED" }];
+  const prIcons = prStates.map((s) => core.prVisual(pal, { number: 1, ...s }).icon);
+  assert.equal(new Set(prIcons).size, 4, "each pull request state has its own icon");
   assert.equal(
     core.trackedPrTooltip(pal, trackedPrs),
     "keep #9 · Open\napi fix/y · Pushed, no PR yet\nweb-app #1391 · Merged"
@@ -1714,7 +1717,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     fullscreen: true,
     active: true,
   };
-  assert.equal(core.titlebarLeftPadding(), 8);
+  assert.equal(core.titlebarLeftPadding(), 0);
 
   host.keys = [
     { section: "layout:keep", keys: "alt-shift-n", action: "mod.open:keep-new-thread" },
@@ -1730,7 +1733,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   };
   assert.equal(core.formatShortcut("mod.open:keep-new-thread"), "Alt+Shift+N");
   assert.equal(core.formatShortcut("keep-header.toggle_sidebar"), "Alt+Shift+B");
-  assert.equal(core.titlebarLeftPadding(), 8);
+  assert.equal(core.titlebarLeftPadding(), 0);
   assert.equal(core.primaryEnterHint(), "Ctrl+↵");
 
   // D3b: window().visible (herdr-app 0.1.18+): only an explicit false pauses work
@@ -1765,7 +1768,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.UI.fsMeta, 11);
   assert.equal(core.UI.fsMicro, 10);
   assert.equal(core.UI.barH, 46);
-  assert.equal(core.UI.popupPad, 0);
   assert.equal(core.UI.popupMenuW, 240);
   assert.equal(core.UI.popupSnoozeW, 240);
   assert.equal(core.UI.popupFilterW, 240);
@@ -2809,10 +2811,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     // Korean formatters & badges + preserved "No project" sentinel
     const now = Date.now();
-    assert.equal(core.formatDurationCompact(45000), "<1분");
+    assert.equal(core.formatDurationCompact(45000), "1분 미만");
+    assert.equal(core.formatRelativeAge(now - 45000, "relative", now), "1분 미만");
     assert.equal(core.formatDurationCompact(125000), "2분");
     assert.equal(core.formatDurationCompact(3725000), "1시간 2분");
     assert.equal(core.formatRelativeAge(now - 3600000, "relative", now), "1시간");
+    assert.equal(core.formatSinceAge(now - 3600000, "relative", now), "1시간 전");
+    assert.equal(core.formatSinceAge(now, "relative", now), "방금 전");
+    assert.equal(core.formatSinceAge(now, "24h", now), core.formatRelativeAge(now, "24h", now));
     assert.equal(core.formatTimeLeft(120000), "2분");
     assert.equal(core.getLocalHostLabel(), "이 컴퓨터");
 
@@ -2987,7 +2993,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     for (const [label, prepareErr, describeErr, expectError] of [
       ["an unsent connector reset", rpcErr("connect_failed", true), null, "Not sent"],
       ["an EOF before welcome", rpcErr("disconnected", true), null, "Not sent"],
-      ["a written preparation lost with the socket", rpcErr("disconnected", false), null, "Result unknown — check"],
+      [
+        "a written preparation lost with the socket",
+        rpcErr("disconnected", false),
+        null,
+        "No reply. The change may still have gone through.",
+      ],
       ["an unreachable target", rpcErr("target_offline", true), null, null],
       ["an unreachable daemon", rpcErr("connect_failed", true), rpcErr("connect_failed", true), null],
       ["a probe that timed out", rpcErr("disconnected", true), rpcErr("timeout", true), "Not sent"],
@@ -3104,6 +3115,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.equal(h1, "/home/remote");
       assert.equal(h2, "/home/remote");
       assert.equal(statCallsDevbox, 1, "Concurrent resolveMachineHome calls share one in-flight fs.stat RPC");
+      const localHome = core.getCachedMachineHome(null);
+      assert.equal(core.shortFolder(`${localHome}/app`), "~/app");
+      assert.equal(core.shortFolder(localHome), "~");
+      assert.equal(core.shortFolder(`${localHome}-other/app`), `${localHome}-other/app`);
+      assert.equal(
+        core.shortFolder("/home/remote/app", "devbox"),
+        "~/app",
+        "a remote path starts at that machine's home"
+      );
+      assert.equal(core.shortFolder("/home/remote/app"), "/home/remote/app", "another home stays whole");
+      assert.equal(core.shortFolder("/home/x/app", "offline-box"), "/home/x/app", "an unknown home is not guessed");
 
       assert.equal(
         await core.resolveMachineHome("offline-box"),
@@ -5004,7 +5026,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(recAfter.unread, false);
     assert.equal(recAfter.seenTurn, 1);
 
-    // settleThread / snoozeThread / archiveThread emit no toast and clear unread
+    // settleThread / snoozeThread emit no toast; archiveThread offers Undo; all clear unread
     resetHost({
       tab: mkTab({ active: false }),
       agentStatus: "blocked",
@@ -5038,7 +5060,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.wakeThread("tb1");
     core.markUnread("tb1", true);
     core.archiveThread("tb1", true);
-    assert.equal(core.getState().ui.toast, null, "archiveThread emits no toast");
+    assert.equal(core.getState().ui.toast, null, "archiveThread waits for the daemon before it offers Undo");
     assert.equal(core.getState().sessions.tb1.unread, false);
 
     // Sleep regression guards: legacy t3-dormant migration & resolveSessionView isUnloaded rules
@@ -5124,8 +5146,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   // Compact native popup anchor + shared rpcOutbox + _syncedMachines gate + managed-by-app auto-start
   {
-    assert.equal(core.UI.popupPadTop, 0);
-    assert.equal(core.UI.popupPadBottom, 0);
     assert.deepEqual(
       { ...core.popupAnchor({ x: 300, y: 7, width: 24, height: 24 }, core.UI.popupMenuW, "right") },
       { x: 300 + 24 - core.UI.popupMenuW, y: 35 },
@@ -6842,7 +6862,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await nextTurn();
       assert.equal(coreOutbox.getState().ui.checkingResult, false);
       assert.equal(coreOutbox.getState().sessions[laneA].shelf, settled ? "settled" : "active");
-      assert.equal(coreOutbox.getState().ui.toast?.message ?? null, settled ? null : "Result unknown — check");
+      assert.equal(
+        coreOutbox.getState().ui.toast?.message ?? null,
+        settled ? null : "No reply. The change may still have gone through."
+      );
       assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]], "the mutation is never resent");
     }
 
@@ -7484,7 +7507,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const isDark = relLuminance(themeObj.colors?.surface || themeObj.background) < 0.25;
     assert.ok(typeof cols.ring === "string" && cols.ring.startsWith("#"), `${themeName}: defines ring token`);
     for (const bgKey of ["surface", "chrome", "popover", "raised"]) {
-      for (const fgKey of ["foreground", "muted", "dim"]) {
+      for (const fgKey of ["foreground", "muted", "text_muted", "dim"]) {
         const cr = contrastRatio(cols[fgKey], cols[bgKey]);
         assert.ok(
           cr >= 4.5,
@@ -7515,12 +7538,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         ["muted", ["surface", "chrome", "popover", "raised", "selected"]],
         ["dim", ["surface", "chrome", "popover", "raised", "selected"]],
         ["accentText", ["surface", "chrome", "popover", "raised", "selected", "accentSurface"]],
-        ["working", ["workingSurface", "popover", "chrome"]],
-        ["blocked", ["blockedSurface", "popover", "chrome"]],
-        ["done", ["doneSurface", "popover", "chrome"]],
-        ["error", ["errorSurface", "popover", "chrome"]],
-        ["indigo", ["indigoSurface", "popover", "chrome"]],
-        ["violet", ["violetSurface", "popover", "chrome"]],
+        ["fg", ["segOn", "chosen"]],
+        ["muted", ["segTrack", "segHover"]],
+        ["working", ["workingSurface", "popover", "chrome", "selected"]],
+        ["blocked", ["blockedSurface", "popover", "chrome", "selected"]],
+        ["done", ["doneSurface", "popover", "chrome", "selected"]],
+        ["error", ["errorSurface", "popover", "chrome", "selected"]],
+        ["indigo", ["indigoSurface", "popover", "chrome", "selected"]],
+        ["violet", ["violetSurface", "popover", "chrome", "selected"]],
       ]) {
         for (const bgKey of bgKeys) {
           const cr = contrastRatio(pal[fgKey], pal[bgKey]);
@@ -7606,7 +7631,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         blocked: "#c93c2c",
         done: "#2f6fe4",
       },
-      ["#e6eaf1", "#1d4ed8", "#dbeafe", "#d5e2f7", "#e0f2fe", "#fef3c7", "#dcfce7"],
+      ["#e6eaf1", "#1d4ed8", "#dbeafe", "#cbdcf7", "#e0f2fe", "#fef3c7", "#dcfce7"],
     ],
   ];
   for (const [themeLabel, isDark, tMock, forbiddenKeepHexes] of builtInThemes) {
@@ -7977,6 +8002,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "panel"),
         "opening right panel shows panel"
       );
+
+      // Closing the panel brings back a sidebar it hid, once, and not one the user hid.
+      const sidebarShows = () => host.runs.filter((r) => r.cmd === "layout.show" && r.args?.id === "sidebar").length;
+      host.layout.children[0].hidden = true;
+      host.layout.children[1].children[1].hidden = false;
+      host.runs.length = 0;
+      core.closeRightPanel();
+      assert.equal(sidebarShows(), 1, "closing the panel restores the sidebar it hid");
+      core.closeRightPanel();
+      assert.equal(sidebarShows(), 1, "a sidebar hidden otherwise stays hidden");
     } finally {
       host.layout = prevLayoutSave;
       host.shared.delete("keep.hdrW");
@@ -8433,6 +8468,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   await wsCapClient.connect({ timeoutMs: 2000 });
   await Promise.all(Array.from({ length: 8 }, (_, i) => wsCapClient.request("protocol.describe", { i })));
   assert.ok(maxObservedInflight <= 4, `WS fallback caps concurrent in-flight RPCs <= 4 (saw ${maxObservedInflight})`);
+  // The host drops a write started in another mod's turn when that mod closes, so an idle client
+  // writes before `request` returns.
+  curInflight = 0;
+  const idleWrite = wsCapClient.request("protocol.describe", {});
+  assert.strictEqual(curInflight, 1, "an idle client writes in the caller's turn");
+  await idleWrite;
   await wsCapClient.disconnect();
 
   // 3. startup keep.daemonReconnectReq seed, secondaryPanes/paneLayout stripping + previewLines preserved + keep.stateRev
@@ -9462,6 +9503,32 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
     cancelTimer();
     assert.equal(afterTaskCanceled, true, "scheduleSafeTimer invokes cancel() on provider.after task handle");
+
+    // The host shell defines a global setTimeout that only throws; with no live view it must cancel, not throw.
+    {
+      const freshClient = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaMod });
+      let cancelled = 0;
+      freshClient.__sandbox.setTimeout = () => {
+        throw new Error("`setTimeout` is not available in the shell");
+      };
+      freshClient.scheduleSafeTimer(10, () => {}, {
+        provider: { after: () => null, isDisposed: () => true },
+        onCancel: () => cancelled++,
+      });
+      assert.equal(cancelled, 1, "scheduleSafeTimer cancels when the host's setTimeout throws");
+
+      // No timer can bound the wait for a connection, so it ends instead of hanging.
+      const stuck = new freshClient.KeepClient({
+        wsFactory: () => new Promise(() => {}),
+        autoReconnect: false,
+        timerProvider: { after: () => null, isDisposed: () => true },
+      });
+      stuck._startLifecycle = () => {};
+      await assert.rejects(stuck.connect({ timeoutMs: 10 }), (err) => err.code === "cancelled");
+      assert.equal(stuck._connectWaiters.length, 0, "a cancelled wait leaves the queue");
+      assert.equal(stuck._connectingGen, null, "and the next connect starts over instead of joining it");
+      await stuck.disconnect();
+    }
 
     let spawnTaskCanceled = false;
     const view = {};
@@ -11601,7 +11668,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       const pHex2 = core.deriveProjectPlateColors("  #4c8bf5 ", 99, false);
       assert.deepEqual(pDarkA, pDarkB, "Part V: deriveProjectPlateColors memoizes identically across curated index");
       assert.deepEqual(pHex1, pHex2, "Part V: deriveProjectPlateColors memoizes normalized custom hex");
-      assert.ok(pDarkA.plateBg && pDarkA.plateBorder && pDarkA.ink, "Part V: plate colors populated");
+      assert.ok(pDarkA.plateBg && pDarkA.ink, "Part V: plate colors populated");
 
       // Review regression: resolveSessionView statusSince preserves hostStatusSince when primaryAttention comes from child/wake
       const tabStatusSince = { id: "tb-since", space: "sp-since", active: true };

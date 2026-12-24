@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeId, nodeHandler, nodeProps, walkTree } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeId, nodeHandler, nodeProps, nodeTooltip, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -46,6 +46,68 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       drv.pressKey(view.render(cx), "sb-search-wrap", "down");
       view.search.emit("submit", {}, cx);
       assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === rows[1].slice("th-item-".length)));
+    } finally {
+      view.close();
+    }
+  });
+
+  test("A long list draws the rows near the viewport, and render leaves the row model alone", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host } = drv;
+    const ids = Array.from({ length: 40 }, (_, i) => `far-${i}`);
+    const now = drv.now();
+    for (const [i, id] of ids.entries()) {
+      host.spaces[0].tabs.push({ id, index: 10 + i, name: id, named: true, active: false, settled: false });
+    }
+    core.mutateState((d) => {
+      ids.forEach((id, i) => {
+        d.sessions[id] = drv.mkSessionView({
+          id,
+          spaceId: "sp1",
+          title: id,
+          shelf: "active",
+          ownActivity: "idle",
+          lastActivityAt: now - (i + 1) * 3_600_000,
+        });
+      });
+    });
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      nodeHandler(drv.findById(view.render(cx), "keep-sidebar-root").node, "size_change")(
+        { width: 312, height: 600 },
+        cx
+      );
+      const top = drv.collectIds(view.render(cx));
+      assert.ok(top.includes("th-item-far-0"));
+      assert.ok(!top.includes("th-item-far-39"), "A row far below is not drawn");
+      assert.ok(top.includes("sb-pos-far-39"), "It still holds its place");
+      // The first layout asks for the open thread's row, whose place stays drawn until that scroll lands.
+      await drv.clock.advance(60);
+
+      view.topScroll._mockOffset = { x: 0, y: 3000 };
+      let notified = 0;
+      const wheelCx = { ...cx, notify: () => notified++ };
+      nodeHandler(drv.findById(view.render(cx), "sb-top-scroll").node, "scroll_wheel")(
+        { delta: { x: 0, y: -400 } },
+        wheelCx
+      );
+      assert.ok(notified > 0, "Scrolling towards undrawn rows asks for a redraw");
+      const scrolled = drv.collectIds(view.render(cx));
+      assert.ok(scrolled.includes("th-item-far-34"));
+      assert.ok(!scrolled.includes("th-item-far-0"));
+
+      host.modelSync = false;
+      const model = view._modelCache;
+      core.mutateState((d) => {
+        d.sessions["far-34"] = drv.patchSessionView(d.sessions["far-34"], { shelf: "archived", archivedAt: now });
+      });
+      view.render(cx);
+      assert.equal(view._modelCache, model, "A render draws the last model");
+      assert.equal(view.syncModel(), true);
+      assert.ok(!drv.collectIds(view.render(cx)).includes("sb-pos-far-34"));
+      assert.equal(view.syncModel(), false, "An unchanged workspace keeps its model");
     } finally {
       view.close();
     }
@@ -307,14 +369,490 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           });
         });
       pin("pinned");
+      assert.equal(
+        nodeProps(drv.findById(sidebar.view.render(sidebar.cx), "th-item-tb1").node).h,
+        42,
+        "By Project keeps a pin as tall as its siblings"
+      );
+      drv.core.updateSettings({ boringSidebarEnabled: false });
       const pinned = sidebar.view.render(sidebar.cx);
-      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 96);
+      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 73);
       assert.ok(drv.findById(pinned, "ra-title-tb1").node);
       pin("active");
       assert.equal(nodeProps(drv.findById(sidebar.view.render(sidebar.cx), "th-item-tb1").node).h, 42);
     } finally {
       settings.view.close();
       sidebar.view.close();
+    }
+  });
+
+  /** Lists only the idle threads `r0`, `r1`, ... and lays the sidebar out. */
+  const mountList = (drv, count, height) => {
+    drv.seedWorkspace();
+    const { core, host } = drv;
+    const now = drv.now();
+    const ids = Array.from({ length: count }, (_, i) => `r${i}`);
+    host.spaces = [
+      {
+        ...host.spaces[0],
+        tabs: ids.map((id, i) => ({ id, index: 10 + i, name: id, named: true, active: false, settled: false })),
+      },
+    ];
+    core.mutateState((d) => {
+      ids.forEach((id, i) => {
+        d.sessions[id] = drv.mkSessionView({
+          id,
+          spaceId: "sp1",
+          title: id,
+          shelf: "active",
+          ownActivity: "idle",
+          lastActivityAt: now - (i + 1) * 3_600_000,
+        });
+      });
+    });
+    const { view, cx } = drv.mountView("keep-sidebar");
+    core.clearToast();
+    const open = (tab) => {
+      host.focused = { space: "sp1", tab, pane: `p-${tab}` };
+      return view.render(cx);
+    };
+    nodeHandler(drv.findById(open("r0"), "keep-sidebar-root").node, "size_change")({ width: 312, height }, cx);
+    view.render(cx);
+    return { view, cx, open };
+  };
+
+  test("Cards reserve a second title line only while a listed title wraps, and never change under the pointer", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { view, cx } = mountList(drv, 3, 900);
+    try {
+      const cardHeights = () => ["r0", "r1", "r2"].map((id) => view._motionPrev.get(id).h);
+      const rename = (name) => {
+        drv.host.spaces[0].tabs.find((tab) => tab.id === "r1").name = name;
+        return view.render(cx);
+      };
+      const hover = (on) => {
+        let notified = 0;
+        const list = drv.findById(view.render(cx), "sb-top-region").node;
+        nodeHandler(list, "hover")(on, { ...cx, notify: () => notified++ });
+        return notified;
+      };
+      rename("Move Terraform state to the shared bucket");
+      assert.deepEqual(cardHeights(), [73, 73, 73], "A title of 250px fits the 257px line");
+      const tree = rename("Move Terraform state to the shared bucket in us-east-1");
+      assert.deepEqual(cardHeights(), [92, 92, 92], "One wrapping title gives every card the line");
+      await drv.clock.advance(1000);
+      assert.ok("whitespace_normal" in nodeProps(drv.findById(tree, "ra-title-r1").node));
+
+      hover(true);
+      const held = rename("Short");
+      assert.deepEqual(cardHeights(), [92, 92, 92], "Rows keep their height under the pointer");
+      assert.ok(drv.findById(held, "th-item-r1").node);
+      assert.equal(hover(false), 1, "The change follows once the pointer leaves");
+      const settled = view.render(cx);
+      assert.deepEqual(cardHeights(), [73, 73, 73]);
+      assert.ok(view._flips.get("top:r2").from > 0, "Rows below travel to their new place");
+      assert.ok("truncate" in nodeProps(drv.findById(settled, "ra-title-r1").node));
+    } finally {
+      view.close();
+    }
+  });
+
+  test("Revealing the open thread lands on a row boundary and leaves waiting rows on screen", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core } = drv;
+    const listH = 400;
+    const { view, open } = mountList(drv, 12, listH + core.UI.barH + core.UI.statusH);
+    try {
+      const target = (tree) => {
+        const mark = drv.findById(tree, "sb-reveal-mark").node;
+        return mark ? nodeProps(mark).top : null;
+      };
+      const wait = (ids) =>
+        core.mutateState((d) => {
+          for (const id of ids) {
+            d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+              ownActivity: "pending_approval",
+              effectiveActivity: "pending_approval",
+              isOwnBlocked: true,
+              primaryAttention: { kind: "pending_approval", source: "self", urgencyRank: 5, elevatesInActive: true },
+            });
+          }
+        });
+      assert.equal(view.topScroll.scrollToCalls.length, 0, "The first row needs no scroll");
+
+      // Rows are 73px: r7 ends at 584, so the list must pass 184 and stops at the next row.
+      assert.equal(target(open("r7")), 219);
+      assert.equal(view.topScroll.scrollToCalls.at(-1), 1);
+      view.topScroll._mockOffset = { x: 0, y: 219 };
+      await drv.clock.advance(60);
+      assert.equal(target(open("r5")), null, "A visible row stays put");
+      assert.equal(target(open("r4")), null);
+      assert.equal(target(open("r1")), 0, "Upwards to the top, when the row stays in view there");
+      view.topScroll._mockOffset = { x: 0, y: 0 };
+      await drv.clock.advance(60);
+      assert.equal(target(open("r11")), 511, "The last row leaves room under the list instead of cutting the first");
+      assert.equal(view._revealEnd.top - listH, 511);
+      await drv.clock.advance(60);
+
+      view.topScroll._mockOffset = { x: 0, y: 0 };
+      wait(["r0"]);
+      open("r1");
+      await drv.clock.advance(60);
+      assert.equal(target(open("r8")), null, "A waiting row on screen wins over a row with no room beside it");
+      await drv.clock.advance(60);
+      wait(["r8"]);
+      open("r2");
+      await drv.clock.advance(60);
+      view.topScroll._mockOffset = { x: 0, y: 365 };
+      assert.notEqual(target(open("r8")), null, "A thread that waits itself is always revealed");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("The open thread stays in view when the layout changes, but not when the user scrolled it away", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, cx, open } = mountList(drv, 8, 900);
+    try {
+      const resize = (height) => {
+        nodeHandler(findById(view.render(cx), "keep-sidebar-root").node, "size_change")({ width: 312, height }, cx);
+        return view.render(cx);
+      };
+      const mark = (tree) => nodeProps(findById(tree, "sb-reveal-mark").node)?.top ?? null;
+      const listH = (rows) => rows * 73 + core.UI.barH + core.UI.statusH;
+      assert.equal(mark(open("r5")), null);
+      await drv.clock.advance(60);
+      assert.equal(mark(resize(listH(4))), 146, "A shorter window scrolls to the row it would cut off");
+      view.topScroll._mockOffset = { x: 0, y: 146 };
+      await drv.clock.advance(60);
+      view.render(cx);
+
+      view.topScroll._mockOffset = { x: 0, y: 0 };
+      nodeHandler(findById(view.render(cx), "sb-top-scroll").node, "scroll_wheel")({ delta: { x: 0, y: 40 } }, cx);
+      assert.equal(mark(resize(listH(3))), null, "The user scrolled the row away");
+
+      const list = findById(open("r1"), "sb-top-region").node;
+      await drv.clock.advance(60);
+      nodeHandler(list, "hover")(true, cx);
+      assert.equal(mark(resize(listH(1))), null, "Nothing scrolls under the pointer");
+      let notified = 0;
+      nodeHandler(list, "hover")(false, { ...cx, notify: () => notified++ });
+      assert.equal(notified, 1);
+      assert.equal(mark(view.render(cx)), 73);
+      assert.ok(
+        !("overflow_hidden" in nodeProps(findById(view.render(cx), "sb-top-scroll").node)),
+        "The host ignores scroll_to_item on an element that also hides overflow"
+      );
+    } finally {
+      view.close();
+    }
+  });
+
+  test("A reveal follows the list's height while a shelf closes", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, open } = mountList(drv, 9, 600);
+    try {
+      core.mutateState((d) => {
+        if (!d.ui) d.ui = {};
+        d.ui.collapsedSections = { settled: true };
+        d.sessions.r8 = drv.patchSessionView(d.sessions.r8, { shelf: "settled", settled: true, settledAt: drv.now() });
+      });
+      view.topScroll._mockViewportSize = { width: 312, height: 380 };
+      open("r8");
+      await drv.clock.advance(600);
+      const mark = (tree) => nodeProps(findById(tree, "sb-reveal-mark").node);
+      const first = mark(open("r7"));
+      assert.equal(first.h, 380);
+      view.topScroll._mockViewportSize = { width: 312, height: 410 };
+      const calls = view.topScroll.scrollToCalls.length;
+      await drv.clock.advance(60);
+      const next = mark(open("r7"));
+      assert.deepEqual([next.top, next.h], [first.top, 410]);
+      assert.ok(view.topScroll.scrollToCalls.length > calls);
+      view.topScroll._mockOffset = { x: 0, y: first.top };
+      await drv.clock.advance(600);
+      assert.equal(mark(open("r7")).top, undefined, "It ends with the shelf's motion");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("The pin stands just before the status in cards and one-line rows", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, open } = mountList(drv, 2, 900);
+    try {
+      core.mutateState((d) => {
+        d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
+          shelf: "pinned",
+          pinnedAt: drv.now(),
+          ownActivity: "working",
+          effectiveActivity: "working",
+          isWorkingEffective: true,
+          workingSince: drv.now(),
+        });
+      });
+      for (const boringSidebarEnabled of [false, true]) {
+        core.updateSettings({ boringSidebarEnabled });
+        const marks = [];
+        walkTree(findById(open("r0"), "th-item-r1").node, (n) => {
+          const icon = path.basename(nodeProps(n)?.src || "");
+          const text = nodeChildren(n).find((ch) => typeof ch === "string");
+          if (icon === "pin.svg") marks.push("pin");
+          else if (icon === "spinner.svg") marks.push("status");
+          else if (text === "r1") marks.push("title");
+          else if (text === "alpha") marks.push("project");
+        });
+        assert.deepEqual(
+          marks,
+          boringSidebarEnabled ? ["title", "pin", "status"] : ["project", "pin", "status", "title"]
+        );
+      }
+    } finally {
+      view.close();
+    }
+  });
+
+  test("Pinned cards scrolled away leave a row that brings them back", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById, collectIds } = drv;
+    const { view, cx, open } = mountList(drv, 8, 900);
+    try {
+      core.mutateState((d) => {
+        d.sessions.r0 = drv.patchSessionView(d.sessions.r0, { shelf: "pinned", pinnedAt: drv.now() });
+      });
+      const resize = (rows) => {
+        const height = rows * 73 + core.UI.barH + core.UI.statusH;
+        nodeHandler(findById(view.render(cx), "keep-sidebar-root").node, "size_change")({ width: 312, height }, cx);
+      };
+      const mark = (tree) => nodeProps(findById(tree, "sb-reveal-mark").node)?.top ?? null;
+      const row = () => collectIds(view.render(cx)).includes("sb-pinned-row");
+      open("r3");
+      resize(4);
+      await drv.clock.advance(60);
+      assert.ok(!row(), "The pinned card and the open one fit");
+
+      const at = mark(open("r5"));
+      assert.equal(at, 3 * 73 - 28, "The first card starts below the row");
+      view.topScroll._mockOffset = { x: 0, y: at };
+      await drv.clock.advance(60);
+      assert.ok(row());
+      assert.ok(
+        drv.collectText(findById(view.render(cx), "sb-pinned-row").node).includes(core.t("sidebar.pinnedRow", { n: 1 }))
+      );
+
+      drv.clickElement(view.render(cx), "sb-pinned-row");
+      assert.equal(mark(view.render(cx)), 0);
+      view.topScroll._mockOffset = { x: 0, y: 0 };
+      await drv.clock.advance(60);
+      assert.ok(!row());
+      assert.equal(mark(view.render(cx)), null, "The open thread does not pull the list back");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("The open thread keeps its row under a shut shelf", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { view, open } = mountList(drv, 4, 900);
+    try {
+      drv.core.mutateState((d) => {
+        d.ui.collapsedSections = { settled: true };
+        for (const id of ["r1", "r2"]) {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], { shelf: "settled", settledAt: drv.now() });
+        }
+      });
+      const shelfRows = (tree) =>
+        drv.collectIds(drv.findById(tree, "sb-shelf-body-settled").node).filter((id) => id.startsWith("th-item-"));
+      const bodyH = (tree) => nodeProps(drv.findById(tree, "sb-shelf-body-settled").node).h;
+      const shut = open("r0");
+      assert.deepEqual([shelfRows(shut), bodyH(shut)], [[], 0]);
+      const held = open("r2");
+      assert.deepEqual([shelfRows(held), bodyH(held)], [["th-item-r2"], 48], "6px stay free under the last row");
+      const heldHead = drv.collectText(drv.findById(held, "sec-hdr-settled").node);
+      assert.ok(heldHead.includes("2") && heldHead.includes(drv.core.t("sidebar.showMore", { n: 1 })));
+      assert.equal(drv.findById(held, "sb-dock-sash").node, null, "One held row needs no sash");
+      drv.clickElement(held, "sb-more-settled");
+      const opened = open("r2");
+      assert.deepEqual([shelfRows(opened).length, bodyH(opened)], [2, 90]);
+      const chevron = (tree) => {
+        const srcs = [];
+        walkTree(drv.findById(tree, "sec-hdr-settled").node, (n) => {
+          if (/chevron/.test(nodeProps(n)?.src || "")) srcs.push(path.basename(nodeProps(n).src));
+        });
+        return srcs.join();
+      };
+      assert.deepEqual([shut, held, opened].map(chevron), [
+        "chevron-right.svg",
+        "chevron-down.svg",
+        "chevron-down.svg",
+      ]);
+      const bg = (tree) => nodeProps(drv.findById(tree, "sec-hdr-settled").node).bg;
+      drv.clickElement(opened, "sec-hdr-settled");
+      const folded = open("r2");
+      assert.deepEqual([shelfRows(folded), chevron(folded)], [[], "chevron-right.svg"], "An open chevron folds all");
+      assert.equal(bg(folded), drv.core.C().selected, "The head stands in for the open thread's row");
+      drv.clickElement(folded, "sec-hdr-settled");
+      assert.equal(shelfRows(open("r2")).length, 2);
+      drv.clickElement(open("r2"), "sec-hdr-settled");
+      open("r0");
+      const again = open("r2");
+      assert.deepEqual(shelfRows(again), ["th-item-r2"], "Opening the thread again shows its row");
+      drv.clickElement(again, "sec-hdr-settled");
+      assert.deepEqual(shelfRows(open("r2")), [], "The held row folds too");
+      open("r0");
+      assert.equal(bodyH(open("r0")), 0);
+    } finally {
+      view.close();
+    }
+  });
+
+  test("A project head counts its threads that wait for the user, open or folded", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core } = drv;
+    const { view, cx, open } = mountList(drv, 3, 900);
+    try {
+      core.updateSettings({ boringSidebarEnabled: true });
+      const counts = () => {
+        const tree = open("r0");
+        return drv
+          .collectIds(tree)
+          .filter((id) => id.startsWith("pg-attn-"))
+          .map((id) => drv.collectText(drv.findById(tree, id).node).join(""));
+      };
+      assert.deepEqual(counts(), []);
+      const wait = (...kinds) =>
+        core.mutateState((d) => {
+          kinds.forEach((ownActivity, i) => {
+            const id = `r${i + 1}`;
+            d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+              ownActivity,
+              effectiveActivity: ownActivity,
+              isOwnBlocked: true,
+            });
+          });
+        });
+      const badgeIcon = () => {
+        const tree = open("r0");
+        let src = "";
+        walkTree(
+          drv.findById(
+            tree,
+            drv.collectIds(tree).find((id) => id.startsWith("pg-attn-"))
+          ).node,
+          (n) => {
+            src ||= path.basename(nodeProps(n)?.src || "", ".svg");
+          }
+        );
+        return src;
+      };
+      wait("pending_approval", "pending_approval");
+      assert.equal(badgeIcon(), core.ACTION_ICON.needsApproval);
+      wait("awaiting_input", "awaiting_input");
+      assert.equal(badgeIcon(), core.ACTION_ICON.needsInput);
+      wait("pending_approval", "awaiting_input");
+      assert.equal(badgeIcon(), "arrow-down", "Mixed waits take the arrow of the Needs attention pill");
+      assert.deepEqual(counts(), ["2"]);
+      const chevron = drv.collectIds(view.render(cx)).find((id) => id.startsWith("pg-chevron-"));
+      drv.clickElement(view.render(cx), chevron);
+      assert.deepEqual(counts(), ["2"]);
+      drv.clickElement(view.render(cx), chevron);
+    } finally {
+      core.updateSettings({ boringSidebarEnabled: false });
+      view.close();
+    }
+  });
+
+  test("An unread result has a filled check and a heavier title than a read one", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { view, cx, open } = mountList(drv, 3, 900);
+    try {
+      open("r0");
+      const base = view._motionItems.get("r1");
+      const look = (unread, overrides) => {
+        const item = { ...base, unread, badge: { id: "completed" } };
+        const settings = { ...drv.core.getSettings(), ...overrides };
+        const sec = overrides.boringSidebarEnabled ? "folder" : "active";
+        const srcs = [];
+        const weights = new Set();
+        walkTree(view.rowNodeFor(drv.core.C(), item, sec, settings, "r0", drv.now()), (n) => {
+          const props = nodeProps(n);
+          if (/check/.test(props?.src || "")) srcs.push(path.basename(props.src));
+          if (nodeChildren(n)?.includes(item.title)) {
+            weights.add(Object.hasOwn(props, "font_medium") ? "medium" : "normal");
+          }
+        });
+        return { srcs, weights: [...weights] };
+      };
+      for (const overrides of [{ boringSidebarEnabled: false }, { boringSidebarEnabled: true }]) {
+        assert.deepEqual(look(true, overrides), { srcs: ["circle-check-filled.svg"], weights: ["medium"] });
+        assert.deepEqual(look(false, overrides), { srcs: ["check.svg"], weights: ["normal"] });
+      }
+    } finally {
+      view.close();
+    }
+  });
+
+  test("On Project home the status bar names the machine, the repository and its open pull requests", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host, findById } = drv;
+    const { view, cx } = drv.mountView("keep-statusbar");
+    try {
+      const proj = core.getUnifiedProjects(core.getState(), host.spaces, core.getSettings()).find((p) => p.bindings[0]);
+      const { root, machine } = proj.bindings[0];
+      const pr = { state: "OPEN", root, machine: machine ?? null };
+      core.mutateState((d) => {
+        d.prCache = {
+          a: { ...pr, number: 7, url: "https://github.com/acme/app/pull/7" },
+          same: { ...pr, number: 7, url: "https://github.com/acme/app/pull/7/" },
+          merged: { ...pr, number: 6, state: "MERGED", url: "https://github.com/acme/app/pull/6" },
+          other: { ...pr, root: "/elsewhere", number: 8, url: "https://github.com/acme/other/pull/8" },
+        };
+      });
+      core.setUi({ projectHomeKey: proj.projectId });
+      const tree = view.render(cx);
+      assert.equal(findById(tree, "sb-machine-btn").node, null, "There is no thread to move");
+      assert.ok(
+        drv.collectText(findById(tree, "sb-home-machine").node).includes(core.formatHostLabel(machine ?? null))
+      );
+      assert.ok(
+        drv.collectText(findById(tree, "sb-home-prs").node).includes(core.t("projectHome.openPrsCount", { n: 1 })),
+        "One open pull request of this project, counted once"
+      );
+    } finally {
+      core.setUi({ projectHomeKey: null });
+      view.close();
+    }
+  });
+
+  test("The status bar shows the undo strip while the sidebar is hidden", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { view, cx } = drv.mountView("keep-statusbar");
+    try {
+      drv.core.showToast("Archived", { type: "restore_thread_meta", tabId: "tb1", prev: { settled: false } });
+      assert.equal(drv.findById(view.render(cx), "sb-toast-undo").node, null, "The sidebar has it");
+      drv.resetLayout({ sideHidden: true });
+      const tree = view.render(cx);
+      assert.ok(drv.collectText(drv.findById(tree, "sb-toast").node).includes("Archived"));
+      drv.clickElement(tree, "sb-toast-undo");
+      assert.equal(drv.findById(view.render(cx), "sb-toast").node, null);
+    } finally {
+      view.close();
     }
   });
 
@@ -348,16 +886,27 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const card = (item, over = {}, sec = "active") =>
         view.rowNodeFor(core.C(), item, sec, { ...core.getSettings(), ...over }, "tb1", Date.now());
       const height = (item, over, sec) => nodeProps(drv.findById(card(item, over, sec), "th-item-tx").node).h;
+      // A listed title that wraps gives every card its second title line.
+      host.spaces[0].tabs.find((tab) => tab.id === "tb1").name = base.title;
       const at = (width) => {
         view.viewW = width;
+        view.render(cx);
         return height(base);
       };
 
       // Boundaries hold for 10px past the width a tier was entered at.
-      assert.equal(at(0), 96, "An unmeasured sidebar uses the default layout");
-      assert.deepEqual([312, 300, 299, 305, 309, 310].map(at), [96, 96, 114, 114, 114, 96]);
-      assert.deepEqual([399, 400, 395, 390, 389, 395].map(at), [96, 77, 77, 77, 96, 96]);
-      assert.deepEqual([248, 440, 248].map(at), [114, 77, 114], "A jump skips the layout between");
+      assert.equal(at(0), 92, "An unmeasured sidebar uses the default layout");
+      assert.deepEqual([312, 300, 299, 305, 309, 310].map(at), [92, 92, 110, 110, 110, 92]);
+      assert.deepEqual([399, 400, 395, 390, 389, 395].map(at), [92, 73, 73, 73, 92, 92]);
+      assert.deepEqual([248, 440, 248].map(at), [110, 73, 110], "A jump skips the layout between");
+
+      // A few pixels too much cut the title; they do not make every card taller.
+      const tab1 = host.spaces[0].tabs.find((tab) => tab.id === "tb1");
+      tab1.name = "Move Terraform state to the shared bucket";
+      assert.equal(at(312), 73);
+      tab1.name = `${tab1.name} soon`;
+      assert.equal(at(312), 92);
+      tab1.name = base.title;
 
       // A drag reports every pixel; the switch lands on the boundary, not on the next 8px redraw.
       const drag = (width) => {
@@ -377,12 +926,12 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         return out;
       };
       assert.deepEqual(switches(280, 420), [
-        [310, 96],
-        [400, 77],
+        [310, 92],
+        [400, 73],
       ]);
       assert.deepEqual(switches(420, 280), [
-        [389, 96],
-        [299, 114],
+        [389, 92],
+        [299, 110],
       ]);
 
       const variants = [
@@ -393,9 +942,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         { ...base, branch: null, machine: null, isScratch: true, trackedPrs: null, pr: { number: 7, state: "OPEN" } },
       ];
       for (const [width, expected] of [
-        [248, 114],
-        [312, 96],
-        [440, 77],
+        [248, 110],
+        [312, 92],
+        [440, 73],
       ]) {
         at(width);
         for (const item of variants) assert.equal(height(item), expected, `One height for every card at ${width}px`);
@@ -404,9 +953,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           assert.equal(height(base, {}, sec), 42, "Compact shelves ignore the width");
         }
         assert.equal(height({ ...base, pinned: false }, { uxCompactRows: true }), 42, "Compact lists ignore the width");
-        assert.equal(height({ ...base, pinned: false }, { boringSidebarEnabled: true }), 38);
+        assert.equal(height({ ...base, pinned: false }, { boringSidebarEnabled: true }), 32);
         assert.equal(height(base, { uxCompactRows: true }), expected, "Pins stay full cards in a compact list");
-        assert.equal(height(base, { boringSidebarEnabled: true }), expected, "Pins stay full cards by project");
+        assert.equal(height(base, { boringSidebarEnabled: true }), 32, "Pins are one-line rows by project");
 
         const node = card(base);
         const text = drv.collectText(node);
@@ -453,13 +1002,13 @@ describe("Sidebar core interactions & sort/regression guards", () => {
 
       // The boundary widths follow the UI font.
       host.settings = { ...host.settings, ui_font_size: 18 };
-      assert.deepEqual([400, 440, 554, 540, 538].map(at), [154, 128, 101, 101, 128]);
+      assert.deepEqual([400, 440, 554, 540, 538].map(at), [150, 124, 97, 97, 124]);
     } finally {
       view.close();
     }
   });
 
-  test("Compact shelf machine names remain visible on hover, including the local host", () => {
+  test("Compact shelf rows name the branch and only a remote machine, at rest and on hover", () => {
     const drv = createUiDriver();
     activeDrv = drv;
     drv.seedWorkspace();
@@ -477,6 +1026,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
               ...base,
               pinned: false,
               machine,
+              branch: "main",
               settled: section === "settled",
               snoozedActive: section === "snoozed",
               children: null,
@@ -488,10 +1038,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
               if (src?.includes("harness-")) harnesses.push(src);
             });
             assert.equal(harnesses.length, 1, `${section} has one harness badge over the project`);
-            assert.ok(
-              drv.collectText(row).includes(machine || core.t("common.thisComputer")),
-              `${section} shows machine on hover and at rest`
-            );
+            const texts = drv.collectText(row);
+            assert.ok(texts.includes("main"), `${section} names the branch`);
+            assert.equal(texts.includes("build-linux-02"), machine !== null);
+            assert.ok(!texts.includes(core.t("common.thisComputer")), `${section} leaves the local machine out`);
             assert.equal(nodeProps(drv.findById(row, "th-item-tb1").node).h, 42);
           }
         }
@@ -619,7 +1169,19 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           false
         );
         assert.equal(settledVisuals.bg, "#00000000", "Settled completed row never gets attention background highlight");
-        assert.equal(settledVisuals.railColor, "#00000000", "Settled completed row never gets attention rail");
+        const openThreadLine = (uxSelectionStyle) => {
+          const v = view.rowSelectionVisuals(
+            core.C(),
+            { tabId: "open", primaryAttention: null },
+            { ...core.getSettings(), ...(uxSelectionStyle ? { uxSelectionStyle } : {}) },
+            true
+          );
+          assert.equal(v.bg, core.C().selected);
+          return [v.railColor, v.borderTopColor];
+        };
+        assert.deepEqual(openThreadLine(), ["#00000000", null], "By default the open thread is marked by fill only");
+        assert.deepEqual(openThreadLine("rail"), [core.C().selRail, null], "A stored Bar choice still draws the bar");
+        assert.deepEqual(openThreadLine("ring"), [core.C().focusBorder, core.C().focusBorder]);
 
         // SSOT Defect #1 regression: Read completed rows (active, pinned, child-done rollup) must NEVER enter
         // NEEDS ATTENTION or show ra-attn-stl-*, while failed and plan_ready DO enter NEEDS ATTENTION.
@@ -724,8 +1286,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(nodeProps(title).text_size, core.UI.fsBody, "Full-card title matches the body role");
       assert.ok(nodeProps(title).text_size > core.UI.fsMeta, "The session title is larger than the metadata");
       assert.equal(nodeProps(title).line_height, "19px", "GPUI treats numeric line heights as font multipliers");
-      assert.equal(activeH, 96);
-      assert.ok(Object.hasOwn(nodeProps(title), "font_semibold"), "Selected card title uses semibold weight");
+      assert.equal(activeH, 73);
+      assert.ok(!Object.hasOwn(nodeProps(title), "font_medium"), "Selecting a read thread does not reflow its title");
       // Verify bottom shelf compact row title steps down to fsSub
       const shelfRow = findById(getTree(), "th-item-tb2").node;
       const collectTextSizes = (root) => {
@@ -759,13 +1321,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       };
       const unselectedCard = view.rowNodeFor(core.C(), unselectedItem, "active", core.getSettings(), "tb1", Date.now());
       const unselTitle = findById(unselectedCard, "ra-title-tb-unsel").node;
-      assert.ok(Object.hasOwn(nodeProps(unselTitle), "font_medium"), "Unselected non-attention title uses medium");
       assert.ok(
         !Object.hasOwn(nodeProps(unselTitle), "font_semibold"),
         "Unselected non-attention title avoids semibold"
       );
-      // Hover actions end the first line, clear of the title. They replace the time and nothing else;
-      // a status that needs an answer stays, to their left.
+      // Hover actions end the branch line: the status, the project and the title stay where they are.
       const busyItem = {
         ...unselectedItem,
         machine: "gpu-box",
@@ -778,15 +1338,15 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         ["working", busyItem, "ra-pin-tb-unsel", { uxCompactShelfRows: false }],
         ["settled", { ...busyItem, settled: true }, "ra-unstl-tb-unsel", { uxCompactShelfRows: false }],
         ["snoozed", { ...busyItem, snoozedUntil: dormantUntil }, "ra-wake-tb-unsel", { uxCompactShelfRows: false }],
-        ["attn", { ...busyItem, badge: { id: "pending_approval" } }, "ra-pin-tb-unsel", {}, true],
-        ["active", { ...busyItem, children: { total: 2, attention: 1 } }, "ra-pin-tb-unsel", {}, true],
-        ["active", { ...busyItem, children: { total: 2, failed: 1 } }, "ra-pin-tb-unsel", {}, true],
+        ["attn", { ...busyItem, badge: { id: "pending_approval" } }, "ra-pin-tb-unsel", {}],
+        ["active", { ...busyItem, children: { total: 2, attention: 1 } }, "ra-pin-tb-unsel", {}],
+        ["active", { ...busyItem, children: { total: 2, failed: 1 } }, "ra-pin-tb-unsel", {}],
       ];
       const prevViewW = view.viewW;
       const prevHovered = view.hoveredRow;
       for (const width of [240, 312, 440]) {
         view.viewW = width;
-        for (const [sec, item, actionId, overrides, needsAnswer] of cardCases) {
+        for (const [sec, item, actionId, overrides] of cardCases) {
           const settings = { ...core.getSettings(), ...overrides };
           const now = Date.now();
           const draw = (hovered) => {
@@ -797,24 +1357,18 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           const hovered = draw("tb-unsel");
           const hoveredText = drv.collectText(hovered);
           const lost = drv.collectText(rest).filter((text) => !hoveredText.includes(text));
-          if (!needsAnswer) {
-            assert.equal(lost.length, 1, `${sec} card at ${width}px loses only its time on hover (lost: ${lost})`);
-          } else if (width === 240) {
-            assert.ok(collectIds(hovered).includes("ra-status-tb-unsel"), `narrow ${sec} card keeps its status icon`);
-          } else {
-            assert.deepEqual(lost, [], `${sec} card at ${width}px keeps its status on hover`);
-          }
+          assert.deepEqual(
+            lost.filter((text) => text !== item.branch && !text.startsWith("2 sub")),
+            [],
+            `${sec} card at ${width}px gives up only the branch line's room on hover`
+          );
           assert.ok(!collectIds(rest).includes(actionId), `${sec} card shows no actions at rest`);
           const { path } = findById(hovered, actionId);
           assert.ok(path.length > 0, `${sec} card shows its own actions`);
-          const firstLine = path.findLast((n) => drv.collectText(n).includes("alpha"));
+          const branchLine = path.findLast((n) => drv.collectText(n).length > 0);
           assert.ok(
-            !collectIds(firstLine).includes("ra-title-tb-unsel"),
-            `${sec} card actions share the project line, not the title's`
-          );
-          assert.ok(
-            collectIds(nodeChildren(firstLine).at(-1)).includes(actionId),
-            `${sec} card at ${width}px ends its first line with the actions`
+            !collectIds(branchLine).includes("ra-title-tb-unsel") && !drv.collectText(branchLine).includes("alpha"),
+            `${sec} card actions share neither the title's line nor the project's`
           );
         }
       }
@@ -827,14 +1381,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       );
       const tab = host.spaces[0].tabs.find((tab) => tab.id === "tb1");
       const original = tab.name;
-      const slotsBefore = [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]);
       tab.name = "테스트 제목 ".repeat(12);
-      assert.equal(nodeProps(findById(getTree(), "th-item-tb1").node).h, activeH);
-      assert.deepEqual(
-        [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]),
-        slotsBefore,
-        "Renaming never pushes another row down"
-      );
+      assert.ok(nodeProps(findById(getTree(), "th-item-tb1").node).h > activeH, "A title that wraps gets its line");
       tab.name = original;
       view.viewW = 312;
       const prevSpaces = [...host.spaces];
@@ -868,9 +1416,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
 
       // Grouping mode toggle via footer chip (Inbox <-> By Project) -> pg-hdr-* & pg-new-* & pg-rm-*
       const alphaKey = core.getAllProjects().find((p) => p.name === "alpha").key;
-      clickElement(getTree(), "sb-footer-mode");
+      clickElement(getTree(), "sb-footer-mode-projects");
       assert.equal(core.getSettings().boringSidebarEnabled, true, "sb-footer-mode switches to By Project mode");
       const prePgOv = host.overlays.length;
+      assert.ok(!collectIds(getTree()).includes(`pg-new-${alphaKey}`), "Project buttons show under the pointer only");
+      nodeHandler(findById(getTree(), `pg-row-${alphaKey}`).node, "hover")(true, cx);
       clickElement(getTree(), `pg-new-${alphaKey}`);
       assert.equal(host.overlays.length, prePgOv + 1, "pg-new opens keep-new-thread non-modal dialog");
       assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
@@ -882,17 +1432,25 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(core.isProjectCollapsedLocal(alphaKey), true, "pg-chevron collapses project group");
       clickElement(getTree(), `pg-chevron-${alphaKey}`);
       assert.equal(core.isProjectCollapsedLocal(alphaKey), false, "pg-chevron expands project group");
+      const iconCount = (id) => {
+        let svgs = 0;
+        walkTree(findById(getTree(), id).node, (n) => {
+          if (nodeProps(n)?.src) svgs++;
+        });
+        return svgs;
+      };
+      assert.equal(iconCount(`pg-chevron-${alphaKey}`), 1, "Only the arrow folds; the tile belongs to the name");
       clickElement(getTree(), `pg-hdr-${alphaKey}`); // project header opens Project Home
       assert.equal(core.isProjectHomeOpen(), true, "pg-hdr opens Project Home in By Project mode");
       core.closeProjectHome();
-      clickElement(getTree(), "sb-footer-mode");
+      clickElement(getTree(), "sb-footer-mode-inbox");
       assert.equal(core.getSettings().boringSidebarEnabled, false, "sb-footer-mode toggles back to Inbox");
 
       // Search typing + Escape chain: (1) closes open popup if any -> (2) clears search -> (3) focuses terminal pane
       view.search.set_value("Active");
       view.search.emit("change", {}, cx);
       let sTree = getTree();
-      assert.ok(collectIds(sTree).includes("sb-search-clear"));
+      assert.ok(collectIds(sTree).includes("sb-search-wrap-clear"));
       view.search.emit("submit", {}, cx);
       assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb1"));
       pressKey(sTree, "sb-search-wrap", "escape"); // closes open pg-menu popup first
@@ -967,9 +1525,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(nodeProps(defSnzBody)?.h, 0, "Collapsed sb-shelf-body-snoozed stays mounted at h=0");
       assert.equal(nodeProps(defSetBody)?.h, 0, "Collapsed sb-shelf-body-settled stays mounted at h=0");
       assert.equal(
-        "overflow_y_scrollbar" in (nodeProps(defWorkBody) || {}),
+        "overflow_y_scroll" in (nodeProps(defWorkBody) || {}),
         false,
-        "Fitting sb-shelf-body-working omits overflow_y_scrollbar"
+        "Fitting sb-shelf-body-working omits overflow_y_scroll"
       );
       {
         // A fitting shelf follows the measured edge rather than leaving a fractional hairline.
@@ -1097,7 +1655,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         const expSetBody = findById(expTree, "sb-shelf-body-settled").node;
         const expTotalH =
           2 +
-          32 * 3 +
+          (core.UI.sectionHeadH + 4) * 3 +
           (nodeProps(expWorkBody)?.h || 0) +
           (nodeProps(expSnzBody)?.h || 0) +
           (nodeProps(expSetBody)?.h || 0);
@@ -1107,7 +1665,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           "Uncapped expanded bottom shelves take the space left under the head, footer and one card at a 900px viewport"
         );
         assert.equal(
-          "overflow_y_scrollbar" in (nodeProps(expBot) || {}),
+          "overflow_y_scroll" in (nodeProps(expBot) || {}),
           false,
           "sb-bottom-shelves outer container has no shared scrollbar"
         );
@@ -1117,20 +1675,20 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           "One snoozed row occupies the same space as a visible active row"
         );
         assert.equal(
-          "overflow_y_scrollbar" in (nodeProps(expSnzBody) || {}),
+          "overflow_y_scroll" in (nodeProps(expSnzBody) || {}),
           false,
-          "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar"
+          "Fitting sb-shelf-body-snoozed omits overflow_y_scroll"
         );
         assert.ok(
           Math.abs(nodeProps(expWorkBody).h - nodeProps(expSetBody).h) <= 1,
           "Expanded shelves split the remaining space evenly"
         );
         assert.ok(
-          "overflow_y_scrollbar" in (nodeProps(expWorkBody) || {}),
+          "overflow_y_scroll" in (nodeProps(expWorkBody) || {}),
           "sb-shelf-body-working enables independent vertical scrollbar"
         );
         assert.ok(
-          "overflow_y_scrollbar" in (nodeProps(expSetBody) || {}),
+          "overflow_y_scroll" in (nodeProps(expSetBody) || {}),
           "sb-shelf-body-settled enables independent vertical scrollbar"
         );
 
@@ -1177,7 +1735,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         const fullSetBody = findById(fullTopTree, "sb-shelf-body-settled").node;
         const fullBotTotal =
           2 +
-          32 * 3 +
+          (core.UI.sectionHeadH + 4) * 3 +
           (nodeProps(fullWorkBody)?.h || 0) +
           (nodeProps(fullSnzBody)?.h || 0) +
           (nodeProps(fullSetBody)?.h || 0);
@@ -1194,9 +1752,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           "Protected top list viewport retains at least max(168px, 35%)"
         );
         assert.equal(
-          nodeProps(findById(fullTopTree, "sb-top-shadow-bottom").node)?.opacity,
-          1,
-          "Top overflow shows P2-A Physical Ledge bottom scroll shadow"
+          nodeProps(findById(fullTopTree, "sb-bottom-shelves").node).border_color,
+          core.C().borderStrong,
+          "The shelves' line marks the inbox rows hidden below"
         );
       } finally {
         host.spaces[0].tabs = prevSpWork;
@@ -1388,7 +1946,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         if (method === "session.resume") {
           return {
             resumed: true,
-            session: mkSessionView({ id: "tb3", spaceId: "sp1", shelf: "active", residency: "live" }),
+            session: params.unsettle
+              ? mkSessionView({ id: "tb3", spaceId: "sp1", shelf: "active", residency: "live" })
+              : core.getState().sessions.tb3,
           };
         }
         return { ok: true };
@@ -1407,8 +1967,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         "keep-dormant renders full-pane layout without floating dialog card"
       );
       assert.ok(
-        dmIds.includes("dormant-status-strip") && dmIds.includes("dormant-statusline"),
-        "keep-dormant renders top status strip and bottom terminal statusline"
+        dmIds.includes("dormant-status-strip") && !dmIds.includes("dormant-statusline"),
+        "keep-dormant has one bar of its own; the window's status bar is the only one at the bottom"
       );
       let dormantShadow2xl = 0;
       walkTree(dmTree, (n) => {
@@ -1416,13 +1976,25 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       });
       assert.equal(dormantShadow2xl, 0, "keep-dormant Proposal A renders zero dialog shadow layers");
       assert.ok(
-        dmIds.includes("dormant-delete") &&
+        !dmIds.includes("dormant-delete") &&
           dmIds.includes("dormant-resume-primary") &&
-          dmIds.includes("dormant-resume-keep"),
-        "keep-dormant settled status strip renders all 3 actions"
+          dmIds.includes("dormant-resume-more"),
+        "keep-dormant settled status strip renders one split Resume button; Delete is in the thread menu"
       );
-      assert.ok(dmTxt.includes(core.t("dormant.footerHintSettled")), "keep-dormant renders shortcut resume hint");
-      clickElement(dmTree, "dormant-resume-primary");
+      assert.ok(dmTxt.includes(core.t("dormant.promptHintActive")), "keep-dormant renders shortcut resume hint");
+      drv.pressKey(dmTree, "keep-dormant-pane", "down");
+      drv.pressKey(dmView.render(dmCx), "keep-dormant-pane", "enter");
+      await flushAsync();
+      await flushAsync();
+      const keepCall = dmResumeRpc.find((c) => c.method === "session.resume");
+      assert.ok(keepCall && !keepCall.params.unsettle, "Enter in the arrow's menu resumes and leaves it settled");
+      assert.ok(!collectIds(dmView.render(dmCx)).includes("dormant-resume-keep"), "the menu closes with its action");
+      // The mock starts no agent, so end this resume by hand before the next one.
+      host.shared.set("keep.rpcActionFlight", []);
+      core.mutateState((d) => {
+        delete d.sessions.tb3.resuming;
+      });
+      clickElement(dmView.render(dmCx), "dormant-resume-primary");
       await flushAsync();
       await flushAsync();
       assert.ok(
@@ -1603,7 +2175,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const { view: cmSleepView, cx: cmSleepCx } = mountView("keep-context-menu", { tabId: "tb3", spaceId: "sp2" });
       const cmSleepTxt = collectText(cmSleepView.render(cmSleepCx)).join(" ");
       assert.ok(
-        cmSleepTxt.includes(core.t("common.resume")) || cmSleepTxt.includes(core.t("ctx.memResume")),
+        cmSleepTxt.includes(core.t("common.resume")),
         "Context menu shows Resume action for settled sleeping thread with finished terminal"
       );
       assert.ok(
@@ -1761,8 +2333,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         "keep-dormant disables resume click while resumingByTab is active"
       );
       assert.ok(
-        collectText(resumeBtn).join(" ").includes(core.t("common.loading")),
-        "keep-dormant shows loading label while resuming"
+        collectText(resumeBtn).join(" ").includes(core.t("common.resume")),
+        "keep-dormant keeps the button's label while resuming"
       );
       dormBusyView.close?.();
 
@@ -1915,24 +2487,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const cmResId = collectIds(cmResTree).find((id) => id.startsWith("cm-mem-"));
       assert.ok(cmResId);
       clickElement(cmResTree, cmResId);
-      assert.equal(
-        host.closedOverlays.includes(cmResProps.overlay),
-        false,
-        "cm-mem-* awaits async resumeThread before closing overlay"
-      );
+      assert.ok(host.closedOverlays.includes(cmResProps.overlay), "cm-mem-* never waits for resumeThread to close");
       await ctxResumeStartedP;
-      assert.equal(
-        host.closedOverlays.includes(cmResProps.overlay),
-        false,
-        "cm-mem-* stays open while thread.resume RPC is in flight"
-      );
       releaseCtxResume?.();
       await flushAsync();
       await flushAsync();
-      assert.ok(
-        host.closedOverlays.includes(cmResProps.overlay),
-        "cm-mem-* closes overlay after resumeThread completes"
-      );
       cmResView.close?.();
       core.stopDaemonSync({ disconnect: true });
 
@@ -1976,7 +2535,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       );
       hdrAsyncView.close?.();
 
-      // 9) Dismissing keep-context-menu while async directAsync item is in-flight prevents delayed closePopupAction + cm-pin awaits autoResume
+      // 9) keep-context-menu closes before a slow item answers, and never closes a newer overlay when it does
       core.stopDaemonSync({ disconnect: true });
       seedWorkspace();
       host.wsMockActive = true;
@@ -2049,21 +2608,14 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(cmPinId);
       clickElement(cmPinTree, cmPinId);
       await pinResumeP;
-      assert.equal(
-        host.closedOverlays.includes(cmPinProps.overlay),
-        false,
-        "cm-pin awaits async resumeThread when autoResumeOnUnsettle=true"
-      );
+      const closes = () => host.closedOverlays.filter((id) => id === cmPinProps.overlay).length;
+      assert.equal(closes(), 1, "cm-pin closes the menu while its request is still out");
       cmPinView.close?.();
       host.props = { overlay: "ov-cm-newer" };
       releasePinResume?.();
       await flushAsync();
       await flushAsync();
-      assert.equal(
-        host.closedOverlays.includes(cmPinProps.overlay),
-        false,
-        "Closed keep-context-menu ignores deferred finally closePopupAction"
-      );
+      assert.equal(closes(), 1, "the answer does not close it again");
       assert.equal(
         host.closedOverlays.includes("ov-cm-newer"),
         false,
@@ -2098,7 +2650,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
             path.every((el) => nodeProps(el).opacity !== 0),
             `${id} is visible`
           );
-          assert.ok(Object.hasOwn(nodeProps(node), "font_semibold"), `${id} is selected`);
+          assert.equal(nodeProps(node).aria_selected, true, `${id} is selected`);
         };
         const clickProjectMode = (id, expected) => {
           clickElement(render(), id);
@@ -2110,10 +2662,6 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         };
 
         const tree = render();
-        const ruleText = collectText(findById(tree, "pc-proj-0").node);
-        for (const key of ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"]) {
-          assert.ok(ruleText.includes(core.t(key)), "Each exception identifies the setting it overrides");
-        }
         assert.ok(collectText(tree).includes("old-repo"), "Orphan auto-fetch overrides remain editable");
         selected(tree, "git-auto-fetch-7");
         const alphaRow = collectIds(tree).find((id) => {
@@ -2536,269 +3084,348 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
-  test("Compact bottom shelves use grey tones, time-before-icon order, animated moon slots, and no duplicate left dots", () => {
+  test("Shelf rows lead with their icon, end at one edge and never repeat it as a dot", () => {
     const drv = createUiDriver({ virtualClock: true });
     activeDrv = drv;
     drv.seedWorkspace();
-    const { core, host, findById, patchSessionView } = drv;
+    const { core, findById, patchSessionView } = drv;
     const { view, cx } = drv.mountView("keep-sidebar");
     const c = core.C();
     try {
-      core.updateSettings({
-        uxCompactRows: true,
-        uxCompactShelfRows: true,
-        boringSidebarEnabled: false,
-        uxGroupAttention: false,
-      });
+      core.updateSettings({ uxCompactRows: true, boringSidebarEnabled: false, uxGroupAttention: false });
       const now = Date.now();
-      host.spaces[0].tabs.push({
-        id: "tb5",
-        name: "Snoozed Two",
-        status: "idle",
-        active: false,
-      });
-      host.panes.push({ pane: "pn5", tab: "tb5", terminal: "term5", active: false });
-      host.terminals.push({ address: "term5", status: "idle", title: "Snoozed Two" });
+      const patch = (id, over) =>
+        core.mutateState((d) => {
+          d.sessions[id] = patchSessionView(d.sessions[id], over);
+        });
       core.mutateState((d) => {
         d.ui.collapsedSections = { working: false, snoozed: false, settled: false };
-        d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
-          shelf: "active",
-          ownActivity: "pending_approval",
-          effectiveActivity: "pending_approval",
-          isOwnBlocked: true,
+      });
+      patch("tb1", {
+        shelf: "active",
+        ownActivity: "pending_approval",
+        effectiveActivity: "pending_approval",
+        isOwnBlocked: true,
+      });
+      patch("tb2", {
+        shelf: "working",
+        ownActivity: "working",
+        effectiveActivity: "working",
+        isWorkingEffective: true,
+        workingSince: now - 600_000,
+      });
+      patch("tb3", { shelf: "settled", settledAt: now - 180_000, residency: "live", unloadedAt: null });
+      patch("tb4", { shelf: "snoozed", snoozedUntil: now + 3_600_000, residency: "live", unloadedAt: null });
+
+      /** The icons and times of a row in reading order, and whether it carries a status dot. */
+      const read = (id) => {
+        const marks = [];
+        let dot = false;
+        let name = "";
+        let title = null;
+        walkTree(findById(view.render(cx), `th-item-${id}`).node, (n) => {
+          const p = nodeProps(n);
+          if (p?.w === 6 && p?.h === 6 && "rounded_full" in p) dot = true;
+          const icon = /(spinner|moon|tray-down|alarm-clock)\.svg$/.exec(p?.src || "")?.[1];
+          const text = nodeChildren(n).find((ch) => typeof ch === "string");
+          if (icon) marks.push([icon, p.text_color]);
+          else if (p?.text_size === core.UI.fsMeta && /\d/.test(text || "")) marks.push(["time", p.text_color]);
+          else if (p?.text_size === core.UI.fsSub && text) [name, title] = [text, p.text_color];
         });
-        d.sessions.tb2 = patchSessionView(d.sessions.tb2, {
-          shelf: "working",
+        return { marks, dot, name, title };
+      };
+      assert.ok(read("tb1").dot, "A compact inbox row marks its state on the icon");
+      const working = read("tb2");
+      assert.deepEqual(working.marks, [
+        ["spinner", c.working],
+        ["time", c.working],
+      ]);
+      assert.equal(working.title, c.muted, "Only the title recedes");
+      assert.ok(!working.dot);
+      assert.deepEqual(read("tb4").marks, [
+        ["alarm-clock", c.dim],
+        ["time", c.dim],
+      ]);
+      patch("tb4", { residency: "unloaded", unloadedAt: now - 30_000 });
+      const asleep = read("tb4");
+      assert.deepEqual(asleep.marks, [
+        ["moon", c.dim],
+        ["time", c.dim],
+      ]);
+      assert.ok(!asleep.dot);
+      assert.deepEqual(
+        read("tb3").marks.map(([kind]) => kind),
+        ["tray-down", "time"],
+        "A settled row awake says that it is settled"
+      );
+      const active = core.formatSinceAge(core.getState().sessions.tb3.lastActivityAt, "relative", now);
+      const tips = [];
+      walkTree(findById(view.render(cx), "th-item-tb3").node, (n) => {
+        if (!nodeProps(n)?.src && nodeTooltip(n)) tips.push(nodeTooltip(n));
+      });
+      assert.ok(
+        tips.some(
+          (tip) => tip.startsWith(read("tb3").name) && tip.includes(core.t("sidebar.lastActivity", { age: active }))
+        )
+      );
+      core.updateSettings({ uxCompactShelfRows: false });
+      assert.deepEqual(read("tb4").marks, asleep.marks, "Full shelf cards use the same order and tones");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("A shelved thread shows its sleep under the shelf's title and the shelf anywhere else", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core } = drv;
+    const now = drv.now();
+    const icon = (item, grouped) => {
+      const status = core.resolveThreadStatus({ tabId: "tx", ...item }, { now, age: "3m", grouped });
+      return [status.icon, status.label];
+    };
+    const { settle, snooze, sleep } = core.ACTION_ICON;
+    const settled = { settled: true };
+    const snoozed = { snoozedActive: true, snoozedUntil: now + 3_600_000 };
+    const asleep = { isUnloaded: true, badge: { id: "sleeping" } };
+    const wakes = core.formatWakeIn(3_600_000);
+    assert.deepEqual(icon(settled, true), [settle, "3m"]);
+    assert.deepEqual(icon({ ...settled, ...asleep }, true), [sleep, "3m"]);
+    assert.deepEqual(icon({ ...settled, ...asleep }, false), [settle, core.t("shelf.titleSettled")]);
+    assert.deepEqual(icon(snoozed, true), [snooze, wakes]);
+    assert.deepEqual(icon({ ...snoozed, ...asleep }, true), [sleep, wakes]);
+    assert.deepEqual(icon(asleep, false), [sleep, core.t("badge.sleeping")]);
+    const dated = { tabId: "tx", settled: true, settledAt: now - 7_200_000, lastActivityAt: now - 86_400_000 };
+    const row = core.resolveThreadStatus(dated, { now, age: "1d", grouped: true });
+    assert.equal(row.label, "2h", "The age counts from settling");
+    const active = core.t("sidebar.lastActivity", { age: core.formatSinceAge(dated.lastActivityAt, "relative", now) });
+    assert.equal(row.tooltip, `${core.t("shelf.titleSettled")} · ${active}`);
+  });
+
+  test("Search tells shelved threads, the open thread and the picked result apart and marks the match", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, cx, open } = mountList(drv, 3, 900);
+    try {
+      core.mutateState((d) => {
+        d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
+          shelf: "settled",
+          settledAt: drv.now(),
+          residency: "unloaded",
+          unloadedAt: drv.now(),
+        });
+      });
+      open("r2");
+      view.search.focus();
+      view.search.set_value("r");
+      view.search.emit("change", {}, cx);
+      const tree = view.render(cx);
+      const row = (id) => findById(tree, `th-item-${id}`).node;
+      const c = core.C();
+      assert.ok(drv.collectText(row("r1")).includes(core.t("shelf.titleSettled")));
+      assert.equal(drv.collectTooltips(row("r1")).get("ra-status-r1"), core.t("badge.sleeping"));
+      assert.equal(nodeProps(row("r0")).bg, c.selected);
+      assert.equal(nodeProps(row("r0")).border_color, undefined);
+      assert.equal(nodeProps(row("r2")).bg, "#00000000", "The fill belongs to the picked result");
+      const says = (id) => drv.collectText(row(id)).some((text) => text.includes(core.t("sidebar.openTag")));
+      assert.deepEqual(["r0", "r1", "r2"].map(says), [false, false, true]);
+      const hits = [];
+      walkTree(findById(tree, "ra-title-r0").node, (n) => {
+        if (nodeProps(n)?.text_color === c.accentText) hits.push(nodeChildren(n).join(""));
+      });
+      assert.deepEqual(hits, ["r"]);
+    } finally {
+      view.close();
+    }
+  });
+
+  test("By Project shows waits as icon and age, and gives a title its room before the sub-thread count", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host } = drv;
+    const { view } = drv.mountView("keep-sidebar");
+    try {
+      view.viewW = 312;
+      const item = (over) => ({
+        tabId: "tx",
+        space: host.spaces[0],
+        projectName: "alpha",
+        agent: { name: "claude" },
+        trackedPrs: [],
+        lastActivityAt: Date.now(),
+        ...over,
+      });
+      const row = (over) =>
+        view.cardRow(
+          core.C(),
+          item(over),
+          { ...core.getSettings(), boringSidebarEnabled: true, uxCompactRows: false },
+          "tb1",
+          false,
+          Date.now(),
+          false,
+          { multiHost: false }
+        );
+      const waiting = { badge: { id: "pending_approval" }, statusSince: Date.now() - 720_000 };
+      const texts = (title) => drv.collectText(row({ ...waiting, title })).filter((text) => text !== title);
+      for (const title of ["Fix it", "Move Terraform state to the shared bucket in us-east-1"]) {
+        assert.deepEqual(texts(title), ["12m"], "A waiting row shows its wait, not the word");
+      }
+      const pill = (over) => drv.findById(row({ ...waiting, title: "Fix it", ...over }), "ra-status-tx").node;
+      const said = `${core.t("badge.pendingApproval")} · 12m`;
+      assert.equal(nodeTooltip(pill()), said);
+      assert.equal(nodeProps(pill()).accessibility_label, said);
+      const undated = pill({ statusSince: null });
+      assert.deepEqual(drv.collectText(undated), [], "Without a start time the icon stands alone");
+      assert.equal(nodeProps(undated).accessibility_label, core.t("badge.pendingApproval"));
+      view.viewW = 160;
+      assert.deepEqual(texts("Add rate limits to the public API"), [], "A narrow row falls back to the icon");
+      assert.equal(nodeTooltip(pill({ title: "Add rate limits to the public API" })), said);
+      view.viewW = 312;
+      const subs = { badge: { id: "idle" }, children: { total: 2 } };
+      const count = core.t("sidebar.subCount", { n: 2 });
+      const running = { ...subs, badge: { id: "working" }, isWorkingNow: true, workingSince: Date.now() };
+      const tipsOf = (item) => {
+        const found = [];
+        walkTree(row(item), (n) => {
+          if (nodeTooltip(n)) found.push(nodeTooltip(n));
+        });
+        return found.join("\n");
+      };
+      for (const item of [
+        { ...subs, title: "Fix it" },
+        { ...running, title: "Fix it" },
+      ]) {
+        assert.ok(!drv.collectText(row(item)).includes(count), "The title has the room");
+        assert.ok(tipsOf(item).includes(count), "The tooltip counts the sub-threads");
+      }
+      const done = { badge: { id: "completed" }, title: "Fix it", lastActivityAt: Date.now() - 5_400_000 };
+      const age = core.formatRelativeAge(done.lastActivityAt);
+      assert.deepEqual(drv.collectText(row({ ...done, unread: true })), ["Fix it", age]);
+      for (const id of ["completed", "idle"]) {
+        const read = { ...done, badge: { id }, unread: false };
+        assert.ok(!drv.collectText(row(read)).includes(age), "A read row never shows its age");
+        assert.ok(tipsOf(read).includes(age));
+      }
+    } finally {
+      view.close();
+    }
+  });
+
+  test("A menu keeps its row's fill, hides row actions and leaves the status in place", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, host, findById } = drv;
+    const { view, cx, open } = mountList(drv, 3, 900);
+    try {
+      core.mutateState((d) => {
+        d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
+          ownActivity: "awaiting_input",
+          effectiveActivity: "awaiting_input",
+          isOwnBlocked: true,
+          primaryAttention: { kind: "awaiting_input", source: "self", urgencyRank: 5, elevatesInActive: true },
+        });
+      });
+      open("r0");
+      nodeHandler(findById(view.render(cx), "th-item-r1").node, "hover")(true, cx);
+      const read = (triggerId) => {
+        host.shared.set("keep.activePopup", triggerId ? { open: true, triggerId } : null);
+        const row = findById(view.render(cx), "th-item-r1").node;
+        return {
+          bg: nodeProps(row).bg,
+          actions: drv.collectIds(row).includes("ra-pin-r1"),
+          pill: drv.collectText(row).includes(core.t("badge.awaitingInput")),
+        };
+      };
+      const c = core.C();
+      assert.deepEqual(read(null), { bg: "#00000000", actions: true, pill: true });
+      assert.deepEqual(read("row-cm-r1"), { bg: c.hover, actions: false, pill: true });
+      assert.deepEqual(read("ra-snz-r1"), { bg: c.hover, actions: true, pill: true });
+      assert.deepEqual(read("row-cm-r2"), { bg: "#00000000", actions: false, pill: true });
+      host.shared.set("keep.activePopup", { open: false, triggerId: "row-cm-r2", reason: "action" });
+      const after = findById(view.render(cx), "th-item-r1").node;
+      assert.ok(!drv.collectIds(after).includes("ra-pin-r1"), "No actions show behind the dialog a menu item opened");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("In a short window the Working shelf keeps one row and the inbox takes the rest", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, cx, open } = mountList(drv, 8, 900);
+    try {
+      core.mutateState((d) => {
+        for (const id of ["r6", "r7"]) {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+            shelf: "working",
+            ownActivity: "working",
+            effectiveActivity: "working",
+            isWorkingEffective: true,
+            workingSince: drv.now(),
+          });
+        }
+      });
+      const body = (height) => {
+        nodeHandler(findById(open("r0"), "keep-sidebar-root").node, "size_change")({ width: 312, height }, cx);
+        return nodeProps(findById(view.render(cx), "sb-shelf-body-working").node);
+      };
+      assert.equal(body(900).h, 90);
+      core.mutateState((d) => {
+        d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
+          shelf: "pinned",
+          pinnedAt: drv.now(),
           ownActivity: "working",
           effectiveActivity: "working",
           isWorkingEffective: true,
-          workingSince: now - 600_000,
-        });
-        d.sessions.tb3 = patchSessionView(d.sessions.tb3, {
-          shelf: "settled",
-          settledAt: now - 180_000,
-          residency: "live",
-          unloadedAt: null,
-        });
-        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
-          shelf: "snoozed",
-          snoozedUntil: now + 3_600_000,
-          residency: "live",
-          unloadedAt: null,
-        });
-        d.sessions.tb5 = patchSessionView(d.sessions.tb5, {
-          shelf: "snoozed",
-          snoozedUntil: now + 7_200_000,
-          residency: "live",
-          unloadedAt: null,
+          workingSince: drv.now(),
         });
       });
-
-      const hasDot6 = (root) => {
-        let found = false;
-        walkTree(root, (n) => {
-          const p = nodeProps(n);
-          if (p?.w === 6 && p?.h === 6 && "rounded_full" in p) found = true;
-        });
-        return found;
-      };
-      const collectRightOrder = (rowNode) => {
-        const rightItems = [];
-        let seenSpinner = false;
-        walkTree(rowNode, (n) => {
-          const p = nodeProps(n);
-          const id = nodeId(n);
-          if (p?.src?.endsWith("spinner.svg")) {
-            rightItems.push({ kind: "spinner", color: p.text_color });
-            seenSpinner = true;
-          } else if (typeof id === "string" && id.startsWith("ra-moon-slot-")) {
-            rightItems.push({ kind: "moon-slot", id, w: p.w, opacity: p.opacity, transitions: p.transitions });
-          } else if (
-            typeof p?.text_size === "number" &&
-            p.text_size === core.UI.fsMeta &&
-            nodeChildren(n).some((ch) => typeof ch === "string" && /\d/.test(ch))
-          ) {
-            rightItems.push({ kind: "time", color: p.text_color, text: nodeChildren(n).join("") });
-          }
-        });
-        return { rightItems, seenSpinner };
-      };
-
-      // Case 1: All snoozed/settled rows resident -> moon slots collapse to w: 0
-      const treeResident = view.render(cx);
-      const upperRow = findById(treeResident, "th-item-tb1").node;
-      assert.ok(hasDot6(upperRow), "Upper compact list keeps its attention status dot on the project icon");
-
-      const workRow = findById(treeResident, "th-item-tb2").node;
-      assert.ok(!hasDot6(workRow), "Bottom compact working row removes duplicate left status dot");
-      const workMeta = collectRightOrder(workRow);
-      assert.ok(workMeta.seenSpinner, "Working row shows trailing spinner");
-      const timeIdx = workMeta.rightItems.findIndex((x) => x.kind === "time");
-      const spinIdx = workMeta.rightItems.findIndex((x) => x.kind === "spinner");
-      assert.ok(timeIdx >= 0 && spinIdx > timeIdx, "Working compact shelf renders time before spinner icon");
-      assert.equal(workMeta.rightItems[timeIdx].color, c.dim, "Working shelf time is grey (c.dim)");
-      assert.equal(workMeta.rightItems[spinIdx].color, c.dim, "Working shelf spinner is grey (c.dim)");
-
-      // Verify project title on working shelf uses c.muted and harness badge remains
-      let workHasHarness = false;
-      let workTitleColor = null;
-      walkTree(workRow, (n) => {
-        const p = nodeProps(n);
-        if (p?.w === 12 && p?.h === 12 && typeof p?.src === "string" && !p.src.endsWith("spinner.svg")) {
-          workHasHarness = true;
-        }
-        if (p?.text_size === core.UI.fsSub && nodeChildren(n).some((ch) => typeof ch === "string")) {
-          workTitleColor = p.text_color;
-        }
-      });
-      assert.ok(workHasHarness, "Bottom compact shelf preserves harness badge on project icon");
-      assert.equal(workTitleColor, c.muted, "Bottom compact working shelf title uses c.muted");
-
-      const snz4Res = findById(treeResident, "th-item-tb4").node;
-      const snz5Res = findById(treeResident, "th-item-tb5").node;
-      assert.ok(!hasDot6(snz4Res), "Snoozed compact row removes duplicate left status dot");
-      const slot4Res = findById(snz4Res, "ra-moon-slot-tb4").node;
-      const slot5Res = findById(snz5Res, "ra-moon-slot-tb5").node;
-      assert.equal(nodeProps(slot4Res).w, 0, "Resident snoozed shelf collapses moon slot to w: 0");
-      assert.equal(nodeProps(slot5Res).w, 0, "Resident snoozed shelf collapses moon slot to w: 0");
+      const headText = () => drv.collectText(findById(view.render(cx), "sec-hdr-working").node);
+      assert.ok(headText().includes(`3 · ${core.t("sidebar.pinnedAbove", { n: 1 })}`));
+      const hover = (on) => nodeHandler(findById(view.render(cx), "sb-top-region").node, "hover")(on, cx);
+      hover(true);
+      assert.equal(body(560).h, 90, "The shelf does not move under the pointer");
+      hover(false);
+      assert.equal(body(560).h, 0, "A pinned card that scrolls away leaves a row, which takes the shelf's last one");
+      const shown = () => drv.collectIds(view.render(cx)).filter((id) => ["th-item-r6", "th-item-r7"].includes(id));
+      const more = (n) => headText().includes(core.t("sidebar.showMore", { n }));
       assert.ok(
-        nodeProps(slot4Res).transitions.some(([k]) => k === "width"),
-        "Moon slot animates width"
+        !drv.collectIds(view.render(cx)).includes("sb-more-working"),
+        "With no row drawn, the arrow opens the shelf"
       );
-      assert.ok(
-        nodeProps(slot4Res).transitions.some(([k]) => k === "opacity"),
-        "Moon slot animates opacity"
-      );
-      const snzMeta = collectRightOrder(snz4Res);
-      const snzTimeIdx = snzMeta.rightItems.findIndex((x) => x.kind === "time");
-      const snzSlotIdx = snzMeta.rightItems.findIndex((x) => x.kind === "moon-slot");
-      assert.ok(snzTimeIdx >= 0 && snzSlotIdx > snzTimeIdx, "Snoozed compact shelf renders time before moon slot");
-      assert.equal(snzMeta.rightItems[snzTimeIdx].color, c.dim, "Snoozed compact shelf countdown is grey (c.dim)");
-
-      // Case 2: One snoozed row unloaded -> ALL snoozed rows reserve w: 15 moon slot
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(shown().length, 2);
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(shown().length, 0);
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(body(900).h, 90);
       core.mutateState((d) => {
-        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
-          residency: "unloaded",
-          unloadedAt: now - 30_000,
-        });
-      });
-      const treeMixed = view.render(cx);
-      const slot4Unl = findById(treeMixed, "ra-moon-slot-tb4").node;
-      const slot5Keep = findById(treeMixed, "ra-moon-slot-tb5").node;
-      assert.equal(nodeProps(slot4Unl).w, 15, "Unloaded snoozed row reserves moon slot width");
-      assert.equal(nodeProps(slot4Unl).opacity, 1, "Unloaded snoozed row shows moon icon");
-      assert.equal(nodeProps(slot5Keep).w, 15, "Resident sibling shifts left by reserving moon slot width");
-      assert.equal(nodeProps(slot5Keep).opacity, 0, "Resident sibling keeps moon slot invisible");
-      assert.equal(nodeProps(findById(treeMixed, "ra-moon-slot-tb3").node).w, 0, "Settled shelf unaffected");
-      assert.ok(!hasDot6(findById(treeMixed, "th-item-tb4").node), "Unloaded snoozed row has no duplicate left dot");
-
-      // Case 3: Unloaded -> resident keeps moon SVG mounted so opacity fade-out actually plays
-      core.mutateState((d) => {
-        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
-          residency: "live",
-          unloadedAt: null,
-        });
-      });
-      const treeRecovered = view.render(cx);
-      const slot4Rec = findById(treeRecovered, "ra-moon-slot-tb4").node;
-      assert.equal(nodeProps(slot4Rec).w, 0, "Recovered snoozed shelf collapses moon slot back to w: 0");
-      assert.equal(nodeProps(slot4Rec).opacity, 0, "Recovered snoozed row fades moon slot to opacity: 0");
-      let hasMoonSvgRec = false;
-      walkTree(slot4Rec, (n) => {
-        if (nodeProps(n)?.src?.endsWith("moon.svg")) hasMoonSvgRec = true;
-      });
-      assert.ok(hasMoonSvgRec, "Moon SVG stays mounted on unloaded -> resident for opacity fade-out");
-
-      // Case 4: Settled shelf mixed unloaded stays independent of snoozed shelf
-      host.spaces[0].tabs.push({ id: "tb6", name: "Settled Two", status: "idle", active: false });
-      host.panes.push({ pane: "pn6", tab: "tb6", terminal: "term6", active: false });
-      host.terminals.push({ address: "term6", status: "idle", title: "Settled Two" });
-      core.mutateState((d) => {
-        d.sessions.tb3 = patchSessionView(d.sessions.tb3, {
-          shelf: "settled",
-          settledAt: now - 180_000,
-          residency: "unloaded",
-          unloadedAt: now - 60_000,
-        });
-        d.sessions.tb6 = patchSessionView(d.sessions.tb6, {
-          shelf: "settled",
-          settledAt: now - 240_000,
-          residency: "live",
-          unloadedAt: null,
-        });
-      });
-      const treeSettledMixed = view.render(cx);
-      assert.equal(
-        nodeProps(findById(treeSettledMixed, "ra-moon-slot-tb3").node).w,
-        15,
-        "Unloaded settled row reserves 15px"
-      );
-      assert.equal(
-        nodeProps(findById(treeSettledMixed, "ra-moon-slot-tb6").node).w,
-        15,
-        "Resident settled sibling reserves 15px"
-      );
-      assert.equal(
-        nodeProps(findById(treeSettledMixed, "ra-moon-slot-tb6").node).opacity,
-        0,
-        "Resident settled sibling hides moon"
-      );
-      assert.equal(
-        nodeProps(findById(treeSettledMixed, "ra-moon-slot-tb4").node).w,
-        0,
-        "Snoozed shelf unaffected by settled shelf"
-      );
-      assert.ok(
-        !hasDot6(findById(treeSettledMixed, "th-item-tb3").node),
-        "Unloaded settled row has no duplicate left dot"
-      );
-
-      // Case 5: Working child-working badge stays trailing icon and grey (c.dim)
-      core.mutateState((d) => {
-        d.sessions.tb2 = patchSessionView(d.sessions.tb2, {
+        d.sessions.r1 = drv.patchSessionView(d.sessions.r1, {
+          shelf: "active",
+          pinnedAt: null,
           ownActivity: "idle",
-          effectiveActivity: "working",
-          isWorkingEffective: true,
+          effectiveActivity: "idle",
+          isWorkingEffective: false,
           workingSince: null,
-          children: { total: 1, working: 1, attention: 0, failed: 0, unread: 0 },
         });
       });
-      const treeChildWork = view.render(cx);
-      const cwMeta = collectRightOrder(findById(treeChildWork, "th-item-tb2").node);
-      const cwTimeIdx = cwMeta.rightItems.findIndex((x) => x.kind === "time");
-      const cwSpinIdx = cwMeta.rightItems.findIndex((x) => x.kind === "spinner");
-      assert.ok(cwTimeIdx >= 0 && cwSpinIdx > cwTimeIdx, "Working child badge renders label before spinner");
-      assert.equal(cwMeta.rightItems[cwSpinIdx].color, c.dim, "Working child spinner is grey (c.dim)");
-
-      // Case 6: Non-compact shelf rows keep amber countdown and moon-before-time order
-      core.updateSettings({ uxCompactShelfRows: false });
-      core.mutateState((d) => {
-        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
-          residency: "unloaded",
-          unloadedAt: now - 30_000,
-        });
-      });
-      const treeFullShelf = view.render(cx);
-      const fullSnz = findById(treeFullShelf, "th-item-tb4").node;
-      let fullMoonIdx = -1;
-      let fullTimeIdx = -1;
-      let fullTimeColor = null;
-      let seen = 0;
-      walkTree(fullSnz, (n) => {
-        const p = nodeProps(n);
-        if (p?.src?.endsWith("moon.svg") && fullMoonIdx < 0) fullMoonIdx = seen++;
-        else if (
-          typeof p?.text_size === "number" &&
-          p.text_size === core.UI.fsMeta &&
-          nodeChildren(n).some((ch) => typeof ch === "string" && /\d/.test(ch)) &&
-          fullTimeIdx < 0
-        ) {
-          fullTimeIdx = seen++;
-          fullTimeColor = p.text_color;
-        }
-      });
-      assert.ok(fullMoonIdx >= 0 && fullTimeIdx > fullMoonIdx, "Non-compact shelf keeps moon before countdown");
-      assert.equal(fullTimeColor, c.blocked, "Non-compact shelf keeps c.blocked countdown color");
+      const capped = body(560);
+      assert.equal(capped.h, 48);
+      assert.ok(!("overflow_y_scroll" in capped), "No scrollbar of its own");
+      assert.equal(shown().length, 1);
+      assert.ok(more(1));
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(shown().length, 0, "The head folds a capped shelf too");
+      hover(true);
+      drv.clickElement(view.render(cx), "sec-hdr-working");
+      assert.equal(shown().length, 2, "Opening it shows every row, also under the pointer");
+      assert.ok(!more(1));
+      hover(false);
+      assert.equal(shown().length, 2, "It stays open");
     } finally {
       view.close();
     }

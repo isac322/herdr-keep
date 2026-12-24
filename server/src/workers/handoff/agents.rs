@@ -608,7 +608,8 @@ pub fn build_dual_layer_handoff_docs(
         } else {
             preview_lines
         };
-        for l in fallback_lines {
+        // Each line becomes a list item, so a blank one has no place here.
+        for l in fallback_lines.iter().filter(|l| !l.trim().is_empty()) {
             all_transcript_lines.push(l.clone());
         }
     }

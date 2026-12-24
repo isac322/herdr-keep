@@ -168,16 +168,18 @@ impl Drop for TermBgCloseGuard {
 async fn apply_fetched_terminal_if_current(
     client: &CoreClient,
     addr: &str,
-    term: CoreTerminal,
+    mut term: CoreTerminal,
     expected_rev: (u64, u64),
 ) -> bool {
     let mut guard = client.snapshot.write().await;
     if client.terminal_rev(addr) != expected_rev {
         return false;
     }
-    Arc::make_mut(&mut *guard)
-        .terminals
-        .insert(term.address.clone(), term);
+    let snap = Arc::make_mut(&mut *guard);
+    if let Some(prev) = snap.terminals.get(&term.address) {
+        carry_status_since(&mut term, prev);
+    }
+    snap.terminals.insert(term.address.clone(), term);
     true
 }
 
@@ -238,7 +240,8 @@ pub struct CoreTerminal {
     pub labels: BTreeMap<String, String>,
     pub fg_argv: Vec<String>,
     pub spawn_argv: Vec<String>,
-    pub changed_at: Option<i64>,
+    /// When `status` (for a blocked agent also its kind) began; `None` when core has not said.
+    pub status_since: Option<i64>,
     pub working_since: Option<i64>,
     pub created_ms: Option<i64>,
     pub finished_ms: Option<i64>,
@@ -1042,7 +1045,7 @@ impl CoreClient {
 
                 if let Some(term_map) = term_map_opt.take() {
                     if self.terminal_mutation_seq() == seq_before {
-                        snap.terminals = term_map;
+                        replace_terminals(snap, term_map);
                         snap.terminals_loaded = true;
                         self.bump_terminal_epoch();
                         self.close_push_commands(
@@ -1590,6 +1593,7 @@ impl CoreClient {
                 entry.term_state = "finished".to_string();
                 entry.status = "idle".to_string();
                 entry.reason = Some("killed".to_string());
+                entry.status_since = Some(crate::store::now_ms());
                 entry.working_since = None;
                 entry.reported = false;
                 entry.has_live_agent_status = false;
@@ -2108,7 +2112,7 @@ async fn run_terminal_subscription(
         }
         snap.connected = true;
         if let Some(term_map) = parsed_terminals {
-            snap.terminals = term_map;
+            replace_terminals(snap, term_map);
             snap.terminals_loaded = true;
             client.bump_terminal_epoch();
             // A (re)connect may have missed events and replays the current titles: rebaseline.
@@ -2238,7 +2242,7 @@ async fn run_terminal_subscription(
                         {
                             let mut guard = client.snapshot.write().await;
                             let snap = Arc::make_mut(&mut *guard);
-                            snap.terminals = term_map;
+                            replace_terminals(snap, term_map);
                             snap.terminals_loaded = true;
                             client.bump_terminal_epoch();
                             client.close_push_commands(
@@ -2410,6 +2414,57 @@ fn track_spawn_agent_report(term: &mut CoreTerminal) {
     }
 }
 
+fn is_blocked_status(status: &str) -> bool {
+    matches!(status, "pending_approval" | "awaiting_input" | "plan_ready")
+}
+
+/// Dates `term`'s status against what was known before. Core's `status_ms` moves only with the raw
+/// state, so a blocked agent that asks for something else is dated when that is first seen.
+fn date_status(
+    term: &mut CoreTerminal,
+    prev_status: &str,
+    prev_kind: &str,
+    prev_since: Option<i64>,
+    status_ms: Option<i64>,
+    seen_at: Option<i64>,
+) {
+    let blocked = is_blocked_status(&term.status);
+    term.status_since = if term.status == prev_status && (!blocked || term.status_kind == prev_kind)
+    {
+        prev_since.max(status_ms)
+    } else if blocked && is_blocked_status(prev_status) {
+        status_ms
+            .filter(|ms| Some(*ms) > prev_since)
+            .or_else(|| Some(crate::store::now_ms()))
+    } else {
+        status_ms.or(seen_at)
+    };
+}
+
+/// Keeps the known start of a status when a full record of the same terminal replaces `prev`.
+fn carry_status_since(term: &mut CoreTerminal, prev: &CoreTerminal) {
+    if term.created_ms == prev.created_ms {
+        let status_ms = term.status_since;
+        date_status(
+            term,
+            &prev.status,
+            &prev.status_kind,
+            prev.status_since,
+            status_ms,
+            None,
+        );
+    }
+}
+
+fn replace_terminals(snap: &mut CoreSnapshot, mut terminals: BTreeMap<String, CoreTerminal>) {
+    for (addr, term) in &mut terminals {
+        if let Some(prev) = snap.terminals.get(addr) {
+            carry_status_since(term, prev);
+        }
+    }
+    snap.terminals = terminals;
+}
+
 fn apply_status_value(
     entry: &mut CoreTerminal,
     v: &Value,
@@ -2562,6 +2617,7 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                         if kind != "created" && kind != "restarted" {
                             if let Some(prev) = snap.terminals.get(&addr) {
                                 t.ever_reported |= prev.ever_reported;
+                                carry_status_since(&mut t, prev);
                                 if t.term_state == "finished" {
                                     t.agent_at_exit |= if prev.term_state == "finished" {
                                         prev.agent_at_exit && t.finished_ms == prev.finished_ms
@@ -2641,6 +2697,8 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                     .or_else(|| params.get("status_ms"))
                     .and_then(|x| x.as_i64());
 
+                let prev_status = entry.status.clone();
+                let prev_kind = entry.status_kind.clone();
                 // Core may clear the report in the same message that ends the terminal.
                 let was_agent = kind == "finished" && terminal_has_agent_identity(entry);
                 if let Some(st_val) = payload.get("status") {
@@ -2702,13 +2760,9 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                     }
                 } else if kind == "turn" && payload.get("status").is_none() {
                     if let Some(st) = payload.get("state").and_then(|v| v.as_str()) {
-                        let prev_status = entry.status.clone();
                         let explicit_kind = payload.get("kind").and_then(|v| v.as_str());
                         let is_blocked_state = st.trim().eq_ignore_ascii_case("blocked");
-                        let already_blocked = matches!(
-                            prev_status.as_str(),
-                            "pending_approval" | "awaiting_input" | "plan_ready"
-                        );
+                        let already_blocked = is_blocked_status(&prev_status);
                         // herdr-core emits a `status` event (e.g. `state=blocked, kind=question, msg=...`)
                         // followed immediately by a `turn` event (`state=blocked, turn=N`) that omits `kind`/`msg`.
                         // Preserve existing blocked sub-metadata when `turn` stays in the blocked family without
@@ -2749,6 +2803,17 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                     }
                 }
 
+                let status_began = status_ms
+                    .or_else(|| (kind == "finished").then_some(entry.finished_ms).flatten());
+                let prev_since = entry.status_since;
+                date_status(
+                    entry,
+                    &prev_status,
+                    &prev_kind,
+                    prev_since,
+                    status_began,
+                    Some(crate::store::now_ms()),
+                );
                 let payload_status_is_null = matches!(payload.get("status"), Some(Value::Null));
                 if let Some(rep) = payload.get("reported").and_then(|v| v.as_bool()) {
                     entry.ever_reported |= rep;
@@ -3347,7 +3412,10 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         labels,
         fg_argv,
         spawn_argv,
-        changed_at: v.get("changed_at").and_then(|x| x.as_i64()),
+        status_since: v
+            .get("status_ms")
+            .and_then(Value::as_i64)
+            .or_else(|| v.get("finished_ms").and_then(Value::as_i64)),
         working_since: v.get("working_since").and_then(|x| x.as_i64()),
         created_ms: v.get("created_ms").and_then(|x| x.as_i64()),
         finished_ms: v.get("finished_ms").and_then(Value::as_i64),
@@ -4046,6 +4114,95 @@ mod tests {
         assert_eq!(t.program, "agy");
         assert_eq!(t.cwd, "/tmp/repo/sub");
         assert_eq!(t.turn, 1);
+    }
+
+    #[tokio::test]
+    async fn status_since_follows_status_and_blocked_kind_changes() {
+        let client = CoreClient::new(PathBuf::from("/nonexistent"));
+        let record = |status: Value, status_ms: Value| {
+            parse_terminal(&json!({
+                "address": "t1", "created_ms": 50, "status": status, "status_ms": status_ms, "turn": 1
+            }))
+            .expect("parse terminal")
+        };
+        let asks = |kind: &str| json!({ "app": "claude", "state": "blocked", "kind": kind });
+        async fn since(client: &CoreClient) -> Option<i64> {
+            client.snapshot().await.terminals["t1"].status_since
+        }
+        async fn event(client: &Arc<CoreClient>, kind: &str, data: Value) {
+            let ev = json!({ "type": kind, "terminal": "t1", "data": data });
+            assert!(apply_terminal_event_to_snapshot(client, &ev).await);
+        }
+        {
+            let mut guard = client.snapshot.write().await;
+            let working = record(json!({ "app": "claude", "state": "working" }), json!(100));
+            Arc::make_mut(&mut *guard)
+                .terminals
+                .insert("t1".into(), working);
+        }
+
+        event(
+            &client,
+            "status",
+            json!({ "status": asks("permission"), "status_ms": 200 }),
+        )
+        .await;
+        event(&client, "turn", json!({ "state": "blocked", "turn": 2 })).await;
+        assert_eq!(since(&client).await, Some(200));
+        assert_eq!(
+            client.snapshot().await.terminals["t1"].working_since,
+            None,
+            "a wait is not work"
+        );
+
+        // Core keeps `status_ms` when only the kind changes, in events and in full records alike.
+        let before = crate::store::now_ms();
+        event(
+            &client,
+            "status",
+            json!({ "status": asks("question"), "status_ms": 200 }),
+        )
+        .await;
+        let switched = since(&client).await;
+        assert!(switched >= Some(before));
+        event(
+            &client,
+            "status",
+            json!({ "status": asks("question"), "status_ms": 200 }),
+        )
+        .await;
+        assert_eq!(since(&client).await, switched);
+        let replace = |term: CoreTerminal| {
+            let client = client.clone();
+            async move {
+                let mut guard = client.snapshot.write().await;
+                let terms = BTreeMap::from([("t1".to_string(), term)]);
+                replace_terminals(Arc::make_mut(&mut *guard), terms);
+            }
+        };
+        replace(record(asks("question"), json!(200))).await;
+        assert_eq!(since(&client).await, switched);
+
+        // Another program at the same address inherits nothing.
+        let mut reused = record(asks("question"), json!(300));
+        reused.created_ms = Some(60);
+        replace(reused).await;
+        assert_eq!(since(&client).await, Some(300));
+
+        // A wait that ended and began again while events were missed.
+        let mut again = record(asks("question"), json!(400));
+        again.created_ms = Some(60);
+        replace(again).await;
+        assert_eq!(since(&client).await, Some(400));
+
+        event(
+            &client,
+            "finished",
+            json!({ "exit_code": 3, "finished_ms": 500 }),
+        )
+        .await;
+        assert_eq!(since(&client).await, Some(500));
+        assert_eq!(record(asks("question"), Value::Null).status_since, None);
     }
 
     #[test]

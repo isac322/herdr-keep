@@ -196,7 +196,7 @@ jobs:
           bun run build
           mkdir -p dist/herdr-keep/src dist/herdr-keep/mods
           cp -R manifest.json protocol layouts themes config agent-hooks bin scripts README.md RECIPE.md LICENSE dist/herdr-keep/
-          cp -R src/icons dist/herdr-keep/src/
+          cp -R src/icons src/fonts dist/herdr-keep/src/
           cp -R dist/bundle/. dist/herdr-keep/mods/
           rm -f dist/herdr-keep/scripts/build.ts
           tar -C dist -czf dist/herdr-keep-client.tar.gz herdr-keep

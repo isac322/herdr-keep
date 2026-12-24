@@ -1,9 +1,17 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props, focused, spaces } from "herdr";
-import type { AgentRuntimeInfo, HandoffPreflightReport, KeepCx, KeepState, ViewScope } from "../../src/keep_types.ts";
+import { focused, spaces } from "herdr";
+import type {
+  AgentRuntimeInfo,
+  HandoffPreflightReport,
+  KeepCx,
+  KeepState,
+  ThemePalette,
+  ViewScope,
+} from "../../src/keep_types.ts";
 import {
+  ACTION_ICON,
   C,
   I,
   UI,
@@ -15,8 +23,14 @@ import {
   lookupSessionView,
   getMachineOptions,
   getDaemonPeers,
-  getLocalHostLabel,
+  handoffIssueText,
+  listCursorIndex,
+  localHostTooltip,
+  machineIcon,
+  machineTone,
   handoffPreflight,
+  hostCodeFont,
+  shortFolder,
   handoffStart,
   markPopupOpened,
   markPopupClosed,
@@ -26,16 +40,25 @@ import {
   zedSeg,
   zedSwitch,
   zedInteractive,
+  zedCheckbox,
+  zedEmpty,
+  zedMenuList,
+  zedMenuRow,
+  zedDisclosureHeader,
   zedDlgHead,
   zedDlgFoot,
   zedPopupFrame,
+  zedScrollRegion,
   bindPopupEscapeKey,
+  copyToClipboard,
+  middleTruncate,
+  zedIconBtn,
   normalizeKey,
   createViewScope,
   formatHostLabel,
   flexTruncateText,
-  hostCodeFont,
   withFrameSnapshot,
+  overlayProps,
 } from "../../src/keep_core.ts";
 
 interface MachineRow {
@@ -44,7 +67,8 @@ interface MachineRow {
   isCurrent: boolean;
   online: boolean;
   osArch: string;
-  stateLabel: string | null;
+  /** Connection state, for the note on a machine that cannot be picked. */
+  state: string;
 }
 
 interface HarnessOption {
@@ -55,7 +79,41 @@ interface HarnessOption {
   supportsPrompt: boolean;
 }
 
-const POPUP_WIDTH = 268;
+interface HarnessRow {
+  opt: HarnessOption;
+  isSource: boolean;
+  enabled: boolean;
+  selected: boolean;
+}
+
+const POPUP_WIDTH = 320;
+/** Right insets that center the check of a row, a chevron and a small icon button under Close in the head. */
+const CHECK_INSET = Math.round((UI.dlgHeadH - UI.iconSm) / 2);
+const CHEVRON_INSET = (UI.dlgHeadH - UI.icon) / 2;
+const PEER_LIST_H = 168;
+
+/** The command that settles a check, run on the target machine. */
+const ISSUE_COMMANDS: Record<string, string> = {
+  linux_linger_disabled: "loginctl enable-linger",
+  gh_auth_missing: "gh auth login",
+};
+/** Caveats that go away once something is set up on the target machine; the others only inform. */
+const SETUP_ISSUES = new Set([...Object.keys(ISSUE_COMMANDS), "used_mcp_missing", "codex_provider_mismatch"]);
+/** What the switch does to the thread it leaves behind. */
+const SOURCE_FATES: Record<string, { icon: string; text: string }> = {
+  settle_unload: { icon: ACTION_ICON.settle, text: "handoff.sourceSettle" },
+  archive: { icon: ACTION_ICON.archive, text: "handoff.sourceArchive" },
+  keep_live: { icon: "info", text: "handoff.sourceKeep" },
+};
+const FATE_H = 32;
+
+/** Notes for a state that says more than "Offline". */
+const STATE_LABEL_KEYS: Record<string, string> = {
+  connecting: "settings.machineStateConnecting",
+  needs_login: "settings.machineStateNeedsLogin",
+  unreachable: "settings.machineStateUnreachable",
+  not_installed: "settings.machineStateNotInstalled",
+};
 const PRIMARY_HARNESS_ORDER = ["claude", "codex", "agy", "omo", "opencode", "gemini", "pi", "cursor"];
 
 function formatSize(bytes: number): string {
@@ -78,15 +136,6 @@ function harnessDisplayName(agentId: string): string {
   return agentMeta(agentId).name || agentId;
 }
 
-function harnessShortName(agentId: string): string {
-  if (agentId === "shell") return "Shell";
-  const cat = AGENT_CATALOG.find((a) => a.id === agentId);
-  if (cat?.id === "omp") return "omp";
-  if (cat?.id === "agy") return "agy";
-  if (cat?.id === "claude") return "Claude";
-  return cat?.name || agentId;
-}
-
 export default class KeepHandoff extends View {
   _scope!: ViewScope | null;
   _props!: Record<string, any>;
@@ -99,29 +148,21 @@ export default class KeepHandoff extends View {
   targetMachine!: string | null;
   explicitAgent!: string | null;
   showHarnessMenu!: boolean;
+  /** Row of the open harness menu under the arrow keys; null follows the selected one. */
+  private harnessAt: number | null = null;
   preflight!: HandoffPreflightReport | null;
   preflightLoading!: boolean;
   preflightErr!: string | null;
   showOptions!: boolean;
+  showCaveats!: boolean;
   cleanHandoff!: boolean;
   gitignoredSelected!: Record<string, boolean>;
   waitForIdle!: boolean;
   starting!: boolean;
+  private copied: string | null = null;
 
-  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -146,6 +187,7 @@ export default class KeepHandoff extends View {
     this.preflightLoading = false;
     this.preflightErr = null;
     this.showOptions = false;
+    this.showCaveats = false;
     this.cleanHandoff = false;
     this.gitignoredSelected = {};
     this.waitForIdle = true;
@@ -215,16 +257,16 @@ export default class KeepHandoff extends View {
     const seenKeys = new Set<string>();
     const out: MachineRow[] = [];
 
-    const pushRow = (key: string, label: string, isCurrent: boolean, online: boolean, osArch: string) => {
+    const pushRow = (key: string, isCurrent: boolean, online: boolean, osArch: string, state: string) => {
       if (seenKeys.has(key)) return;
       seenKeys.add(key);
       out.push({
         key,
-        label,
+        label: formatHostLabel(key),
         isCurrent,
         online: isCurrent ? true : online,
         osArch,
-        stateLabel: isCurrent ? t("handoff.currentBadge") : !online ? t("handoff.offlineBadge") : null,
+        state,
       });
     };
 
@@ -242,8 +284,8 @@ export default class KeepHandoff extends View {
       const osStr = typeof peer?.os === "string" ? peer.os : "";
       const archStr = typeof peer?.arch === "string" ? peer.arch : "";
       const osArch = osStr && archStr ? `${osStr}/${archStr}` : osStr || archStr || "";
-      const label = key === "local" ? getLocalHostLabel() || formatHostLabel("local") : opt.name || key;
-      pushRow(key, label, isCurrent, online, osArch);
+      const peerState = peer?.state && peer.state !== "connected" ? peer.state : opt.state;
+      pushRow(key, isCurrent, online, osArch, peer?.protocol_mismatch ? "mismatch" : peerState || "offline");
     }
 
     for (const [name, pRaw] of peersByName.entries()) {
@@ -258,18 +300,17 @@ export default class KeepHandoff extends View {
       const osStr = typeof peer?.os === "string" ? peer.os : "";
       const archStr = typeof peer?.arch === "string" ? peer.arch : "";
       const osArch = osStr && archStr ? `${osStr}/${archStr}` : osStr || archStr || "";
-      pushRow(name, name, isCurrent, online, osArch);
+      pushRow(name, isCurrent, online, osArch, peer?.protocol_mismatch ? "mismatch" : peer?.state || "offline");
     }
 
     if (!seenKeys.has(srcNorm)) {
-      const selfLabel = srcNorm === "local" ? getLocalHostLabel() || formatHostLabel("local") : srcNorm;
       out.unshift({
         key: srcNorm,
-        label: selfLabel,
+        label: formatHostLabel(srcNorm),
         isCurrent: true,
         online: true,
         osArch: "",
-        stateLabel: t("handoff.currentBadge"),
+        state: "connected",
       });
     } else {
       // Keep current machine anchored at the top for predictable spatial order.
@@ -392,7 +433,7 @@ export default class KeepHandoff extends View {
         if (!this._scope || this._scope.closed || seq !== this._preflightSeq) return;
         this.preflight = null;
         this.preflightLoading = false;
-        this.preflightErr = String(err?.message || err || "Preflight failed");
+        this.preflightErr = String(err?.message || err);
         (cx as any)?.notify?.();
       }
     };
@@ -435,9 +476,185 @@ export default class KeepHandoff extends View {
       .catch((err: any) => {
         if (this._scope?.closed) return;
         this.starting = false;
-        this.preflightErr = String(err?.message || err || "Failed to start handoff");
+        this.preflightErr = String(err?.message || err);
         cx?.notify?.();
       });
+  }
+
+  private selectMachine(key: string, cx: Context): void {
+    if (this.targetMachine === key) return;
+    this.targetMachine = key;
+    this.showHarnessMenu = false;
+    const nextAgents = this.targetRuntimeAgents(key);
+    if (
+      this.explicitAgent &&
+      this.explicitAgent !== "shell" &&
+      nextAgents.length > 0 &&
+      !nextAgents.some((a) => a.agent === this.explicitAgent && a.installed)
+    ) {
+      this.explicitAgent = null;
+    }
+    this.preflight = null;
+    this.refreshPreflight(cx);
+  }
+
+  private toggleHarnessMenu(open: boolean, cx: Context): void {
+    this.showHarnessMenu = open;
+    this.harnessAt = null;
+    cx.notify();
+  }
+
+  private pickHarness(row: HarnessRow, cx: Context): void {
+    this.explicitAgent = row.isSource ? null : row.opt.id;
+    this.toggleHarnessMenu(false, cx);
+    this.refreshPreflight(cx);
+  }
+
+  /** A problem that stops the switch: what it is, then what to do about it. */
+  private blockRow(c: ThemePalette, title: string, hint = "", detail: string | null = null): Element {
+    return h_flex()
+      .w_full()
+      .min_w(0)
+      .gap(8)
+      .items_start()
+      .when(Boolean(detail), (x) => x.tooltip(detail!))
+      .child(
+        div()
+          .flex_none()
+          .pt(2)
+          .child(svg(I("alert-circle")).size(UI.icon).text_color(c.error))
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .child(div().text_size(UI.fsSub).text_color(c.error).child(title))
+          .when(Boolean(hint), (x) => x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint)))
+      );
+  }
+
+  /** One caveat of the switch, in the label column. `command` settles it, run on the other machine. */
+  private caveatRow(c: ThemePalette, title: string, hint: string, command: string | null): Element {
+    const copied = command != null && this.copied === command;
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .child(div().pr(UI.inset).text_size(UI.fsSub).text_color(c.fg).child(title))
+      .when(command == null && Boolean(hint), (x) =>
+        x.child(div().pr(UI.inset).text_size(UI.fsSub).text_color(c.muted).child(hint))
+      )
+      .when(command != null, (x) =>
+        x.child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .h(UI.btnSmH)
+            .gap(6)
+            .items_center()
+            .child(div().flex_none().text_size(UI.fsSub).text_color(c.muted).child(hint))
+            // The box is as wide as its command; Copy sits in the icon column of the popup.
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .child(
+                  div()
+                    .min_w(0)
+                    .px(6)
+                    .py(2)
+                    .bg(c.raised)
+                    .child(
+                      flexTruncateText(command, {
+                        size: UI.fsMeta,
+                        color: c.fg,
+                        fontFamily: hostCodeFont().family,
+                        flex: false,
+                      })
+                    )
+                )
+            )
+            .child(
+              zedIconBtn(c, {
+                id: `ho-copy-${command!.split(" ")[0]}`,
+                icon: copied ? "check" : "copy",
+                tip: copied ? t("common.copied") : t("handoff.copyCommand", { command }),
+                flush: true,
+                size: UI.dlgHeadH,
+                onClick: (_e, c2) => {
+                  copyToClipboard(command!, c2);
+                  this.copied = command;
+                  c2.notify();
+                },
+              })
+            )
+        )
+      );
+  }
+
+  /** A folding row under the machines. Its icon, label and value share their columns. */
+  private settingRow(
+    c: ThemePalette,
+    {
+      id,
+      icon,
+      label,
+      caveat = false,
+      value = "",
+      note = null,
+      expanded,
+      onToggle,
+    }: {
+      id: string;
+      icon: Element;
+      label: string;
+      /** A notice that folds, and has no value. */
+      caveat?: boolean;
+      value?: string;
+      note?: string | null;
+      expanded: boolean;
+      onToggle: (cx: Context) => void;
+    }
+  ): Element {
+    return zedDisclosureHeader(
+      h_flex()
+        .w_full()
+        .h(UI.listRowH)
+        .flex_none()
+        .pl(UI.inset)
+        .pr(CHEVRON_INSET)
+        .gap(8)
+        .items_center()
+        .hover((sh) => sh.bg(c.hover))
+        .child(icon)
+        .child(
+          caveat
+            ? flexTruncateText(label, { size: UI.fsSub, color: c.muted })
+            : div().flex_none().text_size(UI.fsControl).text_color(c.fg).child(label)
+        )
+        .when(!caveat, (row) =>
+          row.child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(4)
+              .items_center()
+              .justify_end()
+              .child(flexTruncateText(value, { size: UI.fsMeta, color: c.muted, flex: false }))
+              .when(note != null, (el) =>
+                el
+                  .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child("·"))
+                  .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(note!))
+              )
+          )
+        )
+        .child(
+          svg(I(expanded ? "chevron-up" : "chevron-down"))
+            .size(UI.icon)
+            .flex_none()
+            .text_color(c.dim)
+        ),
+      { id, label: value ? `${label}: ${value}` : label, expanded, stopProp: true, onToggle }
+    );
   }
 
   render(cx: Context): Element {
@@ -493,12 +710,19 @@ export default class KeepHandoff extends View {
       );
       const cleanForced = Boolean(isCrossHarness || (srcAgent !== "shell" && !srcCat?.handoffNative));
 
-      const harnessOptions = this.buildHarnessOptions(srcAgent, this.targetMachine);
-      const harnessValueText =
-        !isExplicitCross && !isFallback
-          ? t("handoff.keepSourceWithAgent", { agent: harnessShortName(effectiveAgent) })
-          : harnessDisplayName(effectiveAgent);
-      const harnessModeLabel = usesHandoffMd ? t("handoff.modeHandoff") : t("handoff.modeNative");
+      const harnessRows: HarnessRow[] = this.buildHarnessOptions(srcAgent, this.targetMachine).map((opt) => {
+        const isSource = opt.id === srcAgent;
+        const enabled = opt.id === "shell" || (opt.installed && opt.supportsPrompt);
+        return {
+          opt,
+          isSource,
+          enabled,
+          selected: enabled && (isSource ? !this.explicitAgent : this.explicitAgent === opt.id),
+        };
+      });
+      const harnessCursor = this.harnessAt ?? harnessRows.findIndex((r) => r.selected);
+      const modeLabel = (native: boolean, agent: string): string | null =>
+        !native ? t("handoff.modeHandoff") : agent === "shell" ? null : t("handoff.modeNative");
 
       // Deduplicate alerts already represented inline (busy strip, offline badge, harness note).
       const dedupedIssues = (pf?.issues || []).filter(
@@ -506,6 +730,22 @@ export default class KeepHandoff extends View {
       );
       const blockers = dedupedIssues.filter((iss) => iss.severity === "block");
       const warnings = dedupedIssues.filter((iss) => iss.severity !== "block");
+
+      const target = this.targetMachine || "local";
+      const blockRows = blockers.map((issue) => {
+        const { title, hint } = handoffIssueText(issue, target);
+        return this.blockRow(c, title, hint, issue.detail);
+      });
+      if (this.preflightErr) blockRows.unshift(this.blockRow(c, this.preflightErr));
+      const extraFiles = this.selectedGitignored().length;
+      const optionsValue =
+        [
+          cleanForced || this.cleanHandoff ? t("handoff.cleanHandoffShort") : null,
+          extraFiles ? t("handoff.optionsFiles", { n: extraFiles }) : null,
+        ]
+          .filter(Boolean)
+          .join(" · ") || t("handoff.optionsDefault");
+      const fate = SOURCE_FATES[pf?.sourceDisposition ?? ""] ?? SOURCE_FATES.settle_unload;
 
       const canStart =
         Boolean(id && selectedCand?.online && !this.starting && !this.preflightLoading && !this.preflightErr) &&
@@ -518,118 +758,86 @@ export default class KeepHandoff extends View {
           ? this.waitForIdle
             ? t("handoff.queueBtn")
             : t("handoff.startBtn")
-          : t("handoff.switchBtn");
-
-      const optHeaderMeta = pf
-        ? pf.reuseWorktree
-          ? `· ${formatSize(pf.estimatedBytes)} · ${t("handoff.reusesWorktree")}`
-          : `· ${formatSize(pf.estimatedBytes)}`
-        : "";
+          : t("handoff.switchBtn", { target: middleTruncate(formatHostLabel(this.targetMachine), 20) });
 
       const renderMachineRow = (cand: MachineRow) => {
-        const disabled = cand.isCurrent || !cand.online;
-        const active = !disabled && cand.key === this.targetMachine;
-        const dotColor = cand.isCurrent ? c.dim : cand.online ? c.done : c.error;
-        const iconName = cand.isCurrent ? "monitor" : "server";
-        const content = h_flex()
-          .w_full()
-          .h(UI.listRowH)
-          .px(10)
-          .gap(7)
-          .items_center()
-          .justify_between()
-          .bg(active ? c.selected : "#00000000")
-          .when(disabled, (el) => el.opacity(0.62))
-          .when(!disabled, (el) => el.hover((sh) => sh.bg(active ? c.selected : c.hover)))
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(7)
-              .items_center()
-              .child(div().flex_none().size(6).rounded_full().bg(dotColor))
-              .child(
-                svg(I(iconName))
-                  .w(13)
-                  .h(13)
-                  .flex_none()
-                  .text_color(active ? c.fg : disabled ? c.dim : c.muted)
-              )
-              .child(
-                flexTruncateText(cand.label, {
-                  size: UI.fsControl,
-                  weight: active ? "semibold" : "medium",
-                  color: disabled ? c.dim : c.fg,
-                })
-              )
-          )
-          .child(
-            h_flex()
-              .flex_none()
-              .gap(5)
-              .items_center()
-              .when(cand.isCurrent, (x) =>
-                x.child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("handoff.currentBadge")))
-              )
-              .when(!cand.isCurrent && !cand.online, (x) =>
-                x.child(div().text_size(UI.fsMeta).text_color(c.error).child(t("handoff.offlineBadge")))
-              )
-              .when(!cand.isCurrent && cand.online && Boolean(cand.osArch), (x) =>
-                x.child(div().text_size(UI.fsMeta).text_color(c.dim).child(cand.osArch))
-              )
-              .when(active, (x) => x.child(svg(I("check")).w(12).h(12).flex_none().text_color(c.accentText)))
-          );
-
-        return zedInteractive(content, {
+        const disabled = !cand.isCurrent && !cand.online;
+        const active = !cand.isCurrent && !disabled && cand.key === this.targetMachine;
+        return zedMenuRow(c, {
           id: `ho-peer-${cand.key}`,
-          role: "row",
           label: cand.label,
-          selected: active,
-          enabled: !disabled,
-          stopProp: true,
-          onClick: (_e, c2) => {
-            if (this.targetMachine !== cand.key) {
-              this.targetMachine = cand.key;
-              this.showHarnessMenu = false;
-              const nextAgents = this.targetRuntimeAgents(cand.key);
-              if (
-                this.explicitAgent &&
-                this.explicitAgent !== "shell" &&
-                nextAgents.length > 0 &&
-                !nextAgents.some((a) => a.agent === this.explicitAgent && a.installed)
-              ) {
-                this.explicitAgent = null;
-              }
-              this.preflight = null;
-              this.refreshPreflight(c2);
-            }
-          },
-        });
+          tooltip: localHostTooltip(cand.key),
+          icon: machineIcon(cand.key),
+          // Up, Down and Enter act on the target, until the open agent list takes them; then a check marks it.
+          chosen: active && !this.showHarnessMenu,
+          current: active && this.showHarnessMenu,
+          disabled,
+          readOnly: cand.isCurrent,
+          selectable: true,
+          trailing: cand.isCurrent
+            ? t("handoff.currentBadge")
+            : cand.online
+              ? cand.osArch
+              : div()
+                  .flex_none()
+                  .text_size(UI.fsMeta)
+                  .text_color(c[machineTone(cand.state)])
+                  .child(t(STATE_LABEL_KEYS[cand.state] || "handoff.offlineBadge")),
+          onClick: (_e, c2) => this.selectMachine(cand.key, c2),
+        }).pr(CHECK_INSET);
       };
 
       const columnH = Number(this.liveProps().columnH) || 0;
       // Between the head and the foot, so both stay in view when the column is short.
-      const bodyRegion = v_flex()
-        .id("handoff-body-scroll")
-        .track_scroll(this.bodyScroll!)
-        .w_full()
-        .overflow_y_scroll()
-        .when(columnH > 0, (el) => el.max_h(Math.max(0, columnH - UI.dlgHeadH - UI.dlgFootH - 2)));
+      const bodyRegion = (content: Element): Element =>
+        zedScrollRegion(
+          v_flex()
+            .w_full()
+            .when(columnH > 0, (el) =>
+              el.max_h(Math.max(0, columnH - UI.dlgHeadH - (remoteMachines.length ? FATE_H : 0) - UI.dlgFootH - 2))
+            ),
+          "handoff-body-scroll",
+          this.bodyScroll,
+          { trackScroll: true, bar: "fit", children: [content] }
+        );
       const frame = zedPopupFrame(c, {
         id: "keep-handoff-popup",
         width: POPUP_WIDTH,
         focusHandle: this.handle,
         onEscape: () => {
           if (this.showHarnessMenu) {
-            this.showHarnessMenu = false;
-            cx.notify();
+            this.toggleHarnessMenu(false, cx);
             return;
           }
           closePopupAction(this.liveProps(), "escape");
         },
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
-          if (nk.key === "enter" && nk.unmodified && canStart) {
+          if (!nk.unmodified) return;
+          if (this.showHarnessMenu) {
+            const usable = harnessRows.flatMap((r, idx) => (r.enabled ? [idx] : []));
+            const next = listCursorIndex(nk.key, usable.indexOf(harnessCursor), usable.length);
+            if (next !== null) {
+              c2.stop_propagation();
+              this.harnessAt = usable[next];
+              c2.notify();
+            } else if (nk.key === "enter" && harnessRows[harnessCursor]?.enabled) {
+              c2.stop_propagation();
+              this.pickHarness(harnessRows[harnessCursor], c2);
+            }
+            return;
+          }
+          const targets = remoteMachines.filter((m) => m.online);
+          const next = listCursorIndex(
+            nk.key,
+            targets.findIndex((m) => m.key === this.targetMachine),
+            targets.length
+          );
+          if (next !== null) {
+            c2.stop_propagation();
+            this.peerScroll?.scroll_to_item(machines.indexOf(targets[next]));
+            this.selectMachine(targets[next].key, c2);
+          } else if (nk.key === "enter" && canStart) {
             c2.stop_propagation();
             this.triggerStart(c2);
           }
@@ -639,52 +847,49 @@ export default class KeepHandoff extends View {
           .bg(c.popover)
           .child(
             zedDlgHead(c, {
-              icon: "arrow-up-right",
-              iconColor: c.accentText,
+              icon: "server",
               title: t("handoff.pickerTitle"),
               onClose: () => closePopupAction(this.liveProps(), "cancel"),
               closeId: "ho-close",
+              h: UI.dlgHeadH,
             })
           )
           .child(
-            bodyRegion.child(
+            bodyRegion(
               v_flex()
                 .w_full()
                 .flex_none()
                 .child(
-                  v_flex()
-                    .id("handoff-peer-scroll")
-                    .track_scroll(this.peerScroll!)
-                    .max_h(168)
-                    .overflow_y_scroll()
-                    .py(3)
-                    .border_t_1()
-                    .border_color(c.borderSubtle)
-                    .children(machines.map(renderMachineRow))
+                  zedScrollRegion(
+                    v_flex().w_full().max_h(PEER_LIST_H).border_t_1().border_color(c.ruleOnPopover),
+                    "handoff-peer-scroll",
+                    this.peerScroll,
+                    {
+                      trackScroll: true,
+                      bar: "fit",
+                      padY: UI.menuPadY,
+                      children: machines.map(renderMachineRow),
+                    }
+                  )
                 )
                 // Empty remote state (current machine stays visible above)
                 .when(remoteMachines.length === 0, (el) =>
                   el.child(
                     v_flex()
-                      .px(10)
-                      .py(10)
-                      .gap(7)
                       .border_t_1()
-                      .border_color(c.borderSubtle)
+                      .border_color(c.ruleOnPopover)
                       .child(
-                        div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(t("handoff.noPeersTitle"))
-                      )
-                      .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("handoff.noPeersSub")))
-                      .child(
-                        zedBtn(c, {
-                          id: "ho-open-machines",
-                          label: t("projectHome.openMachines"),
-                          variant: "default",
-                          size: "sm",
-                          onClick: () => {
-                            closePopupAction(this.liveProps(), "machines");
-                            openSettingsDialog({ tab: "machines" });
-                          },
+                        zedEmpty(c, {
+                          title: t("handoff.noPeersTitle"),
+                          hint: t("handoff.noPeersSub"),
+                          action: zedBtn(c, {
+                            id: "ho-open-machines",
+                            label: t("projectHome.openMachines"),
+                            onClick: () => {
+                              closePopupAction(this.liveProps(), "machines");
+                              openSettingsDialog({ tab: "machines" });
+                            },
+                          }),
                         })
                       )
                   )
@@ -694,151 +899,47 @@ export default class KeepHandoff extends View {
                     // Compact 1-line harness picker + inline expandable list
                     .child(
                       v_flex()
+                        .pt(UI.menuPadY)
                         .border_t_1()
-                        .border_color(c.borderSubtle)
+                        .border_color(c.ruleOnPopover)
                         .child(
-                          zedInteractive(
-                            h_flex()
-                              .w_full()
-                              .h(UI.listRowH)
-                              .px(10)
-                              .gap(8)
-                              .items_center()
-                              .justify_between()
-                              .hover((sh) => sh.bg(c.hover))
-                              .child(
-                                div()
-                                  .flex_none()
-                                  .text_size(UI.fsMeta)
-                                  .text_color(c.dim)
-                                  .child(t("handoff.harnessLabel"))
-                              )
-                              .child(
-                                h_flex()
-                                  .flex_1()
-                                  .min_w(0)
-                                  .gap(5)
-                                  .items_center()
-                                  .justify_end()
-                                  .child(renderAgentIcon(agentMeta(effectiveAgent, c), 13, { c }))
-                                  .child(
-                                    flexTruncateText(harnessValueText, {
-                                      size: UI.fsSub,
-                                      weight: "medium",
-                                      color: c.fg,
-                                      flex: false,
-                                      maxW: 112,
-                                    })
-                                  )
-                                  .child(
-                                    div()
-                                      .flex_none()
-                                      .text_size(UI.fsMeta)
-                                      .text_color(usesHandoffMd ? c.accentText : c.dim)
-                                      .child(harnessModeLabel)
-                                  )
-                                  .child(
-                                    svg(I(this.showHarnessMenu ? "chevron-up" : "chevron-down"))
-                                      .w(12)
-                                      .h(12)
-                                      .flex_none()
-                                      .text_color(c.dim)
-                                  )
-                              ),
-                            {
-                              id: "ho-harness-toggle",
-                              role: "button",
-                              label: `${t("handoff.harnessLabel")}: ${harnessValueText}`,
-                              stopProp: true,
-                              onClick: (_e, c2) => {
-                                this.showHarnessMenu = !this.showHarnessMenu;
-                                c2.notify();
-                              },
-                            }
-                          )
+                          this.settingRow(c, {
+                            id: "ho-harness-toggle",
+                            icon: renderAgentIcon(agentMeta(effectiveAgent, c), UI.icon, { c }),
+                            label: t("handoff.harnessLabel"),
+                            value: harnessDisplayName(effectiveAgent),
+                            note: modeLabel(!usesHandoffMd, effectiveAgent),
+                            expanded: this.showHarnessMenu,
+                            onToggle: (c2) => this.toggleHarnessMenu(!this.showHarnessMenu, c2),
+                          })
                         )
                         .when(this.showHarnessMenu, (hEl) =>
                           hEl.child(
-                            v_flex()
-                              .bg(c.raised)
-                              .border_t_1()
-                              .border_color(c.borderSubtle)
-                              .py(3)
-                              .children(
-                                harnessOptions.map((opt) => {
-                                  const isSource = opt.id === srcAgent;
-                                  const enabled = opt.id === "shell" || (opt.installed && opt.supportsPrompt);
-                                  const selected =
-                                    enabled && (isSource ? !this.explicitAgent : this.explicitAgent === opt.id);
-                                  const useNative =
-                                    isSource && (opt.handoffNative || opt.id === "shell") && !this.cleanHandoff;
-                                  const label = isSource ? `${t("handoff.keepSource")} · ${opt.name}` : opt.name;
-                                  const rightLabel = !opt.installed
+                            zedMenuList(
+                              harnessRows.map((row, idx) => {
+                                const { opt, isSource, enabled } = row;
+                                const useNative =
+                                  isSource && (opt.handoffNative || opt.id === "shell") && !this.cleanHandoff;
+                                return zedMenuRow(c, {
+                                  id: isSource ? "ho-harness-opt-source" : `ho-harness-opt-${opt.id}`,
+                                  label: opt.name,
+                                  icon: renderAgentIcon(agentMeta(opt.id, c), UI.icon, {
+                                    c,
+                                    opacity: enabled ? 1 : 0.6,
+                                  }),
+                                  trailing: !opt.installed
                                     ? t("handoff.notInstalled")
                                     : !opt.supportsPrompt
                                       ? t("handoff.unsupported")
-                                      : useNative
-                                        ? t("handoff.modeNative")
-                                        : t("handoff.modeHandoff");
-                                  return zedInteractive(
-                                    h_flex()
-                                      .w_full()
-                                      .h(26)
-                                      .px(10)
-                                      .gap(8)
-                                      .items_center()
-                                      .justify_between()
-                                      .bg(selected ? c.selected : "#00000000")
-                                      .when(!enabled, (x) => x.opacity(0.55))
-                                      .when(enabled, (x) => x.hover((sh) => sh.bg(selected ? c.selected : c.hover)))
-                                      .child(
-                                        h_flex()
-                                          .flex_1()
-                                          .min_w(0)
-                                          .gap(6)
-                                          .items_center()
-                                          .child(
-                                            renderAgentIcon(agentMeta(opt.id, c), 13, { c, opacity: enabled ? 1 : 0.6 })
-                                          )
-                                          .child(
-                                            flexTruncateText(label, {
-                                              size: UI.fsSub,
-                                              weight: selected ? "semibold" : "medium",
-                                              color: enabled ? c.fg : c.dim,
-                                            })
-                                          )
-                                      )
-                                      .child(
-                                        h_flex()
-                                          .flex_none()
-                                          .gap(4)
-                                          .items_center()
-                                          .child(
-                                            div()
-                                              .text_size(UI.fsMeta)
-                                              .text_color(enabled && !useNative ? c.accentText : c.dim)
-                                              .child(rightLabel)
-                                          )
-                                          .when(selected, (x) =>
-                                            x.child(svg(I("check")).w(11).h(11).flex_none().text_color(c.accentText))
-                                          )
-                                      ),
-                                    {
-                                      id: isSource ? "ho-harness-opt-source" : `ho-harness-opt-${opt.id}`,
-                                      role: "row",
-                                      label,
-                                      selected,
-                                      enabled,
-                                      stopProp: true,
-                                      onClick: (_e, c2) => {
-                                        this.explicitAgent = isSource ? null : opt.id;
-                                        this.showHarnessMenu = false;
-                                        this.refreshPreflight(c2);
-                                      },
-                                    }
-                                  );
-                                })
-                              )
+                                      : modeLabel(useNative, opt.id),
+                                  cursor: idx === harnessCursor,
+                                  current: row.selected,
+                                  selectable: true,
+                                  disabled: !enabled,
+                                  onClick: (_e, c2) => this.pickHarness(row, c2),
+                                }).pr(CHECK_INSET);
+                              })
+                            ).bg(c.chrome)
                           )
                         )
                         .when(isFallback || isExplicitCross, (hNote) =>
@@ -846,35 +947,28 @@ export default class KeepHandoff extends View {
                             h_flex()
                               .w_full()
                               .min_w(0)
-                              .px(10)
-                              .py(5)
-                              .gap(5)
+                              .px(UI.inset)
+                              .pb(6)
+                              .gap(8)
                               .items_start()
-                              .bg(c.accentSurface)
-                              .border_t_1()
-                              .border_color(c.borderSubtle)
                               .child(
                                 div()
+                                  .w(UI.icon)
                                   .flex_none()
                                   .pt(2)
-                                  .child(svg(I("info")).w(11).h(11).text_color(c.accentText))
+                                  .child(svg(I("info")).size(UI.iconSm).text_color(c.accentText))
                               )
                               .child(
                                 div()
                                   .flex_1()
                                   .min_w(0)
-                                  .text_size(UI.fsMeta)
-                                  .text_color(c.accentText)
+                                  .text_size(UI.fsSub)
+                                  .text_color(c.muted)
                                   .child(
-                                    isFallback
-                                      ? t("handoff.fallbackNote", {
-                                          src: harnessShortName(srcAgent),
-                                          dst: harnessDisplayName(effectiveAgent),
-                                        })
-                                      : t("handoff.crossNote", {
-                                          src: harnessShortName(srcAgent),
-                                          dst: harnessShortName(effectiveAgent),
-                                        })
+                                    t(isFallback ? "handoff.fallbackNote" : "handoff.crossNote", {
+                                      src: harnessDisplayName(srcAgent),
+                                      dst: harnessDisplayName(effectiveAgent),
+                                    })
                                   )
                               )
                           )
@@ -885,26 +979,23 @@ export default class KeepHandoff extends View {
                       el2.child(
                         h_flex()
                           .w_full()
-                          .px(10)
-                          .py(6)
+                          .pl(UI.inset)
+                          .h(UI.listRowH)
                           .gap(8)
                           .items_center()
                           .justify_between()
-                          .bg(c.workingSurface)
-                          .border_t_1()
-                          .border_color(c.borderSubtle)
                           .child(
                             h_flex()
-                              .gap(6)
+                              .gap(8)
                               .items_center()
-                              .child(div().flex_none().size(6).rounded_full().bg(c.working))
                               .child(
-                                div()
-                                  .text_size(UI.fsMeta)
-                                  .font_semibold()
-                                  .text_color(c.working)
-                                  .child(t("handoff.busyShort"))
+                                h_flex()
+                                  .w(UI.icon)
+                                  .flex_none()
+                                  .justify_center()
+                                  .child(div().flex_none().size(6).rounded_full().bg(c.working))
                               )
+                              .child(div().text_size(UI.fsSub).text_color(c.working).child(t("handoff.busyShort")))
                           )
                           .child(
                             zedSeg(
@@ -919,70 +1010,34 @@ export default class KeepHandoff extends View {
                                 this.waitForIdle = val === "wait";
                                 c2.notify();
                               },
-                              { h: 22 }
+                              { flush: true }
                             )
                           )
                       )
                     )
-                    // Slim Options disclosure (estimated size shown once in toggle header)
                     .child(
                       v_flex()
-                        .border_t_1()
-                        .border_color(c.borderSubtle)
                         .child(
-                          zedInteractive(
-                            h_flex()
-                              .w_full()
-                              .h(26)
-                              .px(10)
-                              .items_center()
-                              .justify_between()
-                              .gap(6)
-                              .hover((sh) => sh.bg(c.hover))
-                              .child(
-                                h_flex()
-                                  .flex_1()
-                                  .min_w(0)
-                                  .gap(5)
-                                  .items_center()
-                                  .child(
-                                    div()
-                                      .flex_none()
-                                      .text_size(UI.fsMeta)
-                                      .font_medium()
-                                      .text_color(c.muted)
-                                      .child(t("handoff.optionsShort"))
-                                  )
-                                  .when(Boolean(optHeaderMeta), (x) =>
-                                    x.child(flexTruncateText(optHeaderMeta, { size: UI.fsMeta, color: c.dim }))
-                                  )
-                              )
-                              .child(
-                                svg(I(this.showOptions ? "chevron-up" : "chevron-down"))
-                                  .w(12)
-                                  .h(12)
-                                  .flex_none()
-                                  .text_color(c.dim)
-                              ),
-                            {
-                              id: "ho-opt-toggle",
-                              role: "button",
-                              label: t("handoff.optionsShort"),
-                              stopProp: true,
-                              onClick: (_e, c2) => {
-                                this.showOptions = !this.showOptions;
-                                c2.notify();
-                              },
-                            }
-                          )
+                          this.settingRow(c, {
+                            id: "ho-opt-toggle",
+                            icon: svg(I("sliders")).size(UI.icon).flex_none().text_color(c.muted),
+                            label: t("handoff.optionsShort"),
+                            value: optionsValue,
+                            expanded: this.showOptions,
+                            onToggle: (c2) => {
+                              this.showOptions = !this.showOptions;
+                              c2.notify();
+                            },
+                          })
                         )
                         .when(this.showOptions, (el3) =>
                           el3.child(
                             v_flex()
-                              .px(10)
-                              .py(7)
-                              .gap(6)
-                              .bg(c.raised)
+                              .pl(UI.inset + UI.icon + 8)
+                              .pr(UI.inset)
+                              .pt(4)
+                              .pb(8)
+                              .gap(8)
                               .child(
                                 h_flex()
                                   .w_full()
@@ -992,7 +1047,7 @@ export default class KeepHandoff extends View {
                                   .child(
                                     div()
                                       .flex_1()
-                                      .text_size(UI.fsMeta)
+                                      .text_size(UI.fsControl)
                                       .text_color(cleanForced ? c.dim : c.fg)
                                       .child(t("handoff.cleanHandoffShort"))
                                   )
@@ -1012,198 +1067,204 @@ export default class KeepHandoff extends View {
                               )
                               .when(cleanForced, (x) =>
                                 x.child(
-                                  div().text_size(UI.fsMeta).text_color(c.dim).child(t("handoff.cleanHandoffAuto"))
+                                  div().text_size(UI.fsSub).text_color(c.muted).child(t("handoff.cleanHandoffAuto"))
                                 )
                               )
                               .when(Boolean(pf), (x) =>
-                                x.child(
-                                  v_flex()
-                                    .gap(2)
-                                    .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("handoff.targetPath")))
-                                    .child(
-                                      flexTruncateText(pf!.targetCwdPreview || "—", {
-                                        size: UI.fsMeta,
-                                        color: c.muted,
-                                        fontFamily: hostCodeFont().family,
-                                      })
-                                    )
-                                )
+                                x
+                                  .child(
+                                    h_flex()
+                                      .w_full()
+                                      .gap(8)
+                                      .items_center()
+                                      .justify_between()
+                                      .text_size(UI.fsSub)
+                                      .child(div().text_color(c.muted).child(t("handoff.estimatedSize")))
+                                      .child(div().flex_none().text_color(c.fg).child(formatSize(pf!.estimatedBytes)))
+                                  )
+                                  .child(
+                                    v_flex()
+                                      .gap(2)
+                                      .child(
+                                        div().text_size(UI.fsSub).text_color(c.muted).child(t("handoff.targetPath"))
+                                      )
+                                      .child(
+                                        flexTruncateText(shortFolder(pf!.targetCwdPreview, this.targetMachine) || "—", {
+                                          size: UI.fsSub,
+                                          color: c.fg,
+                                          flex: false,
+                                        }).tooltip(pf!.targetCwdPreview || "")
+                                      )
+                                      .when(Boolean(pf!.reuseWorktree), (y) =>
+                                        y.child(
+                                          div()
+                                            .text_size(UI.fsSub)
+                                            .text_color(c.muted)
+                                            .child(t("handoff.reusesWorktree"))
+                                        )
+                                      )
+                                  )
                               )
-                              .when(Boolean(pf?.gitignoredCandidates?.length), (x) =>
-                                x.child(
-                                  v_flex()
-                                    .gap(3)
-                                    .pt(4)
-                                    .border_t_1()
-                                    .border_color(c.borderSubtle)
-                                    .children(
-                                      (pf?.gitignoredCandidates || []).map((g, idx) => {
-                                        const checked = Boolean(this.gitignoredSelected[g.path]);
-                                        return zedInteractive(
-                                          h_flex()
-                                            .w_full()
-                                            .h(24)
-                                            .gap(6)
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                              h_flex()
-                                                .flex_1()
-                                                .min_w(0)
-                                                .gap(6)
-                                                .items_center()
-                                                .child(
-                                                  div()
-                                                    .size(13)
-                                                    .flex_none()
-                                                    .border_1()
-                                                    .border_color(checked ? c.accent : c.borderStrong)
-                                                    .bg(checked ? c.accent : "#00000000")
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .when(checked, (chk) =>
-                                                      chk.child(svg(I("check")).w(10).h(10).text_color(c.accentFg))
-                                                    )
-                                                )
-                                                .child(flexTruncateText(g.path, { size: UI.fsMeta, color: c.fg }))
-                                            )
-                                            .child(
-                                              div()
-                                                .text_size(UI.fsMeta)
-                                                .text_color(c.dim)
-                                                .child(formatSize(g.sizeBytes))
-                                            ),
-                                          {
-                                            id: `ho-gi-${idx}`,
-                                            role: "toggle",
-                                            label: g.path,
-                                            checked,
-                                            stopProp: true,
-                                            onClick: (_e, c2) => {
-                                              this.gitignoredSelected = {
-                                                ...this.gitignoredSelected,
-                                                [g.path]: !checked,
-                                              };
-                                              this.refreshPreflight(c2);
-                                            },
-                                          }
-                                        );
-                                      })
-                                    )
-                                )
+                          )
+                        )
+                        .when(this.showOptions && Boolean(pf?.gitignoredCandidates?.length), (el3) =>
+                          el3.child(
+                            v_flex()
+                              .w_full()
+                              .pb(8)
+                              .child(
+                                div()
+                                  .pl(UI.inset + UI.icon + 8)
+                                  .pr(UI.inset)
+                                  .text_size(UI.fsSub)
+                                  .text_color(c.muted)
+                                  .child(t("handoff.includeGitignored"))
+                              )
+                              .children(
+                                (pf?.gitignoredCandidates || []).map((g, idx) => {
+                                  const checked = Boolean(this.gitignoredSelected[g.path]);
+                                  return zedInteractive(
+                                    h_flex()
+                                      .w_full()
+                                      .h(UI.listRowH)
+                                      .pl(UI.inset + UI.icon + 8)
+                                      .pr(UI.inset)
+                                      .gap(8)
+                                      .items_center()
+                                      .hover((sh) => sh.bg(c.hover))
+                                      .child(zedCheckbox(c, { checked }))
+                                      .child(flexTruncateText(g.path, { size: UI.fsControl, color: c.fg }))
+                                      .child(
+                                        div().text_size(UI.fsMeta).text_color(c.dim).child(formatSize(g.sizeBytes))
+                                      ),
+                                    {
+                                      id: `ho-gi-${idx}`,
+                                      role: "toggle",
+                                      label: g.path,
+                                      checked,
+                                      stopProp: true,
+                                      onClick: (_e, c2) => {
+                                        this.gitignoredSelected = {
+                                          ...this.gitignoredSelected,
+                                          [g.path]: !checked,
+                                        };
+                                        this.refreshPreflight(c2);
+                                      },
+                                    }
+                                  );
+                                })
                               )
                           )
                         )
                     )
-                    // Deduplicated real blockers / warnings / errors
-                    .when(Boolean(this.preflightErr || blockers.length > 0 || warnings.length > 0), (el4) =>
-                      el4.child(
+                    // Only what stops the switch is open and filled; the rest folds into one line.
+                    .when(blockRows.length > 0, (x) =>
+                      x.child(
                         v_flex()
                           .w_full()
                           .min_w(0)
-                          .px(10)
-                          .py(6)
-                          .gap(4)
-                          .border_t_1()
-                          .border_color(c.borderSubtle)
-                          .bg(this.preflightErr || blockers.length > 0 ? c.errorSurface : c.blockedSurface)
-                          .when(Boolean(this.preflightErr), (x) =>
-                            x.child(
-                              h_flex()
-                                .w_full()
-                                .min_w(0)
-                                .gap(5)
-                                .items_start()
-                                .child(
-                                  div()
-                                    .flex_none()
-                                    .pt(2)
-                                    .child(svg(I("alert-circle")).w(12).h(12).text_color(c.error))
-                                )
-                                .child(
-                                  div()
-                                    .flex_1()
-                                    .min_w(0)
-                                    .text_size(UI.fsMeta)
-                                    .text_color(c.error)
-                                    .child(this.preflightErr!)
-                                )
-                            )
-                          )
-                          .children(
-                            blockers.map((b) =>
-                              h_flex()
-                                .w_full()
-                                .min_w(0)
-                                .gap(5)
-                                .items_start()
-                                .child(
-                                  div()
-                                    .flex_none()
-                                    .pt(2)
-                                    .child(svg(I("alert-circle")).w(12).h(12).text_color(c.error))
-                                )
-                                .child(
-                                  div()
-                                    .flex_1()
-                                    .min_w(0)
-                                    .text_size(UI.fsMeta)
-                                    .text_color(c.error)
-                                    .child(b.detail ? `${b.title}: ${b.detail}` : b.title)
-                                )
-                            )
-                          )
-                          .children(
-                            warnings.map((w) =>
-                              h_flex()
-                                .w_full()
-                                .min_w(0)
-                                .gap(5)
-                                .items_start()
-                                .when(Boolean(w.detail), (x) => x.tooltip(w.detail))
-                                .child(
-                                  div()
-                                    .flex_none()
-                                    .pt(2)
-                                    .child(svg(I("alert-triangle")).w(12).h(12).text_color(c.blocked))
-                                )
-                                .child(
-                                  div().flex_1().min_w(0).text_size(UI.fsMeta).text_color(c.blocked).child(w.title)
-                                )
-                            )
-                          )
+                          .flex_none()
+                          .px(UI.inset)
+                          .py(8)
+                          .gap(8)
+                          .bg(c.errorSurface)
+                          .children(blockRows)
                       )
                     )
+                    .when(warnings.length > 0, (x) =>
+                      x
+                        .child(
+                          this.settingRow(c, {
+                            id: "ho-caveats",
+                            icon: svg(I("info")).size(UI.icon).flex_none().text_color(c.muted),
+                            label: [
+                              blockRows.length === 0 && pf?.canMove && t("handoff.canSwitch"),
+                              t(
+                                warnings.every(({ code }) => SETUP_ISSUES.has(code))
+                                  ? "handoff.caveatsSetUp"
+                                  : "handoff.caveats",
+                                {
+                                  n: warnings.length,
+                                }
+                              ),
+                            ]
+                              .filter(Boolean)
+                              .join(" · "),
+                            caveat: true,
+                            expanded: this.showCaveats,
+                            onToggle: (c2) => {
+                              this.showCaveats = !this.showCaveats;
+                              c2.notify();
+                            },
+                          })
+                        )
+                        .when(this.showCaveats, (el) =>
+                          el.child(
+                            v_flex()
+                              .w_full()
+                              .min_w(0)
+                              .flex_none()
+                              .pl(UI.inset + UI.icon + 8)
+                              .pb(4)
+                              .gap(8)
+                              .children(
+                                warnings.map((issue) => {
+                                  const { title, hint } = handoffIssueText(issue, target);
+                                  return this.caveatRow(c, title, hint, ISSUE_COMMANDS[issue.code] ?? null);
+                                })
+                              )
+                          )
+                        )
+                    )
+                )
+            )
+          )
+          // What becomes of the thread left behind: apart from the caveats, right above the buttons.
+          .when(remoteMachines.length > 0, (el) =>
+            el.child(
+              h_flex()
+                .id("ho-source")
+                .flex_none()
+                .w_full()
+                .h(FATE_H)
+                .px(UI.inset)
+                .gap(8)
+                .items_center()
+                .border_t(1)
+                .border_color(c.ruleOnPopover)
+                .when(pf != null, (x) =>
+                  x
+                    .child(svg(I(fate.icon)).size(UI.icon).flex_none().text_color(c.muted))
+                    .child(flexTruncateText(t(fate.text), { size: UI.fsSub, color: c.muted }))
                 )
             )
           )
           .child(
             zedDlgFoot(c, {
-              rightEl: h_flex()
-                .h_full()
-                .child(
-                  zedBtn(c, {
-                    id: "ho-cancel",
-                    label: t("common.cancel"),
-                    variant: "ghost",
-                    flush: true,
-                    minW: 58,
-                    onClick: () => closePopupAction(this.liveProps(), "cancel"),
-                  })
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "ho-start",
-                    label: startLabel,
-                    icon: this.preflightLoading || this.starting ? "spinner" : null,
-                    kbd: canStart ? "↵" : null,
-                    variant: "primary",
-                    flush: true,
-                    minW: 58,
-                    disabled: !canStart,
-                    onClick: (_e, c2) => this.triggerStart(c2),
-                  })
-                ),
+              h: UI.dlgFootH,
+              rightEl: [
+                zedBtn(c, {
+                  id: "ho-cancel",
+                  label: t("common.cancel"),
+                  variant: "ghost",
+                  flush: true,
+                  minW: 64,
+                  onClick: () => closePopupAction(this.liveProps(), "cancel"),
+                }),
+                zedBtn(c, {
+                  id: "ho-start",
+                  label: startLabel,
+                  icon: this.preflightLoading || this.starting ? "spinner" : null,
+                  kbd: canStart ? "↵" : null,
+                  variant: "primary",
+                  flush: true,
+                  minW: 64,
+                  // A long machine name ends in an ellipsis beside Cancel, inside the popup's border.
+                  maxW: POPUP_WIDTH - 2 - 64 - UI.inset - 8,
+                  disabled: !canStart,
+                  onClick: (_e, c2) => this.triggerStart(c2),
+                }),
+              ],
             })
           ),
       });

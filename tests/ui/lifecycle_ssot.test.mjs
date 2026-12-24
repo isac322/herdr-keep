@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps, nodeTag } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps, nodeTag, nodeTooltip } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -54,7 +54,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       const { view: sbView, cx: sbCx } = mountView("keep-statusbar");
       const sbTxt = collectText(sbView.render(sbCx)).join(" ");
       assert.ok(
-        sbTxt.includes("Pending Approval"),
+        sbTxt.includes(core.t("badge.pendingApproval")),
         `F-10: Settled statusbar notice renders live status suffix (got: ${sbTxt})`
       );
       sbView.close?.();
@@ -71,7 +71,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
 
       // F-19 (#3A), F-21, F-22: per-project cleanup overrides, read-only "never", set-delete-now disabled, & @peer baseline isolation
       const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "automation", machine: "local" });
-      setView._lcSel = "cleanup";
       core.updateSettings({
         unloadGraceSeconds: 33,
         worktreeCleanup: {
@@ -83,6 +82,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           worktreeKeepWhen: "never",
         },
       });
+      setView._lcSel = "cleanup";
       const setOffTree = setView.render(setCx);
       assert.equal(
         nodeHandler(findById(setOffTree, "set-delete-now")?.node, "click"),
@@ -202,10 +202,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       const { view: sbArchView, cx: sbArchCx } = mountView("keep-sidebar");
       sbArchView._modelCache = null;
       const sbArchTree = sbArchView.render(sbArchCx);
-      const sbArchTip = collectText(findById(sbArchTree, "sb-footer-arch")?.node || {}).join(" ");
+      const sbArchTip = drv.collectTooltips(sbArchTree).get("sb-footer-arch");
       assert.equal(
-        sbArchTip.trim(),
-        "1",
+        sbArchTip,
+        `${core.t("sidebar.archivedThreads")} · 1`,
         `F-26: keep-sidebar archived badge excludes pending deletion tombstone (got: ${sbArchTip})`
       );
       sbArchView.close?.();
@@ -256,16 +256,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       host.wsMockActive = false;
       host.rpcHandler = async () => ({});
 
-      // F-30 & F-31 & F-36: keep-panel-head compact mode + keys.linux/windows/macos.json + np-open-tab + context menu inline rename
-      resetLayout({ panelHidden: false });
-      const { view: phView, cx: phCx } = mountView("keep-panel-head");
-      const phRoot = phView.render(phCx);
-      assert.equal(typeof nodeHandler(phRoot, "size_change"), "function", "F-30: keep-panel-head wires on_size_change");
-      nodeHandler(phRoot, "size_change")({ width: 220, height: 42 }, phCx);
-      assert.equal(phView.compact, true, "F-30: panel width < 270 enables compact tab icons");
-      phView.close?.();
-      resetLayout();
-
+      // F-31 & F-36: keys.linux/windows/macos.json + np-open-tab + context menu inline rename
       const keysLinux = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.linux.json"), "utf8"));
       const keysMac = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.macos.json"), "utf8"));
       assert.equal(
@@ -612,13 +603,13 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           let txt = question.read();
           assert.ok(txt.includes("Active Thread"), `question toast names the session: ${txt}`);
           assert.ok(
-            txt.includes("Has a question") && txt.includes("alpha"),
+            txt.includes("Needs input") && txt.includes("alpha"),
             `question toast shows status and project: ${txt}`
           );
           assert.ok(!txt.includes("needs you"), "question toast drops the program-name title");
           host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, status: "working" } : tm));
           assert.ok(
-            question.read().includes("Has a question"),
+            question.read().includes("Needs input"),
             "a settled alert keeps its status after the agent moves on"
           );
           question.view.close?.();
@@ -628,7 +619,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           const early = toastText(alert("term1", "error", "Claude Code needs you"));
           assert.ok(early.read().includes("Needs approval"), "an unconfirmed blocked alert reads as approval");
           host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, ...asked } : tm));
-          assert.ok(early.read().includes("Has a question"), "the toast picks up the question once the record arrives");
+          assert.ok(early.read().includes("Needs input"), "the toast picks up the question once the record arrives");
           early.view.close?.();
 
           host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, status: "error" } : tm));
@@ -639,7 +630,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           host.terminals = savedTerms;
           const done = toastText(alert("term1", "info", "Claude Code finished"));
           txt = done.read();
-          assert.ok(txt.includes("Done") && txt.includes("Active Thread"), `finished alert names the session: ${txt}`);
+          assert.ok(
+            txt.includes("Completed") && txt.includes("Active Thread"),
+            `finished alert names the session: ${txt}`
+          );
           done.view.close?.();
 
           const unknown = toastText(alert("term-gone", "error", "Claude Code needs you"));
@@ -678,10 +672,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             ...savedTerms,
             { address: "child-1", status: "blocked", report: { app: "codex", state: "blocked", kind: "question" } },
           ];
-          assert.ok(
-            sub.read().includes("Sub-agent has a question"),
-            "a sub-agent toast picks up the reported question"
-          );
+          assert.ok(sub.read().includes("Sub-agent needs input"), "a sub-agent toast picks up the reported question");
           host.terminals = savedTerms;
           sub.view.close?.();
 
@@ -1000,7 +991,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           host.terminals = savedTermsForChild;
           assert.equal(host.notifications.length, 2, "a different blocked child is news");
           assert.ok(
-            host.notifications[1].body.startsWith("Sub-agent has a question · "),
+            host.notifications[1].body.startsWith("Sub-agent needs input · "),
             `child question notice: ${host.notifications[1].body}`
           );
           assert.equal(host.notifications[1].keep.status, "input");
@@ -1220,7 +1211,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
               "worker-codex · Parent Alpha",
               "QA-01: notification title names sub-agent and parent"
             );
-            assert.equal(localNote.body, "Sub-agent has a question · alpha");
+            assert.equal(localNote.body, "Sub-agent needs input · alpha");
             assert.equal(localNote.keep.childName, "worker-codex");
             assert.equal(localNote.keep.childAgent, "codex");
 
@@ -1233,7 +1224,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
               `QA-01 text: ${localTxt}`
             );
             assert.ok(
-              localTxt.includes("Sub-agent has a question") && localTxt.includes("alpha"),
+              localTxt.includes("Sub-agent needs input") && localTxt.includes("alpha"),
               `QA-01 body: ${localTxt}`
             );
             assert.ok(
@@ -1322,7 +1313,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             assert.equal(host.notifications.length, 2);
             const peerNote = host.notifications[1];
             assert.equal(peerNote.title, "peer-worker · Peer Parent");
-            assert.equal(peerNote.body, "Sub-agent has a question · alpha · peer");
+            assert.equal(peerNote.body, "Sub-agent needs input · alpha · peer");
             const peerQa = mountView("keep-toast", { overlay: "ov-qa02", ...JSON.parse(JSON.stringify(peerNote)) });
             const peerTree = peerQa.view.render(peerQa.cx);
             assert.ok(collectIconSrcs(peerTree).some((s) => s.includes("harness-codex")));
@@ -1434,7 +1425,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             assert.ok(
               upgradedTxt.includes("oh-my-pi") &&
                 upgradedTxt.includes("Parent Alpha") &&
-                upgradedTxt.includes("Sub-agent has a question"),
+                upgradedTxt.includes("Sub-agent needs input"),
               `QA-05 upgraded toast: ${upgradedTxt}`
             );
             assert.ok(collectIconSrcs(upgradedTree).some((s) => s.includes("harness-omp.png")));
@@ -3082,8 +3073,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
 
           const openMemMenu = () => mountView("keep-context-menu", { tabId: "tb-1e-live" });
           const memRow = (tree) => {
-            const grid = findById(tree, "cm-grid-mem").node;
-            if (grid) return grid;
             let row;
             walkTree(tree, (node) => {
               if (nodeId(node)?.startsWith("cm-mem-")) row = node;
@@ -3347,6 +3336,54 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       }
     }
   });
+  test("1E-d: a dialog whose init was interrupted does not leave later ones on a dead connection", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, makeCx, uiMod, core, flushAsync } = drv;
+    drv.seedWorkspace();
+    core.stopDaemonSync({ disconnect: true });
+    await core.releaseTransientRpcClient();
+    let connections = 0;
+    host.helloOverride = (msg) => {
+      connections++;
+      return {
+        type: "welcome",
+        id: msg.id,
+        ok: true,
+        negotiated_schema: msg.client?.schema_version ?? 3,
+        server_schema_range: { min: 3, max: 3 },
+        server_version: "0.7.1",
+        local_core_id: "local-1",
+        session: "default",
+      };
+    };
+    host.rpcHandler = async () => ({ lines: ["ok"], capturedAt: 1 });
+    host.wsMockActive = true;
+    const open = (overlay) =>
+      uiMod.createViewScope({ _closed: false }, makeCx(), { modName: "keep-new-thread", overlay });
+    const request = async () => assert.deepEqual([...(await core.fetchSessionPreview("tb1")).lines], ["ok"]);
+
+    // The host stops this one inside init and never calls close().
+    const interrupted = open("ov-interrupted");
+    try {
+      const second = open("ov-second");
+      await request();
+      assert.equal(connections, 1);
+      second.close();
+      await flushAsync();
+      // The host drops a closed dialog's socket reads, so the next dialog needs its own connection.
+      const third = open("ov-third");
+      await request();
+      assert.equal(connections, 2, "the next dialog opens a new connection");
+      third.close();
+      await flushAsync();
+    } finally {
+      interrupted.close();
+      await core.releaseTransientRpcClient();
+      host.wsMockActive = false;
+      host.helloOverride = null;
+    }
+  });
   test("27: 4-Surface Session SSOT v3 UI/UX contract (header, dormant, details, context-menu, banner, sidebar)", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -3408,11 +3445,11 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         const hd27 = mountView("keep-header");
         views27.push(hd27.view);
         const hdTreeDormantWoke = hd27.view.render(hd27.cx);
-        const dormantPillTxt = collectText(findById(hdTreeDormantWoke, "hdr-status-pill")?.node).join(" ");
-        assert.equal(
-          dormantPillTxt,
-          core.t("badge.sleeping"),
-          "27a: keep-header shows process Sleeping pill (never Woke) when unloaded+woke"
+        const threadTabTip = (tree) => nodeTooltip(findById(tree, "hdr-thread-title-btn").node);
+        assert.equal(findById(hdTreeDormantWoke, "hdr-status-pill").node, null, "27a: Sleeping needs no pill");
+        assert.ok(
+          threadTabTip(hdTreeDormantWoke).startsWith(core.t("badge.sleeping")),
+          "27a: the thread tab's tooltip names Sleeping (never Woke) when unloaded+woke"
         );
         core.mutateState((d) => {
           d.sessions.tb1 = patchSessionView(d.sessions.tb1, { residency: "live" });
@@ -3425,10 +3462,11 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         core.mutateState((d) => {
           d.sessions.tb1 = patchSessionView(d.sessions.tb1, { ownActivity: "working", isWorkingEffective: true });
         });
-        assert.equal(
-          collectText(findById(hd27.view.render(hd27.cx), "hdr-status-pill")?.node).join(" "),
-          core.t("badge.working"),
-          "27a: keep-header shows Working pill (ignoring wake) while working"
+        const hdTreeWorking = hd27.view.render(hd27.cx);
+        assert.equal(findById(hdTreeWorking, "hdr-status-pill").node, null, "27a: Working needs no pill");
+        assert.ok(
+          threadTabTip(hdTreeWorking).startsWith(core.t("badge.working")),
+          "27a: the thread tab's tooltip names Working (ignoring wake) while working"
         );
         core.mutateState((d) => {
           d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
@@ -3441,14 +3479,15 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         assert.ok(hdIds.includes("hdr-primary-act"), "27a: #hdr-primary-act remains intact");
         assert.ok(hdIds.includes("hdr-snooze"), "27a: #hdr-snooze remains intact");
 
-        // 27b) keep-dormant: c.chrome strip bg, bell icon (c.blocked), statusWoke/stripWoke, [Resume Session], NO Dismiss/Resume here, transcriptId/transcriptFile
+        // 27b) keep-dormant: one surface with the tab, bell icon (c.blocked), statusWoke/stripWoke, [Resume Session], NO Dismiss/Resume here, transcriptId/transcriptFile
         const dm27 = mountView("keep-dormant", { tabId: "tb1" });
         views27.push(dm27.view);
         const dmTree = dm27.view.render(dm27.cx);
         const dmIds = collectIds(dmTree);
         const dmTxt = collectText(dmTree).join(" ");
         const dmStrip = findById(dmTree, "dormant-status-strip")?.node;
-        assert.equal(nodeProps(dmStrip)?.bg, core.C().chrome, "27b: keep-dormant strip keeps c.chrome bg");
+        assert.equal(nodeProps(dmStrip)?.bg, undefined, "27b: keep-dormant strip shares the surface of its page");
+        assert.equal(nodeProps(dmTree)?.bg, core.C().canvas, "27b: keep-dormant page has the active tab's color");
         let foundBlockedBell = false;
         walkTree(dmStrip, (n) => {
           if (nodeTag(n) === "svg" && String(nodeProps(n)?.src || "").includes("bell")) {
@@ -3457,10 +3496,9 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         });
         assert.ok(foundBlockedBell, "27b: keep-dormant strip renders bell icon with c.blocked");
         assert.ok(dmTxt.includes(core.t("dormant.statusWoke")), "27b: keep-dormant renders dormant.statusWoke");
-        assert.ok(dmTxt.includes(core.t("dormant.stripWoke")), "27b: keep-dormant renders dormant.stripWoke");
         const dmPrimaryTxt = collectText(findById(dmTree, "dormant-resume-primary")?.node).join(" ");
         assert.ok(
-          dmPrimaryTxt.includes(core.t("dormant.resumeSession")),
+          dmPrimaryTxt.includes(core.t("common.resume")),
           "27b: keep-dormant primary button shows Resume Session"
         );
         assert.ok(!dmIds.includes("dormant-resume-keep"), "27b: keep-dormant omits Resume here when woke");
@@ -3469,8 +3507,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           "27b: keep-dormant omits Dismiss button"
         );
         assert.ok(
-          dmIds.includes("dormant-copy-sid") && dmTxt.includes("tx-v3-ab…"),
-          "27b: keep-dormant displays transcriptId copy button & truncated transcriptId"
+          dmIds.includes("dormant-copy-sid") && dmTxt.includes("tx-v3-abc"),
+          "27b: keep-dormant displays transcriptId copy button & the transcriptId"
         );
         clickElement(dmTree, "dormant-copy-sid");
         assert.equal(host.clipboard.at(-1), "tx-v3-abc", "27b: clicking dormant-copy-sid copies full transcriptId");
@@ -3524,7 +3562,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         views27.push(cm27Woke.view);
         const cmWokeTree = cm27Woke.view.render(cm27Woke.cx);
         const cmWokeIds = collectIds(cmWokeTree);
-        for (const tid of ["cm-grid-pin", "cm-grid-snooze", "cm-grid-settle", "cm-grid-mem"]) {
+        for (const tid of ["cm-pin-0", "cm-snooze-1", "cm-settle-2", "cm-mem-3"]) {
           assert.ok(cmWokeIds.includes(tid), `27d: triage button ${tid} preserved`);
         }
         const dismissIdx = cmWokeIds.findIndex((id) => id.startsWith("cm-dismiss-woke-"));
@@ -3605,7 +3643,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           `27e: keep-statusbar uses SessionView effectiveActivity instead of idle pane mask (got: ${sb27Text})`
         );
 
-        // keep-sidebar slimRow (mode="folder") renders c.indigo dot on effectiveActivity="awaiting_input"
+        // keep-sidebar slimRow (mode="folder") renders the indigo pill on effectiveActivity="awaiting_input"
         core.mutateState((d) => {
           d.sessions.tb1 = mkSessionView({
             ...d.sessions.tb1,
@@ -3628,14 +3666,14 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           new Map(),
           new Map()
         );
-        const slimDots = [];
+        const slimPills = [];
         (function walk(node) {
           if (!node || typeof node !== "object") return;
-          if ((nodeProps(node)?.bg ?? node?.props?.bg) === core.C().indigo) slimDots.push(node);
+          if ((nodeProps(node)?.bg ?? node?.props?.bg) === core.C().indigoSurface) slimPills.push(node);
           const chList = nodeChildren(node).length ? nodeChildren(node) : node?.children;
           if (Array.isArray(chList)) chList.forEach(walk);
         })(sb27Slim.view.slimRow(core.C(), slimResolved, core.getSettings(), "tb1", "folder", Date.now(), false));
-        assert.ok(slimDots.length > 0, "27f: slimRow awaiting_input dot uses c.indigo");
+        assert.ok(slimPills.length > 0, "27f: slimRow awaiting_input pill uses the indigo tone");
 
         console.log(
           "PASS (27): 4-Surface Session SSOT UI/UX contract (keep-header, keep-dormant, keep-details, keep-context-menu)"
@@ -3802,7 +3840,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         views28.push(cm28.view);
         const cmTree = cm28.view.render(cm28.cx);
         const cmIds = collectIds(cmTree);
-        for (const tid of ["cm-grid-pin", "cm-grid-snooze", "cm-grid-settle", "cm-grid-mem"]) {
+        for (const tid of ["cm-pin-0", "cm-snooze-1", "cm-settle-2", "cm-mem-3"]) {
           assert.ok(cmIds.includes(tid), `28c: triage button ${tid} preserved`);
         }
         const cmAwaitIdx = cmIds.findIndex((id) => id.startsWith("cm-await-children-"));
@@ -3857,8 +3895,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
   });
 
   for (const [agent, mode] of [
-    ["shell", "Native"],
-    ["claude", "Native"],
+    ["shell", "Shell"],
+    ["claude", "Keeps conversation"],
     ["pi", "HANDOFF.md"],
   ]) {
     test(`handoff source mode for ${agent}`, async () => {
@@ -3920,7 +3958,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         handoff.render().click("ho-harness-opt-shell");
         assertMode(toggle, "HANDOFF.md");
         handoff.render().click(toggle);
-        assertMode(source, "Native");
+        assertMode(source, "Keeps conversation");
       }
     });
   }
@@ -4073,11 +4111,36 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       assert.ok(khIds1.includes("ho-busy-wait"), "28a: renders Busy wait selector");
       assert.ok(khIds1.includes("ho-busy-now"), "28a: renders Busy snapshot-now selector");
       const khText1 = collectText(khTree1).join(" ");
+      assert.ok(khText1.includes(core.t("handoff.sourceSettle")), "28a: says what happens to this thread");
       assert.ok(
         !khText1.includes("Agent turn currently running"),
         "28a: deduplicates session_busy issue banner when Busy strip is shown"
       );
       assert.ok(khText1.includes("Queue switch"), "28a: default busy CTA is Queue switch");
+
+      // Caveats fold into one line; a problem that stops the switch stays open
+      const issuesBefore = kh28.view.preflight.issues;
+      const issue = (severity, code) => ({ severity, code, title: code, detail: "" });
+      const khTextWith = (issues) => {
+        kh28.view.preflight.issues = issues;
+        return collectText(kh28.view.render(kh28.cx)).join(" ");
+      };
+      const setUp = [issue("warn", "linux_linger_disabled"), issue("warn", "gh_auth_missing")];
+      const folded = khTextWith(setUp);
+      assert.ok(
+        folded.includes("You can switch now · 2 optional setup steps") && !folded.includes("gh auth login"),
+        "28a: caveats fold"
+      );
+      clickElement(kh28.view.render(kh28.cx), "ho-caveats");
+      assert.ok(khTextWith(setUp).includes("gh auth login"), "28a: the line opens to the commands");
+      clickElement(kh28.view.render(kh28.cx), "ho-caveats");
+      const mixed = khTextWith([issue("warn", "claude_cross_os_strip"), issue("block", "git_in_progress")]);
+      assert.ok(
+        mixed.includes("1 note") && !mixed.includes("You can switch now"),
+        "28a: nothing to set up for this one"
+      );
+      assert.ok(mixed.includes(core.t("handoff.issue.git_in_progress")), "28a: a blocking problem shows open");
+      kh28.view.preflight.issues = issuesBefore;
       clickElement(khTree1, "ho-busy-now");
       const khTreeNow = kh28.view.render(kh28.cx);
       assert.ok(
@@ -4403,10 +4466,9 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         collectIds(st28.view.renderSystemTab(core.C())).includes("set-card-handoff"),
         "28e: keep-settings System renders set-card-handoff"
       );
+      const storage28 = () => st28.view.renderStorageTab(core.C(), core.getSettings(), st28.cx);
       assert.ok(
-        collectIds(st28.view.renderStorageTab(core.C(), core.getSettings(), st28.cx)).includes(
-          "pc-handoff-mode-0-inherit"
-        ),
+        collectIds(storage28()).includes("pc-handoff-mode-0-inherit"),
         "28e: keep-settings Storage Project Rules renders per-project handoff override"
       );
 

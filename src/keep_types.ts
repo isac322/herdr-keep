@@ -103,30 +103,42 @@ export interface ThemePalette {
   isDark: boolean;
   canvas: Color;
   chrome: Color;
+  /** A page that holds groups of rows, one clear step from their `popover` fill in both themes. */
+  well: Color;
   surface: Color;
   background: Color;
   popover: Color;
   raised: Color;
   hover: Color;
-  hdrHover: Color;
+  /** A stored choice, with `accentText` label and icon, or the current item of a list. */
   selected: Color;
+  /** The track of a segmented control, and the fill of its chosen segment, with an `fg` label. */
+  segTrack: Color;
+  segOn: Color;
+  /** The fill of a chosen chip, tab or segment that stands on the page itself: quieter, as there is no track to beat. */
+  chosen: Color;
+  /** An unchosen segment under the pointer. */
+  segHover: Color;
   active: Color;
   btnBg: Color;
   inputBg: Color;
-  codeBg: Color;
   scrim: Color;
   rimTop: Color;
   floatEdge: Color;
-  shadowBacking: Color;
-  rowAlt: Color;
   border: Color;
   borderSubtle: Color;
   borderStrong: Color;
+  /** Dividers and card outlines drawn on `popover`; `borderSubtle` is for canvas and chrome. */
+  ruleOnPopover: Color;
   focusBorder: Color;
   input: Color;
+  /** The fill of a text field that sits on `chrome`, where `inputBg` would not show. */
+  inputOnChrome: Color;
   fg: Color;
   muted: Color;
   dim: Color;
+  /** Text and icon of a control that cannot be used now. `dim` is metadata. */
+  disabled: Color;
   accent: Color;
   accentText: Color;
   accentFg: Color;
@@ -134,32 +146,27 @@ export interface ThemePalette {
   accentBorder: Color;
   solid: Color;
   solidFg: Color;
+  /** The line of the open thread when the user picked the "Bar" selection indicator. */
   selRail: Color;
   working: Color;
   workingSurface: Color;
-  workingBorder: Color;
   blocked: Color;
   blockedSurface: Color;
   blockedBorder: Color;
   done: Color;
   doneSurface: Color;
-  doneBorder: Color;
   diffAdd: Color;
   diffDel: Color;
   error: Color;
   errorFg: Color;
   errorSurface: Color;
-  errorBorder: Color;
   violet: Color;
   violetSurface: Color;
   indigo: Color;
   indigoSurface: Color;
   indigoSoft: Color;
-  indigoBorder: Color;
   sleeping: Color;
   sleepingSurface: Color;
-  switchKnob: Color;
-  switchKnobOff: Color;
 }
 
 export interface ViewScope {

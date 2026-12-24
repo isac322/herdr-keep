@@ -1,17 +1,19 @@
 import { View, div, svg, image } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, home, layout } from "herdr";
+import { panes, props, run, layout, spaces } from "herdr";
 import type { Color } from "gpui-kit";
 import type { PaneInfo, Program } from "herdr";
 import {
   C,
   I,
   UI,
+  t,
   flexTruncateText,
   zedPill,
+  zedIconBtn,
   createViewScope,
-  zedInteractive,
+  shortFolder,
   zedListRow,
   zedHoverGroup,
   getQaFrameCollector,
@@ -40,12 +42,6 @@ function programIcon(prog: Program | null | undefined, size: number, color: Colo
   return prog.tint
     ? svg(prog.icon).w(size).h(size).flex_none().text_color(color)
     : image(prog.icon).w(size).h(size).flex_none();
-}
-
-function formatFolder(cwd: string | null | undefined): string {
-  if (!cwd) return "";
-  const h = home();
-  return cwd === h ? "~" : cwd.startsWith(`${h}/`) ? `~${cwd.slice(h.length)}` : cwd;
 }
 
 export default class KeepPane extends View {
@@ -77,32 +73,13 @@ export default class KeepPane extends View {
   paneBtn(
     c: ThemePalette,
     id: string,
-    iconPath: string,
+    icon: string,
     command: string,
     args: Record<string, unknown>,
-    opts: { label?: string; confirmRequired?: boolean } = {}
+    label: string,
+    confirmRequired = false
   ): Element {
-    return zedInteractive(
-      div()
-        .w(24)
-        .h(24)
-        .rounded(0)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(c.dim)
-        .hover((s) => s.bg(c.hover).text_color(c.fg))
-        .child(svg(iconPath).w(13).h(13)),
-      {
-        id,
-        role: "button",
-        label: opts.label || command,
-        requiresHover: true,
-        confirmRequired: Boolean(opts.confirmRequired),
-        stopProp: true,
-        onClick: () => run(command, args),
-      }
-    );
+    return zedIconBtn(c, { id, icon, tip: label, flush: true, confirmRequired, onClick: () => run(command, args) });
   }
 
   render(_cx: Context): Element {
@@ -119,6 +96,7 @@ export default class KeepPane extends View {
       const pic = programIcon(p.program, 14, c.dim);
       const st = p.status;
       const pane = p.pane;
+      const machine = spaces().find((sp) => sp.tabs?.some((tb) => tb.id === p.tab))?.machine ?? null;
       const isBottom = paneFrame(layout() as Record<string, any> | null)?.header?.position === "bottom";
       const headId = `pane-head-${pane}`;
       const hoverBtns =
@@ -130,7 +108,7 @@ export default class KeepPane extends View {
                 "mods/pane/split-right.svg",
                 "pane.split",
                 { direction: "right", pane },
-                { label: "Split right" }
+                t("pane.splitRight")
               ),
               this.paneBtn(
                 c,
@@ -138,7 +116,7 @@ export default class KeepPane extends View {
                 "mods/pane/split-down.svg",
                 "pane.split",
                 { direction: "down", pane },
-                { label: "Split down" }
+                t("pane.splitDown")
               ),
               this.paneBtn(
                 c,
@@ -146,23 +124,17 @@ export default class KeepPane extends View {
                 `mods/pane/${p.zoomed ? "unzoom" : "zoom"}.svg`,
                 "pane.zoom",
                 { pane },
-                { label: p.zoomed ? "Unzoom pane" : "Zoom pane" }
+                p.zoomed ? t("pane.unzoom") : t("pane.zoom")
               ),
-              this.paneBtn(
-                c,
-                `ph-x-${pane}`,
-                I("x"),
-                "pane.close",
-                { pane },
-                { label: "Close pane", confirmRequired: true }
-              ),
+              this.paneBtn(c, `ph-x-${pane}`, "x", "pane.close", { pane }, t("pane.close"), true),
             ])
           : null;
 
       return zedListRow(
         h_flex()
           .size_full()
-          .px(10)
+          .pl(UI.inset)
+          .pr(this.hovered ? 0 : UI.inset)
           .gap(8)
           .items_center()
           .bg(c.chrome)
@@ -170,15 +142,24 @@ export default class KeepPane extends View {
           .text_size(UI.fsSub)
           .when(Boolean(pic), (el) => el.child(pic!))
           .child(flexTruncateText(name, { size: UI.fsSub, weight: "medium", color: c.fg, flex: false, maxW: 260 }))
-          .child(flexTruncateText(formatFolder(p.cwd), { size: UI.fsSub, color: c.dim }))
+          .child(
+            h_flex()
+              .id(`pane-cwd-${pane}`)
+              .flex_1()
+              .min_w(0)
+              .when(Boolean(p.cwd), (el) => el.tooltip(p.cwd!))
+              .child(flexTruncateText(shortFolder(p.cwd, machine), { size: UI.fsSub, color: c.dim }))
+          )
           .when(st === "working", (el) =>
-            el.child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
+            el.child(svg(I("spinner")).size(UI.iconSm).flex_none().text_color(c.working).spin(900))
           )
           .when(st === "blocked", (el) =>
-            el.child(zedPill(c, { id: `pane-blocked-${pane}`, label: "Needs you", tone: "blocked" }))
+            el.child(zedPill(c, { id: `pane-blocked-${pane}`, label: t("sidebar.needsAttention"), tone: "blocked" }))
           )
           .when(st === "done", (el) => el.child(div().size(6).flex_none().rounded_full().bg(c.done)))
-          .when(this.hovered && Boolean(hoverBtns), (el) => el.children(hoverBtns!)),
+          .when(this.hovered && Boolean(hoverBtns), (el) =>
+            el.child(h_flex().flex_none().h_full().children(hoverBtns!))
+          ),
         {
           id: headId,
           label: name,

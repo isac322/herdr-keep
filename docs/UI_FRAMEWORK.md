@@ -11,9 +11,10 @@ Layer 1: src/keep_ui_sdk.ts   (13 headless primitives via definePrimitive: state
    createCodeEditor | createStepper
         |
 Layer 2: src/keep_ui.ts       (Option B GPUI adapters + QA node registration + single invoke path)
-   zedBtn / zedIconBtn / zedSwitch / zedSeg / zedStepper / zedInputBar / zedInputField / zedPill
-   zedInteractive / zedRailRow / zedTab / zedListRow / zedDisclosureHeader / zedVirtualList
-   zedReorderStrip / zedCodeEditor / zedMarkdownView / zedInlineEdit / zedScrollRegion
+   zedBtn / zedIconBtn / zedSwitch / zedSeg / zedStepper / zedInputBar / zedSearchBar / zedInputField / zedPill
+   zedMenuRow / zedMenuList / zedMenuSep / zedSectionHead / zedEmpty / zedCheckbox / zedConfirm / zedVRule
+   zedInteractive / zedRailRow / zedTab / zedTabStrip / zedListRow / zedDisclosureHeader / zedVirtualList
+   zedReorderStrip / zedCodeEditor / zedMarkdownView / zedScrollRegion
    zedPopupFrame / zedDialogFrame   +   zedHoverGroup / zedDisclosureBody / zedInertRegion / zedParentScope
         |
 Layer 3: mods/keep-*/main.ts  (bind scope in init, wrap render, import adapters via keep_core.ts)
@@ -22,6 +23,8 @@ Layer 3: mods/keep-*/main.ts  (bind scope in init, wrap render, import adapters 
 ### Adding or Extending Controls & Primitives
 - **In `mods/*`**: Initialize `this._scope = createViewScope(this, cx, { modName: "keep-*" })` in `init()` and release it in `close()`. Wrap the rendered element tree with `withFrameSnapshot(() => ..., this._scope)`.
 - **Explicit metadata**: Pass a unique `id` and non-empty `label`/`tip`/`tooltip` on every `zedIconBtn`, `zedBtn`, `zedSwitch` (`opts.label`), and interactive `zed*` wrapper. Use `zedParentScope(parentId, ...)` when nesting sub-actions inside a row/card.
+- **One accent line**: Only the text field with keyboard focus draws an accent line. `zedSeg`, `chosenLook`, `zedTab`, `activeRowLook` and `zedMenuRow` mark the chosen or active item with fill and label color; `zedSeg({ plain: true })` also drops the track, for a form where another control leads.
+- **Full bleed**: Controls in a bar are flush (`flush: true`): they fill its height and touch each other and its edges. `zedDlgFoot`, `zedDlgHead`, `zedNotice`, `zedTabStrip` and `zedSearchBar` take their end controls as an element or an array and add no padding around them. Only text keeps `UI.inset`. `zedDlgHead` and `zedDlgFoot` are `UI.modalBarH` tall; a popup passes `h: UI.dlgHeadH` or `h: UI.dlgFootH`.
 - **Single execution path**: User clicks/keys and QA `ui.instance.act` both execute `prim.invoke(action, payload, { source: "user" | "agent", allowConfirm, revealHover })`, keeping disabled/confirm/allow guards identical across humans and agents.
 - **New primitive skeleton** (only when none of the 13 primitives fit):
   ```ts

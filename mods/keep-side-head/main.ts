@@ -3,12 +3,10 @@ import { h_flex } from "gpui-base";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
+  UI,
   t,
   getSettings,
-  nextWaitingThread,
-  selectThread,
   stepThread,
-  zedBtn,
   toggleLeftSidebar,
   getSideAnim,
   isSidebarHidden,
@@ -16,6 +14,8 @@ import {
   buildShortcutMap,
   zedIconBtn,
   createViewScope,
+  frameShared,
+  renderNextWaitingPill,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -45,7 +45,6 @@ export default class KeepSideHead extends View {
       const quiet = Boolean(getSettings().uxQuietChrome);
       const sideOut = getSideAnim() !== "open";
       const padL = titlebarLeftPadding();
-      const { waiting, target } = nextWaitingThread();
       const shortcut = buildShortcutMap();
       const toggleKey = shortcut("keep-header.toggle_sidebar");
       const prevKey = shortcut("keep-header.prev_thread");
@@ -53,22 +52,29 @@ export default class KeepSideHead extends View {
       const toggleTip = toggleKey ? `${t("sideHead.toggleSidebar")} (${toggleKey})` : t("sideHead.toggleSidebar");
       const prevTip = prevKey ? `${t("sideHead.prevThread")} (${prevKey})` : t("sideHead.prevThread");
       const nextTip = nextKey ? `${t("sideHead.nextThread")} (${nextKey})` : t("sideHead.nextThread");
-      const waitingKey = shortcut("keep-header.next_waiting");
+      // The three buttons, the least space after them and the pill's own icon and padding.
+      const waitingRoom =
+        (Number(frameShared("keep.sideW")) || 312) -
+        padL -
+        UI.inset -
+        ((UI.icon + UI.inset * 2) * 3 + 4) -
+        (UI.iconSm + 18);
+      const waitingPill = sideOut ? null : renderNextWaitingPill(c, { id: "side-next-waiting", room: waitingRoom });
 
       return h_flex()
         .size_full()
         .pl(padL)
-        .pr(8)
+        .pr(UI.inset)
         .items_center()
         .justify_start()
         .bg(c.chrome)
         .overflow_hidden()
-        .gap(4)
         .child(
           zedIconBtn(c, {
             id: "side-toggle-btn",
             icon: "sidebar",
             tip: toggleTip,
+            flush: true,
             quiet,
             onClick: (_e, cx) => toggleLeftSidebar(cx),
           })
@@ -77,17 +83,17 @@ export default class KeepSideHead extends View {
           h_flex()
             .id("side-head-anim")
             .relative()
+            .h_full()
             .left(sideOut ? -14 : 0)
             .opacity(sideOut ? 0 : 1)
             .spring("left", { response: 200, damping: 0.92 })
             .transition("opacity", { duration: 140, easing: "ease-out" })
-            .gap(2)
-            .items_center()
             .child(
               zedIconBtn(c, {
                 id: "side-nav-back",
                 icon: "chevron-left",
                 tip: prevTip,
+                flush: true,
                 quiet,
                 onClick: () => stepThread(-1),
               })
@@ -97,24 +103,13 @@ export default class KeepSideHead extends View {
                 id: "side-nav-fwd",
                 icon: "chevron-right",
                 tip: nextTip,
+                flush: true,
                 quiet,
                 onClick: () => stepThread(1),
               })
             )
         )
-        .when(Boolean(target) && !sideOut, (el) =>
-          el.child(div().flex_1()).child(
-            zedBtn(c, {
-              id: "side-next-waiting",
-              icon: "arrow-down",
-              label: t("sideHead.nextWaiting", { n: waiting }),
-              tooltip: waitingKey ? `${t("sideHead.nextWaitingTip")} (${waitingKey})` : t("sideHead.nextWaitingTip"),
-              size: "xs",
-              variant: "ghost",
-              onClick: () => selectThread(target!),
-            })
-          )
-        );
+        .when(waitingPill !== null, (el) => el.child(div().flex_1().min_w(4)).child(waitingPill!));
     }, this._scope);
   }
 }

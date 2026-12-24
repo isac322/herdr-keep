@@ -7,8 +7,8 @@ use crate::domain::project::{
     canonical_project_identity, ProjectUpsertSpec,
 };
 use crate::domain::session::{
-    sanitize_preview_lines, validate_compound_resume_flags, SessionAggregate, SessionEffect,
-    SessionEvent, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
+    preview_tail, sanitize_preview_lines, validate_compound_resume_flags, SessionAggregate,
+    SessionEffect, SessionEvent, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
 };
 use crate::domain::settings::{
     main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
@@ -2687,17 +2687,17 @@ impl Hub {
                 Ok(json!({ "seq": seq, "session": view }))
             }
             DomainRequest::SessionPreview { tab_id, tail, .. } => {
-                let limit = tail.unwrap_or(14).clamp(1, 100);
+                let limit = tail.unwrap_or(DORMANT_PREVIEW_LINE_CAP).clamp(1, 100);
                 let maybe_sess = self
                     .store
                     .get_session(&tab_id)
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 let (lines, captured_at) = match maybe_sess {
                     Some((sess, _)) => match sess.snapshot() {
-                        Some(snap) => {
-                            let start = snap.preview_lines.len().saturating_sub(limit);
-                            (snap.preview_lines[start..].to_vec(), Some(snap.captured_at))
-                        }
+                        Some(snap) => (
+                            preview_tail(&snap.preview_lines, limit).to_vec(),
+                            Some(snap.captured_at),
+                        ),
                         None => (Vec::new(), None),
                     },
                     None => (Vec::new(), None),

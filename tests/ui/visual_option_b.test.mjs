@@ -41,29 +41,20 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
 
       const assertUnclippedShadows = (tree, label, expectedElevation = "dialog") => {
         let shadow2xlCount = 0;
-        let shadowMdCount = 0;
+        let shadowCount = 0;
         walkTree(tree, (n) => {
           const p = nodeProps(n) || {};
           const hasShadow =
             "shadow_2xl" in p || "shadow_xl" in p || "shadow_lg" in p || "shadow_md" in p || "shadow_sm" in p;
           if ("shadow_2xl" in p) shadow2xlCount++;
-          if ("shadow_md" in p) shadowMdCount++;
+          if (hasShadow) shadowCount++;
           assert.ok(
             !(hasShadow && "overflow_hidden" in p),
             `${label}: shadow_* must never share a div with overflow_hidden`
           );
         });
         if (expectedElevation === "popup") {
-          assert.equal(
-            shadow2xlCount,
-            0,
-            `${label}: compact native popup should not render oversized 3-tier shadow_2xl`
-          );
-          assert.equal(
-            shadowMdCount,
-            0,
-            `${label}: frameless square popup omits drop shadow (uses 1px floatEdge + rimTop)`
-          );
+          assert.equal(shadowCount, 0, `${label}: the host cuts a popup's shadow at its surface, so it has none`);
           let rootId = null;
           walkTree(tree, (n) => {
             if (!rootId && typeof nodeId(n) === "string") {
@@ -91,6 +82,68 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
       }
     }
   });
+  test("A scroll area marks its bottom edge only while content remains below", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { core, gpuiBaseMock } = drv;
+    const handle = gpuiBaseMock.ScrollHandle.new();
+    handle._mockViewportSize = { width: 100, height: 100 };
+    handle._mockContentSize = { width: 100, height: 300 };
+    const draw = () =>
+      core.zedScrollRegion(gpuiBaseMock.v_flex(), "cue", handle, {
+        trackScroll: true,
+        bar: "fill",
+        padY: 10,
+        children: [gpuiBaseMock.v_flex()],
+      });
+    const marked = (tree) => nodeChildren(tree).some((n) => nodeProps(n)?.border_color === core.C().borderStrong);
+    const overflowing = draw();
+    assert.ok(marked(overflowing), "200px remain below");
+    let notified = 0;
+    const cx = { notify: () => notified++ };
+    invokeHandler(overflowing, "size_change", { width: 100, height: 100 }, cx);
+    assert.equal(notified, 0, "no redraw while the cue stays right");
+    handle._mockOffset = { x: 0, y: 200 };
+    const atEnd = draw();
+    assert.ok(!marked(atEnd), "the end was reached");
+    assert.equal(nodeChildren(atEnd).length, 2, "the thumb stays while the content overflows");
+    const area = drv.findById(atEnd, "cue").node;
+    assert.equal(nodeProps(area).pt, undefined, "its own padding would let a list that fits scroll");
+    handle._mockOffset = { x: 0, y: 0 };
+    handle._mockContentSize = { width: 100, height: 100 };
+    invokeHandler(atEnd, "size_change", { width: 100, height: 100 }, cx);
+    assert.equal(notified, 1, "a region that starts to fit is drawn again");
+    assert.equal(nodeChildren(draw()).length, 1, "a list that fits has no thumb");
+    handle.release();
+  });
+
+  test("A tab's status glyph is the sidebar's mark for that state", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { core } = drv;
+    const c = core.C();
+    const look = (status, unread) => {
+      const inner = nodeChildren(core.activityGlyph(c, status, { unread }))[0];
+      return [nodeProps(inner).src?.split("/").pop(), nodeProps(inner).text_color];
+    };
+    assert.deepEqual(look("working", false), ["spinner.svg", c.working]);
+    assert.deepEqual(look("completed", true), ["circle-check-filled.svg", c.done], "unseen");
+    assert.deepEqual(look("completed", false), ["check.svg", c.dim], "seen");
+    for (const kind of Object.keys(core.ATTENTION_PILL)) {
+      const { icon, tone } = core.ATTENTION_PILL[kind];
+      assert.deepEqual(look(kind, false), [`${icon}.svg`, c[tone]], kind);
+    }
+  });
+
+  test("Sub-agent names share the room that is left", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { fairTextWidth } = drv.core;
+    assert.equal(fairTextWidth([100, 200, 300], 700, 132, 240), 240, "names that fit stay whole, up to the limit");
+    assert.equal(fairTextWidth([100, 230, 230], 460, 132, 240), 180, "a short name leaves its room to the long ones");
+    assert.equal(fairTextWidth([230, 230, 230], 300, 132, 240), 132, "a full strip scrolls instead of shrinking on");
+  });
+
   test("21: Option B 0px structure, 2px zedPill, input focus border & keep-pane", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -152,11 +205,14 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         const swEl = core.zedSwitch(c, "optb-sw", true, () => {}, { label: "Option B switch" });
         assert.ok("rounded_full" in nodeProps(swEl), "Option B: zedSwitch preserves rounded_full");
 
-        // 1b. zedInputBar, zedInputField & trackInputFocus Option B invariants
+        // 1b. zedInputBar, zedInputField & newTextInput Option B invariants
         const barCx = makeCx();
-        const barInput = core.trackInputFocus(gpuiBaseMock.InputState.new(barCx, {}), {
-          onFocus: () => {},
-        });
+        const barInput = core.newTextInput(
+          { placeholder: "p" },
+          {
+            onFocus: () => {},
+          }
+        );
         assert.equal(core.isInputFocused(barInput), false);
         const barUnfocused = core.zedInputBar(c, {
           id: "optb-bar",
@@ -166,14 +222,13 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           trailing: [null, false, gpuiKitMock.div().id("optb-trail")],
         });
         assert.equal(nodeProps(barUnfocused).rounded, 0, "zedInputBar uses 0px square corners");
-        assert.equal(nodeProps(barUnfocused).bg, c.inputBg, "unfocused zedInputBar uses tonal c.inputBg");
-        assert.ok("border_1" in nodeProps(barUnfocused), "standing zedInputBar draws a 1px border");
-        assert.equal(nodeProps(barUnfocused).border_color, c.border, "unfocused zedInputBar border uses c.border");
-        assert.equal("border_b" in nodeProps(barUnfocused), false, "unfocused zedInputBar omits bottom focus border");
+        assert.equal(nodeProps(barUnfocused).bg, c.inputBg, "zedInputBar is a tonal field");
+        const focusLine = (bar) => nodeChildren(bar).find((n) => nodeProps(n)?.border_b);
+        assert.equal(focusLine(barUnfocused), undefined, "a field at rest has no line");
         assert.ok(findById(barUnfocused, "optb-lead"), "zedInputBar renders leading slot");
         assert.ok(findById(barUnfocused, "optb-trail"), "zedInputBar renders truthy trailing items");
 
-        // A search icon belongs to the placeholder: in the box while it is empty, gone with text.
+        // The search icon stays while typing, so the text never jumps sideways.
         const searchBar = () =>
           core.zedInputBar(c, { id: "optb-search", input: barInput, cx: barCx, placeholderIcon: "search" });
         const [emptyIcon, ...emptyRest] = nodeChildren(searchBar());
@@ -187,14 +242,14 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal(focusCalls, 1, "pressing the search icon focuses the input");
         assert.equal(stopped, 1, "the press does not reach an ancestor that would take the focus");
         barInput.set_value("x");
-        assert.equal(nodeChildren(searchBar()).length, 1, "a search bar with text holds only the input");
+        assert.equal(nodeChildren(searchBar()).length, 2, "a search bar with text keeps its icon");
         barInput.set_value("");
 
         let notifyCount = 0;
         const focusCx = { ...makeCx(), notify: () => notifyCount++ };
         barInput.emit("focus", {}, focusCx);
-        assert.equal(core.isInputFocused(barInput), true, "trackInputFocus flips focused true on focus");
-        assert.equal(notifyCount, 1, "trackInputFocus notifies by default on focus");
+        assert.equal(core.isInputFocused(barInput), true, "newTextInput flips focused true on focus");
+        assert.equal(notifyCount, 1, "newTextInput notifies by default on focus");
         const barFocused = core.zedInputBar(c, {
           id: "optb-bar",
           input: barInput,
@@ -202,55 +257,50 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           focused: core.isInputFocused(barInput),
         });
         assert.equal(
-          nodeProps(barFocused).border_color,
+          nodeProps(focusLine(barFocused)).border_color,
           c.focusBorder,
-          "focused zedInputBar border takes c.focusBorder"
+          "focused zedInputBar draws the focus line"
         );
         barInput.emit("blur", {}, focusCx);
-        assert.equal(core.isInputFocused(barInput), false, "trackInputFocus flips focused false on blur");
-        assert.equal(notifyCount, 2, "trackInputFocus notifies by default on blur");
-        const barInvalid = core.zedInputBar(c, {
-          id: "optb-bar-err",
-          input: barInput,
-          cx: barCx,
-          invalid: true,
-        });
-        assert.ok("border_1" in nodeProps(barInvalid), "invalid zedInputBar keeps its 1px border");
-        assert.equal(nodeProps(barInvalid).bg, c.errorSurface, "invalid zedInputBar uses errorSurface bg");
-        assert.equal(nodeProps(barInvalid).border_color, c.error, "invalid zedInputBar sets error border_color");
+        assert.equal(core.isInputFocused(barInput), false, "newTextInput flips focused false on blur");
+        assert.equal(notifyCount, 2, "newTextInput notifies by default on blur");
+        const invalidBar = (focused) =>
+          core.zedInputBar(c, { id: "optb-bar-err", input: barInput, cx: barCx, invalid: true, focused });
+        assert.equal(nodeProps(invalidBar(false)).bg, c.errorSurface, "invalid zedInputBar uses errorSurface bg");
+        assert.equal(focusLine(invalidBar(false)), undefined, "an invalid field without the keyboard has no line");
+        assert.equal(nodeProps(focusLine(invalidBar(true))).border_color, c.error);
         barInput.release();
 
-        const silentInput = core.trackInputFocus(gpuiBaseMock.InputState.new(barCx, {}), { notify: false });
+        const silentInput = core.newTextInput({ placeholder: "p" }, { notify: false });
         let silentNotified = 0;
         const silentCx = { ...makeCx(), notify: () => silentNotified++ };
         silentInput.emit("focus", {}, silentCx);
-        assert.equal(silentNotified, 0, "trackInputFocus({ notify: false }) suppresses cx.notify()");
+        assert.equal(silentNotified, 0, "newTextInput({ notify: false }) suppresses cx.notify()");
         const fieldDefault = core.zedInputField(c, silentInput, silentCx, {
           focused: core.isInputFocused(silentInput),
         });
         assert.equal(nodeProps(fieldDefault).rounded, 0, "zedInputField uses rounded(0)");
-        assert.equal(nodeProps(fieldDefault).bg, c.inputBg, "zedInputField uses tonal c.inputBg");
-        assert.ok("border_1" in nodeProps(fieldDefault), "standing zedInputField draws a 1px border");
+        assert.equal(nodeProps(fieldDefault).bg, c.inputBg, "zedInputField is a tonal field");
         assert.equal(
-          nodeProps(fieldDefault).border_color,
+          nodeProps(focusLine(fieldDefault)).border_color,
           c.focusBorder,
-          "focused standing zedInputField takes the focus border color"
+          "focused zedInputField draws the focus line"
         );
-        const fieldIdle = core.zedInputField(c, silentInput, silentCx, { focused: false });
-        assert.equal(nodeProps(fieldIdle).border_color, c.border, "unfocused standing zedInputField uses c.border");
         const fieldQuietFocused = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: true });
-        assert.equal(nodeProps(fieldQuietFocused).border_b, 2, "focused quiet zedInputField keeps the 2px bottom line");
-        // Z: dialog bars sit on the overlay rung of the size ladder with no fill; the foot is separated
-        // by a 1px top border and its actions are flush (full bar height, touching the right edge).
+        assert.ok(focusLine(fieldQuietFocused), "focused quiet zedInputField keeps the 2px bottom line");
+        // Z: dialog bars share one height, taller than the bars of a popup, with no fill; the foot is separated
+        // by a 1px top border and its buttons fill it up to the right edge.
         const head = core.zedDlgHead(c, { title: "Z", onClose: () => {} });
-        assert.equal(nodeProps(head).h, core.UI.dlgHeadH, "zedDlgHead uses the overlay bar height");
+        assert.equal(nodeProps(head).h, core.UI.modalBarH, "zedDlgHead uses the dialog bar height");
         assert.equal("bg" in nodeProps(head), false, "zedDlgHead has no fill");
         const footBtn = core.zedBtn(c, { id: "z-foot-ok", label: "OK", flush: true });
         const foot = core.zedDlgFoot(c, { rightEl: footBtn });
-        assert.equal(nodeProps(foot).h, core.UI.dlgFootH, "zedDlgFoot uses the overlay bar height");
+        assert.equal(nodeProps(foot).h, core.UI.modalBarH, "zedDlgFoot uses the dialog bar height");
         assert.equal("bg" in nodeProps(foot), false, "zedDlgFoot has no fill");
         assert.equal(nodeProps(foot).border_t, 1, "zedDlgFoot draws a 1px top border");
-        assert.ok("h_full" in nodeProps(footBtn), "flush foot button fills the bar height");
+        assert.equal(nodeProps(foot).pl, core.UI.inset, "foot text keeps the dialog inset");
+        assert.ok(!nodeProps(foot).px && !nodeProps(foot).pr, "foot buttons touch the right edge");
+        assert.ok("h_full" in nodeProps(footBtn), "foot buttons fill the foot");
         assert.equal(
           nodeProps(core.zedBtn(c, { id: "z-xs", label: "x", size: "xs" })).h,
           core.UI.btnSmH,
@@ -262,7 +312,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.ok(core.UI.dlgHeadH > core.UI.ctlH, "overlay bars stay taller than the controls inside them");
         const fieldQuiet = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: false });
         assert.equal(nodeProps(fieldQuiet).bg, "#00000000", "quiet unfocused zedInputField uses transparent bg");
-        assert.equal("border_b" in nodeProps(fieldQuiet), false, "quiet unfocused zedInputField omits border_b");
+        assert.equal(nodeChildren(fieldQuiet).length, 1, "an unfocused quiet zedInputField has no line");
         silentInput.release();
 
         // 2. zedPopupFrame uses 0px corners, border_1, and top rim highlight (in all popup mods)
@@ -281,25 +331,13 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           view.close?.();
         }
 
-        // 3. keep-new-project checkbox uses 0px corners; scratch pill in keep-new-thread uses rounded(2)
+        // 3. keep-new-project checkbox uses 0px corners
         const { view: npOptBView, cx: npOptBCx } = mountView("keep-new-project", {});
         const npOptBTree = npOptBView.render(npOptBCx);
         const chkRow = findById(npOptBTree, "np-open-tab")?.node;
         const chkBox = nodeChildren(chkRow)?.[0];
         assert.equal(nodeProps(chkBox)?.rounded, 0, "Option B: np-open-tab checkbox uses rounded(0)");
         npOptBView.close?.();
-
-        const { view: ntOptBView, cx: ntOptBCx } = mountView("keep-new-thread", {});
-        const ntOptBTree = ntOptBView.render(ntOptBCx);
-        let scratchPillRounded = null;
-        walkTree(ntOptBTree, (n) => {
-          const txt = collectText(n).join("");
-          if (txt === core.t("newThread.scratchPill") && nodeProps(n)?.rounded === 2) {
-            scratchPillRounded = nodeProps(n).rounded;
-          }
-        });
-        assert.equal(scratchPillRounded, 2, "Option B: keep-new-thread scratch tag uses zedPill rounded(2)");
-        ntOptBView.close?.();
 
         // 4. keep-header state track & winControls use 0px; startRename focuses hdr-rename-wrap with border_b(2)
         const savedWin = host.window;
@@ -320,26 +358,15 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           "Option B: hdr-win-max rounded(0)"
         );
         hdrOptBView.startRename(savedFocused.tab || "tb1", hdrOptBCx);
-        const hdrRenameWrap = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
-        assert.equal(
-          nodeProps(hdrRenameWrap)?.border_color,
-          c.focusBorder,
-          "Option B: hdr-rename-wrap takes the focus border color via trackInputFocus"
-        );
+        const renameLine = () => {
+          const wrap = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
+          return nodeChildren(wrap).find((n) => nodeProps(n)?.border_b === 2);
+        };
+        assert.equal(nodeProps(renameLine())?.border_color, c.focusBorder, "the title field opens with the focus line");
         hdrOptBView._renameInput.emit("blur", {}, hdrOptBCx);
-        const hdrRenameBlurred = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
-        assert.equal(
-          nodeProps(hdrRenameBlurred)?.border_color,
-          c.border,
-          "Option B: blurring hdr-rename-wrap returns its border to c.border via trackInputFocus"
-        );
+        assert.equal(renameLine(), undefined, "blurring the title field removes its focus line");
         hdrOptBView._renameInput.emit("focus", {}, hdrOptBCx);
-        const hdrRenameRefocused = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
-        assert.equal(
-          nodeProps(hdrRenameRefocused)?.border_color,
-          c.focusBorder,
-          "Option B: refocusing hdr-rename-wrap restores the focus border color via trackInputFocus"
-        );
+        assert.ok(renameLine(), "refocusing the title field brings the focus line back");
         hdrOptBView.close?.();
         host.window = savedWin;
 
@@ -405,11 +432,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal(nodeProps(wokePill)?.rounded, 2, "Option B: woke badge uses zedPill rounded(2)");
         const attnSettleBtn = findById(sbOptBTree, "ra-attn-stl-tb2")?.node;
         assert.ok(attnSettleBtn, "Needs Attention renders ra-attn-stl-tb2");
-        assert.equal(
-          nodeProps(attnSettleBtn)?.rounded,
-          undefined,
-          "Option B: Needs Attention Settle action button stays 0px square"
-        );
+        assert.equal(nodeProps(attnSettleBtn)?.rounded, 2, "Option B: Needs Attention Settle action is a zedPill");
         sbOptBView.close?.();
 
         // 5c. Working / urgent threads with preserved TimerExpired wake mask woke pill & blocked highlight (1A)
@@ -465,8 +488,8 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           "working thread with wake does not paint blockedSurface highlight"
         );
         assert.ok(
-          collectText(findById(sbPriorityTree, "th-item-tb2")?.node).includes("Approve"),
-          "pending_approval thread with wake renders Approve badge"
+          collectText(findById(sbPriorityTree, "th-item-tb2")?.node).some((v) => v.startsWith("Needs approval")),
+          "pending_approval thread with wake renders the approval badge"
         );
         sbPriorityView.close?.();
 
@@ -491,8 +514,8 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           "failed thread with wake shows Fail instead of woke pill"
         );
         assert.ok(
-          collectText(findById(sbFailTree, "th-item-tb2")?.node).includes("Fail"),
-          "failed thread with wake renders Fail badge"
+          collectText(findById(sbFailTree, "th-item-tb2")?.node).some((v) => v.startsWith("Failed")),
+          "failed thread with wake renders Failed badge"
         );
         sbFailView.close?.();
         host.focused = savedFocused5c;
@@ -515,7 +538,10 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         const { view: cmThView, cx: cmThCx } = mountView("keep-context-menu", { tabId: "t1" });
         cmThView.startThreadRename(cmThCx);
         const renameBar = findById(cmThView.render(cmThCx), "cm-thread-rename-bar")?.node;
-        assert.equal(nodeProps(renameBar)?.border_b, 2, "Option B: cm-thread-rename-bar uses 2px bottom focus border");
+        assert.ok(
+          nodeChildren(renameBar).some((n) => nodeProps(n)?.border_b === 2 && "absolute" in nodeProps(n)),
+          "Option B: cm-thread-rename-bar draws its 2px focus line as an overlay"
+        );
         assert.equal(
           "border_1" in (nodeProps(renameBar) || {}),
           false,

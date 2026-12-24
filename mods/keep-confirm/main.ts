@@ -1,11 +1,8 @@
-import { View, div } from "gpui-kit";
+import { View } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { props } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
-  UI,
   t,
   createViewScope,
   normalizeKey,
@@ -13,17 +10,15 @@ import {
   settleThread,
   archiveThread,
   deleteThread,
+  killChild,
   removeProject,
   removeUnifiedProject,
-  getScopeSettings,
-  updateScopeSettings,
-  DEFAULT_WORKTREE_CLEANUP,
-  zedBtn,
-  zedDlgHead,
-  zedDlgFoot,
+  applyScopeEdit,
+  zedConfirm,
   zedDialogFrame,
   safeCloseOverlay,
   withFrameSnapshot,
+  overlayProps,
 } from "../../src/keep_core.ts";
 
 export default class KeepConfirm extends View {
@@ -32,20 +27,8 @@ export default class KeepConfirm extends View {
   _props!: Record<string, any>;
   handle!: FocusHandle;
 
-  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
-    const live = props();
-    if (live && typeof live === "object") {
-      this._props =
-        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
-          ? { ...live, overlay: fallback.overlay }
-          : live;
-      return this._props;
-    }
-    if (fallback && typeof fallback === "object") {
-      this._props = { ...fallback };
-      return this._props;
-    }
-    return this._props || {};
+  private liveProps(initial?: Record<string, any> | null): Record<string, any> {
+    return overlayProps(this, initial);
   }
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
@@ -110,11 +93,12 @@ export default class KeepConfirm extends View {
       return;
     }
     safeCloseOverlay(this.liveProps().overlay);
-    if (action.type === "worktreeKeepNever") {
-      // Settings asked before turning worktree protection off: write it to the scope it was edited in.
-      const scope = typeof action.scope === "string" ? action.scope : null;
-      const wc = getScopeSettings(scope).worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-      updateScopeSettings(scope, { worktreeCleanup: { ...wc, worktreeKeepWhen: "never" } });
+    if (action.type === "stopChild" && action.tabId && action.address) {
+      void killChild(action.tabId, action.address);
+      return;
+    }
+    if (action.type === "scopeEdit") {
+      applyScopeEdit(action.scope, action.edit);
       return;
     }
     if (action.type === "unpin" && action.tabId) unpinThread(action.tabId, true);
@@ -150,6 +134,7 @@ export default class KeepConfirm extends View {
         id: "keep-confirm-card",
         width: hasSecondary ? 480 : 420,
         modal: true,
+        centered: true,
         onClose: () => {
           if (!this._submitting) safeCloseOverlay(this.liveProps().overlay);
         },
@@ -157,78 +142,24 @@ export default class KeepConfirm extends View {
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
           if (nk.key === "escape" && nk.unmodified && !this._submitting) safeCloseOverlay(this.liveProps().overlay);
-          else if (nk.key === "enter" && nk.unmodified) triggerConfirm(c2);
+          // A held Enter that opened this dialog must not also answer it.
+          else if (nk.key === "enter" && nk.unmodified && !ev.is_held) triggerConfirm(c2);
         },
-        child: v_flex()
-          .w_full()
-          .bg(c.popover)
-          .overflow_hidden()
-          .child(
-            zedDlgHead(c, {
-              icon: p.destructive ? "alert-triangle" : "info",
-              iconColor: p.destructive ? c.error : c.muted,
-              title: p.title || t("confirm.defaultTitle"),
-              onClose: () => {
-                if (!this._submitting) safeCloseOverlay(this.liveProps().overlay);
-              },
-              closeId: "confirm-close",
-            })
-          )
-          .child(
-            div()
-              .px(12)
-              .pt(8)
-              .pb(16)
-              .text_size(UI.fsBody)
-              .text_color(c.muted)
-              .child(p.message || t("confirm.defaultMsg"))
-          )
-          .child(
-            zedDlgFoot(c, {
-              rightEl: h_flex()
-                .h_full()
-                .p(0)
-                .gap(0)
-                .items_center()
-                .child(
-                  zedBtn(c, {
-                    id: "confirm-cancel",
-                    label: p.cancelLabel || t("common.cancel"),
-                    variant: "ghost",
-                    flush: true,
-                    minW: 64,
-                    disabled: this._submitting,
-                    onClick: () => safeCloseOverlay(this.liveProps().overlay),
-                  })
-                )
-                .when(hasSecondary, (el) =>
-                  el.child(
-                    zedBtn(c, {
-                      id: "confirm-secondary",
-                      label: p.secondaryLabel,
-                      variant: p.secondaryVariant || "default",
-                      flush: true,
-                      minW: 64,
-                      disabled: this._submitting,
-                      onClick: (_e, c2) => triggerSecondary(c2),
-                    })
-                  )
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "confirm-ok",
-                    label: p.confirmLabel || t("common.confirm"),
-                    kbd: this._submitting ? null : "↵",
-                    variant: p.destructive ? "danger" : "primary",
-                    flush: true,
-                    minW: 64,
-                    disabled: this._submitting,
-                    confirmRequired: Boolean(p.destructive),
-                    onClick: (_e, c2) => triggerConfirm(c2),
-                  })
-                ),
-            })
-          ),
+        child: zedConfirm(c, {
+          title: p.title || t("confirm.defaultTitle"),
+          subject: p.subject,
+          message: p.message || t("confirm.defaultMsg"),
+          note: p.note,
+          confirmLabel: p.confirmLabel || t("common.confirm"),
+          cancelLabel: p.cancelLabel,
+          destructive: Boolean(p.destructive),
+          busy: this._submitting,
+          secondary: hasSecondary
+            ? { label: p.secondaryLabel, variant: p.secondaryVariant, onClick: triggerSecondary }
+            : null,
+          onConfirm: triggerConfirm,
+          onCancel: () => safeCloseOverlay(this.liveProps().overlay),
+        }),
       });
     }, this._scope);
   }

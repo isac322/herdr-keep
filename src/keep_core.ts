@@ -2,8 +2,9 @@
 // Authoritative copy: src/keep_core.js (synced into each mods/keep-* folder by scripts/install.py).
 
 import { div, svg, image } from "gpui-kit";
-import type { Color, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import type { Color, Context, Element, FocusHandle } from "gpui-kit";
+import { v_flex, h_flex, Popup } from "gpui-base";
+import type { ScrollHandle } from "gpui-base";
 import * as fs from "fs/promises";
 import { MESSAGES, SUPPORTED_LOCALES, normalizeLocale } from "./keep_i18n.ts";
 import {
@@ -123,6 +124,7 @@ import {
   I,
   hostUiFontSize,
   hostCodeFont,
+  hostTerminalLook,
   UI,
   getHerdrHostLanguage,
   getLanguageSetting,
@@ -154,18 +156,25 @@ import {
   zedHoverGroup,
   zedDisclosureBody,
   zedScrollRegion,
+  zedScrollThumb,
   zedInteractive,
   zedTab,
+  zedTabStrip,
   zedListRow,
   zedDisclosureHeader,
   zedVirtualList,
   zedReorderStrip,
   zedCodeEditor,
   zedMarkdownView,
-  zedInlineEdit,
+  zedNotice,
+  attentionPill,
+  ATTENTION_PILL,
+  machineIcon,
+  fairTextWidth,
+  codeLineH,
   AsyncLoader,
   normalizeKey,
-  trackInputFocus,
+  newTextInput,
   keepKeyboardAfterPress,
   clearFocusedField,
   onInputChange,
@@ -187,8 +196,29 @@ import {
   formatBindingLabel,
   formatBindingCountLabel,
   renderHostPill,
+  localHostTooltip,
+  machineTone,
+  activityGlyph,
+  handoffIssueText,
+  ACTION_ICON,
+  zedMenuRow,
+  activeRowLook,
+  zedMenuList,
+  zedMenuSep,
+  zedVRule,
+  zedSearchBar,
+  zedSectionHead,
+  zedEmpty,
+  zedCheckbox,
+  zedTile,
+  branchMark,
+  zedConfirm,
+  zedFocusOrder,
+  listCursorIndex,
+  createPlaceholderSync,
+  editorSyntaxColors,
   zedKbd,
-  zedColHead,
+  raiseHangul,
   zedDlgHead,
   zedDlgFoot,
   zedFloatCard,
@@ -197,6 +227,7 @@ import {
   bindPopupEscapeKey,
   zedSwitch,
   zedSeg,
+  chosenLook,
   zedStepper,
   SIDEBAR_MOTION,
   planSidebarMotion,
@@ -273,6 +304,7 @@ export {
   I,
   hostUiFontSize,
   hostCodeFont,
+  hostTerminalLook,
   UI,
   getHerdrHostLanguage,
   getLanguageSetting,
@@ -299,15 +331,22 @@ export {
   zedHoverGroup,
   zedDisclosureBody,
   zedScrollRegion,
+  zedScrollThumb,
   zedInteractive,
   zedTab,
+  zedTabStrip,
   zedListRow,
   zedDisclosureHeader,
   zedVirtualList,
   zedReorderStrip,
   zedCodeEditor,
   zedMarkdownView,
-  zedInlineEdit,
+  zedNotice,
+  attentionPill,
+  ATTENTION_PILL,
+  machineIcon,
+  fairTextWidth,
+  codeLineH,
   definePrimitive,
   createAction,
   createToggle,
@@ -326,7 +365,7 @@ export {
   normalizeKey,
   keepKeyboardAfterPress,
   clearFocusedField,
-  trackInputFocus,
+  newTextInput,
   onInputChange,
   setInputFocusTracked,
   isInputFocused,
@@ -346,8 +385,29 @@ export {
   formatBindingLabel,
   formatBindingCountLabel,
   renderHostPill,
+  localHostTooltip,
+  machineTone,
+  activityGlyph,
+  handoffIssueText,
+  ACTION_ICON,
+  zedMenuRow,
+  activeRowLook,
+  zedMenuList,
+  zedMenuSep,
+  zedVRule,
+  zedSearchBar,
+  zedSectionHead,
+  zedEmpty,
+  zedCheckbox,
+  zedTile,
+  branchMark,
+  zedConfirm,
+  zedFocusOrder,
+  listCursorIndex,
+  createPlaceholderSync,
+  editorSyntaxColors,
   zedKbd,
-  zedColHead,
+  raiseHangul,
   zedDlgHead,
   zedDlgFoot,
   zedFloatCard,
@@ -356,6 +416,7 @@ export {
   bindPopupEscapeKey,
   zedSwitch,
   zedSeg,
+  chosenLook,
   zedStepper,
   SIDEBAR_MOTION,
   planSidebarMotion,
@@ -372,6 +433,7 @@ import {
   agents as _rawAgents,
   terminals as _rawTerminals,
   focused as _rawFocused,
+  props as hostProps,
   machines as _rawMachines,
   layout as _rawLayout,
   window as _rawHostWindow,
@@ -516,9 +578,10 @@ export function titlebarLeftPadding(): number {
   const lights = root?.traffic_lights || root?.root?.traffic_lights;
   if (w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && Array.isArray(lights)) {
     // Round up: the padding is a lower bound that must clear the buttons once zoomed back.
-    return Math.max(8, Math.ceil((lights[0] + 64) / hostZoom()));
+    return Math.ceil((lights[0] + 64) / hostZoom());
   }
-  return 8;
+  // The first button is flush with the window's edge.
+  return 0;
 }
 
 export function formatStroke(stroke: unknown, mac = isMacPlatform()): string {
@@ -804,6 +867,18 @@ export function openPrsDialog(props: Record<string, any> = {}): string {
   });
 }
 
+/** Opens the archive, filtered by `props.query` when given. */
+export function openArchiveDialog(props: Record<string, any> = {}): string {
+  return openOverlay({
+    mod: "keep-archive",
+    kind: "dialog",
+    frame: "none",
+    width: 1,
+    height: 1,
+    props,
+  });
+}
+
 /** The machine switcher in the status bar; its press and its popup must agree on this id to toggle. */
 export const HANDOFF_TRIGGER_ID = "hdr-handoff-btn";
 
@@ -817,10 +892,28 @@ export function openHandoffPopup(
     pressState,
     fromShortcut,
     mod: "keep-handoff",
-    width: 268,
+    width: 320,
     side: "above",
     props,
   });
+}
+
+/**
+ * The props an overlay's view was opened with, kept in `view._props`. `init` passes its argument.
+ * The host's `props()` answers for the copy it is calling: in a task, a timer or after an `await`
+ * that can be another mod, so it is read only in `init` and `render`.
+ */
+export function overlayProps(
+  view: { _props?: Record<string, any> },
+  initial?: Record<string, any> | null
+): Record<string, any> {
+  if (!view._props || initial || getActiveFrameSnapshot()) {
+    const live = hostProps();
+    if (live && typeof live === "object") {
+      view._props = initial?.overlay && !live.overlay ? { ...live, overlay: initial.overlay } : live;
+    } else if (initial) view._props = { ...initial };
+  }
+  return view._props || {};
 }
 
 export function openConfirmDialog(props: Record<string, any> = {}): string {
@@ -1429,6 +1522,422 @@ export function partitionMachineLauncherAgents(entries: readonly ResolvedMachine
   return { pinned, more, installed };
 }
 
+/** The "no agent" choice of the launchers. */
+export function shellAgentDef(c: ThemePalette): AgentDef {
+  return { id: "shell", name: t("newThread.shell"), icon: I("terminal"), tint: true, color: c.muted };
+}
+
+/** Rows of `renderAgentMenu` in keyboard order. */
+export function agentMenuKeys(agents: readonly AgentDef[]): string[] {
+  return [...agents.map((a) => a.id), "shell"];
+}
+
+export function renderAgentMenu(
+  c: ThemePalette,
+  {
+    idPrefix,
+    agents,
+    current,
+    cursor,
+    shortcut,
+    scrollId,
+    scroll,
+    maxH,
+    onPick,
+  }: {
+    idPrefix: string;
+    agents: readonly AgentDef[];
+    current: string;
+    /** Key under the arrow keys, see `agentMenuKeys`. */
+    cursor: string | null;
+    shortcut: (id: string) => string | null;
+    scrollId: string;
+    scroll: ScrollHandle | null;
+    maxH: number;
+    onPick: (id: string, cx: Context) => void;
+  }
+): Element {
+  const row = (a: AgentDef): Element =>
+    zedMenuRow(c, {
+      id: `${idPrefix}-${a.id}`,
+      label: a.name,
+      selectable: true,
+      icon: renderAgentIcon(a, UI.icon, { c }),
+      trailing: shortcut(a.id),
+      cursor: cursor === a.id,
+      current: current === a.id,
+      onClick: (_e, cx) => onPick(a.id, cx),
+    });
+  const rows = agents.map(row);
+  const shell = row(shellAgentDef(c));
+  if (rows.length === 0) return zedMenuList([shell]);
+  const room = Math.max(UI.listRowH * 2, maxH - 2 * UI.menuPadY - UI.listRowH - 5);
+  const list = v_flex()
+    .w_full()
+    .flex_none()
+    .when(rows.length * UI.listRowH > room, (el) => el.h(room));
+  return zedMenuList([
+    zedScrollRegion(list, scrollId, scroll, { trackScroll: true, bar: "fit", children: rows }),
+    zedMenuSep(c),
+    shell,
+  ]);
+}
+
+/** One-click agent chips in a launch bar, at most. */
+const LAUNCH_CHIP_LIMIT = 5;
+/** A chip around its name: the inset + 14px icon + 6 + name + the inset. */
+const LAUNCH_CHIP_PAD_W = 2 * UI.inset + 20;
+const LAUNCH_START_W = 92;
+/** The agent menu button without a name: its icon between two insets. */
+const LAUNCH_MENU_W = 2 * UI.inset + UI.icon;
+/** What the menu button grows by when it names the chosen agent. */
+const LAUNCH_NAMED_MENU_W = 119;
+/** Height of `renderLaunchBar`: two rows of flush controls. */
+export const LAUNCH_BAR_H = 2 * UI.modalBarH;
+
+/**
+ * Agents of a launch bar `width` wide. Chips are the first ones that fit with their full names; the menu
+ * holds only the others. When the chosen agent has no chip, the menu button names it and takes its room.
+ * With room for one chip or none, the button alone is the control: a dropdown.
+ * The menu never hides a single choice: beside Shell it holds at least one agent.
+ * `complete`: every choice is a chip, Shell included, so there is no menu.
+ */
+export function splitLaunchAgents(
+  agents: readonly AgentDef[],
+  current: string,
+  width: number
+): { chips: readonly AgentDef[]; menu: readonly AgentDef[]; complete: boolean } {
+  const chipW = (a: AgentDef): number => LAUNCH_CHIP_PAD_W + estimateTextW(a.name, UI.fsControl) * 1.05;
+  if (agents.length <= LAUNCH_CHIP_LIMIT) {
+    const every = [...agents, shellAgentDef(C())];
+    // The last chip's own padding keeps its name clear of Start.
+    const stripW = every.reduce((w, a) => w + chipW(a), 0);
+    if (stripW <= width - LAUNCH_START_W) return { chips: every, menu: [], complete: true };
+  }
+  const all = agents.slice(0, Math.min(LAUNCH_CHIP_LIMIT, agents.length - 1));
+  const fitting = (room: number): readonly AgentDef[] => {
+    let left = room;
+    const end = all.findIndex((a) => {
+      left -= chipW(a);
+      return left < 0;
+    });
+    return end < 0 ? all : all.slice(0, end);
+  };
+  const room = width - LAUNCH_START_W - LAUNCH_MENU_W;
+  let chips = fitting(room);
+  if (!chips.some((a) => a.id === current)) chips = fitting(room - LAUNCH_NAMED_MENU_W);
+  if (chips.length < 2) chips = [];
+  return { chips, menu: agents.filter((a) => !chips.includes(a)), complete: false };
+}
+
+/**
+ * The controls that start a thread, the same in New thread and on Project home. First row: which checkout,
+ * then `where`. Second row: which agent, then Start. Nothing in either row moves Start.
+ */
+export function renderLaunchBar(
+  c: ThemePalette,
+  {
+    id,
+    mode,
+    modeEnabled,
+    modeHint,
+    onMode,
+    where,
+    chips,
+    complete,
+    agent,
+    shortcut,
+    nextHint = null,
+    menuHint,
+    menuOpen,
+    onMenu,
+    menuAnchor,
+    menu,
+    onAgent,
+    enabled = true,
+    startLabel,
+    busy,
+    canStart,
+    onStart,
+  }: {
+    /** Prefix of the ids: `-mode`, `-chip-<agent>`, `-agent-toggle`, `-start`. */
+    id: string;
+    mode: "local" | "worktree";
+    modeEnabled: boolean;
+    /** What the choice means, or why there is none. */
+    modeHint: string;
+    onMode: (mode: "local" | "worktree", cx: Context) => void;
+    where: ReadonlyArray<Element | null>;
+    chips: readonly AgentDef[];
+    complete: boolean;
+    agent: AgentDef;
+    shortcut: (id: string) => string | null;
+    /** How to reach the next agent, for the tooltips. */
+    nextHint?: string | null;
+    menuHint: string;
+    menuOpen: boolean;
+    onMenu: (cx: Context) => void;
+    menuAnchor: "top_left" | "top_right" | "bottom_right";
+    /** The open menu, else null. */
+    menu: Element | null;
+    onAgent: (id: string, cx: Context) => void;
+    enabled?: boolean;
+    startLabel: string;
+    busy: boolean;
+    canStart: boolean;
+    onStart: (cx: Context) => void;
+  }
+): Element {
+  const chip = (def: AgentDef): Element => {
+    const on = def.id === agent.id;
+    const key = shortcut(def.id);
+    return zedTab(
+      h_flex()
+        .flex_none()
+        .h_full()
+        .px(UI.inset)
+        .gap(6)
+        .items_center()
+        .relative()
+        .when(on, (el) => chosenLook(c, el, enabled))
+        .hover((sh) => {
+          if (!on && enabled) sh.bg(c.segHover);
+        })
+        .tooltip([key ? t("common.withKey", { name: def.name, key }) : def.name, nextHint].filter(Boolean).join(" · "))
+        .child(
+          div()
+            .flex_none()
+            .child(renderAgentIcon(on && def.id === "shell" ? { ...def, color: c.fg } : def, UI.icon, { c }))
+        )
+        .child(
+          flexTruncateText(def.name, {
+            size: UI.fsControl,
+            weight: "medium",
+            color: !enabled ? c.disabled : on ? c.fg : c.muted,
+            flex: false,
+          })
+        ),
+      {
+        id: `${id}-chip-${def.id}`,
+        label: def.name,
+        selected: on,
+        enabled,
+        cursorPointer: enabled,
+        onClick: (_e, cx) => onAgent(def.id, cx),
+      }
+    );
+  };
+  const named = !chips.some((a) => a.id === agent.id);
+  const menuButton = (): Element =>
+    zedInteractive(
+      h_flex()
+        .flex_none()
+        .h_full()
+        .px(UI.inset)
+        .gap(6)
+        .items_center()
+        .justify_center()
+        .relative()
+        .when(named && !menuOpen, (el) => chosenLook(c, el, enabled))
+        .when(menuOpen, (el) => el.bg(c.hover))
+        .hover((sh) => {
+          if (enabled && !menuOpen && !named) sh.bg(c.segHover);
+        })
+        .tooltip(menuHint)
+        .when(!named, (el) =>
+          el.child(
+            svg(I("more-horizontal"))
+              .size(UI.icon)
+              .text_color(enabled ? c.muted : c.disabled)
+          )
+        )
+        .when(named, (el) =>
+          el
+            .child(
+              div()
+                .flex_none()
+                .child(renderAgentIcon(agent, UI.icon, { c }))
+            )
+            .child(
+              flexTruncateText(agent.name, {
+                size: UI.fsControl,
+                weight: "medium",
+                color: enabled ? c.fg : c.disabled,
+                flex: false,
+                maxW: 96,
+              })
+            )
+            .child(
+              svg(I(menuOpen ? "chevron-up" : "chevron-down"))
+                .size(UI.iconXs)
+                .flex_none()
+                .text_color(c.dim)
+            )
+        ),
+      {
+        id: `${id}-agent-toggle`,
+        role: "button",
+        label: `${t("newThread.chooseAgent")} · ${agent.name}`,
+        meta: { expanded: menuOpen },
+        enabled,
+        cursorPointer: enabled,
+        onClick: (_e, cx) => onMenu(cx),
+      }
+    );
+  return v_flex()
+    .id(`${id}-launch`)
+    .w_full()
+    .min_w(0)
+    .child(
+      h_flex()
+        .w_full()
+        .min_w(0)
+        .h(UI.modalBarH)
+        .border_b(1)
+        .border_color(c.border)
+        .items_center()
+        .child(
+          h_flex()
+            .id(`${id}-mode-slot`)
+            .flex_none()
+            .h_full()
+            .when(!modeEnabled, (el) => el.tooltip(modeHint))
+            .child(
+              zedSeg(
+                c,
+                `${id}-mode`,
+                [
+                  {
+                    value: "local",
+                    label: t("newThread.modeLocalShort"),
+                    tooltip: modeEnabled ? modeHint : null,
+                  },
+                  {
+                    value: "worktree",
+                    label: t("newThread.modeWorktreeShort"),
+                    tooltip: modeEnabled ? modeHint : null,
+                  },
+                ],
+                mode,
+                onMode,
+                { enabled: modeEnabled, plain: true, flush: true }
+              )
+            )
+        )
+        .children(where.filter((el) => el !== null))
+    )
+    .child(
+      h_flex()
+        .w_full()
+        .min_w(0)
+        .h(UI.modalBarH)
+        .items_center()
+        // No track, like the checkout choice above: the name field and Start lead here.
+        .child(
+          h_flex()
+            .id(`${id}-agents`)
+            .flex_initial()
+            .min_w(0)
+            .h_full()
+            .items_center()
+            .when(chips.length > 0, (row) =>
+              row.child(
+                h_flex()
+                  .id(`${id}-chips`)
+                  .flex_initial()
+                  .min_w(0)
+                  .h_full()
+                  .items_center()
+                  .overflow_hidden()
+                  .children(chips.map(chip))
+              )
+            )
+            // Outside the clipping chips, so it is always in view.
+            .when(!complete, (row) =>
+              row.child(
+                Popup.new(`${id}-agent-pop`, menuButton())
+                  .flex_none()
+                  .h_full()
+                  .anchor(menuAnchor)
+                  .when(menu !== null, (p) => p.content(menu!))
+              )
+            )
+        )
+        .child(div().flex_1())
+        .child(
+          zedBtn(c, {
+            id: `${id}-start`,
+            label: startLabel,
+            icon: "play",
+            kbd: "↵",
+            variant: "primary",
+            flush: true,
+            minW: LAUNCH_START_W,
+            busy,
+            disabled: !canStart,
+            onClick: (_e, cx) => onStart(cx),
+          })
+        )
+    );
+}
+
+/** The branch of the current checkout, right after the checkout choice of a launch bar. */
+export function checkoutBranchMark(
+  c: ThemePalette,
+  { id, branch, tooltip, maxW }: { id: string; branch: string; tooltip: string; maxW: number }
+): Element {
+  return h_flex()
+    .id(id)
+    .flex_initial()
+    .min_w(0)
+    .max_w(maxW)
+    .pl(UI.inset)
+    .gap(6)
+    .items_center()
+    .tooltip(tooltip)
+    .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
+    .child(flexTruncateText(branch, { size: UI.fsSub, color: c.muted, flex: false }));
+}
+
+/** After the branch in a launch bar while the current checkout has uncommitted changes. */
+export function sharedChangesNote(c: ThemePalette, id: string): Element {
+  // Wider than the gaps before it: a remark about the choice, not a third option.
+  return h_flex()
+    .id(id)
+    .flex_initial()
+    .min_w(0)
+    .pl(16)
+    .tooltip(t("projectHome.dirtyFiles"))
+    .child(flexTruncateText(t("newThread.sharesChanges"), { size: UI.fsSub, color: c.dim, flex: false }));
+}
+
+/** A path to show: from `~` inside the home of its own `machine`, whole when that home is unknown.
+ *  Tooltips and copy take the path itself. */
+export function shortFolder(folder: string | null | undefined, machine: string | null = null): string {
+  const path = normalizeFolderPath(folder || "");
+  const base = getCachedMachineHome(machine);
+  if (!base || base === "/") return path;
+  if (path === base) return "~";
+  return path.startsWith(`${base}/`) ? `~${path.slice(base.length)}` : path;
+}
+
+/** Height of the window in layout pixels, 0 while unknown. */
+export function viewportHeight(): number {
+  const host = globalThis as { window?: { viewport_size?: () => { width: number; height: number } } };
+  return Number(host.window?.viewport_size?.()?.height || 0) / hostZoom();
+}
+
+/**
+ * Height of a launch dialog: what its content needs between `min` and `max`, at most 75% of the
+ * window, and always inside the window. Read on every render, so a resize refits an open dialog.
+ */
+export function launchDialogHeight(need: number, min: number, max: number): number {
+  const winH = viewportHeight();
+  const wanted = Math.min(max, need);
+  const h = winH > 0 ? Math.min(Math.max(min, Math.min(wanted, winH * 0.75)), winH - 48) : Math.max(min, wanted);
+  return Math.max(200, Math.floor(h));
+}
+
 export const SCRATCH_PROJECT_KEY = "__no_project__";
 
 function oklchToLinearRgb(L: number, CVal: number, hDeg: number): [number, number, number] {
@@ -1719,7 +2228,8 @@ export function isManagedWorktreePath(
   return matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome) !== null;
 }
 
-export const DORMANT_PREVIEW_LINES = 14;
+/** Same value as `DORMANT_PREVIEW_LINE_CAP` in the daemon. An older one sends at most 14. */
+export const DORMANT_PREVIEW_LINES = 20;
 
 export function codePointSlice(str: unknown, start = 0, end: number | undefined = undefined): string {
   const chars = Array.from(String(str ?? ""));
@@ -2113,13 +2623,13 @@ export function resolveVerifiedFaviconPath(
   return resolveVerifiedFaviconInfo(faviconPath, machine)?.path ?? null;
 }
 
-const _plateColorCache = new Map<string, { plateBg: Color; plateBorder: Color; ink: Color }>();
+const _plateColorCache = new Map<string, { plateBg: Color; ink: Color }>();
 
 export function deriveProjectPlateColors(
   colorOverride: Color | null | undefined,
   seedHash: number,
   isDark: boolean
-): { plateBg: Color; plateBorder: Color; ink: Color } {
+): { plateBg: Color; ink: Color } {
   const clean = colorOverride ? String(colorOverride).trim().toLowerCase() : "";
   const curatedIdx = (seedHash >>> 0) % CURATED_PROJECT_HUES.length;
   const cacheKey = `${isDark ? 1 : 0}|${clean}|${curatedIdx}`;
@@ -2130,13 +2640,11 @@ export function deriveProjectPlateColors(
   const hue = knownHue ?? approxHue ?? CURATED_PROJECT_HUES[curatedIdx];
   const res = isDark
     ? {
-        plateBg: oklchToHexSafe(0.27, 0.085, hue),
-        plateBorder: oklchToHexSafe(0.41, 0.115, hue),
+        plateBg: oklchToHexSafe(0.31, 0.055, hue),
         ink: oklchToHexSafe(0.88, 0.11, hue),
       }
     : {
-        plateBg: oklchToHexSafe(0.935, 0.035, hue),
-        plateBorder: oklchToHexSafe(0.82, 0.075, hue),
+        plateBg: oklchToHexSafe(0.895, 0.042, hue),
         ink: oklchToHexSafe(0.39, 0.14, hue),
       };
   if (_plateColorCache.size >= 512) _plateColorCache.clear();
@@ -2195,8 +2703,6 @@ export function renderProjectIcon(
       .flex_none()
       .rounded(r)
       .bg(plate.plateBg)
-      .border_1()
-      .border_color(plate.plateBorder)
       .flex()
       .items_center()
       .justify_center()
@@ -2225,10 +2731,6 @@ export function renderProjectIcon(
               ? pal.raised
               : "#181d27"
             : pal.raised;
-      const plateBorder: Color =
-        !pal.isDark && (verifiedFav.plateMode === "dark-plate" || verifiedFav.plateMode === "mid-plate")
-          ? "#2a3244"
-          : pal.floatEdge;
       const pad = size >= 20 ? 2 : 1;
       const innerSz = Math.max(10, size - pad * 2);
       el = div()
@@ -2237,8 +2739,6 @@ export function renderProjectIcon(
         .flex_none()
         .rounded(r)
         .bg(plateBg)
-        .border_1()
-        .border_color(plateBorder)
         .overflow_hidden()
         .flex()
         .items_center()
@@ -2255,14 +2755,198 @@ export function renderProjectIcon(
       .flex_none()
       .rounded(r)
       .bg(plate.plateBg)
-      .border_1()
-      .border_color(plate.plateBorder)
       .flex()
       .items_center()
       .justify_center()
       .child(svg(I(sigilSlug)).w(icoSz).h(icoSz).flex_none().text_color(plate.ink));
   }
   return opacity < 1 ? el.opacity(opacity) : el;
+}
+
+/** Em widths of the UI font where they differ from the usual 0.545. */
+const NARROW_WIDTHS: Record<string, number> = {};
+for (const [chars, em] of [
+  ["il.,:;'|!j", 0.25],
+  [" ", 0.27],
+  ["ftrI()[]-/·", 0.36],
+  ["ABCDEFGHJKLNOPQRSTUVXYZ&@%", 0.66],
+  ["mwMW", 0.85],
+] as const) {
+  for (const chr of chars) NARROW_WIDTHS[chr] = em;
+}
+
+/** Marks a pinned thread: in every row it stands in the right cluster, just before the status. */
+export function renderPinMark(c: ThemePalette): Element {
+  // Host icons take no tooltip, so the box around them carries it.
+  return div()
+    .flex_none()
+    .tooltip(t("sidebar.pinned"))
+    .child(svg(I("pin")).size(UI.iconXs).text_color(c.dim));
+}
+
+/** A thread's state at the right of its row: icon, then label, wherever threads are listed. */
+export function renderThreadStatus(
+  c: ThemePalette,
+  {
+    id = null,
+    icon,
+    color,
+    label = null,
+    labelColor = color,
+    tooltip = null,
+    blink = false,
+  }: {
+    /** Required with `tooltip`. */
+    id?: string | null;
+    icon: string;
+    color: Color;
+    label?: string | null;
+    labelColor?: Color;
+    tooltip?: string | null;
+    /** The state is still being reached. */
+    blink?: boolean;
+  }
+): Element {
+  let iconEl = svg(I(icon)).size(UI.iconXs).flex_none().text_color(color);
+  if (icon === "spinner") iconEl = iconEl.spin(900);
+  if (blink) iconEl = iconEl.loop("opacity", { from: 0.25, to: 1, period: 1100 });
+  let el = h_flex().h(20).flex_none().gap(4).items_center().child(iconEl);
+  if (id && tooltip) el = el.id(id).tooltip(tooltip);
+  if (!label) return el;
+  const text = div().text_size(UI.fsMeta).line_height(UI.metaLine).font_medium().text_color(labelColor).child(label);
+  return el.child(raiseHangul(text, label));
+}
+
+/** A finished turn: a filled mark until the user has seen it, then a plain check. */
+export function renderCompletion(
+  c: ThemePalette,
+  {
+    id = null,
+    unread,
+    label = null,
+    tooltip = null,
+  }: { id?: string | null; unread: boolean; label?: string | null; tooltip?: string | null }
+): Element {
+  return renderThreadStatus(c, {
+    id,
+    icon: unread ? "circle-check-filled" : "check",
+    color: unread ? c.done : c.dim,
+    label,
+    tooltip,
+  });
+}
+
+/** What a thread's row says at its right end; see `resolveThreadStatus`. */
+export type ThreadStatus =
+  | { kind: "attention"; attention: keyof typeof ATTENTION_PILL; waited: string }
+  | { kind: "woke" }
+  | {
+      kind: "mark";
+      icon: string;
+      color: "blocked" | "error" | "working" | "dim";
+      label: string;
+      tooltip: string | null;
+      blink?: boolean;
+    }
+  | { kind: "done"; unread: boolean; label: string }
+  | { kind: "age"; label: string };
+
+/** How long ago a thread settled, or null when it is not settled or the time is unknown. */
+export function settledAge(item: ResolvedSession, fmt: string, now: number): string | null {
+  return item.settled && item.settledAt ? formatRelativeAge(item.settledAt, fmt, now) : null;
+}
+
+/**
+ * The one state a thread's row shows, for every list of threads. In a list titled Snoozed or Settled
+ * (`grouped`) the title says the shelf, so the row says whether the thread sleeps, and its time: when
+ * it wakes or since when it is settled. `age` is that of its last activity.
+ */
+export function resolveThreadStatus(
+  item: ResolvedSession,
+  { now, age, grouped, fmt = "relative" }: { now: number; age: string; grouped: boolean; fmt?: string }
+): ThreadStatus {
+  const mark = (
+    icon: string,
+    color: "blocked" | "error" | "working" | "dim",
+    label: string,
+    tooltip: string | null = null,
+    blink = false
+  ): ThreadStatus => ({ kind: "mark", icon, color, label, tooltip, blink });
+  const unloading = Boolean(item.session?.unloading);
+  const shelf = item.snoozedActive
+    ? { icon: ACTION_ICON.snooze, title: t("shelf.titleSnoozed") }
+    : item.settled
+      ? { icon: ACTION_ICON.settle, title: t("shelf.titleSettled") }
+      : null;
+  const wakes = item.snoozedActive && item.snoozedUntil ? formatWakeIn(item.snoozedUntil - now) : null;
+  if (grouped && shelf) {
+    const settled = wakes === null ? settledAge(item, fmt, now) : null;
+    const state = unloading ? t("ctx.memUnloading") : item.isUnloaded ? t("badge.sleeping") : shelf.title;
+    const active = settled !== null ? formatSinceAge(item.lastActivityAt, fmt, now) : "";
+    return mark(
+      item.isUnloaded || unloading ? ACTION_ICON.sleep : shelf.icon,
+      "dim",
+      wakes ?? settled ?? age,
+      active ? `${state} · ${t("sidebar.lastActivity", { age: active })}` : state,
+      unloading
+    );
+  }
+  if (unloading) return mark(ACTION_ICON.sleep, "dim", t("ctx.memUnloading"), null, true);
+  const badge = item.badge?.id;
+  if (badge && Object.hasOwn(ATTENTION_PILL, badge)) {
+    const waited = formatStatusAge(item.statusSince, now);
+    return { kind: "attention", attention: badge as keyof typeof ATTENTION_PILL, waited };
+  }
+  if (!item.isOwnBlocked && item.children?.attention) {
+    return mark("alert-circle", "blocked", t("sidebar.childWaitingBadge"));
+  }
+  if (item.children?.failed || item.recentFailedChildren?.length) {
+    return mark("x", "error", t("sidebar.childFailedBadge"));
+  }
+  if (badge === "working") return mark("spinner", "working", workingLabel(item.workingSince, now));
+  if (item.children?.working) {
+    return mark("spinner", "working", t("sidebar.childWorkingBadge", { n: item.children.working }));
+  }
+  if (item.primaryAttention?.kind === "woke") return { kind: "woke" };
+  // The shelf says more than the memory state: opening the thread leads to a decision about it.
+  if (shelf) return mark(shelf.icon, "dim", wakes ?? shelf.title, item.isUnloaded ? t("badge.sleeping") : null);
+  if (badge === "completed") return { kind: "done", unread: Boolean(item.unread), label: age || t("badge.shortDone") };
+  if (item.isUnloaded) return mark(ACTION_ICON.sleep, "dim", t("badge.sleeping"));
+  return { kind: "age", label: age };
+}
+
+/** `resolveThreadStatus` drawn in full, where nothing in it takes a click. */
+export function renderThreadRowStatus(
+  c: ThemePalette,
+  item: ResolvedSession,
+  opts: { now: number; age: string; grouped: boolean }
+): Element {
+  const id = `row-status-${item.tabId}`;
+  const status = resolveThreadStatus(item, opts);
+  switch (status.kind) {
+    case "attention":
+      return attentionPill(c, status.attention, { id, suffix: status.waited });
+    case "woke":
+      return zedPill(c, { label: t("badge.shortWoke"), icon: "bell", tone: "blocked", size: "xs" });
+    case "mark":
+      return renderThreadStatus(c, { ...status, id, color: c[status.color] });
+    case "done":
+      return renderCompletion(c, { id, unread: status.unread, label: status.label });
+    default:
+      return div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(status.label);
+  }
+}
+
+/** How long a thread has been working, as every list says it. */
+export function workingLabel(workingSince: number | null | undefined, now: number): string {
+  return workingSince ? formatDurationCompact(Math.max(0, now - workingSince)) : t("badge.shortWork");
+}
+
+/** Estimated width of one line of text, within about 3% for Latin text; a full em for CJK. The host measures none. */
+export function estimateTextW(text: string, size = UI.fsMeta): number {
+  let em = 0;
+  for (const chr of text) em += chr >= "\u1100" ? 1 : (NARROW_WIDTHS[chr] ?? 0.545);
+  return em * size;
 }
 
 export function middleTruncate(str: unknown, maxLen = 24): string {
@@ -2534,7 +3218,7 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   timestampFormat: "relative",
   uxGroupAttention: false,
   uxHighlightNeedsYou: false,
-  uxSelectionStyle: "rail",
+  uxSelectionStyle: "surface",
   uxCompactRows: false,
   uxCompactShelfRows: true,
   uxQuietChrome: false,
@@ -2762,6 +3446,7 @@ function remoteMachineIsolatedDefaults(): Partial<KeepSettings> {
     ...pickKeys(DEFAULT_SETTINGS, MACHINE_SCOPED_KEYS),
     prPollSeconds: DEFAULT_SETTINGS.prPollSeconds,
     workingHysteresisMs: DEFAULT_SETTINGS.workingHysteresisMs,
+    snoozePresets: DEFAULT_SETTINGS.snoozePresets,
     worktreeCleanup: { ...DEFAULT_WORKTREE_CLEANUP },
     projectsBaseDir: "",
     worktreeBaseDir: "",
@@ -3477,6 +4162,14 @@ export function countScopeOverrides(
   return count;
 }
 
+/** Other machines a setting can apply to: the known ones, and any that still has settings of its own. */
+function remoteScopeNames(): string[] {
+  const names = [...getMachineOptions().map((m) => m?.name), ...Object.keys(getSettings().machineSettings || {})];
+  const seen = new Set(names.map((name) => String(name || "").trim()));
+  for (const skip of ["", LOCAL_SCOPE_ID, "local"]) seen.delete(skip);
+  return [...seen];
+}
+
 export function getKeyScopeOverridesMap(
   keys: readonly string[]
 ): Record<string, Array<{ scope: string; machineName: string | null; label: string; value: any }>> {
@@ -3488,19 +4181,11 @@ export function getKeyScopeOverridesMap(
   const localOv = getLocalMachineOverrides();
   const fullSettings = getSettings();
   const machineSettingsMap = fullSettings.machineSettings || {};
-  const remoteScopes: Array<{ scope: string; mk: string; label: string }> = [];
-  const seen = new Set<string>([LOCAL_SCOPE_ID, "local"]);
-  for (const m of getMachineOptions()) {
-    const mName = String(m?.name || "").trim();
-    if (!mName || seen.has(mName)) continue;
-    seen.add(mName);
-    remoteScopes.push({ scope: mName, mk: normalizeMachineKey(mName), label: `@${mName}` });
-  }
-  for (const mName of Object.keys(machineSettingsMap)) {
-    if (!mName || seen.has(mName)) continue;
-    seen.add(mName);
-    remoteScopes.push({ scope: mName, mk: normalizeMachineKey(mName), label: `@${mName}` });
-  }
+  const remoteScopes = remoteScopeNames().map((scope) => ({
+    scope,
+    mk: normalizeMachineKey(scope),
+    label: `@${scope}`,
+  }));
   const cachedRemoteSettings = new Map<string, ResolvedKeepSettings>();
   const readVal = (s: ResolvedKeepSettings, key: string): any => {
     if (key.startsWith("worktreeCleanup.")) {
@@ -4331,6 +5016,18 @@ function toastOutboxFailure(cancelledSnooze: boolean, message: string | null): v
   else if (message) showToast(message);
 }
 
+/** A failed archive names its thread, which is back where it was. */
+function outboxFailureText(entry: OutboxEntry, reason: string): string {
+  return entry.archivedTitle ? t("toast.archiveFailed", { title: entry.archivedTitle, reason }) : reason;
+}
+
+/** Offers Undo once the daemon has archived the thread, unless a later action already took it back. */
+function toastArchived(entry: OutboxEntry): void {
+  const { archivedTitle: title, threadKey } = entry;
+  if (!title || !threadKey || lookupSessionView(getState().sessions, threadKey)?.shelf !== "archived") return;
+  showToast(t("toast.archived", { title }), { type: "unarchive", tabId: threadKey });
+}
+
 function scheduleSettingsExpiry(): void {
   if (!_daemonSyncOwner) return;
   let earliest = Infinity;
@@ -4411,6 +5108,8 @@ interface OutboxEntry {
   settingsCheckUntil?: number;
   /** Project edits keyed by setting, composed onto confirmed settings at send time. */
   projectOverrideDeltas?: ProjectOverrideDeltas;
+  /** Title of a thread the user archived, for the message about the daemon's answer. */
+  archivedTitle?: string;
 }
 
 function readRpcOutbox(): OutboxEntry[] {
@@ -4433,6 +5132,7 @@ function enqueueDaemonMutation({
   projectRemove = false,
   dedupeKey = null,
   projectOverrideDeltas,
+  archivedTitle,
 }: {
   method: string;
   params?: Record<string, any>;
@@ -4444,6 +5144,7 @@ function enqueueDaemonMutation({
   projectRemove?: boolean;
   dedupeKey?: string | null;
   projectOverrideDeltas?: ProjectOverrideDeltas;
+  archivedTitle?: string;
 }): OutboxEntry | null {
   if (typeof checking === "function" && checking()) return null;
   if (!method) return null;
@@ -4463,13 +5164,14 @@ function enqueueDaemonMutation({
     projectRemove: Boolean(projectRemove),
     dedupeKey,
     ...(projectOverrideDeltas ? { projectOverrideDeltas } : {}),
+    ...(archivedTitle ? { archivedTitle } : {}),
   };
   next.push(entry);
   if (next.length > OUTBOX_MAX_ENTRIES) {
     const evict = next.findIndex((item) => !item.phase);
     const dropped = next[evict];
     if (dropped === entry) {
-      if (!SILENT_OUTBOX_METHODS.has(method)) showToast(t("toast.notSent"));
+      if (!SILENT_OUTBOX_METHODS.has(method)) showToast(outboxFailureText(entry, t("toast.notSent")));
       return null;
     }
     if (dropped.method.startsWith("settings.")) {
@@ -4478,7 +5180,7 @@ function enqueueDaemonMutation({
       toastOutboxFailure(cancelledSnooze, t("toast.notSent"));
     } else {
       next.splice(evict, 1);
-      if (!SILENT_OUTBOX_METHODS.has(dropped.method)) showToast(t("toast.notSent"));
+      if (!SILENT_OUTBOX_METHODS.has(dropped.method)) showToast(outboxFailureText(dropped, t("toast.notSent")));
     }
   }
   const admitted = next.at(-1) === entry;
@@ -4761,7 +5463,8 @@ function reconcileSentUnknown(
   const queue = readRpcOutbox();
   const flight = readActionFlight();
   if (!queue.length && !flight.length) return;
-  let disagree = false;
+  let disagree: string | null = null;
+  const archived: OutboxEntry[] = [];
   const state = rawDomainState();
   const rest = queue.filter((entry) => {
     if (entry.phase !== "sent-unknown" || outboxMachine(entry) !== machine) return true;
@@ -4772,8 +5475,8 @@ function reconcileSentUnknown(
     if (!SILENT_OUTBOX_METHODS.has(entry.method) && !outboxResultMatches(entry, state, machine)) {
       // A read is not ordered behind a settings mutation. Only matching settings can release Snooze.
       if (entity || entry.method.startsWith("settings.")) return true;
-      disagree = true;
-    }
+      disagree = entry.archivedTitle ? outboxFailureText(entry, t("toast.noReply")) : t("toast.resultUnknown");
+    } else if (entry.archivedTitle) archived.push(entry);
     return false;
   });
   if (rest.length !== queue.length) {
@@ -4801,12 +5504,13 @@ function reconcileSentUnknown(
       );
     if (!session || (session.residency === "unloaded") !== (entry.kind === "unload") || !matchesShelf) {
       if (entity) return true;
-      disagree = true;
+      disagree = t("toast.resultUnknown");
     }
     return false;
   });
   if (active.length !== flight.length) writeActionFlight(active);
-  if (disagree) showToast(t("toast.resultUnknown"));
+  archived.forEach(toastArchived);
+  if (disagree) showToast(disagree);
   if (rest.length !== queue.length) flushDaemonRpcOutbox().catch(() => {});
 }
 
@@ -4891,6 +5595,7 @@ async function dispatchOutboxEntry(
       requestResultSnapshot(outboxMachine(entry) ?? null).catch(() => {});
       return true;
     }
+    toastArchived(entry);
     removeOutboxEntryById(entry.id);
     return true;
   } catch (error) {
@@ -4912,7 +5617,9 @@ async function dispatchOutboxEntry(
       }
       toastOutboxFailure(
         cancelledSnooze,
-        silent ? null : notWritten ? t("toast.notSent") : formatDaemonError(err, outboxMachine(entry))
+        silent
+          ? null
+          : outboxFailureText(entry, notWritten ? t("toast.notSent") : formatDaemonError(err, outboxMachine(entry)))
       );
       if (!silent && !notWritten && _daemonSyncOwner)
         syncSnapshotFromDaemon(token === _outboxFlushToken ? cx : null).catch(() => {});
@@ -5518,6 +6225,17 @@ function waitForActiveRpcDispatches(timeoutMs = 1500): Promise<boolean> {
     cancelTimer = scheduleSafeTimer(timeoutMs, () => finish(false), {
       onCancel: () => finish(false),
     });
+  });
+}
+
+/**
+ * Continues on a new timer turn. The host stops a turn after 500 ms, counting every promise job
+ * queued in it, so work after a reply needs a turn of its own.
+ */
+function nextTimerTurn(): Promise<void> {
+  if (!hasLiveTimerProvider()) return Promise.resolve();
+  return new Promise((resolve) => {
+    scheduleSafeTimer(0, resolve, { onCancel: resolve });
   });
 }
 
@@ -7110,35 +7828,18 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       ) {
         markKeepDocWrite({ machine: ev.data?.machine ?? null });
       }
-      const now = Date.now();
-      if (now < _liveCoalesceWindowUntil && hasLiveTimerProvider()) {
-        _livePendingEvents.push(ev);
-        _livePendingCx = cx;
-        if (!_liveCoalesceCancel) {
-          const delayMs = Math.max(1, _liveCoalesceWindowUntil - now);
-          _liveCoalesceCancel = scheduleSafeTimer(delayMs, flushLiveCoalesceQueue);
-        }
-        return;
-      }
-      if (_livePendingEvents.length > 0) {
-        _livePendingEvents.push(ev);
-        _livePendingCx = cx;
-        if (_liveCoalesceCancel) {
-          _liveCoalesceCancel();
-          _liveCoalesceCancel = null;
-        }
+      // Every event waits for a timer: applying one commits the whole state, and a burst applied in
+      // the socket's own turn can exceed the host's 500 ms limit.
+      _livePendingEvents.push(ev);
+      _livePendingCx = cx;
+      if (!hasLiveTimerProvider()) {
+        _liveCoalesceCancel?.();
         flushLiveCoalesceQueue();
-        return;
+      } else if (!_liveCoalesceCancel) {
+        const delayMs = Math.max(1, _liveCoalesceWindowUntil - Date.now());
+        _liveCoalesceCancel = scheduleSafeTimer(delayMs, flushLiveCoalesceQueue);
       }
-      if (recoverInterruptedStateBatch(cx)) return;
-      const seqStatus = checkLiveSeqGap(ev);
-      if (seqStatus === "skip") return;
-      if (seqStatus === "gap") {
-        triggerLiveGapResync(cx);
-        return;
-      }
-      _liveCoalesceWindowUntil = now + LIVE_COALESCE_WINDOW_MS;
-      applySingleLiveBurstEvent(ev, cx);
+      return;
     } else if (ev.event === "peer.status" && ev.data) {
       const peers = [...getDaemonPeers()];
       const idx = peers.findIndex((p) => p.core_id === ev.data.core_id || p.name === ev.data.name);
@@ -7854,7 +8555,7 @@ export function readStateRev(): number {
 export async function fetchSessionPreview(
   tabId: string | null | undefined,
   machine: string | null = null,
-  tail = 14
+  tail = DORMANT_PREVIEW_LINES
 ): Promise<{ lines: string[]; capturedAt: number | null } | null> {
   const id = String(tabId || "").trim();
   if (!id) return { lines: [], capturedAt: null };
@@ -8296,6 +8997,55 @@ export function showToast(message: string, undoAction: Record<string, any> | nul
   const now = Date.now();
   setUi({ toast: { id, message, undoAction, createdAt: now, expiresAt: now + 5000 } });
   syncToastTimer(null);
+}
+
+/** What the undo strip says now, or null. */
+export function toastMessage(): string | null {
+  const ui = getUi();
+  return ui.toast?.message ?? (ui.checkingResult ? t("toast.checkingResult") : null);
+}
+
+/** The undo strip's content. The sidebar shows it, and the status bar while the sidebar is hidden. */
+export function renderToastStrip(c: ThemePalette, h: number): Element {
+  const toast = getUi().toast;
+  return h_flex()
+    .w_full()
+    .h_full()
+    .min_w(0)
+    .gap(8)
+    .items_stretch()
+    .justify_between()
+    .child(
+      h_flex()
+        .flex_1()
+        .min_w(0)
+        .items_center()
+        .child(flexTruncateText(toastMessage() || "", { size: UI.fsSub, color: c.fg }))
+    )
+    .when(Boolean(toast), (el) =>
+      el.child(
+        h_flex()
+          .flex_none()
+          .h_full()
+          .gap(0)
+          .items_stretch()
+          .when(Boolean(toast?.undoAction), (e2) =>
+            e2.child(
+              zedBtn(c, { id: "sb-toast-undo", label: t("common.undo"), flush: true, onClick: () => handleUndoToast() })
+            )
+          )
+          .child(
+            zedIconBtn(c, {
+              id: "sb-toast-x",
+              icon: "x",
+              tip: t("common.dismiss"),
+              size: h,
+              flush: true,
+              onClick: () => clearToast(),
+            })
+          )
+      )
+    );
 }
 
 export function clearToast(): void {
@@ -9148,6 +9898,14 @@ export interface FormattedSnoozePresetItem {
   minuteKey: number;
 }
 
+/** When a snooze ends, as the presets show it: the time today, the weekday and time otherwise. */
+export function formatSnoozeEnd(until: number, nowMs = Date.now(), fmt = "relative"): string {
+  const target = new Date(until);
+  const time = formatTimeClock(until, fmt);
+  if (target.toDateString() === new Date(nowMs).toDateString()) return time;
+  return t("snooze.subDayTime", { day: t(`snooze.short${target.getDay()}`), time });
+}
+
 export function formatSnoozePresetItem(
   preset: SnoozePreset,
   nowMs = Date.now(),
@@ -9160,7 +9918,6 @@ export function formatSnoozePresetItem(
   const dayStartNow = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const dayStartTarget = new Date(target.getFullYear(), target.getMonth(), target.getDate()).getTime();
   const dayDiff = Math.round((dayStartTarget - dayStartNow) / 86400000);
-  const timeStr = formatTimeClock(until, fmt);
 
   let label = "";
   if (preset.kind === "after") {
@@ -9188,9 +9945,7 @@ export function formatSnoozePresetItem(
     label = t(`snooze.day${target.getDay()}`);
   }
 
-  const sub =
-    dayDiff === 0 ? timeStr : t("snooze.subDayTime", { day: t(`snooze.short${target.getDay()}`), time: timeStr });
-  return { preset, until, label, sub, minuteKey: Math.floor(until / 60000) };
+  return { preset, until, label, sub: formatSnoozeEnd(until, nowMs, fmt), minuteKey: Math.floor(until / 60000) };
 }
 
 export function buildSnoozePresetOptions(
@@ -9218,7 +9973,7 @@ export function formatRelativeAge(ts: number | null | undefined, fmt = "relative
     return formatTimeClock(ts, fmt === "locale" ? "12h" : fmt);
   }
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (diffSec < 60) return t("time.now");
+  if (diffSec < 60) return t("time.underMin");
   const mins = Math.floor(diffSec / 60);
   if (mins < 60) return t("time.min", { n: mins });
   const hrs = Math.floor(mins / 60);
@@ -9228,10 +9983,16 @@ export function formatRelativeAge(ts: number | null | undefined, fmt = "relative
   return t("time.month", { n: Math.floor(days / 30) });
 }
 
-/** How long a thread has waited in its state, for a badge that ticks once a minute: "" under a minute
- *  or when the host gives no start time (herdr-app before 0.1.19). */
+/** When something happened, inside a sentence: "1m ago". A bare age in a list is `formatRelativeAge`. */
+export function formatSinceAge(ts: number | null | undefined, fmt = "relative", nowMs = Date.now()): string {
+  const age = formatRelativeAge(ts, fmt, nowMs);
+  if (!age || fmt === "12h" || fmt === "24h" || fmt === "locale") return age;
+  return age === t("time.underMin") ? t("common.justNow") : t("time.ago", { age });
+}
+
+/** How long a thread has waited in its state, for a badge that ticks once a minute: "" when the
+ *  host gives no start time (herdr-app before 0.1.19). */
 export function formatStatusAge(since: number | null | undefined, nowMs = Date.now()): string {
-  if (!since || nowMs - since < 60000) return "";
   return formatRelativeAge(since, "relative", nowMs);
 }
 
@@ -9277,6 +10038,11 @@ export function formatTimeLeft(ms: number): string {
   const days = Math.floor(hrs / 24);
   const remH = hrs % 24;
   return remH > 0 ? t("time.dayHour", { d: days, h: remH }) : t("time.day", { n: days });
+}
+
+/** When a snoozed thread comes back ("in 3h"), wherever the time stands alone: other bare times look back. */
+export function formatWakeIn(ms: number): string {
+  return t("time.in", { time: formatTimeLeft(ms) });
 }
 
 /** A live working duration at minute resolution ("<1m", "12m", "1h 5m"), so the view redraws once a minute. */
@@ -9517,9 +10283,11 @@ export function prVisual(
   if (pr.state === "MERGED")
     return { icon: "git-merge", color: c.violet, tone: "violet", label, state: t("pr.stateMerged") };
   if (pr.state === "CLOSED") {
-    return { icon: "git-pull-request", color: c.error, tone: "error", label, state: t("pr.stateClosed") };
+    return { icon: "git-pull-request-closed", color: c.error, tone: "error", label, state: t("pr.stateClosed") };
   }
-  if (pr.isDraft) return { icon: "git-pull-request", color: c.dim, tone: "neutral", label, state: t("pr.stateDraft") };
+  if (pr.isDraft) {
+    return { icon: "git-pull-request-draft", color: c.dim, tone: "neutral", label, state: t("pr.stateDraft") };
+  }
   return { icon: "git-pull-request", color: c.done, tone: "done", label, state: t("pr.stateOpen") };
 }
 
@@ -10590,6 +11358,92 @@ export async function listMachinePrs(
     })
   );
   return Object.assign(found, { errors });
+}
+
+interface PrRef {
+  url?: string | null;
+  branch?: string | null;
+  machine?: string | null;
+  root?: string | null;
+  repoIdentity?: string | null;
+}
+
+/** Whether a thread opened this pull request itself, by its `trackedPrs`; one that only shares its branch was
+ *  opened elsewhere. Null when its daemon does not report which ones it opened. */
+export function threadOpenedPr(
+  trackedPrs: TrackedPr[] | null | undefined,
+  url: string | null | undefined
+): boolean | null {
+  if (!Array.isArray(trackedPrs)) return null;
+  const key = normalizePrUrlKey(url);
+  return Boolean(key) && trackedPrs.some((pr) => normalizePrUrlKey(pr.url) === key);
+}
+
+/**
+ * Finds the thread behind a pull request: one that pushed it, or one on its branch in the same
+ * repository. The open thread comes first, then those not settled, then the most recently active.
+ */
+export function threadPrMatcher(st: KeepState, allSpaces: SpaceInfo[]): (pr: PrRef) => string | null {
+  const openTab = st.ui?.projectHomeKey ? null : focused()?.tab;
+  const panesByTab = new Map<string, ReturnType<typeof panes>>();
+  for (const p of panes()) {
+    const list = panesByTab.get(p.tab);
+    if (list) list.push(p);
+    else panesByTab.set(p.tab, [p]);
+  }
+  const places = new Map<string, { space: SpaceInfo; tabId: string }>();
+  for (const space of allSpaces) {
+    for (const tab of space.tabs || []) {
+      const m = lookupSessionView(st.sessions, tab.id);
+      if (m) places.set(m.id, { space, tabId: tab.id });
+    }
+  }
+  const threads = Object.values(st.sessions || {})
+    .filter((m) => m.shelf !== "archived" && m.archivedAt == null && !isTabPendingDeletion(m.id))
+    .map((m) => {
+      const place = places.get(m.id);
+      const tabId = place?.tabId ?? m.id;
+      // Only a sleeping thread has a snapshot; a live one is where its terminal is.
+      const at = resolveSessionLocation(place?.space, m, panesByTab.get(tabId) || [], st);
+      return { m, tabId, at };
+    })
+    .sort(
+      (a, b) =>
+        Number(b.tabId === openTab) - Number(a.tabId === openTab) ||
+        Number(a.m.shelf === "settled") - Number(b.m.shelf === "settled") ||
+        (b.m.lastActivityAt || 0) - (a.m.lastActivityAt || 0)
+    );
+  return (pr) => {
+    const repo = pr.repoIdentity || repoIdentityFromPrUrl(pr.url);
+    const hit = threads.find(({ m, at }) => {
+      if (threadOpenedPr(m.trackedPrs, pr.url)) return true;
+      if (!pr.branch || at.branch !== pr.branch) return false;
+      const own =
+        at.gitInfo?.repoIdentity ||
+        findUnifiedProjectByKey(projectStorageKey(at.machine, at.cwd), st, allSpaces)?.repoIdentity;
+      if (repo && own) return own === repo;
+      return !pr.root || (at.machine === (pr.machine ?? null) && (at.gitInfo?.root || at.cwd) === pr.root);
+    });
+    return hit?.tabId ?? null;
+  };
+}
+
+/** Open pull requests that a thread is behind, each counted once. */
+export function openThreadPrCount(st: KeepState, allSpaces: SpaceInfo[]): number {
+  const open = new Map<string, PrRef>();
+  const add = (pr: PrRef & { state?: string | null }): void => {
+    const key = normalizePrUrlKey(pr.url);
+    if (key && pr.state === "OPEN") open.set(key, pr);
+  };
+  for (const pr of Object.values(st.prCache || {})) if (pr && !pr.none) add(pr);
+  for (const m of Object.values(st.sessions || {})) {
+    for (const pr of m?.trackedPrs || []) add({ url: pr.url, state: pr.state });
+  }
+  if (open.size === 0) return 0;
+  const match = threadPrMatcher(st, allSpaces);
+  let n = 0;
+  for (const pr of open.values()) if (match(pr) != null) n++;
+  return n;
 }
 
 export async function listUnifiedRepoPrs(projects: UnifiedProject[] = []): Promise<MachinePrListResult> {
@@ -11783,6 +12637,11 @@ function workStageStackChildId(lTree?: Record<string, any> | null): "work-stage"
   return "active-tab";
 }
 
+/** Back to the terminal from Project home. */
+function selectWorkStage(): void {
+  run("layout.select", { stack: "work-content", child: workStageStackChildId() });
+}
+
 export function closeProjectHome(opts: { restorePrev?: boolean } = {}): boolean {
   const curUi = getUi();
   if (!curUi.projectHomeKey) return false;
@@ -11793,7 +12652,7 @@ export function closeProjectHome(opts: { restorePrev?: boolean } = {}): boolean 
     projectHomeBindingKey: null,
     projectHomePrevTabId: null,
   });
-  run("layout.select", { stack: "work-content", child: workStageStackChildId() });
+  selectWorkStage();
   if (opts.restorePrev !== false && prevTab) {
     const isLivePrev = spaces().some(
       (sp: any) => Array.isArray(sp?.tabs) && sp.tabs.some((tb: any) => tb?.id === prevTab)
@@ -13078,6 +13937,12 @@ export function isSessionInAttentionGroup(item: ResolvedSession | SessionAttenti
   return resolveElevatedAttentionKind(item) !== null || Boolean(item.unread);
 }
 
+/** Rank of a thread that waits for the user, 0 for any other. Thread lists sort by it first. */
+export function activeUrgency(item: ResolvedSession): number {
+  if (item.settled || item.snoozedActive || !item.primaryAttention?.elevatesInActive) return 0;
+  return item.primaryAttention.urgencyRank;
+}
+
 /**
  * SSOT attention tone resolver aligned with `SessionView.primaryAttention`.
  * Suppressed cleanly on `settled`, `snoozedActive`, and `archived` shelves.
@@ -13153,15 +14018,106 @@ export function resolveCleanupRule(settings: KeepSettings | null | undefined, pr
   const overrides = settings?.projectCleanupOverrides || {};
   const ck = projectOverrideKeyForProject(projectKey);
   const ov = overrides[projectKey] || (ck ? overrides[ck] : null);
-  if (!ov || ov.mode === "inherit") return globalRule;
-  if (ov.mode === "off") return { ...OFF_WORKTREE_CLEANUP_DEFAULTS };
+  if (!ov || !ov.mode || ov.mode === "inherit") return globalRule;
+  if (ov.mode !== "custom") return { ...OFF_WORKTREE_CLEANUP_DEFAULTS };
   const base = globalRule.mode !== "custom" ? OFF_WORKTREE_CLEANUP_DEFAULTS : globalRule;
   return { ...base, ...ov, mode: "custom" };
+}
+
+const WORKTREE_NOTE_KEYS: Record<string, string> = {
+  never: "confirm.worktreeNever",
+  "tracked-changes": "confirm.worktreeTracked",
+  "uncommitted-changes": "confirm.worktreeUncommitted",
+  "any-local-files": "confirm.worktreeAnyFile",
+};
+
+/** Which thread a delete is about: its title, then project, branch and a machine other than this one. */
+export function deleteSubject(tabId: string): { title: string; place: string } {
+  const st = getState();
+  const m = lookupSessionView(st.sessions, tabId);
+  const allSpaces = spaces();
+  const space = allSpaces.find((sp) => sp.id === m?.spaceId || sp.tabs?.some((tb) => tb.id === tabId));
+  const machine = m?.machine ?? m?.snapshot?.machine ?? space?.machine ?? null;
+  const cwd = m?.snapshot?.cwd || space?.folder || "";
+  const git = st.gitCache[locKey(machine, cwd)] ?? (machine == null ? st.gitCache[cwd] : null);
+  const own =
+    cwd || space
+      ? resolveEffectiveProject(space ?? { machine, folder: cwd }, git, getSettings().sidebarProjectGroupingMode)
+      : null;
+  const unified =
+    getUnifiedProjects(st, allSpaces).find((p) => space && p.spaceIds.includes(space.id)) ??
+    (own?.folder ? findUnifiedProjectByKey(projectStorageKey(machine, own.folder), st, allSpaces) : null);
+  const project = unified?.name || (own && !own.isScratch ? own.name : t("common.noProject"));
+  const branch = m?.snapshot?.branch || m?.branch || git?.branch;
+  return {
+    title: threadLabel(tabId, m),
+    place: [project, branch, machine && machine !== "local" ? formatHostLabel(machine) : null]
+      .filter(Boolean)
+      .join(" · "),
+  };
+}
+
+/**
+ * What a delete of these threads does to their Git worktrees, or null when it removes none. It follows
+ * the daemon: the project's rule decides, and a worktree another thread uses stays.
+ */
+export function worktreeDeleteNote(tabIds: string[]): { text: string; danger: boolean } | null {
+  const st = getState();
+  const deleted = new Set(tabIds.flatMap((id) => [id, lookupSessionView(st.sessions, id)?.id || id]));
+  const allSpaces = spaces();
+  const folderOf = (m: SessionView, sp: SpaceInfo | undefined): string => m.snapshot?.cwd || sp?.folder || "";
+  const removed = new Set<string>();
+  let level = Infinity;
+  const levels = Object.keys(WORKTREE_NOTE_KEYS);
+  for (const tabId of tabIds) {
+    const m = lookupSessionView(st.sessions, tabId);
+    const space = allSpaces.find((sp) => sp.id === m?.spaceId || sp.tabs?.some((tb) => tb.id === tabId));
+    if (!m) continue;
+    const machine = m.machine ?? m.snapshot?.machine ?? space?.machine ?? null;
+    const cwd = folderOf(m, space);
+    const git = st.gitCache[locKey(machine, cwd)] ?? (machine == null ? st.gitCache[cwd] : null);
+    if (!git?.isWorktree || !git.root) continue;
+    const settings = getMachineSettings(machine);
+    const mainRoot = git.commonDir?.endsWith("/.git") ? git.commonDir.slice(0, -5) : null;
+    const keys = [cwd, git.root, mainRoot, space?.folder].map((folder) =>
+      folder ? projectOverrideKeyForProject({ folder, machine }) : ""
+    );
+    const rule = resolveCleanupRule(settings, keys.find((key) => settings.projectCleanupOverrides?.[key]) || "");
+    if (rule.mode !== "custom" || !rule.worktreeOnDelete) continue;
+    const root = canonicalComparePath(git.root, machine);
+    const inside = (folder: string | null | undefined): boolean => {
+      const path = canonicalComparePath(folder, machine);
+      return path === root || path.startsWith(`${root}/`);
+    };
+    const shared =
+      allSpaces.some(
+        (sp) => (sp.machine ?? null) === machine && inside(sp.folder) && sp.tabs?.some((tb) => !deleted.has(tb.id))
+      ) ||
+      Object.values(st.sessions).some(
+        (other) =>
+          !deleted.has(other.id) &&
+          (other.machine ?? other.snapshot?.machine ?? null) === machine &&
+          inside(other.snapshot?.cwd)
+      );
+    if (shared) continue;
+    removed.add(locKey(machine, root));
+    const at = levels.indexOf(rule.worktreeKeepWhen || "uncommitted-changes");
+    level = Math.min(level, at < 0 ? 0 : at);
+  }
+  if (!removed.size) return null;
+  return { text: t(WORKTREE_NOTE_KEYS[levels[level]], { n: removed.size }), danger: level === 0 };
 }
 
 export function isCleanupRuleActive(rule: WorktreeCleanupRule | null | undefined): boolean {
   if (!rule || rule.mode !== "custom") return false;
   return Boolean(rule.worktreeOnMerge || rule.worktreeSettledAfterDays != null || rule.worktreeUnchanged);
+}
+
+/** Whether a rule removes anything: settled threads, or worktrees on delete and on close. */
+export function cleanupRuleActs(rule: WorktreeCleanupRule): boolean {
+  return (
+    isCleanupRuleActive(rule) || (rule.mode === "custom" && Boolean(rule.worktreeOnDelete || rule.worktreeOnClose))
+  );
 }
 
 export function anyCleanupRuleActive(settings: KeepSettings | null | undefined): boolean {
@@ -13174,6 +14130,260 @@ export function anyCleanupRuleActive(settings: KeepSettings | null | undefined):
       if (isCleanupRuleActive(resolveCleanupRule(settings, key))) return true;
     }
   }
+  return false;
+}
+
+type CleanupSettings = Pick<KeepSettings, "worktreeCleanup" | "settledThreadCleanupAction" | "projectCleanupOverrides">;
+
+/** One edit of a scope's settings: values to write, or a key to reset (null: everything of its own). */
+export type ScopeEdit = { patch: Record<string, any> } | { reset: string | null };
+
+/** `edit` as the cleanup values it writes, or null when it touches none. */
+function cleanupPatch(scope: string | null, edit: ScopeEdit): Record<string, any> | null {
+  if ("patch" in edit) {
+    const { worktreeCleanup, settledThreadCleanupAction, projectCleanupOverrides } = edit.patch;
+    return worktreeCleanup || settledThreadCleanupAction || projectCleanupOverrides ? edit.patch : null;
+  }
+  const base = scope ? getFleetSettings() : DEFAULT_SETTINGS;
+  const rule: Record<string, any> = base.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+  const { worktreeCleanup: _rule, settledThreadCleanupAction } = base;
+  switch (edit.reset) {
+    case null: {
+      const own = getScopeSettings(scope).projectCleanupOverrides || {};
+      const projectCleanupOverrides = Object.fromEntries(Object.keys(own).map((key) => [key, null]));
+      return { worktreeCleanup: rule, settledThreadCleanupAction, projectCleanupOverrides };
+    }
+    case "worktreeCleanup":
+      return { worktreeCleanup: rule };
+    case "settledThreadCleanupAction":
+      return { settledThreadCleanupAction };
+    default: {
+      if (!edit.reset.startsWith("worktreeCleanup.")) return null;
+      const sub = edit.reset.slice("worktreeCleanup.".length);
+      return { worktreeCleanup: { [sub]: rule[sub] } };
+    }
+  }
+}
+
+/** A resolved rule and what it does with settled threads: all that decides what may be removed. */
+interface Removal {
+  rule: WorktreeCleanupRule;
+  action: string | undefined;
+}
+
+/** Worktree protection from strongest to weakest; an unknown value counts as the default, as in the daemon. */
+const KEEP_WHEN_RANK: Record<string, number> = {
+  "any-local-files": 0,
+  "uncommitted-changes": 1,
+  "tracked-changes": 2,
+  never: 3,
+};
+
+const keepWhenRank = (rule: WorktreeCleanupRule): number => KEEP_WHEN_RANK[rule.worktreeKeepWhen || ""] ?? 1;
+
+/** Days each trigger waits before it removes something; null while it is off. */
+function removalTriggers(rule: WorktreeCleanupRule) {
+  const days = rule.worktreeSettledAfterDays ?? null;
+  const when = (on: unknown, wait = 0): number | null => (rule.mode === "custom" && on ? wait : null);
+  return {
+    settled: when(days !== null, days ?? 0),
+    merged: when(rule.worktreeOnMerge),
+    // An unchanged worktree also waits for the settled days, when there are any.
+    unchanged: when(rule.worktreeUnchanged, days ?? 0),
+    onDelete: when(rule.worktreeOnDelete),
+    onClose: when(rule.worktreeOnClose),
+  };
+}
+
+/**
+ * Whether `now` may remove anything `was` would keep: a trigger turned on or waits less, protection got
+ * weaker, or settled threads are deleted instead of only losing their worktree (Archive removes it too).
+ */
+function widensRemoval(was: Removal, now: Removal): { threads: boolean; worktrees: boolean } {
+  const before = removalTriggers(was.rule);
+  const after = removalTriggers(now.rule);
+  const weaker = keepWhenRank(now.rule) > keepWhenRank(was.rule);
+  const deletes = (r: Removal) => (r.action ?? "delete_thread") === "delete_thread";
+  const out = { threads: false, worktrees: false };
+  for (const [name, wait] of Object.entries(after)) {
+    if (wait === null) continue;
+    const prev = before[name as keyof typeof before];
+    const more = weaker || prev === null || wait < prev;
+    const cleansThreads = name !== "onDelete" && name !== "onClose" && deletes(now);
+    if (more) out.worktrees = true;
+    if (cleansThreads && (more || !deletes(was))) out.threads = true;
+  }
+  return out;
+}
+
+/** A scope in which an edit lets Keep remove more than before. */
+export interface WidenedScope {
+  /** Name for the question. */
+  place: string;
+  /** The rule the edit was made on, as opposed to one that follows it. */
+  edited: boolean;
+  /** Settled threads are deleted that were kept. Otherwise only worktrees go. */
+  threads: boolean;
+  /** The rule removes worktrees whatever they hold. */
+  unprotected: boolean;
+}
+
+/** Every scope whose resolved rule may remove more after `edit`: Fleet Common, machines, their projects. */
+export function widenedCleanup(scope: string | null, edit: ScopeEdit): WidenedScope[] {
+  const out: WidenedScope[] = [];
+  const patch = cleanupPatch(scope, edit);
+  if (!patch) return out;
+  const hintOf = (target: string | null) => (!target || target === LOCAL_SCOPE_ID ? "local" : target);
+  const ruleOf = (s: CleanupSettings) => (s.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP) as WorktreeCleanupRule;
+  const projectsOf = (s: CleanupSettings, target: string | null): Record<string, any> =>
+    Object.fromEntries(
+      Object.entries(s.projectCleanupOverrides || {}).map(([key, rule]) => [
+        canonicalProjectOverrideKey(key, hintOf(target)),
+        rule,
+      ])
+    );
+  const editedProjects = new Set(
+    Object.keys(patch.projectCleanupOverrides || {}).map((key) => canonicalProjectOverrideKey(key, hintOf(scope)))
+  );
+
+  const add = (place: string, edited: boolean, pairs: Array<[Removal, Removal]>) => {
+    const more = pairs.filter(([was, now]) => {
+      const { threads, worktrees } = widensRemoval(was, now);
+      return threads || worktrees;
+    });
+    if (more.length === 0) return;
+    out.push({
+      place,
+      edited,
+      threads: more.some(([was, now]) => widensRemoval(was, now).threads),
+      unprotected: more.some(([, now]) => now.rule.worktreeKeepWhen === "never"),
+    });
+  };
+  const checkRule = (was: CleanupSettings, now: CleanupSettings, place: string, edited: boolean) =>
+    add(place, edited, [
+      [
+        { rule: ruleOf(was), action: was.settledThreadCleanupAction },
+        { rule: ruleOf(now), action: now.settledThreadCleanupAction },
+      ],
+    ]);
+  /**
+   * The daemon takes the first project rule it finds for a thread: its folder, worktree, main repository,
+   * then space. Which rules one thread can meet, and in which order, is not known here, nor are threads yet
+   * to come. So where a rule goes, any other one or the rule of the machine may take over; where a rule
+   * comes, it may take over from any of them.
+   */
+  const checkProjects = (was: CleanupSettings, now: CleanupSettings, target: string) => {
+    const wasRules = was.projectCleanupOverrides || {};
+    const nowRules = now.projectCleanupOverrides || {};
+    const removal = (s: CleanupSettings, key: string | null): Removal => ({
+      rule: key === null ? ruleOf(s) : resolveCleanupRule(s as KeepSettings, key),
+      action: s.settledThreadCleanupAction,
+    });
+    const follows = (rule: Record<string, any>) => !rule.mode || rule.mode === "inherit";
+    for (const key of new Set([...Object.keys(wasRules), ...Object.keys(nowRules)])) {
+      const own = wasRules[key];
+      const next = nowRules[key];
+      let pairs: Array<[Removal, Removal]>;
+      if (own && next) {
+        if (follows(own) && follows(next)) continue;
+        pairs = [[removal(was, key), removal(now, key)]];
+      } else if (own) {
+        pairs = [...Object.keys(nowRules), null].map((other) => [removal(was, key), removal(now, other)]);
+      } else {
+        pairs = [...Object.keys(wasRules), null].map((other) => [removal(was, other), removal(now, key)]);
+      }
+      const name = key.split(/[/\\]/).filter(Boolean).pop() || key;
+      add(target === LOCAL_SCOPE_ID ? name : `${name} (@${target})`, editedProjects.has(key), pairs);
+    }
+  };
+  const machineName = (target: string) => (target === LOCAL_SCOPE_ID ? formatLocalMachineScope() : `@${target}`);
+
+  const stored = getScopeSettings(scope);
+  const before: CleanupSettings = { ...stored, projectCleanupOverrides: projectsOf(stored, scope) };
+  const after: CleanupSettings = {
+    worktreeCleanup: { ...ruleOf(before), ...patch.worktreeCleanup },
+    settledThreadCleanupAction: patch.settledThreadCleanupAction ?? before.settledThreadCleanupAction,
+    projectCleanupOverrides: patch.projectCleanupOverrides
+      ? mergeProjectOverrideMap(
+          "projectCleanupOverrides",
+          stored.projectCleanupOverrides,
+          patch.projectCleanupOverrides,
+          hintOf(scope)
+        )
+      : before.projectCleanupOverrides,
+  };
+  checkRule(before, after, scope ? machineName(scope) : t("settings.scopeAll"), editedProjects.size === 0);
+  if (scope) {
+    checkProjects(before, after, scope);
+    return out;
+  }
+  // Fleet Common reaches every machine, under the fields that machine sets itself.
+  for (const target of [LOCAL_SCOPE_ID, ...remoteScopeNames()]) {
+    const own = getScopeSettings(target);
+    const was: CleanupSettings = { ...own, projectCleanupOverrides: projectsOf(own, target) };
+    // The daemon drops a machine value equal to Fleet Common, so one that matches a queued Fleet edit follows it too.
+    const kept = Object.keys(ruleOf(after)).filter(
+      (sub) => hasScopeOverride(target, `worktreeCleanup.${sub}`) && ruleOf(was)[sub] !== ruleOf(before)[sub]
+    );
+    const ownAction =
+      hasScopeOverride(target, "settledThreadCleanupAction") &&
+      was.settledThreadCleanupAction !== before.settledThreadCleanupAction;
+    const now: CleanupSettings = {
+      worktreeCleanup: {
+        ...ruleOf(after),
+        ...Object.fromEntries(kept.map((sub) => [sub, ruleOf(was)[sub]])),
+      },
+      settledThreadCleanupAction: ownAction ? was.settledThreadCleanupAction : after.settledThreadCleanupAction,
+      projectCleanupOverrides: was.projectCleanupOverrides,
+    };
+    // A machine without values of its own is part of "All machines".
+    if (kept.length > 0 || ownAction) checkRule(was, now, machineName(target), false);
+    checkProjects(was, now, target);
+  }
+  return out;
+}
+
+/** Writes an edit without asking. Only `changeScopeSettings` and the dialog it opens call this. */
+export function applyScopeEdit(scope: string | null, edit: ScopeEdit): void {
+  if ("patch" in edit) updateScopeSettings(scope, edit.patch);
+  else resetScopeSettings(scope, edit.reset);
+}
+
+/**
+ * The one way a control changes the settings of a scope. An edit after which Keep may remove a thread or a
+ * worktree that it keeps today asks first, and is written whole or not at all. False while it waits.
+ *
+ * `direct`: a switch or a condition with its outcome and protection shown beside it. It asks only when it
+ * reaches a rule other than its own. `always`: asks in any case.
+ */
+export function changeScopeSettings(
+  scope: string | null,
+  edit: ScopeEdit,
+  { direct = false, always = false }: { direct?: boolean; always?: boolean } = {}
+): boolean {
+  const widened = widenedCleanup(scope, edit);
+  if (!always && (widened.length === 0 || (direct && widened.every((w) => w.edited)))) {
+    applyScopeEdit(scope, edit);
+    return true;
+  }
+  const threads = widened.some((w) => w.threads);
+  const unprotected = always || widened.some((w) => w.unprotected);
+  const [title, message, confirmLabel] = threads
+    ? ["settings.lcDeleteConfirmTitle", "settings.lcDeleteConfirmMsg", "settings.lcDeleteConfirmYes"]
+    : unprotected
+      ? ["settings.lcNeverConfirmTitle", "settings.lcNeverConfirmMsg", "settings.lcNeverConfirmYes"]
+      : ["settings.lcRemoveConfirmTitle", "settings.lcRemoveConfirmMsg", "settings.lcRemoveConfirmYes"];
+  const shown = widened.slice(0, 3).map((w) => w.place);
+  if (widened.length > shown.length) shown.push(t("settings.lcConfirmMore", { count: widened.length - shown.length }));
+  openConfirmDialog({
+    title: t(title),
+    message: threads && unprotected ? `${t(message)} ${t("settings.lcNeverConfirmMsg")}` : t(message),
+    note: shown.length > 0 ? { text: t("settings.lcConfirmPlaces", { places: shown.join(", ") }) } : null,
+    confirmLabel: t(confirmLabel),
+    cancelLabel: unprotected && !threads ? t("settings.lcNeverConfirmNo") : null,
+    destructive: true,
+    action: { type: "scopeEdit", scope, edit },
+  });
   return false;
 }
 
@@ -13708,6 +14918,26 @@ export async function killChild(
   return Boolean(await sendDaemonRpc((c) => c.killChild(rpcTabId, wireAddress, resolveDaemonTarget(machine))));
 }
 
+/** Working or waiting for the user: stopping it now loses its work. */
+export function isSubAgentRunning(child: Pick<ChildAgentView, "status">): boolean {
+  return child.status === "working" || child.status === "pending_approval" || child.status === "awaiting_input";
+}
+
+/** Closes a sub-agent's terminal, which ends the agent: asks first while it runs. */
+export function stopSubAgent(tabId: string, child: Pick<ChildAgentView, "address" | "status" | "name">): void {
+  if (!isSubAgentRunning(child)) {
+    void killChild(tabId, child.address);
+    return;
+  }
+  openConfirmDialog({
+    title: t("confirm.stopChildTitle"),
+    message: t("confirm.stopChildMsg", { title: child.name || child.address }),
+    confirmLabel: t("confirm.stopChildBtn"),
+    destructive: true,
+    action: { type: "stopChild", tabId, address: child.address },
+  });
+}
+
 export async function detachChild(
   tabId: string,
   address: string,
@@ -13904,7 +15134,7 @@ export function markUnread(tabId: string, unread = true): void {
   });
 }
 
-export function archiveThread(tabId: string, skipConfirm = false): void {
+export function archiveThread(tabId: string, skipConfirm = false, { toast = true }: { toast?: boolean } = {}): void {
   const s = getSettings();
   const liveWorking = panes().some((p) => p.tab === tabId && (p.status === "working" || p.status === "blocked"));
   if (liveWorking) {
@@ -13950,7 +15180,18 @@ export function archiveThread(tabId: string, skipConfirm = false): void {
       snoozedUntil: null,
       wake: null,
     },
+    ...(toast ? { archivedTitle: threadLabel(tabId, existing) } : {}),
   });
+}
+
+/** The name a message uses for a thread: its title, the name given to its tab, or "Thread". */
+function threadLabel(tabId: string, session: SessionView | null | undefined): string {
+  if (session?.title) return session.title;
+  for (const sp of spaces()) {
+    const tab = sp.tabs?.find((tb) => tb.id === tabId);
+    if (tab) return tab.named && tab.name ? tab.name : t("common.thread");
+  }
+  return t("common.thread");
 }
 
 export function unarchiveThread(
@@ -13989,7 +15230,9 @@ export async function deleteThread(
   if (s.confirmThreadDelete && !skipConfirm) {
     openConfirmDialog({
       title: t("confirm.deleteTitle"),
-      message: t("confirm.deleteMsg"),
+      subject: deleteSubject(tabId),
+      message: t("archive.deleteOneMessage"),
+      note: worktreeDeleteNote([tabId]),
       confirmLabel: t("common.delete"),
       destructive: true,
       action: { type: "delete", tabId },
@@ -14110,7 +15353,7 @@ export function stepThread(delta: 1 | -1): void {
   if (ids[next] !== current || isProjectHomeOpen(getState())) selectThread(ids[next]);
 }
 
-/** Threads that need an answer, and the next one after the current thread. */
+/** Threads that need an answer in every project, whatever the sidebar shows, and the next one after the current thread. */
 export function nextWaitingThread(): { waiting: number; target: string | null } {
   const state = getState();
   const current = frameFocused()?.tab;
@@ -14120,22 +15363,55 @@ export function nextWaitingThread(): { waiting: number; target: string | null } 
   let pastCurrent = !current;
   // Only tasks requiring attention belong here. Unread completions
   // remain in the inbox and must not interrupt the next action.
-  if (!state.ui.projectFilter && !state.ui.searchQuery) {
-    for (const space of frameSpaces()) {
-      for (const tab of space.tabs || []) {
-        const session = lookupSessionView(state.sessions, tab.id);
-        if (session?.shelf !== "archived" && session?.primaryAttention?.elevatesInActive) {
-          waiting++;
-          if (tab.id !== current) {
-            first ??= tab.id;
-            if (pastCurrent) next ??= tab.id;
-          }
+  for (const space of frameSpaces()) {
+    for (const tab of space.tabs || []) {
+      const session = lookupSessionView(state.sessions, tab.id);
+      if (session?.shelf !== "archived" && session?.primaryAttention?.elevatesInActive) {
+        waiting++;
+        if (tab.id !== current) {
+          first ??= tab.id;
+          if (pastCurrent) next ??= tab.id;
         }
-        if (tab.id === current) pastCurrent = true;
       }
+      if (tab.id === current) pastCurrent = true;
     }
   }
   return { waiting, target: next ?? first };
+}
+
+/** Opens the next thread that needs an answer, dropping a project filter that hides it. */
+export function openNextWaitingThread(): void {
+  const { target } = nextWaitingThread();
+  if (!target) return;
+  if (getState().ui.projectFilter) {
+    const order = shared(THREAD_ORDER_KEY) as ThreadOrder | null | undefined;
+    if (!order?.all.includes(target)) setUi({ projectFilter: null });
+  }
+  selectThread(target);
+}
+
+/** The button that opens the next waiting thread, or null when none waits elsewhere. It names what
+ *  it counts if the words fit in `room`. */
+export function renderNextWaitingPill(
+  c: ThemePalette,
+  { id, room = 0 }: { id: string; room?: number }
+): Element | null {
+  const { waiting, target } = nextWaitingThread();
+  if (!target) return null;
+  const label = t("sideHead.nextWaiting", { n: waiting });
+  const key = buildShortcutMap()("keep-header.next_waiting");
+  const tip = t("sideHead.nextWaitingTip");
+  return zedPill(c, {
+    id,
+    icon: "arrow-down",
+    label: estimateTextW(label, UI.fsSub) * 1.03 <= room ? label : `${waiting}`,
+    tone:
+      resolveSessionAttentionTone(lookupSessionView(getState().sessions, target), { includeUnread: false }) ??
+      "blocked",
+    fontWeight: "semibold",
+    tooltip: key ? `${tip} (${key})` : tip,
+    onClick: () => openNextWaitingThread(),
+  });
 }
 
 /** The current thread's top tabs in header order: main terminal, sub-threads, files, split files. */
@@ -14190,10 +15466,7 @@ const NAVIGATION_COMMANDS: Record<string, (cx: KeepCx | null) => void> = {
   prev_thread: () => stepThread(-1),
   next_tab: () => stepTopTab(1),
   prev_tab: () => stepTopTab(-1),
-  next_waiting: () => {
-    const { target } = nextWaitingThread();
-    if (target) selectThread(target);
-  },
+  next_waiting: () => openNextWaitingThread(),
   search_threads: (cx) => {
     if (isSidebarHidden()) toggleLeftSidebar(cx);
     run("keep-sidebar.focus_search");
@@ -14230,7 +15503,7 @@ export function selectThread(tabId: string): void {
   if (st.ui?.projectHomeKey) {
     _homeOpenedFocusTab = undefined;
     setUi({ projectHomeKey: null, projectHomeBindingKey: null, projectHomePrevTabId: null });
-    run("layout.select", { stack: "work-content", child: workStageStackChildId() });
+    selectWorkStage();
     if (_projectHomeHidPanel) {
       _projectHomeHidPanel = false;
       run("layout.show", { id: "panel" });
@@ -14531,13 +15804,7 @@ export async function refreshGitInfo(
 }
 
 export function isBlockingBannerKind(kind: string | null | undefined): boolean {
-  return (
-    kind === "unauthorized" ||
-    kind === "incompatible" ||
-    kind === "disconnected" ||
-    kind === "peer_problem" ||
-    kind === "handoff_active"
-  );
+  return kind === "unauthorized" || kind === "incompatible" || kind === "disconnected" || kind === "peer_problem";
 }
 
 export function syncHostChrome(
@@ -15010,6 +16277,7 @@ export function renderKeepLayoutRequiredDialog(
   return zedDialogFrame(c, {
     id,
     width: showSecondaryLook ? 480 : 420,
+    centered: true,
     onClose,
     focusHandle,
     onKeyDown: (ev) => {
@@ -15033,43 +16301,33 @@ export function renderKeepLayoutRequiredDialog(
       .child(div().px(12).pt(8).pb(16).text_size(UI.fsBody).text_color(c.muted).child(bodyText))
       .child(
         zedDlgFoot(c, {
-          rightEl: h_flex()
-            .h_full()
-            .p(0)
-            .gap(0)
-            .items_center()
-            .child(
+          rightEl: [
+            zedBtn(c, {
+              id: `${id}-cancel`,
+              label: t("common.cancel"),
+              variant: "ghost",
+              flush: true,
+              minW: 64,
+              onClick: onClose,
+            }),
+            showSecondaryLook &&
               zedBtn(c, {
-                id: `${id}-cancel`,
-                label: t("common.cancel"),
-                variant: "ghost",
+                id: `${id}-look`,
+                label: t("keepLayoutRequired.openLookSettingsBtn"),
                 flush: true,
                 minW: 64,
-                onClick: onClose,
-              })
-            )
-            .when(showSecondaryLook, (el) =>
-              el.child(
-                zedBtn(c, {
-                  id: `${id}-look`,
-                  label: t("keepLayoutRequired.openLookSettingsBtn"),
-                  flush: true,
-                  minW: 64,
-                  onClick: openLookSettings,
-                })
-              )
-            )
-            .child(
-              zedBtn(c, {
-                id: `${id}-switch`,
-                label: primaryLabel,
-                kbd: "↵",
-                variant: "primary",
-                flush: true,
-                minW: 64,
-                onClick: recoverLayout,
-              })
-            ),
+                onClick: openLookSettings,
+              }),
+            zedBtn(c, {
+              id: `${id}-switch`,
+              label: primaryLabel,
+              kbd: "↵",
+              variant: "primary",
+              flush: true,
+              minW: 64,
+              onClick: recoverLayout,
+            }),
+          ],
         })
       ),
   });
@@ -15166,32 +16424,42 @@ export function closeLeftSidebar(cx: KeepCx | Record<string, any> | null = null)
   }
 }
 
+/** Set while the sidebar is hidden only because the right panel needed its room. */
+const SIDE_YIELDED_KEY = "keep.sideYielded";
+
+function openLeftSidebar(cx: KeepCx | Record<string, any> | null): void {
+  setShared(SIDE_YIELDED_KEY, false);
+  cancelSideAnimTimer();
+  setShared("keep.sideAnim", "entering");
+  run("layout.show", { id: "sidebar" });
+  if (
+    !scheduleLayoutAnimTimer(
+      cx,
+      32,
+      () => {
+        if (shared("keep.sideAnim") === "entering") setShared("keep.sideAnim", "open");
+      },
+      "side"
+    )
+  ) {
+    setShared("keep.sideAnim", "open");
+  }
+}
+
 export function toggleLeftSidebar(cx: KeepCx | Record<string, any> | null = null): void {
-  const hidden = isSidebarHidden();
-  if (hidden) {
-    const winW = logicalWindowWidth();
-    if (winW > 0 && winW < 960 && isPanelOpen("panel")) {
-      closeRightPanel(cx);
-    }
-    cancelSideAnimTimer();
-    setShared("keep.sideAnim", "entering");
-    run("layout.show", { id: "sidebar" });
-    if (
-      !scheduleLayoutAnimTimer(
-        cx,
-        32,
-        () => {
-          if (shared("keep.sideAnim") === "entering") setShared("keep.sideAnim", "open");
-        },
-        "side"
-      )
-    ) {
-      setShared("keep.sideAnim", "open");
-    }
+  if (!isSidebarHidden()) {
+    setShared(SIDE_YIELDED_KEY, false);
+    closeLeftSidebar(cx);
     return;
   }
-
-  closeLeftSidebar(cx);
+  const winW = logicalWindowWidth();
+  // Closing the panel brings back a sidebar that made room for it.
+  const yielded = shared(SIDE_YIELDED_KEY) === true;
+  if (winW > 0 && winW < 960 && isPanelOpen("panel")) {
+    closeRightPanel(cx);
+    if (yielded) return;
+  }
+  openLeftSidebar(cx);
 }
 
 export function isPanelOpen(panelId = "panel"): boolean {
@@ -15206,6 +16474,7 @@ export function openRightPanel(tabName: string, cx: KeepCx | Record<string, any>
   if (wasClosed || isClosing) {
     const winW = logicalWindowWidth();
     if (winW > 0 && winW < 960 && !isSidebarHidden()) {
+      setShared(SIDE_YIELDED_KEY, true);
       closeLeftSidebar(cx);
     }
   }
@@ -15238,6 +16507,7 @@ export function openRightPanel(tabName: string, cx: KeepCx | Record<string, any>
 
 export function closeRightPanel(cx: KeepCx | Record<string, any> | null = null): void {
   if (!isPanelOpen("panel")) return;
+  if (shared(SIDE_YIELDED_KEY) === true) openLeftSidebar(cx);
   cancelPanelAnimTimer();
   setShared("keep.panelAnim", "closing");
   if (
@@ -15406,6 +16676,7 @@ export async function createNewThread({
         ),
       sendGuard ? { shouldSend: sendGuard } : {}
     )) as Record<string, any> | null;
+    await nextTimerTurn();
     if (prep && prep.ok === false) {
       return { ok: false, error: prep.error || formatDaemonError(null, targetMachine) };
     }
@@ -15514,7 +16785,7 @@ export async function createNewThread({
   if (getUi().projectHomeKey) {
     _homeOpenedFocusTab = undefined;
     setUi({ projectHomeKey: null, projectHomeBindingKey: null, projectHomePrevTabId: null });
-    run("layout.select", { stack: "work-content", child: workStageStackChildId() });
+    selectWorkStage();
     if (_projectHomeHidPanel) {
       _projectHomeHidPanel = false;
       run("layout.show", { id: "panel" });

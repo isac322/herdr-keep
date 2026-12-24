@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import type { Element } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
+import { v_flex, h_flex, type InputState } from "gpui-base";
 import type { KeepCx, ThemePalette, ViewScope } from "./keep_types.ts";
 import {
   I,
@@ -12,12 +12,16 @@ import {
   zedIconBtn,
   zedBtn,
   zedInputField,
-  zedInputBar,
+  zedSearchBar,
+  zedEmpty,
+  zedNotice,
+  machineIcon,
+  formatHostLabel,
   zedDlgFoot,
   zedVirtualList,
   AsyncLoader,
   normalizeKey,
-  trackInputFocus,
+  newTextInput,
   flexTruncateText,
   setQaScopeMeta,
   scheduleSafeTimer,
@@ -139,8 +143,8 @@ export class FolderBrowserController {
     this._dirCache = new Map();
     this._homeByMachine = new Map();
     this._pendingRemembered = null;
-    this.pathInput = trackInputFocus(InputState.new({ placeholder: t("browser.pathPlaceholder") }));
-    this.filterInput = trackInputFocus(InputState.new({ placeholder: t("browser.filterPlaceholder") }));
+    this.pathInput = newTextInput({ placeholder: t("browser.pathPlaceholder") });
+    this.filterInput = newTextInput({ placeholder: t("browser.filterPlaceholder") });
     onInputChange(this.filterInput, (_e, c2) => {
       if (this._settingFilter || this._closed) return;
       this.filterQuery = this.filterInput.value();
@@ -576,7 +580,7 @@ export class FolderBrowserController {
     },
     cx: KeepCx
   ): Element {
-    const loadingHostLabel = this.machine || t("browser.localShort");
+    const hostLabel = formatHostLabel(this.machine);
     const totalTxt = this.partial ? `${this.total}+` : String(this.total);
     const rightCount =
       this.showLoading || this.loadingMore
@@ -614,7 +618,6 @@ export class FolderBrowserController {
                 tip: t("browser.homeTip"),
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 onClick: (_e, c2) => this._triggerNavigate("~", c2),
               })
             )
@@ -625,7 +628,6 @@ export class FolderBrowserController {
                 tip: t("browser.upTip"),
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 disabled: this.cwd === "/",
                 onClick: (_e, c2) => {
                   const up = parentDir(this.cwd);
@@ -660,10 +662,9 @@ export class FolderBrowserController {
                 id: "fb-hidden",
                 icon: this.showHidden ? "eye" : "eye-off",
                 tip: this.showHidden ? t("browser.hideHiddenTip") : t("browser.showHiddenTip"),
-                active: this.showHidden,
+                pressed: this.showHidden,
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 onClick: (_e, c2) => {
                   this.showHidden = !this.showHidden;
                   this._triggerNavigate(this.cwd, c2, { resetFilter: false });
@@ -677,7 +678,6 @@ export class FolderBrowserController {
                 tip: t("common.refresh"),
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 onClick: (_e, c2) => this._triggerNavigate(this.cwd, c2, { resetFilter: false, forceRefresh: true }),
               })
             )
@@ -688,7 +688,6 @@ export class FolderBrowserController {
                 tip: t("browser.closeTip"),
                 flush: true,
                 size: UI.dlgHeadH,
-                iconSize: 14,
                 onClick: (_e, c2) => {
                   this.commitRememberedPath();
                   onCancel?.(c2);
@@ -697,46 +696,28 @@ export class FolderBrowserController {
             )
         )
         .child(
-          h_flex()
-            .flex_none()
-            .p(8)
-            .bg(c.chrome)
-            .border_b(1)
-            .border_color(c.borderSubtle)
-            .child(
-              zedInputBar(c, {
-                id: "fb-filter-wrap",
-                input: this.filterInput,
-                cx,
-                placeholderIcon: "search",
-                trailing: this.filterQuery
-                  ? zedIconBtn(c, {
-                      id: "fb-filter-clear",
-                      icon: "x",
-                      tip: t("browser.clearFilterTip"),
-                      size: UI.btnSmH,
-                      iconSize: 12,
-                      onClick: (_e, c2) => this.clearFilter(c2),
-                    })
-                  : null,
-                onKeyDown: (ev, c2) => {
-                  const nk = normalizeKey(ev);
-                  if (nk.key === "escape" && nk.unmodified && this.filterQuery) {
-                    c2.stop_propagation();
-                    this.clearFilter(c2);
-                  }
-                },
-              })
-            )
+          zedSearchBar(c, {
+            id: "fb-filter-wrap",
+            input: this.filterInput,
+            cx,
+            onClear: (c2) => this.clearFilter(c2),
+            onKeyDown: (ev, c2) => {
+              const nk = normalizeKey(ev);
+              if (nk.key === "escape" && nk.unmodified && this.filterQuery) {
+                c2.stop_propagation();
+                this.clearFilter(c2);
+              }
+            },
+          })
         )
         .child(
           h_flex()
             .id("fb-host-header")
             .flex_none()
             .w_full()
-            .h(DIR_ROW_H)
-            .px(8)
-            .bg(c.chrome)
+            .h(UI.sectionHeadH)
+            .px(UI.inset)
+            .bg(c.raised)
             .items_center()
             .justify_between()
             .gap(8)
@@ -745,66 +726,48 @@ export class FolderBrowserController {
                 .flex_1()
                 .min_w(0)
                 .items_center()
-                .gap(5)
+                .gap(6)
                 .child(
-                  div()
+                  svg(I(machineIcon(this.machine)))
+                    .size(UI.iconSm)
                     .flex_none()
-                    .text_size(UI.fsMeta)
-                    .child(this.machine ? "🌐" : "💻")
+                    .text_color(c.dim)
                 )
-                .child(
-                  flexTruncateText(this.machine ? this.machine : t("browser.localShort"), {
-                    size: UI.fsMeta,
-                    weight: "semibold",
-                    color: c.dim,
-                  })
-                )
+                .child(flexTruncateText(hostLabel, { size: UI.fsSub, color: c.muted }))
             )
             .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(rightCount))
         )
         // Error banner sits above virtual-list flex container so retry buttons are never overlapped by Scrollbar
         .when(!this.loading && Boolean(this.error), (el) =>
           el.child(
-            h_flex()
-              .flex_none()
-              .w_full()
-              .px(12)
-              .py(10)
-              .gap(8)
-              .bg(c.errorSurface)
-              .items_center()
-              .justify_between()
-              .child(flexTruncateText(this.error || "", { size: UI.fsControl, color: c.error }))
-              .child(
-                h_flex()
-                  .flex_none()
-                  .items_center()
-                  .gap(6)
-                  .when(Boolean(this.prevCwd && this.prevCwd !== this.cwd), (e2) =>
-                    e2.child(
-                      zedBtn(c, {
-                        id: "fb-err-back",
-                        label: t("browser.back"),
-                        icon: "chevron-left",
-                        size: "xs",
-                        onClick: (_e, c2) => this._triggerNavigate(this.prevCwd, c2),
-                      })
-                    )
-                  )
-                  .child(
-                    zedBtn(c, {
-                      id: "fb-retry",
-                      label: t("common.refresh"),
-                      icon: "refresh-cw",
-                      size: "xs",
-                      onClick: (_e, c2) =>
-                        c2.spawn(async (c3) => {
-                          if (this.dirs.length > 0 && this.hasMore) await this.loadMore(c3);
-                          else await this.navigate(this.cwd, c3, { resetFilter: false, forceRefresh: true });
-                        }),
-                    })
-                  )
-              )
+            zedNotice(c, {
+              id: "fb-error",
+              tone: "error",
+              text: this.error || "",
+              action: [
+                Boolean(this.prevCwd && this.prevCwd !== this.cwd) &&
+                  zedBtn(c, {
+                    id: "fb-err-back",
+                    label: t("browser.back"),
+                    icon: "chevron-left",
+                    size: "xs",
+                    flush: true,
+                    onClick: (_e, c2) => this._triggerNavigate(this.prevCwd, c2),
+                  }),
+                zedBtn(c, {
+                  id: "fb-retry",
+                  label: t("common.refresh"),
+                  icon: "refresh-cw",
+                  size: "xs",
+                  flush: true,
+                  onClick: (_e, c2) =>
+                    c2.spawn(async (c3) => {
+                      if (this.dirs.length > 0 && this.hasMore) await this.loadMore(c3);
+                      else await this.navigate(this.cwd, c3, { resetFilter: false, forceRefresh: true });
+                    }),
+                }),
+              ],
+            })
           )
         )
         // Virtualized dynamic directory list
@@ -817,22 +780,22 @@ export class FolderBrowserController {
             .bg(c.popover)
             .when(this.showLoading && this.dirs.length === 0, (el) =>
               el.child(
-                div()
-                  .px(12)
-                  .py(10)
-                  .text_size(UI.fsControl)
-                  .text_color(c.dim)
-                  .child(t("browser.loadingOn", { host: loadingHostLabel }))
+                v_flex()
+                  .size_full()
+                  .child(zedEmpty(c, { title: t("browser.loadingOn", { host: hostLabel }) }))
               )
             )
             .when(!this.loading && !this.error && this.dirs.length === 0, (el) =>
               el.child(
-                div()
-                  .px(12)
-                  .py(10)
-                  .text_size(UI.fsControl)
-                  .text_color(c.dim)
-                  .child(this.filterQuery ? t("browser.emptyFilter", { q: this.filterQuery }) : t("browser.emptyDir"))
+                v_flex()
+                  .size_full()
+                  .child(
+                    zedEmpty(c, {
+                      title: this.filterQuery
+                        ? t("browser.emptyFilter", { q: this.filterQuery })
+                        : t("browser.emptyDir"),
+                    })
+                  )
               )
             )
             .when(showList, (el) => {
@@ -859,18 +822,17 @@ export class FolderBrowserController {
                         return h_flex()
                           .w_full()
                           .h(DIR_ROW_H)
-                          .px(8)
-                          .bg(c.chrome)
+                          .px(UI.inset)
                           .items_center()
                           .justify_center()
                           .cursor_pointer()
                           .hover((sh) => sh.bg(c.hover))
-                          .child(div().text_size(UI.fsControl).font_medium().text_color(c.accentText).child(d.name));
+                          .child(div().text_size(UI.fsControl).text_color(c.accentText).child(d.name));
                       }
                       return h_flex()
                         .w_full()
                         .h(DIR_ROW_H)
-                        .px(8)
+                        .px(UI.inset)
                         .items_center()
                         .justify_between()
                         .gap(8)
@@ -884,8 +846,7 @@ export class FolderBrowserController {
                             .items_center()
                             .child(
                               svg(I("folder"))
-                                .w(14)
-                                .h(14)
+                                .size(UI.icon)
                                 .flex_none()
                                 .text_color(d.isGit ? c.accentText : c.muted)
                             )
@@ -899,7 +860,7 @@ export class FolderBrowserController {
                             .when(Boolean(d.isGit), (e2) =>
                               e2.child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("browser.gitPill")))
                             )
-                            .child(svg(I("chevron-right")).w(13).h(13).text_color(c.dim))
+                            .child(svg(I("chevron-right")).size(UI.iconSm).text_color(c.dim))
                         );
                     }),
                 })
@@ -909,49 +870,41 @@ export class FolderBrowserController {
         .child(
           zedDlgFoot(c, {
             leftEl: this.isGit ? div().text_size(UI.fsMeta).text_color(c.done).child(t("browser.gitRepoPill")) : null,
-            rightEl: h_flex()
-              .h_full()
-              .items_center()
-              .child(
+            rightEl: [
+              zedBtn(c, {
+                id: "fb-cancel",
+                label: t("common.cancel"),
+                variant: "ghost",
+                flush: true,
+                minW: 64,
+                onClick: (_e, c2) => {
+                  this.commitRememberedPath();
+                  onCancel?.(c2);
+                },
+              }),
+              this.hasMore &&
                 zedBtn(c, {
-                  id: "fb-cancel",
-                  label: t("common.cancel"),
-                  variant: "ghost",
+                  id: "fb-load-more",
+                  label: this.loadingMore ? t("common.loading") : t("browser.loadMore"),
                   flush: true,
                   minW: 64,
-                  onClick: (_e, c2) => {
-                    this.commitRememberedPath();
-                    onCancel?.(c2);
-                  },
-                })
-              )
-              .when(this.hasMore, (el) =>
-                el.child(
-                  zedBtn(c, {
-                    id: "fb-load-more",
-                    label: this.loadingMore ? t("common.loading") : t("browser.loadMore"),
-                    flush: true,
-                    minW: 64,
-                    disabled: this.loadingMore,
-                    onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
-                  })
-                )
-              )
-              .child(
-                zedBtn(c, {
-                  id: "fb-select",
-                  label: t("browser.selectFolder"),
-                  variant: "primary",
-                  flush: true,
-                  minW: 64,
-                  disabled: !this.cwdValid || Boolean(this.error) || this.showLoading,
-                  onClick: (_e, c2) => {
-                    if (!this.cwdValid || this.error || this.loading) return;
-                    this.commitRememberedPath();
-                    onSelect?.(this.cwd, c2);
-                  },
-                })
-              ),
+                  disabled: this.loadingMore,
+                  onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
+                }),
+              zedBtn(c, {
+                id: "fb-select",
+                label: t("browser.selectFolder"),
+                variant: "primary",
+                flush: true,
+                minW: 64,
+                disabled: !this.cwdValid || Boolean(this.error) || this.showLoading,
+                onClick: (_e, c2) => {
+                  if (!this.cwdValid || this.error || this.loading) return;
+                  this.commitRememberedPath();
+                  onSelect?.(this.cwd, c2);
+                },
+              }),
+            ],
           })
         )
     );

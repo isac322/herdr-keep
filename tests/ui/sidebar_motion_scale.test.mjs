@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -127,7 +127,10 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         fireUpTo(2000);
         pending.length = 0;
 
-        // A collapsed destination is still a real target at its shelf header.
+        // A collapsed destination is still a real target at its shelf header. The open
+        // thread would keep a row there, so another one is open.
+        host.focused = { space: "sp1", tab: "tb2", pane: "p2" };
+        getTree();
         core.settleThread("tb1", "manual");
         assert.deepEqual(
           [...(host.shared.get("keep.userShelfMoves")?.tb1?.secs || [])],
@@ -159,7 +162,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         const returningRow = nodeProps(findById(tree, returnId).node);
         const returnTop = returningRow.top;
         assert.equal(descending.h, 42, "Default bottom rows use Compact");
-        assert.equal(returningRow.h, 96, "The return flight grows to the upper card height");
+        assert.equal(returningRow.h, 73, "The return flight grows to the upper card height");
         assert.deepEqual(returningRow.transitions.find(([key]) => key === "height")[1], travel);
         core.settleThread("tb1", "manual");
         tree = getTree();
@@ -263,7 +266,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         });
         // Fit exactly two full cards so deleting the third removes the scrollbar.
         core.updateSettings({ uxCompactShelfRows: false });
-        view.viewH = 330;
+        view.viewH = 273;
         view.shelfScrolls.settled.offset = () => ({ x: 0, y: 32 });
         try {
           getTree();
@@ -380,20 +383,19 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       ]) {
         core.updateSettings({ uxCompactRows: top, uxCompactShelfRows: bottom });
         const tree = view.render(cx);
-        assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, top ? 42 : 96);
+        assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, top ? 42 : 73);
         for (const [id, sec] of [
           ["tb2", "working"],
           ["tb3", "settled"],
           ["tb4", "snoozed"],
         ]) {
-          const expected = bottom ? 42 : 96;
+          const expected = bottom ? 42 : 73;
           assert.equal(nodeProps(findById(tree, `th-item-${id}`).node).h, expected);
           assert.equal(view._motionPrev.get(id).h, expected);
-          assert.equal(nodeProps(findById(tree, `sb-shelf-body-${sec}`).node).h, expected);
-          nodeHandler(findById(tree, `sb-shelf-content-${sec}`).node, "size_change")(
-            { width: 312, height: expected },
-            cx
-          );
+          // The last shelf keeps 6px free under its last row.
+          const bodyH = sec === "settled" ? expected + 6 : expected;
+          assert.equal(nodeProps(findById(tree, `sb-shelf-body-${sec}`).node).h, bodyH);
+          nodeHandler(findById(tree, `sb-shelf-content-${sec}`).node, "size_change")({ width: 312, height: bodyH }, cx);
         }
         assert.equal(view._moves.size, 0);
       }
@@ -425,9 +427,9 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       });
       const tree = view.render(cx);
       const pinned = view._motionPrev.get("tb1");
-      assert.equal(pinned.h, 96);
-      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 96);
-      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 96);
+      assert.equal(pinned.h, 73);
+      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 73);
+      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 73);
       core.mutateState((d) => {
         d.sessions.tb1 = patchSessionView(d.sessions.tb1, { shelf: "settled", settledAt: Date.now(), pinnedAt: null });
       });
@@ -436,14 +438,14 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       assert.equal(nodeProps(findById(start, "th-item-tb1").node).h, 42);
       const flight = drv.collectIds(start).find((id) => id.startsWith("sb-fly-tb1-"));
       assert.ok(flight);
-      assert.equal(nodeProps(findById(start, flight).node).h, 96);
+      assert.equal(nodeProps(findById(start, flight).node).h, 73);
     } finally {
       view.close();
     }
   });
 
   for (const destination of ["working", "settled", "snoozed"]) {
-    test(`Departing to ${destination} releases the last follower on the same frame`, () => {
+    test(`Departing to ${destination} releases the last follower on the same frame`, async () => {
       const drv = createUiDriver({ virtualClock: true });
       activeDrv = drv;
       drv.seedWorkspace();
@@ -498,9 +500,9 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         assert.ok(offset > 0);
         assert.equal(position(start), offset);
         assert.equal(starts, 1, "One frame starts both the flight and the follower");
-        drv.clock.advance(core.SIDEBAR_MOTION.armMs - 1);
+        await drv.clock.advance(core.SIDEBAR_MOTION.armMs - 1);
         assert.equal(position(view.render(cx)), offset, "A second render before lift retains the old position");
-        drv.clock.advance(1);
+        await drv.clock.advance(1);
         const lifted = view.render(cx);
         assert.equal(position(lifted), 0);
         assert.equal(origin.h, offset);
@@ -809,24 +811,17 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         nodeHandler(sbRoot, "size_change")({ width: 312, height: 600 }, timedCx);
         let tree = getTree();
 
-        // 1. Original 32px header + inset 1px horizontal rule + Dual-SVG chevrons (0 vertical lines)
+        // 1. Shared section head
+        const chevron = () => {
+          let src = null;
+          walkTree(findById(getTree(), "sec-hdr-working").node, (n) => {
+            src ??= nodeProps(n).src ?? null;
+          });
+          return src;
+        };
         const hdrWork = findById(tree, "sec-hdr-working").node;
-        assert.equal(nodeProps(hdrWork)?.h, 32, "1안 preserves exact 32px shelfHeader height");
-        assert.equal(
-          nodeProps(findById(tree, "sec-hdr-rule-working").node)?.opacity,
-          1,
-          "Open header shows 12px inset 1px horizontal rule"
-        );
-        assert.equal(
-          nodeProps(findById(tree, "sec-chev-d-working").node)?.opacity,
-          1,
-          "Open shelf shows downward SVG chevron at opacity 1"
-        );
-        assert.equal(
-          nodeProps(findById(tree, "sec-chev-r-working").node)?.opacity,
-          0,
-          "Open shelf hides right SVG chevron at opacity 0"
-        );
+        assert.equal(nodeProps(hdrWork)?.h, core.UI.sectionHeadH, "Shelf heads use the shared section head");
+        assert.match(chevron(), /chevron-down/, "An open shelf points down");
 
         // 2. Recessive working row uses c.muted + restores to c.fg on hover or selection
         const cPal = core.C();
@@ -854,13 +849,12 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         nodeHandler(bgWorkRow, "hover")(false, timedCx);
 
         // 3. M4 close-linger keeps inert rows during 200ms close animation, then clears
+        // In this short window the shelf shows one row until its button is clicked.
+        clickElement(getTree(), "sb-more-working");
+        getTree();
         clickElement(getTree(), "sec-hdr-working");
         tree = getTree();
-        assert.equal(
-          nodeProps(findById(tree, "sec-hdr-rule-working").node)?.opacity,
-          0,
-          "Collapsed header hides inset horizontal rule"
-        );
+        assert.match(chevron(), /chevron-right/, "A folded shelf points right");
         const closedWorkBody = findById(tree, "sb-shelf-body-working").node;
         assert.equal(nodeProps(closedWorkBody)?.h, 0, "Collapsing sets sb-shelf-body-working target h=0");
         assert.equal(
@@ -951,15 +945,11 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         nodeHandler(findById(getTree(), "sb-top-scroll").node, "scroll_wheel")({ delta: { x: 0, y: -12 } }, timedCx);
         fireUpTo(200);
         tree = getTree();
+        assert.equal(nodeProps(findById(tree, "sb-top-edge-top").node)?.opacity, 1, "Mid-scroll marks the top edge");
         assert.equal(
-          nodeProps(findById(tree, "sb-top-shadow-top").node)?.opacity,
-          1,
-          "Mid-scroll shows top Physical Ledge shadow"
-        );
-        assert.equal(
-          nodeProps(findById(tree, "sb-top-shadow-bottom").node)?.opacity,
-          1,
-          "Mid-scroll shows bottom Physical Ledge shadow"
+          nodeProps(findById(tree, "sb-bottom-shelves").node).border_color,
+          core.C().borderStrong,
+          "The shelves' line marks the rows hidden below"
         );
 
         view.topScroll._mockOffset = { x: 0, y: 380 };
@@ -967,14 +957,14 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         fireUpTo(200);
         tree = getTree();
         assert.equal(
-          nodeProps(findById(tree, "sb-top-shadow-top").node)?.opacity,
+          nodeProps(findById(tree, "sb-top-edge-top").node)?.opacity,
           1,
-          "Bottom-of-list keeps top scroll shadow"
+          "The end of the list keeps the top line"
         );
         assert.equal(
-          nodeProps(findById(tree, "sb-top-shadow-bottom").node)?.opacity,
-          0,
-          "Bottom-of-list hides bottom scroll shadow"
+          nodeProps(findById(tree, "sb-bottom-shelves").node).border_color,
+          core.C().border,
+          "The end of the list has the plain divider"
         );
       } finally {
         pending.length = 0;

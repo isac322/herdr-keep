@@ -1,13 +1,13 @@
-import { View, div, svg, type AsyncContext, type Context, type Element, type Size } from "gpui-kit";
+import { View, div, type AsyncContext, type Context, type Element, type Size } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { layout, settings as hostSettings } from "herdr";
+import { layout } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
+  ACTION_ICON,
   C,
-  I,
   UI,
   t,
-  flexTruncateText,
+  estimateTextW,
   getState,
   openRightPanel,
   closeRightPanel,
@@ -17,7 +17,7 @@ import {
   getRememberedRightPanelTab,
   zedIconBtn,
   createViewScope,
-  zedTab,
+  zedTabStrip,
   setQaScopeMeta,
   withFrameSnapshot,
   hostZoom,
@@ -25,20 +25,20 @@ import {
 
 const TABS = [
   { id: "diff", labelKey: "panelHead.changes", icon: "file-diff" },
-  { id: "files", labelKey: "panelHead.files", icon: "files" },
+  { id: "files", labelKey: "panelHead.files", icon: ACTION_ICON.showInFiles },
   { id: "details", labelKey: "panelHead.details", icon: "info" },
 ];
 
 export default class KeepPanelHead extends View {
   _scope!: ViewScope | null;
   compact!: boolean;
-  /** Laid-out width of the tab strip in authored px; 0 until the first layout. */
-  tabsW!: number;
+  /** Width in authored px; 0 until the first layout. */
+  _headW!: number;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-panel-head" });
     this.compact = false;
-    this.tabsW = 0;
+    this._headW = 0;
   }
 
   close(): void | Promise<void> {
@@ -60,29 +60,18 @@ export default class KeepPanelHead extends View {
       const stackActive = findLayoutNode(lTree?.root || lTree, "panel-body")?.active;
       const activeTab = stackActive || getRememberedRightPanelTab() || getState().ui.rightPanelTab || "diff";
       const panelOut = getPanelAnim() !== "open";
-      const activeIdx = Math.max(
-        0,
-        TABS.findIndex((tItem) => tItem.id === activeTab)
-      );
-      // Until the strip is measured each tab draws its own underline; after that one bar slides between tabs.
-      const sliding = this.tabsW > 0;
-      const tabW = this.tabsW / TABS.length;
-      const onTabsSize = (sz: Size, c2: Context): void => {
-        if (!sz || sz.width <= 0) return;
-        const w = sz.width / hostZoom();
-        if (Math.abs(w - this.tabsW) < 0.5) return;
-        this.tabsW = w;
-        c2?.notify?.();
-      };
+      const tabs = TABS.map(({ id, labelKey, icon }) => ({ value: id, id: `ph-tab-${id}`, label: t(labelKey), icon }));
+      // The labels, with the padding, icon and gap of each tab, and the close button.
+      const fullW =
+        tabs.reduce((w, tab) => w + estimateTextW(tab.label, UI.fsControl) * 1.05 + UI.icon + 6 + UI.inset * 2, 0) +
+        UI.icon +
+        UI.inset * 2;
+      const fits = (): boolean => this._headW === 0 || this._headW >= fullW;
+      this.compact = !fits();
       const onHeadSize = (sz: Size, c2: Context): void => {
         if (!sz || sz.width <= 0) return;
-        const zoom = hostZoom();
-        const wLog = sz.width / zoom;
-        const nextCompact = wLog < 270;
-        if (nextCompact !== this.compact) {
-          this.compact = nextCompact;
-          c2?.notify?.();
-        }
+        this._headW = sz.width / hostZoom();
+        if (fits() === this.compact) c2?.notify?.();
       };
 
       return div()
@@ -102,90 +91,19 @@ export default class KeepPanelHead extends View {
             .opacity(panelOut ? 0 : 1)
             .spring("left", { response: 200, damping: 0.92 })
             .transition("opacity", { duration: 140, easing: "ease-out" })
-            .p(0)
-            .gap(0)
-            .bg(c.chrome)
-            .items_stretch()
             .child(
-              h_flex()
-                .id("ph-tabs")
-                .relative()
-                .flex_1()
-                .min_w(0)
-                .h_full()
-                .items_stretch()
-                .on_size_change(onTabsSize)
-                .children(
-                  TABS.map((tItem) => {
-                    const on = activeTab === tItem.id;
-                    const tabId = `ph-tab-${tItem.id}`;
-                    return zedTab(
-                      h_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .overflow_hidden()
-                        .h_full()
-                        .px(this.compact ? 4 : 8)
-                        .gap(this.compact ? 0 : 8)
-                        .items_center()
-                        .justify_center()
-                        .bg(on ? c.raised : c.chrome)
-                        .border_b(on && !sliding ? 2 : 0)
-                        .border_color(c.accent)
-                        .when(this.compact, (el) => el.tooltip(t(tItem.labelKey)))
-                        .hover((sh) => {
-                          if (!on) sh.bg(c.hover);
-                        })
-                        .child(
-                          svg(I(tItem.icon))
-                            .w(15)
-                            .h(15)
-                            .flex_none()
-                            .text_color(on ? c.fg : c.muted)
-                        )
-                        .when(!this.compact, (el) =>
-                          el.child(
-                            flexTruncateText(t(tItem.labelKey), {
-                              size: UI.fsControl,
-                              weight: "medium",
-                              color: on ? c.fg : c.muted,
-                              flex: false,
-                            })
-                          )
-                        ),
-                      {
-                        id: tabId,
-                        label: t(tItem.labelKey),
-                        selected: on,
-                        onClick: (_e, cx) => openRightPanel(tItem.id, cx),
-                      }
-                    );
-                  })
-                )
-                .when(sliding, (el) =>
-                  el.child(
-                    div()
-                      .id("ph-indicator")
-                      .absolute()
-                      .bottom(0)
-                      .left(activeIdx * tabW)
-                      .w(tabW)
-                      .h(2)
-                      .bg(c.accent)
-                      .transition("left", { duration: 180, easing: "ease-out" })
-                  )
-                )
-            )
-            .child(
-              zedIconBtn(c, {
-                id: "ph-close",
-                icon: "x",
-                tip: t("panelHead.closePanel"),
-                flush: true,
-                bg: c.raised,
-                size: UI.panelHeadH,
-                iconSize: 15,
-                onClick: (_e, cx) => closeRightPanel(cx),
+              zedTabStrip(c, {
+                tabs,
+                current: activeTab,
+                onSelect: openRightPanel,
+                iconOnly: this.compact,
+                trailing: zedIconBtn(c, {
+                  id: "ph-close",
+                  flush: true,
+                  icon: "x",
+                  tip: t("panelHead.closePanel"),
+                  onClick: (_e, cx) => closeRightPanel(cx),
+                }),
               })
             )
         );

@@ -31,16 +31,16 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
     drv.seedWorkspace();
     // --- (9) keep-context-menu, keep-snooze, keep-project-filter popups ---
     {
-      const { view: cmView, cx: cmCx } = mountView("keep-context-menu", {
-        tabId: "tb1",
-        spaceId: "sp1",
-        triggerId: "hdr-more",
-      });
-      const cmFlatTree = cmView.render(cmCx);
+      // One pick closes the menu, so each pick opens its own.
+      const openMenu = () => {
+        const { view, cx } = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1", triggerId: "hdr-more" });
+        return view.render(cx);
+      };
+      const cmFlatTree = openMenu();
       clickElement(cmFlatTree, "cm-pin-0");
       // Opening right panel from context menu must transition panelAnim straight to 'open' (not stuck 'entering')
       resetLayout({ panelHidden: true });
-      const cmFlatChgTree = cmView.render(cmCx);
+      const cmFlatChgTree = openMenu();
       const cmChangesId = collectIds(cmFlatChgTree).find((id) => id.startsWith("cm-changes-"));
       assert.ok(cmChangesId, "Flat context menu includes cm-changes-* action");
       clickElement(cmFlatChgTree, cmChangesId);
@@ -50,13 +50,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "Context menu cm-changes sets keep.panelAnim='open' cleanly"
       );
 
-      core.updateSettings({ uxGroupAttention: true });
-      const cmGridTree = cmView.render(cmCx);
-      clickElement(cmGridTree, "cm-grid-pin");
-      core.updateSettings({ uxGroupAttention: false });
+      clickElement(openMenu(), "cm-pin-0");
       assert.equal(host.shared.get("keep.activePopup")?.reason, "action");
 
-      // cm-mem-* awaits unloadThread before closing popup when daemon is connected
+      // cm-mem-* closes the popup at once, and still sends the request
       const prevWsCm = host.wsMockActive;
       const prevHandlerCm = host.rpcHandler;
       const cmUnloadRpc = [];
@@ -121,20 +118,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       const cmMemId = collectIds(cmMemTree).find((id) => id.startsWith("cm-mem-"));
       assert.ok(cmMemId, "Context menu includes cm-mem-* action");
       clickElement(cmMemTree, cmMemId);
-      assert.equal(
-        host.closedOverlays.includes(cmMemProps.overlay),
-        false,
-        "cm-mem-* awaits unloadThread before closing overlay"
-      );
+      assert.ok(host.closedOverlays.includes(cmMemProps.overlay), "cm-mem-* never waits for unloadThread to close");
       await flushAsync();
       await flushAsync();
       assert.ok(
         cmUnloadRpc.some((c) => c.method === "session.unload" && c.params?.tab_id === "tb1"),
         "cm-mem-* dispatches session.unload RPC"
-      );
-      assert.ok(
-        host.closedOverlays.includes(cmMemProps.overlay),
-        "cm-mem-* closes overlay after unloadThread resolves"
       );
       cmMemView.close?.();
       core.stopDaemonSync({ disconnect: true });
@@ -142,7 +131,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       host.rpcHandler = prevHandlerCm;
       seedWorkspace();
 
-      pressKey(cmGridTree, null, "escape");
+      pressKey(cmFlatTree, null, "escape");
 
       const { view: snzView, cx: snzCx } = mountView("keep-snooze", { tabId: "tb1", triggerId: "hdr-snooze" });
       const snzTree = snzView.render(snzCx);
@@ -159,11 +148,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       const { view: pfView, cx: pfCx } = mountView("keep-project-filter", { triggerId: "sb-filter-proj" });
       const pfTree = pfView.render(pfCx);
       const pfListProps = nodeProps(findById(pfTree, "pf-list").node) || {};
-      assert.equal(
-        "overflow_y_scrollbar" in pfListProps,
-        false,
-        "Small project filter list omits overflow_y_scrollbar (no empty void)"
-      );
       assert.equal(pfListProps.h, undefined, "Small project filter list lets natural content size apply");
       const manyProjects = Array.from({ length: 15 }, (_, idx) => ({
         key: `local::/tmp/p-${idx}`,
@@ -177,10 +161,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       });
       const pfBigProps = nodeProps(findById(pfBigView.render(pfBigCx), "pf-list").node) || {};
       assert.equal(pfBigProps.h, 340, "Large project filter list (>340px) caps height at 340");
-      assert.ok(
-        "overflow_y_scrollbar" in pfBigProps,
-        "Large project filter list (>340px) enables overflow_y_scrollbar"
-      );
+      assert.ok("overflow_y_scroll" in pfBigProps, "Large project filter list (>340px) scrolls");
       const initial = core.getState().ui.projectFilter;
       pressKey(pfTree, null, "down");
       const moved = pfView.render(pfCx);
@@ -241,57 +222,16 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const alphaRowId = `nt-pr-${core.getAllProjects().find((p) => !p.isScratch).key}`;
         assert.ok(collectIds(ntTree).includes(alphaRowId));
         assert.ok(collectIds(ntTree).includes("nt-no-project"));
-        assert.ok(collectIds(ntTree).includes("nt-agent-toggle"));
         assert.ok(collectIds(ntTree).includes("nt-start") && collectIds(ntTree).includes("nt-close"));
-        assert.ok(
-          !collectIds(ntTree).includes("nt-ag-omo"),
-          "Agent strip starts collapsed until nt-agent-toggle clicked"
+        assert.deepEqual(
+          collectIds(ntTree).filter((id) => /^nt-(ag-|chip-|agent-toggle)/.test(id)),
+          ["nt-chip-claude", "nt-chip-codex", "nt-chip-omo", "nt-chip-shell"],
+          "With room for every choice Shell is a chip and there is no menu"
         );
-
-        const targetBefore = ntView.selectedProjKey;
-        const originalAgent = ntView.agent;
-        const closedBefore = host.closedOverlays.length;
-        clickElement(ntTree, "nt-agent-toggle");
-        pressKey(ntView.render(ntCx), null, "home");
-        pressKey(ntView.render(ntCx), null, "down");
-        assert.equal(ntView.selectedProjKey, targetBefore, "The project behind the menu stays put");
-        assert.equal(ntView.agent, originalAgent);
-        assert.equal(pressKey(ntView.render(ntCx), null, "enter")._stopped, true);
-        await flushAsync();
-        assert.equal(ntView.agent, "codex");
-        assert.equal(ntView.showAgents, false);
-        assert.equal(host.closedOverlays.length, closedBefore, "Enter picks a harness without launching");
-        clickElement(ntView.render(ntCx), "nt-agent-toggle");
-        pressKey(ntView.render(ntCx), null, "end");
-        pressKey(ntView.render(ntCx), null, "escape");
-        assert.equal(ntView.agent, "codex", "Escape cancels the uncommitted choice");
-        ntTree = ntView.render(ntCx);
-
-        // Toggle floating agent selector menu & pick OmO (zero layout shift on parent bands)
-        clickElement(ntTree, "nt-agent-toggle");
-        ntTree = ntView.render(ntCx);
-        assert.ok(
-          collectIds(ntTree).includes("nt-agent-popover"),
-          "Clicking nt-agent-toggle mounts floating nt-agent-popover"
-        );
-        assert.ok(
-          collectIds(ntTree).includes("nt-ag-claude") &&
-            collectIds(ntTree).includes("nt-ag-codex") &&
-            collectIds(ntTree).includes("nt-ag-omo") &&
-            collectIds(ntTree).includes("nt-ag-shell"),
-          "Floating agent popover lists installed agents + shell"
-        );
-        assert.ok(
-          !collectIds(ntTree).includes("nt-ag-agy") && !collectIds(ntTree).includes("nt-ag-omp"),
-          "Floating agent popover hides uninstalled agents"
-        );
-        assert.ok(
-          !collectIds(ntTree).includes("nt-ag-more-toggle"),
-          "Floating agent popover omits More disclosure when <= 5 installed agents"
-        );
-        clickElement(ntTree, "nt-ag-omo");
+        clickElement(ntTree, "nt-chip-shell");
+        assert.equal(ntView.agent, "shell");
+        clickElement(ntView.render(ntCx), "nt-chip-omo");
         assert.equal(ntView.agent, "omo");
-        assert.equal(ntView.showAgents, false, "Selecting an agent collapses floating agent popover");
 
         // Tab cycles installed agents + shell forward and back
         pressKey(ntView.render(ntCx), null, "tab");
@@ -299,7 +239,17 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         pressKey(ntView.render(ntCx), null, "tab", { shift: true });
         assert.equal(ntView.agent, "omo");
 
-        // > 5 installed agents pin top 5 and collapse overflow into nt-ag-more-toggle
+        // The five default agents and Shell fit the dialog; a menu never opens for Shell alone
+        const fiveDefs = ["claude", "codex", "agy", "omp", "omo"].map((id) => core.agentMeta(id));
+        const barW = nodeProps(findById(ntView.render(ntCx), "keep-new-thread-card").node).w - 2;
+        assert.equal(core.splitLaunchAgents(fiveDefs, "claude", barW).complete, true, "Shell fits beside five agents");
+        for (let w = 200; w <= barW; w += 4) {
+          const { chips, menu, complete } = core.splitLaunchAgents(fiveDefs, "claude", w);
+          assert.ok(complete || menu.length > 0, `At ${w}px the menu holds an agent beside Shell`);
+          assert.ok(chips.length !== 1, `At ${w}px one chip gives way to the dropdown`);
+        }
+
+        // Beyond five agents the menu lists the others directly
         const prevKaNt = host.knownAgents;
         const prevPinsNt = core.getSettings().pinnedAgentsByMachine;
         const prevSeenNt = core.getSettings().seenInstalledAgentsByMachine;
@@ -316,15 +266,38 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           const { view: nt6View, cx: nt6Cx } = mountView("keep-new-thread", {});
           await flushAsync();
           try {
+            const targetBefore = nt6View.selectedProjKey;
+            const originalAgent = nt6View.agent;
+            const closedBefore = host.closedOverlays.length;
             clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
-            let nt6Tree = nt6View.render(nt6Cx);
+            pressKey(nt6View.render(nt6Cx), null, "down");
+            assert.equal(nt6View.selectedProjKey, targetBefore, "The project behind the menu stays put");
+            pressKey(nt6View.render(nt6Cx), null, "escape");
+            assert.equal(nt6View.agent, originalAgent, "Escape cancels the uncommitted choice");
+            assert.equal(nt6View.showAgents, false);
+            clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
+            pressKey(nt6View.render(nt6Cx), null, "end");
+            assert.equal(pressKey(nt6View.render(nt6Cx), null, "enter")._stopped, true);
+            await flushAsync();
+            assert.equal(nt6View.agent, "shell", "End + Enter picks Shell, the last row");
+            assert.equal(nt6View.showAgents, false);
+            assert.equal(host.closedOverlays.length, closedBefore, "Enter picks a harness without launching");
+            assert.ok(
+              collectText(findById(nt6View.render(nt6Cx), "nt-agent-toggle").node)
+                .join(" ")
+                .includes("Shell"),
+              "The menu button names a choice without a chip"
+            );
+            clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
+            assert.ok(collectIds(nt6View.render(nt6Cx)).includes("nt-agent-popover"));
+            clickElement(nt6View.render(nt6Cx), "nt-chip-claude");
+            assert.equal(nt6View.agent, "claude");
+            assert.equal(nt6View.showAgents, false, "A chip closes the menu");
+            clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
+            const nt6Tree = nt6View.render(nt6Cx);
             const nt6Ids = collectIds(nt6Tree);
-            assert.ok(nt6Ids.includes("nt-ag-omo"), "First 5 installed agents remain pinned");
-            assert.ok(nt6Ids.includes("nt-ag-more-toggle"), "6+ installed agents show collapsible More row");
-            assert.ok(!nt6Ids.includes("nt-ag-goose"), "Unpinned overflow agents start collapsed");
-            clickElement(nt6Tree, "nt-ag-more-toggle");
-            nt6Tree = nt6View.render(nt6Cx);
-            assert.ok(collectIds(nt6Tree).includes("nt-ag-goose"), "Expanding More reveals unpinned installed agents");
+            assert.ok(nt6Ids.includes("nt-chip-omo") && !nt6Ids.includes("nt-ag-omo"), "The fifth agent is a chip");
+            assert.ok(nt6Ids.includes("nt-ag-goose") && nt6Ids.includes("nt-ag-aider"), "The menu lists the others");
             clickElement(nt6Tree, "nt-ag-goose");
             assert.equal(nt6View.agent, "goose");
 
@@ -371,8 +344,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Zero-Shift: mode buttons remain mounted in Scratch mode"
         );
         assert.equal(
-          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.opacity,
-          0.45,
+          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.text_color,
+          core.C().dim,
           "Scratch mode dims the disabled Worktree segment in place"
         );
         assert.equal(
@@ -387,9 +360,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         ntView.searchInput.emit("change", {}, ntCx);
         ntTree = ntView.render(ntCx);
         assert.equal(ntView.isScratch, true, "Filtering to Scratch selects it automatically");
-        assert.ok(collectIds(ntTree).includes("nt-search-clear"));
-        clickElement(ntTree, "nt-search-clear");
-        assert.equal(ntView.query, "", "nt-search-clear resets query");
+        assert.ok(collectIds(ntTree).includes("nt-search-bar-clear"));
+        clickElement(ntTree, "nt-search-bar-clear");
+        assert.equal(ntView.query, "", "nt-search-bar-clear resets query");
 
         const ovBeforeEmptySubmit = host.closedOverlays.length;
         ntView.searchInput.set_value("no-such-project-xyz");
@@ -400,8 +373,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Zero-Shift: empty search keeps mode controls mounted"
         );
         assert.equal(
-          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.opacity,
-          0.45,
+          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.text_color,
+          core.C().dim,
           "Empty search dims the disabled Worktree segment in place"
         );
         assert.equal(
@@ -659,8 +632,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         npView.queryInput.emit("change", {}, npCx);
         a2Tree = npView.render(npCx);
         assert.equal(npView.getItems().length, 1);
-        assert.ok(collectIds(a2Tree).includes("np-query-clear"));
-        clickElement(a2Tree, "np-query-clear");
+        assert.ok(collectIds(a2Tree).includes("np-query-bar-clear"));
+        clickElement(a2Tree, "np-query-bar-clear");
         assert.equal(npView.query, "");
 
         // Open-after-add defaults to true and remembers local toggle
@@ -923,6 +896,32 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         collectIds(prTree).includes("pr-stl-7"),
         "keep-prs matches unsettled live space git branch and renders pr-stl-7"
       );
+      assert.ok(collectText(prTree).includes(`${core.t("prs.filterOpen")} 1`), "the filter counts its rows");
+      const threadOpened = (press) => {
+        const before = host.runs.length;
+        press();
+        return host.runs.slice(before).some((run) => run.cmd === "tab.select");
+      };
+      const pressPr = (key, mods) => pressKey(prView.render(prCx), null, key, mods);
+      assert.equal(
+        threadOpened(() => clickElement(prTree, "pr-row-7")),
+        false,
+        "a press on a row opens its pull request, in every group"
+      );
+      assert.ok(
+        threadOpened(() => clickElement(prTree, "pr-thread-7")),
+        "the thread line opens the thread"
+      );
+      pressPr("down");
+      assert.equal(
+        threadOpened(() => pressPr("enter")),
+        false,
+        "Enter opens the pull request"
+      );
+      assert.ok(
+        threadOpened(() => pressPr("enter", { shift: true })),
+        "Shift+Enter opens the thread"
+      );
       assert.equal(
         collectTooltips(prTree).get("prs-close"),
         "Close",
@@ -941,7 +940,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       prView.prs = [];
       const failed = prView.render(prCx);
       assert.ok(collectText(failed).includes(core.t("prs.failed")));
-      assert.ok(!collectText(failed).includes(core.t("prs.totalCount", { n: 0 })));
+      assert.ok(collectText(failed).includes(core.t("prs.filterOpen")), "a failed load claims no count");
       clickElement(failed, "prs-retry");
       await flushAsync();
       assert.ok(collectIds(prView.render(prCx)).includes("pr-open-7"));
@@ -1127,7 +1126,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.equal(setView.agentsLoaded, true, "keep-settings marks agentsLoaded after async env.probe_agents RPC");
 
       // 4-tab Bento topbar + Proposal B machine scope bar & override/reset
-      const setIds = collectIds(agTabTree);
+      const setIds = collectIds(setView.render(setCx));
       for (const expectedId of [
         "claude",
         "codex",
@@ -1154,20 +1153,20 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       }
       assert.ok(
         !setIds.includes("set-ag-grid-scroll"),
-        "System CLI Agents renders 20 built-in agents as static 5x4 lattice without scroll wrapper"
+        "System CLI Agents renders the built-in agents without a nested scroll region"
       );
       // Click toggles pin on installed agent, keeps 0-leak grid scroll on 25 agents (> 4 rows)
       clickElement(agTabTree, "set-ag-tile-claude");
       assert.equal(
-        collectText(setView.render(setCx)).join(" ").includes("2/5"),
+        collectText(setView.render(setCx)).includes(core.t("agents.pinnedCount", { count: 2, max: 5 })),
         true,
-        "Unpinning one installed agent drops count from 3/5 to 2/5"
+        "Unpinning one installed agent drops count from 3 to 2"
       );
       clickElement(setView.render(setCx), "set-ag-tile-claude");
       assert.equal(
-        collectText(setView.render(setCx)).join(" ").includes("3/5"),
+        collectText(setView.render(setCx)).includes(core.t("agents.pinnedCount", { count: 3, max: 5 })),
         true,
-        "Re-pinning installed agent restores count to 3/5"
+        "Re-pinning installed agent restores count to 3"
       );
 
       const prevKaSet = host.knownAgents;
@@ -1198,7 +1197,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             "Settings grid wraps > 20 agents (5 rows > 4) in scrollable region"
           );
           assert.ok(
-            collectText(sv25Tree).join(" ").includes("5/5"),
+            collectText(sv25Tree).includes(core.t("agents.pinnedCount", { count: 5, max: 5 })),
             "Auto-pinning caps at 5 pinned agents even when 25 are installed"
           );
           clickElement(sv25Tree, "set-ag-tile-custom-agent-1");
@@ -1222,7 +1221,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       );
       host.machines = [{ name: "devbox", layout: "ready" }];
       clickElement(setView.render(setCx), "set-nav-storage");
-      clickElement(setView.render(setCx), "set-scope-devbox");
+      setView.selectTargetScope("devbox", setCx);
       assert.equal(setView.targetMachine, "devbox");
       const remoteStorageIds = collectIds(setView.render(setCx));
       assert.ok(
@@ -1280,7 +1279,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "keep-banner renders reconnect button on incompatible schema"
         );
         assert.ok(
-          collectText(incompTree).join(" ").includes("Local (test-air)"),
+          collectText(incompTree).join(" ").includes("This computer (test-air)"),
           "keep-banner names local host on incompatible schema"
         );
 
@@ -1296,11 +1295,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "keep-banner renders reconnect button when daemon is offline"
         );
         assert.ok(
-          collectText(offlineTree).join(" ").includes("Local (test-air)"),
+          collectText(offlineTree).join(" ").includes("This computer (test-air)"),
           "keep-banner names local host when local daemon is offline"
         );
 
         // Settings (machines tab) must reflect local disconnected state cleanly (never hardcoded Online)
+        host.machines = [{ name: null, status: "connected" }];
         const { view: setOffView, cx: setOffCx } = mountView("keep-settings", { tab: "machines" });
         const setOffText = collectText(setOffView.render(setOffCx)).join(" ");
         assert.ok(
@@ -1433,7 +1433,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const { view: setMissView, cx: setMissCx } = mountView("keep-settings", { tab: "machines" });
         const setMissTree = setMissView.render(setMissCx);
         const setMissText = collectText(setMissTree).join(" ");
-        assert.ok(setMissText.includes("keepd not installed"), "keep-settings renders keepd not installed status pill");
+        assert.ok(
+          setMissText.includes(core.t("settings.machineStateNotInstalled")),
+          "keep-settings renders not installed status pill"
+        );
         assert.ok(
           setMissText.includes("Install herdr-keepd (--daemon-only) on vps1"),
           "keep-settings renders not_installed hint"
@@ -1499,7 +1502,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       clickElement(setView.render(setCx), "set-scope-reset");
       assert.equal(core.hasMachineOverride("devbox"), false, "set-scope-reset clears per-machine overrides");
       assert.equal(setView.worktreeDirInput.value(), "");
-      clickElement(setView.render(setCx), "set-scope-local");
+      setView.selectTargetScope("__local__", setCx);
       host.machines = [{ name: null, status: "connected" }];
 
       clickElement(setView.render(setCx), "set-nav-display");
@@ -1629,7 +1632,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       core.settleThread("tb3", "manual");
       const { view: dmView, cx: dmCx } = mountView("keep-dormant", { tabId: "tb3" });
       const dmTree = dmView.render(dmCx);
-      for (const id of ["dormant-copy-sid", "dormant-resume-primary", "dormant-resume-keep", "dormant-delete"]) {
+      for (const id of ["dormant-copy-sid", "dormant-resume-primary", "dormant-resume-more"]) {
         clickElement(dmTree, id);
       }
     }
@@ -1658,23 +1661,22 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       const launched = () => host.closedOverlays.length;
       const before = launched();
 
-      // Claude and Codex are one click away without opening any picker; overflow stays behind "All agents".
+      // Claude and Codex are one click away without opening any picker.
       let ids = collectIds(view.render(cx));
-      assert.ok(ids.includes("nt-qk-claude") && ids.includes("nt-qk-codex"), "Footer shows Claude and Codex chips");
-      assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "All agents stays collapsed");
-      clickElement(view.render(cx), "nt-qk-codex");
+      assert.ok(ids.includes("nt-chip-claude") && ids.includes("nt-chip-codex"), "Footer shows Claude and Codex chips");
+      clickElement(view.render(cx), "nt-chip-codex");
       assert.equal(view.agent, "codex", "Chip click selects the agent");
       assert.equal(view.showAgents, false, "Chip click does not open the picker");
       assert.equal(launched(), before, "Chip click never launches");
 
       // ⌘1 picks the first chip; the shortcut is not a launch either.
       pressKey(view.render(cx), null, "1", { cmd: true });
-      const firstChip = view.getQuickAgents()[0].id;
+      const firstChip = view.launchAgents().chips[0].id;
       assert.equal(view.agent, firstChip, "⌘1 selects the first quick agent");
       assert.equal(launched(), before, "⌘1 never launches");
 
       // Ctrl+2 works on macOS too; other Ctrl/⌘ chords (IME, editing, ⌘⌃1, ⌘4) fall through untouched.
-      const secondChip = view.getQuickAgents()[1].id;
+      const secondChip = view.launchAgents().chips[1].id;
       assert.ok(pressKey(view.render(cx), null, "2", { ctrl: true })._stopped, "Ctrl+2 is consumed");
       assert.equal(view.agent, secondChip, "Ctrl+2 selects the second quick agent");
       for (const [key, mods] of [
@@ -1688,28 +1690,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.ok(!kcx._stopped, `${JSON.stringify(mods)}+${key} is not swallowed by the launcher`);
         assert.equal(view.agent, secondChip, `${JSON.stringify(mods)}+${key} leaves the agent alone`);
       }
-
-      // A non-chip agent shows in the always-visible overflow toggle; every chip stays mounted.
-      clickElement(view.render(cx), "nt-agent-toggle");
-      pressKey(view.render(cx), null, "end");
-      pressKey(view.render(cx), null, "enter");
-      assert.equal(view.agent, "shell", "End + Enter in All agents picks Shell");
-      const ovTree = view.render(cx);
-      ids = collectIds(ovTree);
-      for (const a of view.getQuickAgents()) assert.ok(ids.includes(`nt-qk-${a.id}`), `Chip ${a.id} stays mounted`);
-      assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "Overflow toggle stays mounted");
-      assert.ok(
-        collectText(findById(ovTree, "nt-agent-toggle").node).join(" ").includes("Shell"),
-        "Overflow toggle names the non-chip selection"
-      );
-      assert.equal(launched(), before);
-
-      // A chip click while All agents is open applies the choice and closes the picker.
-      clickElement(view.render(cx), "nt-agent-toggle");
-      assert.equal(view.showAgents, true);
-      clickElement(view.render(cx), "nt-qk-claude");
-      assert.equal(view.agent, "claude");
-      assert.equal(view.showAgents, false, "Chip click closes the All agents picker");
 
       // Worktree mode lives in the context band; base picker filters, navigates and picks without launching.
       view.isGit = true;
@@ -1728,6 +1708,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.equal(view.showBasePicker, true);
       assert.ok(collectIds(tree).includes("nt-base-filter"), "Base picker opens with a filter field");
       assert.ok(collectIds(tree).includes("nt-br-main"), "Default branch is listed first");
+      const branchesBefore = view.branches;
+      view.branches = [...branchesBefore, { name: "wip", kind: "local", ref: "refs/heads/wip", isCurrent: true }];
+      const baseRows = Array.from(view.getBaseOptions(), (o) => `${o.id}:${o.label}:${o.tag ?? ""}`);
+      assert.ok(baseRows.includes("HEAD:wip:HEAD"), "The HEAD row names its branch");
+      assert.ok(!baseRows.some((r) => r.startsWith("wip:")), "The current branch is listed once");
+      view.branches = branchesBefore;
 
       view.baseInput.set_value("feat");
       view.baseInput.emit("change", {}, cx);
@@ -1772,6 +1758,13 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       clickElement(view.render(cx), "nt-pr-" + projBefore);
       view.isGit = true;
 
+      // The caret is in a text field here, and the mode has a key of its own.
+      const modeBefore = view.worktreeMode;
+      assert.ok(pressKey(view.render(cx), null, "w", { alt: true })._stopped, "Alt+W is consumed");
+      assert.notEqual(view.worktreeMode, modeBefore, "Alt+W switches Local and Worktree");
+      pressKey(view.render(cx), null, "w", { alt: true });
+      assert.equal(view.worktreeMode, modeBefore, "Alt+W switches back");
+
       // Back to local hides base controls; the mode control never unmounts.
       clickElement(view.render(cx), "nt-mode-local");
       ids = collectIds(view.render(cx));
@@ -1783,6 +1776,139 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       });
     }
   });
+  test("keep-new-thread previews the threads of the selected project and opens them", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, clickElement, pressKey, flushAsync } = drv;
+    drv.seedWorkspace();
+    const now = Date.now();
+    core.mutateState((d) => {
+      d.sessions = {
+        tb1: drv.mkSessionView({ id: "tb1", title: "Read one", lastActivityAt: now - 5000 }),
+        tb2: drv.mkSessionView({ id: "tb2", title: "Busy one", ownActivity: "working", workingSince: now - 1000 }),
+        tb3: drv.mkSessionView({ id: "tb3", title: "Settled one", settled: true, settledAt: now }),
+        tb4: drv.mkSessionView({ id: "tb4", title: "Asking one", ownActivity: "pending_approval" }),
+      };
+    });
+    const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/alpha" });
+    await flushAsync();
+    const tree = () => view.render(cx);
+    const threadIds = () => collectIds(tree()).filter((id) => id.startsWith("nt-thread-"));
+    const previewText = () => collectText(findById(tree(), "nt-preview").node).join(" | ");
+    const alphaKey = view.selectedProjKey;
+
+    assert.deepEqual(
+      threadIds(),
+      ["nt-thread-tb4", "nt-thread-tb2", "nt-thread-tb1", "nt-thread-tb3"],
+      "What waits comes first, then the working, the read and the dormant threads"
+    );
+    const row = collectText(findById(tree(), `nt-pr-${alphaKey}`).node);
+    assert.equal(row.filter((s) => s === "1").length, 2, "The row counts one waiting and one working thread");
+
+    // The preview follows the keyboard; a project without threads says so.
+    pressKey(tree(), "keep-new-thread-card-wrap", "down", {}, cx);
+    assert.notEqual(view.selectedProjKey, alphaKey);
+    assert.deepEqual(threadIds(), []);
+    assert.ok(previewText().includes(core.t("projectHome.emptyThreads")));
+
+    // A project whose threads are all dormant is not an empty one.
+    view.selectItem(
+      view.getTargetItems().find((it) => it.key === alphaKey),
+      cx
+    );
+    core.mutateState((d) => {
+      for (const id of ["tb1", "tb2", "tb4"]) {
+        d.sessions[id] = drv.mkSessionView({ id, title: id, archivedAt: now });
+      }
+    });
+    assert.deepEqual(threadIds(), ["nt-thread-tb3"]);
+    assert.ok(!previewText().includes(core.t("projectHome.emptyThreads")));
+
+    // A search without matches leaves nothing to preview.
+    view.searchInput.set_value("zzz");
+    view.searchInput.emit("change", {}, cx);
+    assert.ok(!collectIds(tree()).includes("nt-preview"));
+    view.searchInput.set_value("");
+    view.searchInput.emit("change", {}, cx);
+
+    const closed = host.closedOverlays.length;
+    clickElement(tree(), "nt-thread-tb3");
+    await flushAsync();
+    assert.equal(host.closedOverlays.length, closed + 1, "Opening a thread closes the launcher");
+    assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb3"));
+    view.close();
+  });
+
+  test("keep-new-thread draws a long thread list in steps and still counts all of it", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, clickElement, flushAsync } = drv;
+    drv.seedWorkspace();
+    const ids = Array.from({ length: 70 }, (_, i) => `tb-many-${i}`);
+    const space = host.spaces.find((s) => s.folder === "/tmp/alpha");
+    space.tabs = ids.map((id, index) => ({ id, index, name: id, named: true, active: false, settled: false }));
+    core.mutateState((d) => {
+      d.sessions = Object.fromEntries(
+        ids.map((id, i) => [
+          id,
+          drv.mkSessionView({ id, title: id, lastActivityAt: 1000 - i, ...(i === 69 && { ownActivity: "working" }) }),
+        ])
+      );
+    });
+    const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/alpha" });
+    await flushAsync();
+    const shown = () => collectIds(view.render(cx)).filter((id) => id.startsWith("nt-thread-"));
+    const text = (id) => collectText(findById(view.render(cx), id).node);
+    assert.equal(shown().length, 30);
+    assert.equal(shown()[0], "nt-thread-tb-many-69", "The order covers threads that are not drawn");
+    assert.ok(text("nt-preview").includes("70"));
+    clickElement(view.render(cx), "nt-threads-more");
+    assert.equal(shown().length, 60);
+    assert.ok(text("nt-threads-more").includes(core.t("sidebar.showMore", { n: 10 })));
+    clickElement(view.render(cx), "nt-threads-more");
+    assert.equal(shown().length, 70);
+    assert.ok(!collectIds(view.render(cx)).includes("nt-threads-more"));
+    view.close();
+  });
+
+  test("keep-new-thread reads a remote thread from its own machine, not from a local one with the same id", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, flushAsync } = drv;
+    drv.seedWorkspace();
+    host.spaces.push({
+      id: "sp-far",
+      name: "far",
+      folder: "/srv/far",
+      machine: "gpu-box",
+      active: false,
+      tabs: [{ id: "tb1", index: 0, name: "1", named: false, active: false, settled: false }],
+    });
+    core.mutateState((d) => {
+      d.sessions = {
+        tb1: drv.mkSessionView({ id: "tb1", title: "Local one" }),
+        "gpu-box/tb1": drv.mkSessionView({
+          id: "gpu-box/tb1",
+          machine: "gpu-box",
+          title: "Remote one",
+          ownActivity: "pending_approval",
+        }),
+      };
+    });
+    const { view, cx } = mountView("keep-new-thread", { folder: "/srv/far", machine: "gpu-box" });
+    await flushAsync();
+    const far = view.getTargetItems().find((it) => it.root === "/srv/far" || it.folder === "/srv/far");
+    view.selectItem(far, cx);
+    const preview = () => collectText(findById(view.render(cx), "nt-preview").node);
+    assert.ok(preview().includes("Remote one"));
+    assert.ok(!preview().includes("Local one"));
+    core.mutateState((d) => {
+      d.sessions["gpu-box/tb1"] = drv.mkSessionView({ id: "gpu-box/tb1", machine: "gpu-box", archivedAt: Date.now() });
+    });
+    assert.ok(!collectIds(view.render(cx)).some((id) => id.startsWith("nt-thread-")), "An archived one is not listed");
+    view.close();
+  });
+
   test("3-(10c): keep-new-thread target viewport height, 55-host picker, plain branch field & Enter safety", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -1829,6 +1955,26 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.ok(cardH(view, cx) <= 300 - 48, "Resizing the window with the launcher open refits the card");
         viewportH = 680;
         assert.equal(cardH(view, cx), h0, "Growing the window back restores the frozen content height");
+
+        // The list follows the arrow keys, and "Add project" stays under it.
+        const tree = view.render(cx);
+        assert.ok(findById(tree, "nt-add-proj-link").node, "Add project is in the card");
+        assert.equal(
+          findById(findById(tree, "nt-list").node, "nt-add-proj-link")?.node ?? null,
+          null,
+          "Add project does not scroll away with the projects"
+        );
+        const at = () => view.getTargetItems().findIndex((it) => it.key === view.selectedProjKey);
+        const start = at();
+        for (const [key, step] of [
+          ["down", 1],
+          ["down", 2],
+          ["up", 1],
+        ]) {
+          pressKey(view.render(cx), "keep-new-thread-card-wrap", key, {}, cx);
+          assert.equal(at(), start + step);
+          assert.equal(view.listScroll.scrollToCalls.at(-1), at(), `The list scrolls to the project ${key} picked`);
+        }
         view.close();
       }
 
@@ -1924,6 +2070,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         // The searchable base picker is unchanged and leaves the branch name alone.
         view.branches = Array.from({ length: 500 }, (_, i) => ({ name: `topic/${i}`, kind: "local" }));
         clickElement(view.render(cx), "nt-base-toggle");
+        assert.ok(
+          findById(nodeProps(findById(view.render(cx), "nt-base-pop").node).content, "nt-base-popover").node,
+          "The base list is in the popup layer, so the projects under it do not react to the pointer"
+        );
         view.baseInput.set_value("topic/498");
         view.baseInput.emit("change", {}, cx);
         pressKey(view.render(cx), null, "enter");
@@ -2145,18 +2295,29 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         await flushAsync();
         phTree = phView.render(phCx);
         phView._viewW = 328;
-        const slimHome = phView.render(phCx);
-        const launchTarget = drv.findById(slimHome, "ph-launch-target").node;
-        assert.ok(collectIds(launchTarget).includes("ph-cta-start"));
-        assert.ok(!collectIds(launchTarget).includes("ph-trigger-agent"));
-        assert.ok("w_full" in nodeProps(launchTarget), "Start and branch share a dedicated full-width row");
+        const entriesBefore = phView.agentEntries;
+        phView.agentEntries = core.resolveMachineAgentCatalog(
+          null,
+          ["claude", "codex", "omo"].map((name) => ({ name, installed: true })),
+          []
+        );
+        const slimIds = collectIds(phView.render(phCx));
+        phView.agentEntries = entriesBefore;
+        assert.ok(
+          slimIds.includes("ph-start") &&
+            slimIds.includes("ph-agent-toggle") &&
+            !slimIds.some((id) => id.startsWith("ph-chip-")),
+          "Without room for chips the agent control is a dropdown"
+        );
         phView._viewW = 820;
+        assert.ok(!collectIds(phTree).includes("ph-trigger-base"), "Local mode has no base branch to pick");
         clickElement(phTree, "ph-mode-worktree");
         assert.equal(
           core.getRememberedWorktreeMode(null, "/Users/tester/acme"),
           "worktree",
           "(22): ph-mode-worktree saves per-binding worktree mode"
         );
+        assert.ok(phView.branchInput._focused, "Clicking Worktree puts the caret in the branch field");
 
         clickElement(phView.render(phCx), "ph-trigger-base");
         phTree = phView.render(phCx);
@@ -2171,12 +2332,30 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "(22): ph-base-fetch invokes git.fetch RPC"
         );
 
+        const { binding: phBinding } = phView.resolveContext();
+        const baseCache = phView.branchCache[phBinding.bindingKey];
+        const minutesAgo = (n) => Math.floor(Date.now() / 1000) - n * 60 - 5;
+        const local = (name, more) => ({ name, shortName: name, kind: "local", ref: `refs/heads/${name}`, ...more });
+        const headGroups = (more) => {
+          phView.branchCache[phBinding.bindingKey] = {
+            ...baseCache,
+            branches: [local("wip", { isCurrent: true, ...more }), local("old", { committerDate: minutesAgo(9) })],
+          };
+          const { groups } = phView.buildBaseGroups(phBinding, "HEAD");
+          return Object.fromEntries(groups.map((g) => [g.id, g.rows.map((r) => `${r.label}|${r.note}`).join()]));
+        };
+        const dated = headGroups({ committerDate: minutesAgo(5) });
+        assert.equal(dated.head, "wip|HEAD · 5m", "HEAD names its branch and the age of its commit");
+        assert.equal(dated.other, "old|9m", "The current branch is not repeated");
+        assert.equal(headGroups({}).head, "wip|HEAD", "An unknown age is left out");
+        phView.branchCache[phBinding.bindingKey] = baseCache;
+
         clickElement(phView.render(phCx), "ph-base-origin/main");
         phView.branchInput.set_value("feat/ph-launch");
-        clickElement(phView.render(phCx), "ph-cta-start");
+        clickElement(phView.render(phCx), "ph-start");
         await flushAsync();
         const prepCall = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
-        assert.ok(prepCall, "(22): ph-cta-start invokes workspace.prepare_thread");
+        assert.ok(prepCall, "(22): ph-start invokes workspace.prepare_thread");
         assert.equal(
           prepCall.params?.base_ref,
           "refs/remotes/origin/main",
@@ -2187,7 +2366,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         core.openProjectHome(acmeProj.projectId, { bindingKey: "local::/Users/tester/acme" });
         phRpcCalls.length = 0;
         phView.branchInput.set_value("feat/existing");
-        clickElement(phView.render(phCx), "ph-cta-start");
+        clickElement(phView.render(phCx), "ph-start");
         await flushAsync();
         const attachCall = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
         assert.equal(attachCall?.params?.folder, "/Users/tester/acme/.worktrees/wt-1");
@@ -2203,7 +2382,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
         // Fixed geometry invariants across online/offline/mode switches
         const rowH = nodeProps(findById(phTree, "ph-input-row")?.node)?.h;
-        assert.equal(rowH, 34, "(22): ph-input-row maintains fixed h=34px");
+        assert.equal(rowH, core.UI.modalBarH, "(22): ph-input-row is as tall as the launch bar's rows");
 
         phView.close?.();
         core.closeProjectHome();
@@ -2229,7 +2408,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         host.layout.children.find((c) => c.id === "panel").hidden = true;
         host.layout.children.find((c) => c.id === "panel").children[0].active = "diff";
 
-        // keep-new-thread renders branch BEFORE host count pill in right-hand row tags
+        // keep-new-thread rows name the machines; the branch is only in the location band
         const { view: ntView, cx: ntCx } = mountView("keep-new-thread", {});
         const ntTree = ntView.render(ntCx);
         const acmeRow =
@@ -2238,16 +2417,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           findById(ntTree, `nt-pr-${acmeProj.bindings[0].projectKey}`)?.node;
         assert.ok(acmeRow, "(22): keep-new-thread renders acme project row");
         const rowTexts = collectText(acmeRow).join(" | ");
-        const brPos = rowTexts.indexOf("main");
-        const hostPos = Math.max(rowTexts.indexOf("hosts"), rowTexts.indexOf("호스트"));
-        assert.ok(
-          brPos >= 0 && hostPos > brPos,
-          `(22): keep-new-thread places git branch before host badge (${rowTexts})`
-        );
+        assert.ok(rowTexts.includes("machines") || rowTexts.includes("머신"), "(22): the row counts the machines");
+        assert.ok(!rowTexts.includes("main"), "(22): the row leaves the branch to the location band");
         ntView.close?.();
 
         console.log(
-          "PASS (22): keep-project-home (multi-machine, offline recovery, fetch, base_ref, 0 leaks) & keep-new-thread branch-first order"
+          "PASS (22): keep-project-home (multi-machine, offline recovery, fetch, base_ref, 0 leaks) & keep-new-thread rows"
         );
       } finally {
         core.closeProjectHome();
@@ -2661,7 +2836,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           tab: "automation",
           overlay: "ov-set-clean",
         });
-        setCleanView._lcSel = "cleanup";
         await flushAsync();
         let cleanupMachineUsed = "unset";
         host.rpcHandler = async (method, params) => {
@@ -2672,6 +2846,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           return {};
         };
         setCleanView.targetMachine = "gpu-box";
+        setCleanView._lcSel = "cleanup";
         const setTreeClean = setCleanView.render(setCleanCx);
         clickElement(setTreeClean, "set-delete-now");
         setCleanView.targetMachine = null;
@@ -2840,8 +3015,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         assert.equal(
           nodeProps(findById(phTree, "ph-input-row")?.node)?.h,
-          34,
-          "needs_login notice preserves ph-input-row h=34"
+          core.UI.modalBarH,
+          "needs_login notice keeps the input row's height"
         );
 
         // Switch back to online local binding, open agent popover and press "2" (Codex) and "Alt+W"
@@ -2859,21 +3034,20 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         phView.branchInput.set_value("feat/");
         phView.render(phCx);
         await flushAsync();
-        phView.popover = "agent";
         phTree = phView.render(phCx);
         const phAgentPopIds = collectIds(phTree);
         assert.ok(
-          phAgentPopIds.includes("ph-ag-claude") &&
-            phAgentPopIds.includes("ph-ag-codex") &&
-            phAgentPopIds.includes("ph-ag-omo") &&
-            phAgentPopIds.includes("ph-ag-shell") &&
-            !phAgentPopIds.includes("ph-ag-agy"),
-          "Project Home agent popover shows installed agents + shell only"
+          phAgentPopIds.includes("ph-chip-claude") &&
+            phAgentPopIds.includes("ph-chip-codex") &&
+            phAgentPopIds.includes("ph-chip-omo") &&
+            phAgentPopIds.includes("ph-chip-shell") &&
+            !phAgentPopIds.some((id) => /^ph-(ag-|chip-agy$|agent-)/.test(id)),
+          "Every choice is a chip, Shell included, and there is no menu"
         );
         const rootKd = nodeHandler(phTree, "keydown");
         assert.equal(typeof rootKd, "function");
         rootKd({ key: "2" }, phCx);
-        assert.equal(phView.agent, "codex", "Number key 2 switches agent even when agent popover is open");
+        assert.equal(phView.agent, "codex", "Number key 2 switches agent");
         const modeBefore = core.getRememberedWorktreeMode(null, "/Users/tester/app");
         rootKd({ key: "w", modifiers: { alt: true } }, phCx);
         assert.notEqual(
@@ -2895,14 +3069,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           { path: "/Users/tester/app/.worktrees/wt-alpha", branch: "feat/wt-alpha" },
         ];
         phView.popover = null;
+        phView._viewW = 328; // the agent control is a dropdown
         const baseWrapTree = phView.render(phCx);
-        for (const wrapId of [
-          "ph-pop-wrap-machine",
-          "ph-pop-wrap-agent",
-          "ph-pop-wrap-base",
-          "ph-pop-wrap-worktrees",
-          "ph-pop-wrap-threads",
-        ]) {
+        for (const wrapId of ["ph-pop-wrap-machine", "ph-agent-pop", "ph-pop-wrap-base", "ph-pop-wrap-worktrees"]) {
           const wrapNode = findById(baseWrapTree, wrapId).node;
           assert.equal(nodeTag(wrapNode), "Popup", `${wrapId} uses native gpui-base Popup`);
         }
@@ -2938,11 +3107,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "ArrowDown scrolls to mapped child index rather than raw popIdx"
         );
 
+        phView._viewW = 328;
         // on_mouse_down_out closes same trigger without reopening on click, and switches cleanly to another trigger
-        clickElement(phView.render(phCx), "ph-trigger-agent");
+        clickElement(phView.render(phCx), "ph-agent-toggle");
         assert.equal(phView.popover, "agent", "Clicking agent trigger opens agent popover");
         const agPopTree = phView.render(phCx);
-        const agWrap = findById(agPopTree, "ph-pop-wrap-agent").node;
+        const agWrap = findById(agPopTree, "ph-agent-pop").node;
         const agContentWrap = nodeProps(agWrap)?.content;
         assert.equal(
           typeof nodeHandler(agContentWrap, "mousedown_out"),
@@ -2951,7 +3121,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         nodeHandler(agContentWrap, "mousedown_out")({}, phCx);
         assert.equal(phView.popover, null, "on_mouse_down_out closes active popover");
-        clickElement(phView.render(phCx), "ph-trigger-agent");
+        clickElement(phView.render(phCx), "ph-agent-toggle");
         assert.equal(phView.popover, null, "Clicking same trigger immediately after on_mouse_down_out does not reopen");
         nodeHandler(agContentWrap, "mousedown_out")({}, phCx);
         clickElement(phView.render(phCx), "ph-trigger-base");
@@ -2960,6 +3130,16 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "base",
           "Clicking a different trigger after on_mouse_down_out opens it immediately"
         );
+
+        // A picker opens on the value in use, so Enter changes nothing by itself.
+        phView.popover = null;
+        phView.agent = "codex";
+        core.setInputFocusTracked(phView.branchInput, false);
+        core.setInputFocusTracked(phView.titleInput, false);
+        clickElement(phView.render(phCx), "ph-agent-toggle");
+        nodeHandler(phView.render(phCx), "keydown")({ key: "enter" }, phCx);
+        assert.equal(phView.agent, "codex", "Opening the agent menu and pressing Enter keeps the agent");
+        assert.equal(phView.popover, null);
 
         phView.close?.();
         core.closeProjectHome();
@@ -3060,6 +3240,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           collectIds(prsTree).includes("pr-open-0-1") && collectIds(prsTree).includes("pr-open-1-1"),
           "Duplicate PR numbers across repos get unique element IDs"
         );
+        const prsScope = `${core.t("prs.title")} · ${appProj.name}`;
+        assert.ok(collectText(prsTree).includes(prsScope), "the title names the project it lists");
         prsView.close?.();
 
         // 5. ScrollHandle clean release on keep-project-filter & keep-new-project & keep-new-thread
@@ -3069,7 +3251,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           view.close?.();
         }
 
-        // 6. Project Home threads popover shows real agent icons (not terminal >_ fallback) + 3U2 untitled branch promotion
+        // 6. The Project Home thread list shows real agent icons (not terminal >_ fallback) + 3U2 untitled branch promotion
         host.spaces = [
           {
             id: "sp-ph-u2",
@@ -3124,27 +3306,26 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         core.openProjectHome(phU2Proj.projectId, { bindingKey: "local::/Users/tester/app" });
         const { view: phU2View, cx: phU2Cx } = mountView("keep-project-home", {});
         phU2View.render(phU2Cx);
-        phU2View.popover = "threads";
         const phU2Tree = phU2View.render(phU2Cx);
         const phU2Text = collectText(phU2Tree).join(" | ");
-        assert.ok(phU2Text.includes("Agy Real Session"), "Project Home threads popover displays agy jsonlTitle");
-        assert.ok(phU2Text.includes("feat/oauth-refresh"), "Project Home threads popover promotes meaningful branch");
+        assert.ok(phU2Text.includes("Agy Real Session"), "Project Home displays agy jsonlTitle");
+        assert.ok(phU2Text.includes("feat/oauth-refresh"), "Project Home promotes meaningful branch");
         assert.ok(
           phU2Text.includes("Untitled · Claude Code") || phU2Text.includes("제목 없음 · Claude Code"),
-          "Project Home threads popover shows untitled agent sublabel for promoted branch"
+          "Project Home shows untitled agent sublabel for promoted branch"
         );
         const agyRowNode = findById(phU2Tree, "ph-th-tb-ph-agy");
-        const agyRowSerialized = JSON.stringify(agyRowNode);
+        const agyRowSerialized = JSON.stringify(agyRowNode.node);
         assert.ok(
           agyRowSerialized.includes("harness-antigravity.png"),
-          "Project Home threads popover uses cls.agentKind to render Antigravity icon instead of terminal.svg"
+          "Project Home uses cls.agentKind to render Antigravity icon instead of terminal.svg"
         );
         assert.ok(
           !agyRowSerialized.includes("terminal.svg"),
           "Project Home agy row must not fall back to generic terminal.svg"
         );
 
-        // Verify Project Home threads popover grouping order, action alignment, and zero flex_1 children inside v_flex
+        // Verify Project Home thread grouping order, arrow keys, and zero flex_1 children inside v_flex
         host.spaces = [
           {
             id: "sp-ph-grp",
@@ -3203,13 +3384,40 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         });
         const grpBuckets = phU2View.projectThreadBuckets(phU2Proj);
         const grpOrderIds = [...phU2View.groupThreadRows(grpBuckets.all).map((g) => g.id)];
-        assert.deepEqual(
-          grpOrderIds,
-          ["attn", "working", "active", "dormant"],
-          "Threads popover groups in attn -> working -> active -> dormant order"
+        assert.deepEqual(grpOrderIds, ["attn", "threads", "settled"], "Threads group in the sidebar's order");
+        assert.equal(grpBuckets.all.find((r) => r.tabId === "tb-g-working").view.badge?.id, "working");
+        assert.ok(!collectIds(phU2View.render(phU2Cx)).includes("ph-shares-changes"), "A clean checkout has no mark");
+        const setDirty = (dirty) =>
+          core.mutateState((d) => {
+            d.gitCache["local::/Users/tester/app"].dirty = dirty;
+          });
+        setDirty(true);
+        assert.ok(
+          collectText(findById(phU2View.render(phU2Cx), "ph-shares-changes").node).includes(
+            core.t("newThread.sharesChanges")
+          ),
+          "The current checkout says its uncommitted changes are shared"
         );
+        const threadsAfter = (edit) => {
+          core.mutateState((d) => {
+            edit(d.sessions["tb-g-active"]);
+          });
+          const rows = phU2View.projectThreadBuckets(phU2Proj).all;
+          return Array.from(rows.filter((r) => !r.settled && r.urgency === 0).map((r) => r.tabId));
+        };
+        const later = (s) => Object.assign(s, { lastActivityAt: 9000, unread: true });
+        assert.deepEqual(threadsAfter(later), ["tb-g-working", "tb-g-active"], "Working comes before a newer result");
+        const pin = (s) => Object.assign(s, { shelf: "pinned", pinnedAt: 1 });
+        assert.deepEqual(threadsAfter(pin), ["tb-g-active", "tb-g-working"], "Pinned comes first");
+        const pinIds = collectIds(phU2View.render(phU2Cx)).filter((id) => id.startsWith("ph-th-pin-"));
+        assert.deepEqual(pinIds, ["ph-th-pin-tb-g-active"], "Only the pinned row has the mark");
+        threadsAfter((s) => Object.assign(s, { shelf: "active", pinnedAt: null, unread: false, lastActivityAt: 1000 }));
+        core.setRememberedWorktreeMode(null, "/Users/tester/app", "worktree");
+        assert.ok(!collectIds(phU2View.render(phU2Cx)).includes("ph-shares-changes"), "A worktree shares nothing");
+        core.setRememberedWorktreeMode(null, "/Users/tester/app", "local");
+        setDirty(false);
         const grpTree = phU2View.render(phU2Cx);
-        const thScrollNode = findById(grpTree, "ph-pop-threads-scroll").node;
+        const thScrollNode = findById(grpTree, "ph-page").node;
         const thRowOrder = [];
         walkTree(thScrollNode, (n) => {
           if (typeof nodeId(n) === "string" && nodeId(n).startsWith("ph-th-tb-g-")) {
@@ -3228,15 +3436,15 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.deepEqual(
           thRowOrder,
           ["tb-g-attn", "tb-g-working", "tb-g-active", "tb-g-dormant"],
-          "Threads popover renders grouped rows in expected visual order"
+          "Thread rows render in group order"
         );
-        const thActions = phU2View.getPopoverActions(phU2Proj, phU2Proj.bindings[0], grpBuckets, "main");
-        assert.equal(thActions.length, 4, "getPopoverActions returns one action per thread");
         host.runs.length = 0;
-        thActions[1](phU2Cx);
+        for (const key of ["down", "down", "enter"]) {
+          nodeHandler(phU2View.render(phU2Cx), "keydown")({ key }, phU2Cx);
+        }
         assert.ok(
           host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-g-working"),
-          "getPopoverActions[1] selects the second rendered row (working thread)"
+          "Down, Down, Enter opens the second thread instead of starting a new one"
         );
         core.openProjectHome(phU2Proj.projectId, { bindingKey: "local::/Users/tester/app" });
 
@@ -3293,7 +3501,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Worktrees popover matches live working status using cls.cwd path"
         );
 
-        // Explicit viewport height .h(scrollMaxH) + .overflow_hidden() for short-viewport hero popovers & tall threads popover
+        // Explicit height .h(scrollMaxH) for short-viewport launcher popovers
         const prevPinsShort = core.getSettings().pinnedAgentsByMachine;
         const prevSeenShort = core.getSettings().seenInstalledAgentsByMachine;
         core.updateSettings({ pinnedAgentsByMachine: {}, seenInstalledAgentsByMachine: {} });
@@ -3310,19 +3518,14 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           []
         );
         phU2View.agentsProbed = true;
-        phU2View._viewW = 1024;
-        phU2View._viewH = 356; // triggers flipHeroPopUp (< 440): availH = 178 + 12 = 190 -> scrollMaxH = 174
+        phU2View._viewW = 400; // the agent control is a dropdown
+        phU2View._viewH = 353; // 152px are left under the launch bar, less Shell or the fetch row
         phU2View.popover = "agent";
         const shortAgTree = phU2View.render(phU2Cx);
-        const shortAgContent = nodeProps(findById(shortAgTree, "ph-pop-wrap-agent").node)?.content;
+        const shortAgContent = nodeProps(findById(shortAgTree, "ph-agent-pop").node)?.content;
         const shortAgScroll = findById(shortAgContent, "ph-pop-agent-scroll").node;
-        assert.equal(
-          nodeProps(shortAgScroll)?.h,
-          174,
-          "Short-viewport agent popover sets explicit h(174) when estH > 174"
-        );
-        assert.ok("overflow_hidden" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_hidden");
-        assert.ok("overflow_y_scrollbar" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_y_scrollbar");
+        assert.equal(nodeProps(shortAgScroll)?.h, 111, "Short-viewport agent popover scrolls inside the pane");
+        assert.ok("overflow_y_scroll" in (nodeProps(shortAgScroll) || {}), "Agent menu scrolls");
         core.updateSettings({
           pinnedAgentsByMachine: prevPinsShort || {},
           seenInstalledAgentsByMachine: prevSeenShort || {},
@@ -3334,14 +3537,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const shortBaseContent = nodeProps(findById(shortBaseTree, "ph-pop-wrap-base").node)?.content;
         const shortBaseScroll = findById(shortBaseContent, "ph-pop-base-scroll").node;
         assert.ok(shortBaseScroll, "Worktree mode short-viewport renders ph-pop-base-scroll");
-        assert.equal(
-          nodeProps(shortBaseScroll)?.h,
-          142,
-          "Short-viewport base popover sets explicit h(142) when estH > 142"
-        );
-        assert.ok("overflow_hidden" in (nodeProps(shortBaseScroll) || {}), "Base scroll sets overflow_hidden");
+        assert.equal(nodeProps(shortBaseScroll)?.h, 111, "Short-viewport base popover scrolls inside the pane");
+        assert.ok("overflow_y_scroll" in (nodeProps(shortBaseScroll) || {}), "Base picker scrolls");
 
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 20; i++) {
           const tid = `tb-g-extra-${i}`;
           host.spaces[0].tabs.push({ id: tid, index: 10 + i, name: `Extra ${i}`, active: false });
           host.panes.push({ pane: `p-g-extra-${i}`, tab: tid, terminal: `t-g-extra-${i}`, cwd: "/Users/tester/app" });
@@ -3353,21 +3552,15 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             cwd: "/Users/tester/app",
           });
         }
-        phU2View._viewH = 600;
-        phU2View.popover = "threads";
-        const tallThTree = phU2View.render(phU2Cx);
-        const tallThContent = nodeProps(findById(tallThTree, "ph-pop-wrap-threads").node)?.content;
-        const tallThScroll = findById(tallThContent, "ph-pop-threads-scroll").node;
-        assert.equal(
-          nodeProps(tallThScroll)?.h,
-          460,
-          "Overflowing threads popover sets explicit h(460) when estH > 460"
-        );
-        assert.ok("overflow_hidden" in (nodeProps(tallThScroll) || {}), "Threads scroll sets overflow_hidden");
-        assert.ok(
-          "overflow_y_scrollbar" in (nodeProps(tallThScroll) || {}),
-          "Threads scroll sets overflow_y_scrollbar"
-        );
+        phU2View.popover = null;
+        const extraRows = () =>
+          collectIds(phU2View.render(phU2Cx)).filter((id) => id.startsWith("ph-th-tb-g-extra-")).length;
+        const firstRows = extraRows();
+        assert.ok(firstRows < 20, "A long group starts with its first rows");
+        clickElement(phU2View.render(phU2Cx), "ph-th-more-threads");
+        assert.ok(extraRows() > firstRows, "Show more adds rows");
+        clickElement(phU2View.render(phU2Cx), "ph-th-more-threads");
+        assert.equal(extraRows(), 20, "Show more reaches the last row");
 
         phU2View.close?.();
 
@@ -3487,7 +3680,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         assert.ok(np1cTxt0.includes("acme-api"), "1C row 1 shows differing unified project name acme-api");
         assert.ok(
-          np1cTxt0.includes("다른 폴더에 있음") || np1cTxt0.includes("Other folder on this host"),
+          np1cTxt0.includes(core.t("newProject.onOtherFolderMerged")),
           "1C row 2 shows same-host other-folder grouped provenance"
         );
         // Row 3 ('homelab-clone') has different repoIdentity -> MUST NOT match Tier-3 plain name!
@@ -3661,26 +3854,23 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
     }
   });
 
-  test("24: overlay live-first props fallback under null props() during ui act, non-stale reuse & non-firing inputs", async () => {
+  test("24: overlays keep their own props while props() answers for another mod during ui act, non-stale reuse & non-firing inputs", async () => {
     const drv = createUiDriver({
       qaBridge: true,
       enableUiBridge: true,
-      nullPropsDuringAct: true,
+      foreignPropsDuringAct: true,
       nonFiringInputs: true,
     });
     activeDrv = drv;
     drv.seedWorkspace();
 
-    // 1. keep-settings: set-close-btn closes overlay when props() returns null during ui act
+    // 1. keep-settings: set-close-btn closes overlay while props() answers for another mod
     {
       const m = await drv.mountReady("keep-settings", { overlay: "ov-set-null", tab: "display" });
       m.render();
       const closeRes = await m.act({ id: "set-close-btn", action: "click" });
       assert.equal(closeRes.ok, true);
-      assert.ok(
-        drv.host.closedOverlays.includes("ov-set-null"),
-        "keep-settings closes cached overlay when props() === null"
-      );
+      assert.ok(drv.host.closedOverlays.includes("ov-set-null"), "keep-settings closes its own overlay");
     }
 
     // 2. keep-confirm: confirm-ok executes action and closes overlay, and overlay reuse updates cached props
@@ -3692,7 +3882,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         action: { type: "archive", tabId: "tb1" },
       });
       m.render();
-      // Simulate overlay reuse with updated props before act (with props() === null during act)
+      // Simulate overlay reuse with updated props before act (with another mod's props during act)
       drv.setProps({
         overlay: "ov-confirm-2",
         destructive: false,
@@ -3707,7 +3897,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.ok(drv.host.closedOverlays.includes("ov-confirm-2"), "keep-confirm uses refreshed live props after reuse");
     }
 
-    // 3. keep-context-menu: cm-rename-* works when props() === null during ui act and commits rename
+    // 3. keep-context-menu: cm-rename-* works under another mod's props and commits rename
     {
       const m = await drv.mountReady("keep-context-menu", {
         overlay: "ov-cm-null",
@@ -3721,7 +3911,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.ok(renameNode, "keep-context-menu snapshot includes cm-rename-* node");
       const renameClick = await m.act({ id: renameNode.id, action: "click" });
       assert.equal(renameClick.ok, true);
-      assert.equal(m.view._threadRenameActive, true, "cm-rename-* activates thread rename even when props() === null");
+      assert.equal(m.view._threadRenameActive, true, "cm-rename-* activates thread rename under another mod's props");
       m.render();
       const renameSnap = await m.snapshot();
       assert.ok(
@@ -3764,7 +3954,31 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       assert.ok(drv.host.closedOverlays.includes("ov-nt-nf"));
     }
 
-    // 5. Remaining overlay mods close cleanly under null props() during ui act
+    // Delete closes the menu before the confirmation opens, whatever props() says by then
+    {
+      const { host } = drv;
+      const m = await drv.mountReady("keep-context-menu", {
+        overlay: "ov-cm-delete",
+        tabId: "tb1",
+        spaceId: "sp1",
+        triggerId: "row-cm-tb1",
+      });
+      m.render();
+      const id = (await m.snapshot()).nodes.find((n) => n.id.startsWith("cm-delete-")).id;
+      const opened = host.overlays.length;
+      const push = host.overlays.push;
+      let closedFirst = false;
+      host.overlays.push = function (...specs) {
+        closedFirst = host.closedOverlays.includes("ov-cm-delete");
+        return push.apply(this, specs);
+      };
+      assert.equal((await m.act({ id, action: "click", allowConfirm: true })).ok, true);
+      delete host.overlays.push;
+      assert.equal(host.overlays.length, opened + 1, "the confirmation opens");
+      assert.ok(closedFirst, "the menu is closed by then");
+    }
+
+    // 5. Remaining overlay mods close cleanly under another mod's props during ui act
     {
       const prs = await drv.mountReady("keep-prs", { overlay: "ov-prs-null" });
       prs.render();

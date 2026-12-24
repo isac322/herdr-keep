@@ -1045,14 +1045,12 @@ describe("UI SDK primitives & QA bridge", () => {
       assert.equal((await m.act({ id: "keep-toast", action: "click" })).ok, true);
     }
 
-    // 6. keep-dormant + confirmRequired on dormant-delete
+    // 6. keep-dormant
     {
       drv.host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
       const m = await track("keep-dormant");
       const snap = await assertSnap(m, "keep-dormant", 1);
       assert.ok(snap.nodes.some((n) => n.id === "dormant-resume-primary" || n.id === "dormant-resume-keep"));
-      assert.equal((await m.act({ id: "dormant-delete", action: "click" })).error?.code, "CONFIRM_REQUIRED");
-      assert.equal((await m.act({ id: "dormant-delete", action: "click", allowConfirm: true })).ok, true);
       drv.host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
     }
 
@@ -1148,9 +1146,16 @@ describe("UI SDK primitives & QA bridge", () => {
           true
         );
         await drv.flushAsync();
+        const stopAsk = drv.host.overlays.at(-1).spec;
+        assert.equal(stopAsk.mod, "keep-confirm", "a running sub-agent is stopped only after a question");
+        assert.equal(killRpcs.length, 0);
+        const { view: stopView, cx: stopCx } = drv.mountView("keep-confirm", { ...stopAsk.props, overlay: "ov-stop" });
+        await stopView.confirm(stopCx);
+        stopView.close();
+        await drv.flushAsync();
         assert.ok(
           killRpcs.some((r) => r.params?.address === "sub-qa-1"),
-          "27b (keep-subtabs): subtab-kill-0 sends kill RPC"
+          "27b (keep-subtabs): confirming the stop sends the kill RPC"
         );
       } finally {
         await drv.core.stopDaemonSync?.({ disconnect: true });
@@ -1250,7 +1255,7 @@ describe("UI SDK primitives & QA bridge", () => {
       const m = await track("keep-project-home");
       const snap = await assertSnap(m, "keep-project-home", 3);
       assert.equal((await m.act({ id: "ph-active-input", action: "type", text: "feat-branch" })).ok, true);
-      assert.ok(snap.nodes.some((n) => n.id === "ph-cta-start"));
+      assert.ok(snap.nodes.some((n) => n.id === "ph-start"));
       drv.core.closeProjectHome();
     }
 
@@ -1262,12 +1267,21 @@ describe("UI SDK primitives & QA bridge", () => {
       m.view.cwd = loc.cwd;
       m.view.machine = loc.on ?? null;
       m.view.statusLines = ["M  src/keep_ui.ts"];
-      m.view.lines = [{ kind: "+", text: "+added line" }];
+      m.view.files = [
+        {
+          path: "",
+          code: "M",
+          adds: 1,
+          dels: 0,
+          maxNo: 1,
+          lines: [{ kind: "+", oldNo: 0, newNo: 1, text: "added line" }],
+        },
+      ];
       m.view.loadedLocKey = m.view.diffLocKey(loc.cwd, loc.on);
       const snap = await assertSnap(m, "keep-diff", 2, false);
       assert.ok(snap.nodes.some((n) => n.id === "keep-diff-patch"));
       assert.equal((await m.act({ id: "diff-hdr-files", action: "click" })).ok, true);
-      assert.equal(m.view.collapsed.files, true);
+      assert.equal(m.view.filesFolded, true);
     }
 
     // 13. keep-files (async spawn controls: files-up, files-refresh, and directory navigation)
@@ -1410,7 +1424,7 @@ describe("UI SDK primitives & QA bridge", () => {
       const delRow = snap.nodes.find((n) => n.id.startsWith("cm-delete-"));
       assert.ok(delRow?.confirmRequired, "27b (keep-context-menu): delete item marks confirmRequired");
       assert.equal((await m.act({ id: delRow.id, action: "click" })).error?.code, "CONFIRM_REQUIRED");
-      const nonDanger = snap.nodes.find((n) => n.id.startsWith("cm-grid-pin") || n.id.startsWith("cm-pin-"));
+      const nonDanger = snap.nodes.find((n) => n.id.startsWith("cm-pin-"));
       assert.ok(nonDanger, "27b (keep-context-menu): thread menu exposes pin action");
       assert.equal((await m.act({ id: nonDanger.id, action: "click" })).ok, true);
 
@@ -1438,8 +1452,8 @@ describe("UI SDK primitives & QA bridge", () => {
     {
       const m = await track("keep-new-thread");
       await assertSnap(m, "keep-new-thread", 3);
-      assert.equal((await m.act({ id: "nt-agent-toggle", action: "click" })).ok, true);
-      assert.equal(m.view.showAgents, true);
+      assert.equal((await m.act({ id: "nt-chip-shell", action: "click" })).ok, true);
+      assert.equal(m.view.agent, "shell");
     }
 
     // 23. keep-settings (switch + stepper + tabs + confirmRequired + keep-required fallback safety)
@@ -1453,12 +1467,13 @@ describe("UI SDK primitives & QA bridge", () => {
 
       assert.equal((await m.act({ id: "set-nav-automation", action: "click" })).ok, true);
       m.render();
+      m.render();
       assert.equal((await m.act({ id: "set-lc-chip-settle", action: "click" })).ok, true);
       m.render();
       assert.equal((await m.act({ id: "set-as-days-plus", action: "click" })).ok, true);
-
-      // set-delete-now lives in the cleanup edge pane; turn on a cleanup rule so it is enabled and test CONFIRM_REQUIRED
       assert.equal((await m.act({ id: "set-lc-chip-cleanup", action: "click" })).ok, true);
+
+      // set-delete-now works once a cleanup rule is on; it asks first (CONFIRM_REQUIRED).
       drv.core.updateSettings({
         settledThreadCleanupAction: "delete",
         worktreeCleanup: { mode: "custom", worktreeOnDelete: true },
@@ -1524,6 +1539,7 @@ describe("UI SDK primitives & QA bridge", () => {
       drvOff.host.focused = drv.host.focused;
       const sbOffM = drvOff.mount("keep-sidebar");
       sbOffM.render();
+      drvOff.host.modelSync = false;
       let getCallsOff = 0;
       let setCallsOff = 0;
       const origGet = drvOff.host.shared.get.bind(drvOff.host.shared);
@@ -1555,7 +1571,10 @@ describe("UI SDK primitives & QA bridge", () => {
     const rowMatches = await sbOnM.query({ role: "row" });
     const elapsedMs = performance.now() - t0;
     assert.equal(largeSnap.mod, "keep-sidebar");
-    assert.ok(rowMatches.matches.length >= 20, `27b (120-thread ON): rows=${rowMatches.matches.length}`);
+    assert.ok(
+      rowMatches.matches.length >= 8 && rowMatches.matches.length < 60,
+      `27b (120-thread ON): only rows near the viewport are drawn, rows=${rowMatches.matches.length}`
+    );
     assert.ok(elapsedMs < 1500, `27b (120-thread ON): snapshot+query took ${elapsedMs.toFixed(1)}ms < 1500ms`);
   });
 
@@ -1783,11 +1802,11 @@ describe("UI SDK primitives & QA bridge", () => {
     assert.equal(typeof pendingCallback, "function");
   });
 
-  test("30: nullPropsDuringAct & nonFiringInputs mod bridge actions (settings, confirm, context-menu, new-project, snooze)", async () => {
+  test("30: foreignPropsDuringAct & nonFiringInputs mod bridge actions (settings, confirm, context-menu, new-project, snooze)", async () => {
     const drv = createUiDriver({
       qaBridge: true,
       enableUiBridge: true,
-      nullPropsDuringAct: true,
+      foreignPropsDuringAct: true,
       nonFiringInputs: true,
     });
     activeDrv = drv;

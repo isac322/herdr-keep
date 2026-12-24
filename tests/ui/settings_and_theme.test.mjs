@@ -10,6 +10,32 @@ afterEach(() => {
 });
 
 describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetch", () => {
+  test("Storage draws a project with the same generated icon as the sidebar", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { folder } = drv.host.spaces[0];
+    drv.core.mutateState((d) => {
+      for (const [key, git] of Object.entries(d.gitCache)) {
+        if (key.endsWith(folder)) d.gitCache[key] = { ...git, repoIdentity: "github.com/acme/orders" };
+      }
+    });
+    const sigils = (node) => new Set(JSON.stringify(node).match(/sigil-\d+/g));
+    const sidebar = drv.mountView("keep-sidebar");
+    const settings = drv.mountView("keep-settings", { tab: "storage" });
+    try {
+      await drv.flushAsync();
+      const row = drv.findById(settings.view.render(settings.cx), "pc-proj-0").node;
+      assert.ok(drv.collectText(row).includes(drv.core.shortFolder(folder)), "the first row is the seeded project");
+      const [shown] = sigils(row);
+      assert.ok(shown, "the project has a generated icon");
+      assert.ok(sigils(sidebar.view.render(sidebar.cx)).has(shown), "the sidebar draws the same symbol");
+    } finally {
+      settings.view.close?.();
+      sidebar.view.close?.();
+    }
+  });
+
   test("3-(11): live multi-mod i18n ko <-> en <-> system switching", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -35,6 +61,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
 
       const setM = mountView("keep-settings");
       const sbM = mountView("keep-sidebar");
+      sbM.view.viewW = 420; // wide enough for the footer's mode names
       const hdM = mountView("keep-header");
       const shM = mountView("keep-side-head");
       const phM = mountView("keep-panel-head");
@@ -79,13 +106,13 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       const ntKoM = mountView("keep-new-thread", { isScratch: true });
       const ntKo = textStr(ntKoM);
       assert.ok(
-        ntKo.includes("프로젝트 없음") && ntKo.includes("새 프로젝트 추가...") && ntKo.includes("시작"),
+        ntKo.includes("프로젝트 없음") && ntKo.includes("새 프로젝트 추가…") && ntKo.includes("시작"),
         "keep-new-thread launcher renders Korean"
       );
-      assert.equal(ntKoM.view.searchInput.placeholder, "프로젝트 검색 (↑/↓ 이동 · Enter 시작)...");
+      assert.equal(ntKoM.view.searchInput.placeholder.trim(), "프로젝트 검색");
       await flushAsync();
       assert.equal(
-        sbM.view.search.placeholder,
+        sbM.view.search.placeholder.trim(),
         "검색",
         "keep-sidebar search InputState placeholder switches to Korean"
       );
@@ -98,7 +125,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       resetLayout({ panelTab: "details" });
       const dtKoTxt = textStr(dtM);
       assert.ok(
-        dtKoTxt.includes("스레드 상태") &&
+        dtKoTxt.includes("에이전트 및 작업 공간") &&
           !dtKoTxt.includes("상태 머신") &&
           !dtKoTxt.includes("상단 헤더에서 바로 제어"),
         "keep-details renders clean Korean without jargon or hint"
@@ -110,7 +137,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       host.rpcHandler = async (method) =>
         method === "fs.diff" ? { cwd: "/tmp/alpha", repoRoot: null, statusLines: [], diffLines: [] } : {};
       try {
-        assert.ok(textStr(dfM).includes("Diff 불러오는 중..."), "keep-diff renders Korean loading on Frame 0");
+        assert.ok(textStr(dfM).includes("Diff 불러오는 중…"), "keep-diff renders Korean loading on Frame 0");
         await flushAsync();
         assert.ok(textStr(dfM).includes("작업 트리가 깨끗합니다"), "keep-diff renders Korean");
       } finally {
@@ -162,13 +189,13 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
 
       const snKo = textStr(snM);
-      assert.ok(snKo.includes("다시 알림 옵션 편집...") && snKo.includes("설정"), "keep-snooze renders Korean");
+      assert.ok(snKo.includes("다시 알림 옵션 편집…") && snKo.includes("설정"), "keep-snooze renders Korean");
       assert.ok(
         textStr(pfM).includes("프로젝트 필터") && textStr(pfM).includes("모든 프로젝트"),
         "keep-project-filter renders Korean"
       );
       assert.ok(
-        textStr(cmM).includes("스레드 고정") && textStr(cmM).includes("스레드 삭제"),
+        textStr(cmM).includes("고정") && textStr(cmM).includes("이름 변경") && textStr(cmM).includes("삭제"),
         "keep-context-menu renders Korean"
       );
       assert.ok(textStr(cfM).includes("취소"), "keep-confirm renders Korean");
@@ -184,11 +211,11 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       );
       const npKoTxt = textStr(npM);
       assert.ok(
-        npKoTxt.includes("추가 후 프로젝트 홈 열기") && npKoTxt.includes("호스트") && !npKoTxt.includes("newProject."),
+        npKoTxt.includes("추가 후 프로젝트 홈 열기") && npKoTxt.includes("머신") && !npKoTxt.includes("newProject."),
         "keep-new-project A2 renders Korean without raw i18n keys"
       );
       const dmKo = textStr(dmM);
-      assert.ok(dmKo.includes("다시 열기 및 재개") && dmKo.includes("여기서 재개"), "keep-dormant renders Korean");
+      assert.ok(dmKo.includes("절전 중") && dmKo.includes("재개"), "keep-dormant renders Korean");
       host.props = shM.props;
       assert.ok(
         collectTooltips(shM.view.render(shM.cx)).get("side-toggle-btn")?.includes("사이드바 토글"),
@@ -204,10 +231,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       const ntEnM = mountView("keep-new-thread", {});
       const ntEn = textStr(ntEnM);
       await flushAsync();
-      assert.equal(sbM.view.search.placeholder, "Search");
-      assert.equal(ntEnM.view.searchInput.placeholder, "Search projects (↑/↓ · Enter to start)...");
+      assert.equal(sbM.view.search.placeholder.trim(), "Search");
+      assert.equal(ntEnM.view.searchInput.placeholder.trim(), "Search projects");
       assert.ok(
-        ntEn.includes("No project") && ntEn.includes("Add new project...") && ntEn.includes("Start"),
+        ntEn.includes("No project") && ntEn.includes("Add new project…") && ntEn.includes("Start"),
         "keep-new-thread launcher renders English"
       );
       assert.ok(textStr(sbM).includes("Inbox"), "keep-sidebar renders cleanly after English InputState sync");
@@ -245,7 +272,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           genScrollNode1 && nodeProps(genScrollNode1).track_scroll === genHandle,
           "set-body-scroll-display attaches dedicated ScrollHandle"
         );
-        assert.equal("overflow_y_scrollbar" in nodeProps(genScrollNode1), true);
+        assert.equal("overflow_y_scroll" in nodeProps(genScrollNode1), true);
 
         const resetSlotOff = findById(genTree1, "set-ux-attn-reset-slot").node;
         assert.equal(nodeProps(resetSlotOff)?.opacity, 0, "Unmodified row reset-slot renders opacity 0");
@@ -307,30 +334,29 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "Toggling project override keeps Storage ScrollHandle"
         );
 
-        // Lifecycle tab: presets + graph stay put and only the edge pane scrolls; a short window scrolls the whole tab
         clickElement(stTree4, "set-nav-automation");
-        stAView._lcSel = "snztimes";
-        const thTree1 = stAView.render(stACx);
+        // Presets and graph stay put and only the pane scrolls; a short window scrolls the whole tab.
+        clickElement(stAView.render(stACx), "set-lc-chip-snztimes");
         assert.equal(
-          nodeProps(findById(thTree1, "set-lc-detail-scroll").node)?.track_scroll,
+          nodeProps(findById(stAView.render(stACx), "set-lc-detail-scroll").node)?.track_scroll,
           stAView.lcDetailScroll,
           "Tall window: only the lifecycle edge pane scrolls"
         );
-        // The dialog is 92% of the window (at most 1000px): a 700px window leaves the pane under 260px.
-        stAView._lcH = { ...stAView._lcH, top: 470 };
-        drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 700 }) };
-        let thShort;
+        stAView._lcH = { ...stAView._lcH, top: 410 };
+        drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 900 }) };
         try {
-          thShort = stAView.render(stACx);
+          assert.ok(findById(stAView.render(stACx), "set-lc-detail-scroll").node, "900px still pins the graph");
+          drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 700 }) };
+          const short = stAView.render(stACx);
+          assert.equal(findById(short, "set-lc-detail-scroll").node ?? null, null);
+          assert.equal(
+            nodeProps(findById(short, "set-body-scroll-automation").node)?.track_scroll,
+            stAView.tabScrolls.automation,
+            "Short window: the whole lifecycle tab scrolls with its own ScrollHandle"
+          );
         } finally {
           drv.host.gpuiWindow = undefined;
         }
-        assert.equal(findById(thShort, "set-lc-detail-scroll").node ?? null, null);
-        assert.equal(
-          nodeProps(findById(thShort, "set-body-scroll-automation").node)?.track_scroll,
-          stAView.tabScrolls.automation,
-          "Short window: the whole lifecycle tab scrolls with its own ScrollHandle"
-        );
 
         console.log("PASS (17): keep-header title shrink & keep-settings ScrollHandle + animatedReveal transitions");
       } finally {
@@ -495,9 +521,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
 
         clickElement(b1View.render(b1Cx), "set-nav-automation");
         const auto1HostIds = collectIds(b1View.render(b1Cx));
-        assert.equal(auto1HostIds.includes("set-scope-bar"), false, "24: single host hides scope chip bar");
         assert.equal(auto1HostIds.includes("set-scope-dd-btn"), false, "24: single host hides scope dropdown");
         clickElement(b1View.render(b1Cx), "set-preset-policy-lean");
+        // Lean cleans up settled threads, so it asks first.
+        core.applyScopeEdit(null, host.overlays.pop().spec.props.action.edit);
         assert.equal(
           core.getFleetSettings().unloadGraceSeconds,
           3,
@@ -512,7 +539,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         b1OvView._lcSel = "sleep";
         const t1Ov = b1OvView.render(b1OvCx);
         assert.ok(
-          collectIds(t1Ov).includes("set-scope-bar"),
+          collectIds(t1Ov).includes("set-scope-dd-btn"),
           "24 (R1-1): 1-host with local override exposes scope switcher"
         );
         assert.ok(
@@ -528,7 +555,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(core.countScopeOverrides(core.LOCAL_SCOPE_ID), 0, "24 (R1-1): Clear all removes local overrides");
         assert.equal(b1OvView._targetScope, null, "24 (R1-1): clearing last 1-host override returns to unified scope");
         assert.equal(
-          collectIds(t1Cleared).includes("set-scope-bar"),
+          collectIds(t1Cleared).includes("set-scope-dd-btn"),
           false,
           "24 (R1-1): scope switcher hides once overrides cleared"
         );
@@ -547,14 +574,14 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         await flushAsync();
         b1SnzView._lcSel = "snztimes";
         assert.ok(
-          collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"),
+          collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-dd-btn"),
           "24 (R3-1): persisted snoozePresets override alone exposes scope switcher"
         );
         assert.ok(
           collectIds(b1SnzView.render(b1SnzCx)).includes("set-jump-ov-snoozePresets"),
           "24 (R3-1): All scope shows jump pill on snoozeCard"
         );
-        clickElement(b1SnzView.render(b1SnzCx), "set-scope-local");
+        b1SnzView.selectTargetScope("__local__", b1SnzCx);
         clickElement(b1SnzView.render(b1SnzCx), "set-scope-only-ov");
         assert.ok(
           collectIds(b1SnzView.render(b1SnzCx)).includes("set-lc-snooze-times"),
@@ -563,7 +590,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         clickElement(b1SnzView.render(b1SnzCx), "set-scope-reset");
         assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "machine");
         assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), false);
-        assert.equal(collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"), false);
+        assert.equal(collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-dd-btn"), false);
         b1SnzView.close?.();
 
         // 1e. snoozeWakePolicy control inside Snooze card (Fleet edit + machine override + Overrides only)
@@ -605,6 +632,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         // Undo keeps an edit made after applying the preset and restores the rest.
         const settleDaysBefore = core.getFleetSettings().sidebarAutoSettleAfterDays;
         clickElement(lcFixView.render(lcFixCx), "set-preset-policy-lean");
+        core.applyScopeEdit(null, host.overlays.pop().spec.props.action.edit);
         assert.equal(core.getFleetSettings().unloadGraceSeconds, 3);
         clickElement(lcFixView.render(lcFixCx), "set-mem-grace-plus");
         clickElement(lcFixView.render(lcFixCx), "set-lc-toast-undo");
@@ -614,7 +642,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           settleDaysBefore,
           "undo restores preset values that were not edited afterwards"
         );
-        clickElement(lcFixView.render(lcFixCx), "set-scope-local");
+        lcFixView.selectTargetScope("__local__", lcFixCx);
         clickElement(lcFixView.render(lcFixCx), "set-scope-only-ov");
         lcFixView._lcSel = "snztimes";
         assert.equal(
@@ -649,7 +677,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         core.updateScopeSettings(core.LOCAL_SCOPE_ID, {
           sessionHandoff: { ...core.DEFAULT_SESSION_HANDOFF, mode: "handoff_only" },
         });
-        clickElement(lcFixView.render(lcFixCx), "set-ho-scope-sel-__all__");
+        lcFixView.selectTargetScope(null, lcFixCx);
         const hoTree = lcFixView.render(lcFixCx);
         const hoResetId = collectIds(hoTree).find((id) => id.startsWith("set-ho-ov-reset-"));
         assert.ok(hoResetId, "System lists a machine that overrides sessionHandoff");
@@ -672,20 +700,24 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         const { view: b2View, cx: b2Cx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
         b2View._lcSel = "sleep";
-        const t2A = b2View.render(b2Cx);
-        const ids2A = collectIds(t2A);
+        clickElement(b2View.render(b2Cx), "set-scope-dd-btn");
+        const ids2A = collectIds(b2View.render(b2Cx));
         assert.ok(
-          ids2A.includes("set-scope-all") && ids2A.includes("set-scope-local") && ids2A.includes("set-scope-gpu-box"),
-          "24: 2-host shows inline All | Local | @gpu-box scope chips"
+          ids2A.includes("set-scope-dd-all") &&
+            ids2A.includes("set-scope-dd-local") &&
+            ids2A.includes("set-scope-dd-gpu-box"),
+          "24: the scope menu lists All | Local | @gpu-box"
         );
+        b2View.scopeMenu = null;
+        const t2A = b2View.render(b2Cx);
         clickElement(t2A, "set-mem-grace-plus");
         assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "fleet", "24: All scope edit uses fleet");
 
-        clickElement(b2View.render(b2Cx), "set-scope-gpu-box");
+        b2View.selectTargetScope("gpu-box", b2Cx);
         clickElement(b2View.render(b2Cx), "set-mem-grace-plus");
         assert.equal(core.hasScopeOverride("gpu-box", "unloadGraceSeconds"), true);
 
-        clickElement(b2View.render(b2Cx), "set-scope-all");
+        b2View.selectTargetScope(null, b2Cx);
         const allJumpTree = b2View.render(b2Cx);
         assert.ok(
           collectIds(allJumpTree).includes("set-jump-ov-unloadGraceSeconds"),
@@ -697,7 +729,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         clickElement(b2View.render(b2Cx), "set-scope-only-ov");
         const ovOnlyIds = collectIds(b2View.render(b2Cx));
         assert.ok(ovOnlyIds.includes("set-mem-grace-row"), "24: Overrides only keeps overridden grace row");
-        assert.equal(ovOnlyIds.includes("set-as-merge-row"), false, "24: Overrides only hides inherited settle row");
+        assert.equal(ovOnlyIds.includes("set-mem-unload-row"), false, "24: Overrides only hides an inherited row");
 
         clickElement(b2View.render(b2Cx), "set-scope-reset");
         const afterResetIds = collectIds(b2View.render(b2Cx));
@@ -717,20 +749,24 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         const { view: b4View, cx: b4Cx } = mountView("keep-settings", { tab: "storage" });
         await flushAsync();
         const t4A = b4View.render(b4Cx);
-        assert.ok(collectIds(t4A).includes("set-scope-dd-btn"), "24: 4+ hosts switch to dropdown selector");
+        assert.ok(collectIds(t4A).includes("set-scope-dd-btn"), "24: 4+ hosts keep the scope menu");
         clickElement(t4A, "set-scope-dd-btn");
         const ddTree = b4View.render(b4Cx);
         assert.ok(collectIds(ddTree).includes("set-scope-dd-menu"), "24: clicking dropdown button opens host menu");
         pressKey(ddTree, "keep-settings-card-wrap", "escape");
-        assert.equal(b4View.machineMenuOpen, false, "24: Escape closes scope dropdown cleanly");
+        assert.equal(b4View.scopeMenu, null, "24: Escape closes scope dropdown cleanly");
         clickElement(b4View.render(b4Cx), "set-scope-dd-btn");
         clickElement(b4View.render(b4Cx), "set-scope-dd-ml-box");
         assert.equal(b4View.targetMachine, "ml-box", "24: selecting host from dropdown switches active scope");
 
         // E2: System tab CLI agents includes 4th host without slice(0, 3) truncation & resets agentsLoaded on scope change
         b4View._tab = "system";
+        clickElement(b4View.render(b4Cx), "set-ag-host-dd-btn");
         const sys4Ids = collectIds(b4View.render(b4Cx));
-        assert.ok(sys4Ids.includes("set-ag-host-3"), "24 (E2): 4+ hosts keep 4th host selectable in Agents card");
+        assert.ok(
+          sys4Ids.includes("set-ag-host-dd-ml-box"),
+          "24 (E2): 4+ hosts keep 4th host selectable in Agents card"
+        );
         b4View.agentsLoaded = true;
         b4View.selectTargetScope("arm-node", b4Cx);
         assert.equal(b4View.agentsLoaded, false, "24 (E2): changing target scope invalidates stale agent probe cache");
@@ -868,6 +904,8 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         clickElement(presetsTree, "set-preset-policy-safe");
         assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, false);
         clickElement(perfView.render(perfCx), "set-preset-policy-balanced");
+        // The project rule above is active, so the preset's Delete asks first.
+        core.applyScopeEdit(null, host.overlays.at(-1).spec.props.action.edit);
         assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, true);
         perfView._tab = "storage";
 
@@ -1067,8 +1105,9 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "24 (Agent-online-reprobe): re-probed online host clears Offline pill"
         );
         assert.ok(
-          reOnlineText.includes("3/5") && reOnlineIds.includes("set-ag-tile-claude"),
-          "24 (Agent-online-reprobe): re-probed online host displays 3/5 pin count and lattice tiles"
+          reOnlineText.includes(core.t("agents.pinnedCount", { count: 3, max: 5 })) &&
+            reOnlineIds.includes("set-ag-tile-claude"),
+          "24 (Agent-online-reprobe): re-probed online host displays the pin count and tiles"
         );
         reView.close?.();
 
@@ -1387,7 +1426,6 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       clickElement(tree, "set-search-result-0");
       assert.equal(view.searchInput.value(), "", "27: opening a result clears the query");
       assert.equal(view.tab, "automation", "27: result opens its tab");
-      assert.equal(view._lcSel, "sleep", "27: result selects the lifecycle edge that holds it");
       assert.equal(view._flash, "set-mem-unload", "27: the opened row is marked");
       tree = render();
       assert.ok(collectIds(tree).includes("set-mem-unload-row"), "27: the setting row is on screen");

@@ -111,7 +111,7 @@ describe("UI structural contracts & SDK architectural lint", () => {
       ["keep-archive", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-confirm", { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }],
       ["keep-snooze", { kind: "popup", frame: "none", width: 240 }],
-      ["keep-handoff", { kind: "popup", frame: "none", width: 268 }],
+      ["keep-handoff", { kind: "popup", frame: "none", width: 320 }],
       ["keep-project-filter", { kind: "popup", frame: "none", width: 240 }],
       ["keep-context-menu", { kind: "popup", frame: "none", width: 240 }],
       ["keep-subtabs", { kind: "popup", frame: "none", width: 1, height: 36 }],
@@ -128,7 +128,7 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.equal(darkThemeJson.colors?.chrome, "#0e1016", "Dark theme Monotone Step Bleed chrome #0e1016");
     assert.equal(darkThemeJson.colors?.surface, "#08090b", "Dark theme keeps terminal surface #08090b");
     assert.equal(darkThemeJson.colors?.popover, "#141821", "Dark theme Monotone Step Bleed popover #141821");
-    assert.equal(darkThemeJson.colors?.raised, "#1a202d", "Dark theme Monotone Step Bleed raised #1a202d");
+    assert.equal(darkThemeJson.colors?.raised, "#1f2634", "Dark theme Monotone Step Bleed raised #1f2634");
     assert.equal(lNodes.panel?.background, "chrome", "Right panel matches sidebar chrome background");
 
     for (const iconName of [
@@ -253,8 +253,8 @@ describe("UI structural contracts & SDK architectural lint", () => {
       );
       if (/\bInput(?:State)?\.new\s*\(/.test(strippedMain)) {
         assert.ok(
-          /\b(zedInputBar|zedInputField)\s*\(/.test(strippedMain),
-          `27a (${modName}): InputState must be paired with zedInputBar/zedInputField`
+          /\b(zedInputBar|zedInputField|zedSearchBar)\s*\(/.test(strippedMain),
+          `27a (${modName}): InputState must be paired with zedInputBar/zedInputField/zedSearchBar`
         );
       }
     }

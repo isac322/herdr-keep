@@ -7,7 +7,9 @@ use crate::protocol::domain::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const DORMANT_PREVIEW_LINE_CAP: usize = 14;
+/// Lines kept of a sleeping session's last output, blank ones included. Same value as
+/// `DORMANT_PREVIEW_LINES` in `src/keep_core.ts`.
+pub const DORMANT_PREVIEW_LINE_CAP: usize = 20;
 pub const RESUME_RESTORE_WOKE_GRACE_MS: i64 = 15_000;
 pub const WORKING_HYSTERESIS_MAX_MS: i64 = 120_000;
 pub const DEFAULT_WORKING_HYSTERESIS_MS: i64 = 2_000;
@@ -178,25 +180,36 @@ pub fn strip_ansi_and_controls(raw: &str) -> String {
     line.into_iter().collect::<String>().trim_end().to_string()
 }
 
+/// The last `max_lines` lines of a screen without control codes. A run of blank lines becomes one,
+/// so steps stay apart, and the result neither starts nor ends with a blank line.
 pub fn sanitize_preview_lines(raw_screen: &str, max_lines: usize) -> Vec<String> {
-    let cleaned: Vec<String> = raw_screen
-        .lines()
-        .map(strip_ansi_and_controls)
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            if l.chars().count() > MAX_PREVIEW_LINE_CHARS {
-                let mut truncated: String = l.chars().take(MAX_PREVIEW_LINE_CHARS - 1).collect();
-                truncated.push('…');
-                truncated
-            } else {
-                l
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in raw_screen.lines() {
+        let line = strip_ansi_and_controls(raw);
+        if line.trim().is_empty() {
+            if cleaned.last().is_some_and(|last| !last.is_empty()) {
+                cleaned.push(String::new());
             }
-        })
-        .collect();
-    if cleaned.len() > max_lines {
-        cleaned[cleaned.len() - max_lines..].to_vec()
-    } else {
-        cleaned
+        } else if line.chars().count() > MAX_PREVIEW_LINE_CHARS {
+            let mut truncated: String = line.chars().take(MAX_PREVIEW_LINE_CHARS - 1).collect();
+            truncated.push('…');
+            cleaned.push(truncated);
+        } else {
+            cleaned.push(line);
+        }
+    }
+    if cleaned.last().is_some_and(String::is_empty) {
+        cleaned.pop();
+    }
+    preview_tail(&cleaned, max_lines).to_vec()
+}
+
+/// The last `max_lines` lines, without a blank one at the cut.
+pub fn preview_tail(lines: &[String], max_lines: usize) -> &[String] {
+    let tail = &lines[lines.len().saturating_sub(max_lines)..];
+    match tail.first() {
+        Some(first) if first.is_empty() => &tail[1..],
+        _ => tail,
     }
 }
 
@@ -751,7 +764,7 @@ impl LiveRuntime {
     pub fn highest_working_since(&self) -> Option<i64> {
         self.panes
             .iter()
-            .filter_map(|p| p.activity.working_since().or(p.since_ms))
+            .filter_map(|p| p.activity.working_since())
             .min()
     }
 }
@@ -1623,9 +1636,7 @@ impl SessionAggregate {
             let since_ms = if attention_source == "child" {
                 best_child.and_then(|c| c.changed_at)
             } else {
-                own_obs_opt
-                    .and_then(|p| p.since_ms)
-                    .or(Some(self.last_activity_at))
+                own_obs_opt.map_or(Some(self.last_activity_at), |p| p.since_ms)
             };
             Some(SessionAttention {
                 kind: resolved_effective_kind.as_wire().to_string(),
@@ -4551,6 +4562,31 @@ mod tests {
         assert_eq!(lines[0], "hello world");
         assert_eq!(lines[1].chars().count(), MAX_PREVIEW_LINE_CHARS);
         assert!(lines[1].ends_with('…'));
+    }
+
+    #[test]
+    fn sanitize_preview_lines_keeps_one_blank_line_between_steps() {
+        let raw = "\n  \n● Read\n  148 lines\n\n\x1b[0m   \n\n● Bash\n  23 pass\n\nDone.\n\n\n";
+        let all = [
+            "● Read",
+            "  148 lines",
+            "",
+            "● Bash",
+            "  23 pass",
+            "",
+            "Done.",
+        ];
+        let lines = sanitize_preview_lines(raw, 14);
+        assert_eq!(lines, all);
+        // Clients send stored lines back, so a second pass must change nothing.
+        assert_eq!(sanitize_preview_lines(&lines.join("\n"), 14), all);
+        assert_eq!(
+            sanitize_preview_lines(raw, 5),
+            all[3..],
+            "no blank line at the cut"
+        );
+        assert_eq!(preview_tail(&lines, 2), &all[6..]);
+        assert!(sanitize_preview_lines("\n \n\n", 14).is_empty());
     }
 
     #[test]
