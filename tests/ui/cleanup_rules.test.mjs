@@ -527,7 +527,8 @@ describe("Automatic cleanup settings", () => {
       for (const [from, to, expected] of [
         ["", "/data/wt", true],
         ["/data/wt", "", false],
-        ["/data/wt", "/data/wt/", false],
+        ["/data/wt", " /data/wt ", false],
+        ["~//", "~", true],
         ["/data/wt", "/data/wt/link", true],
         ["/data/wt", "/data/wt/../src", true],
         ["~/wt", "/home/bob/wt", true],

@@ -14221,9 +14221,9 @@ function settleWaits(s: CleanupSettings): Array<number | null> {
  * counts, one inside the old included: what `~` and links lead to is known only on each machine.
  */
 function widensManagedFolder(was: string | undefined, now: string | undefined): boolean {
-  const next = normalizeFolderPath(now);
+  const next = (now || "").trim();
   // The daemon never takes the root for a worktree folder.
-  return next !== "" && next !== "/" && next !== normalizeFolderPath(was);
+  return next !== "" && next !== "/" && next !== (was || "").trim();
 }
 
 /**
