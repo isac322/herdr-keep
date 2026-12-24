@@ -1,16 +1,9 @@
 package io.github.isac322.keep
 
-import io.github.isac322.keep.data.parseSession
-import io.github.isac322.keep.ui.ThreadAction
 import io.github.isac322.keep.ui.forEachThreadSheetGroup
 import io.github.isac322.keep.ui.splitThreadScreenActions
-import io.github.isac322.keep.ui.threadAwaitAction
-import io.github.isac322.keep.ui.threadListActions
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -37,21 +30,5 @@ class ThreadMenuGroupingTest {
         assertFalse(splitThreadScreenActions(sessionCount = 1, screenCount = 2))
         assertTrue(splitThreadScreenActions(sessionCount = 2, screenCount = 2))
         assertTrue(splitThreadScreenActions(sessionCount = 3, screenCount = 2))
-    }
-
-    @Test
-    fun awaitingUsesTheSessionSectionWithoutChangingListActions() {
-        val active = requireNotNull(parseSession(buildJsonObject {
-            put("id", "t1")
-            put("shelf", "active")
-        }, "core", null, "conn", "Test host")).copy(working = false, ownActivity = "idle",
-            workingLeftAt = null, unloaded = false, unread = true, childrenWorking = 1)
-
-        assertEquals(listOf(ThreadAction.Pin, ThreadAction.Snooze, ThreadAction.Settle, ThreadAction.MarkRead, ThreadAction.Rename),
-            threadListActions(active))
-        assertEquals(ThreadAction.AwaitChildren, threadAwaitAction(active))
-        assertEquals(ThreadAction.StopAwaiting, threadAwaitAction(active.copy(working = true, awaitingChildrenSince = 1L)))
-        assertNull(threadAwaitAction(active.copy(unloaded = true)))
-        assertNull(threadAwaitAction(active.copy(childrenAttention = 1)))
     }
 }

@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import io.github.isac322.keep.core.ThreadAction
+import io.github.isac322.keep.core.SessionCommand
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
@@ -39,17 +41,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
-import io.github.isac322.keep.data.ChildAgent
+import io.github.isac322.keep.core.ChildAgent
 import io.github.isac322.keep.data.FitMode
-import io.github.isac322.keep.data.Session
+import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.data.Settings
-import io.github.isac322.keep.data.Shelf
+import io.github.isac322.keep.core.Shelf
 import io.github.isac322.keep.ui.sidebar.SidebarRow
-import io.github.isac322.keep.ui.sidebar.ThreadMark
+import io.github.isac322.keep.core.ThreadMark
 import io.github.isac322.keep.ui.sidebar.attentionWord
 import io.github.isac322.keep.ui.sidebar.compactDuration
 import io.github.isac322.keep.ui.sidebar.formatTimestamp
-import io.github.isac322.keep.ui.sidebar.threadMark
 import io.github.isac322.keep.ui.sidebar.timeLeft
 import io.github.isac322.keep.ui.sidebar.wordColor
 import kotlinx.coroutines.CancellationException
@@ -72,7 +73,7 @@ internal fun ThreadActionsSheet(
     val resources = androidx.compose.ui.platform.LocalResources.current
     val session = row.session
     var helpers by remember(session.key) { mutableStateOf(false) }
-    val hasHelpers = session.children.isNotEmpty() && session.shelf != Shelf.Archived
+    val hasHelpers = session.children.isNotEmpty() && session.shelf != Shelf.ARCHIVED
     LaunchedEffect(hasHelpers) { if (!hasHelpers) helpers = false }
     val dispatch: (ThreadAction) -> Unit = {
         onDismiss()
@@ -96,7 +97,7 @@ internal fun ThreadActionsSheet(
                     onDismiss()
                     resetTab?.invoke(child)
                     scope.launch {
-                        try { app.hub.killChild(session, child.address) }
+                        try { app.hub.run(session, SessionCommand.KillChild(child.address)) }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (error: Exception) { toast(resources.getString(R.string.ss_end_helper_error, error.message ?: error.toString())) }
                     }
@@ -105,12 +106,12 @@ internal fun ThreadActionsSheet(
         }
     } else ThreadSheet(onDismiss, row.title) {
         ThreadMetadata(row, settings)
-        if (session.shelf == Shelf.Archived) {
+        if (session.shelf == Shelf.ARCHIVED) {
             ArchivedThreadActions(dispatch)
         } else {
-            val listActions = remember(session) { threadListActions(session) }
+            val listActions = session.actions
             val otherActions = listActions.drop(TriageCount)
-            val awaitAction = threadAwaitAction(session)
+            val awaitAction = session.awaitAction
             val sessionCount = (if (session.unloaded) 0 else 1) + (if (awaitAction != null) 1 else 0) + (if (hasHelpers) 1 else 0)
             val screenCount = 2
             val splitScreen = splitThreadScreenActions(sessionCount, screenCount)
@@ -137,7 +138,7 @@ internal fun ThreadActionsSheet(
                         detail = stringResource(R.string.flow_resume_detail)) {
                         onDismiss()
                         scope.launch {
-                            try { app.hub.resume(session) }
+                            try { app.hub.run(session, SessionCommand.Resume) }
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (error: Exception) { toast(sidebarError(context, R.string.ss_resume, error).message) }
                         }
@@ -147,7 +148,7 @@ internal fun ThreadActionsSheet(
                     otherActions.forEach { action -> ThreadActionRow(action, dispatch) }
                 },
                 ThreadSheetGroup(sessionCount + if (splitScreen) 0 else screenCount) {
-                    if (!session.unloaded) ThreadActionRow(ThreadAction.Unload, dispatch)
+                    if (!session.unloaded) ThreadActionRow(ThreadAction.UNLOAD, dispatch)
                     if (awaitAction != null) ThreadActionRow(awaitAction, dispatch)
                     if (hasHelpers) ThreadSheetRow(stringResource(R.string.j_helpers), Icons.Default.AccountTree, closes = false) {
                         helpers = true
@@ -156,8 +157,8 @@ internal fun ThreadActionsSheet(
                 },
                 ThreadSheetGroup(if (splitScreen) screenCount else 0, screenActions),
                 ThreadSheetGroup(2) {
-                    ThreadActionRow(ThreadAction.Archive, dispatch)
-                    ThreadActionRow(ThreadAction.Delete, dispatch)
+                    ThreadActionRow(ThreadAction.ARCHIVE, dispatch)
+                    ThreadActionRow(ThreadAction.DELETE, dispatch)
                 },
             )
         }
@@ -167,17 +168,17 @@ internal fun ThreadActionsSheet(
 internal fun splitThreadScreenActions(sessionCount: Int, screenCount: Int): Boolean =
     sessionCount > 0 && screenCount > 0 && sessionCount + screenCount >= 4
 
-/** [threadListActions] starts with the actions that move a thread between states: pin, snooze, settle. */
+/** [Session.actions] start with the actions that move a thread between states: pin, snooze, settle. */
 private const val TriageCount = 3
 
 @StringRes
 private fun ThreadAction.shortLabel(): Int = when (this) {
-    ThreadAction.Pin -> R.string.sheet_pin
-    ThreadAction.Unpin -> R.string.sheet_unpin
-    ThreadAction.Snooze -> R.string.sheet_snooze
-    ThreadAction.Wake -> R.string.sheet_wake
-    ThreadAction.Settle -> R.string.sheet_settle
-    ThreadAction.Unsettle -> R.string.sheet_unsettle
+    ThreadAction.PIN -> R.string.sheet_pin
+    ThreadAction.UNPIN -> R.string.sheet_unpin
+    ThreadAction.SNOOZE -> R.string.sheet_snooze
+    ThreadAction.WAKE -> R.string.sheet_wake
+    ThreadAction.SETTLE -> R.string.sheet_settle
+    ThreadAction.UNSETTLE -> R.string.sheet_unsettle
     else -> label
 }
 
@@ -211,17 +212,17 @@ private fun TriageTiles(actions: List<ThreadAction>, dispatch: (ThreadAction) ->
 
 @Composable
 internal fun ThreadActionRow(action: ThreadAction, dispatch: (ThreadAction) -> Unit) {
-    ThreadSheetRow(stringResource(action.label), action.icon, destructive = action == ThreadAction.Delete,
-        detail = if (action == ThreadAction.Restore) stringResource(R.string.flow_restore_detail) else null) {
+    ThreadSheetRow(stringResource(action.label), action.icon, destructive = action == ThreadAction.DELETE,
+        detail = if (action == ThreadAction.RESTORE) stringResource(R.string.flow_restore_detail) else null) {
         dispatch(action)
     }
 }
 
 @Composable
 internal fun ArchivedThreadActions(dispatch: (ThreadAction) -> Unit) {
-    ThreadActionRow(ThreadAction.Restore, dispatch)
+    ThreadActionRow(ThreadAction.RESTORE, dispatch)
     ThreadSheetDivider()
-    ThreadActionRow(ThreadAction.Delete, dispatch)
+    ThreadActionRow(ThreadAction.DELETE, dispatch)
 }
 
 @Composable
@@ -232,15 +233,15 @@ internal fun ThreadMetadata(row: SidebarRow, settings: Settings) {
     val age = formatTimestamp(context, session.lastActivityAt, settings.timestampFormat, now)
     val subtitle = listOfNotNull(row.projectName, session.branch, session.machineName, age)
         .filter(String::isNotBlank).joinToString(" · ")
-    val mark = threadMark(session)
+    val mark = session.mark
     val status = mark.attentionWord() ?: when {
-        session.shelf == Shelf.Archived -> null
-        mark == ThreadMark.Dormant -> stringResource(when (session.shelf) {
-            Shelf.Snoozed -> R.string.sb_snoozed_shelf
-            Shelf.Settled -> R.string.sb_settled_shelf
+        session.shelf == Shelf.ARCHIVED -> null
+        mark == ThreadMark.DORMANT -> stringResource(when (session.shelf) {
+            Shelf.SNOOZED -> R.string.sb_snoozed_shelf
+            Shelf.SETTLED -> R.string.sb_settled_shelf
             else -> R.string.st_status_dormant
         })
-        session.handoffProgress != null -> stringResource(R.string.j_handoff)
+        session.handingOff -> stringResource(R.string.j_handoff)
         else -> statusLabel(session)
     }
     val line = buildAnnotatedString {
@@ -255,23 +256,23 @@ internal fun ThreadMetadata(row: SidebarRow, settings: Settings) {
         style = TextStyle(fontFeatureSettings = "tnum"),
         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp))
     val timing = when {
-        session.shelf == Shelf.Snoozed && session.snoozedUntil != null -> {
+        session.shelf == Shelf.SNOOZED && session.snoozedUntil != null -> {
             val deadline = session.snoozedUntil
             val wakeTime = if (settings.timestampFormat == "relative") timeLeft(deadline - now).format(context)
                 else formatTimestamp(context, deadline, settings.timestampFormat, now)
             stringResource(R.string.flow_snoozed_timing, wakeTime)
         }
-        session.shelf == Shelf.Archived && session.archivedAt != null ->
+        session.shelf == Shelf.ARCHIVED && session.archivedAt != null ->
             stringResource(R.string.flow_archived_timing, formatTimestamp(context, session.archivedAt, settings.timestampFormat, now))
-        session.shelf == Shelf.Settled -> formatTimestamp(context, session.settledAt, settings.timestampFormat, now)
+        session.shelf == Shelf.SETTLED -> formatTimestamp(context, session.settledAt, settings.timestampFormat, now)
         session.working && session.workingSince != null -> compactDuration(now - session.workingSince).format(context)
         else -> null
     }
-    val tracked = session.trackedPrs.orEmpty()
-    val lead = tracked.firstOrNull() ?: session.branchPr
+    val prs = session.pullRequests
+    val lead = prs.firstOrNull()
     val prLabel = lead?.let {
         val number = it.number?.let { n -> stringResource(R.string.sb_pr_number, n) } ?: stringResource(R.string.sb_pr_pushed)
-        val extra = (tracked.size - 1).takeIf { n -> n > 0 }?.let { n -> stringResource(R.string.sb_diff_add, n) }
+        val extra = (prs.size - 1).takeIf { n -> n > 0 }?.let { n -> stringResource(R.string.sb_diff_add, n) }
         listOfNotNull(number, extra).joinToString(" ")
     }
     val handoff = session.handoffTarget?.let { stringResource(R.string.sb_handoff_to, it) }

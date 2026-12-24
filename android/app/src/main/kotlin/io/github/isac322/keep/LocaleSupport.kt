@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
 import android.os.LocaleList
-import io.github.isac322.keep.data.Attention
+import io.github.isac322.keep.core.Attention
 
 object LocaleSupport {
     fun wrap(base: Context, language: String): Context {
@@ -52,10 +52,10 @@ object LocaleSupport {
 
 internal val Attention.labelRes: Int
     get() = when (this) {
-        Attention.Approval -> R.string.st_status_approval
-        Attention.Input -> R.string.st_status_input
-        Attention.Failed -> R.string.st_status_failed
-        Attention.Woke -> R.string.st_status_woke
-        Attention.PlanReady -> R.string.st_status_plan_ready
-        Attention.None -> R.string.st_status_idle
+        Attention.APPROVAL -> R.string.st_status_approval
+        Attention.INPUT -> R.string.st_status_input
+        Attention.FAILED -> R.string.st_status_failed
+        Attention.WOKE -> R.string.st_status_woke
+        Attention.PLAN_READY -> R.string.st_status_plan_ready
+        Attention.NONE -> R.string.st_status_idle
     }

@@ -65,9 +65,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
-import io.github.isac322.keep.data.ConnSnapshot
+import io.github.isac322.keep.data.MachineView
 import io.github.isac322.keep.data.ConnStatus
-import io.github.isac322.keep.data.CoreRoute
+import io.github.isac322.keep.core.CoreRoute
 import io.github.isac322.keep.data.DeviceKeyInfo
 import io.github.isac322.keep.data.DeviceKeySecurity
 import io.github.isac322.keep.data.KeySwitchIssue
@@ -95,7 +95,7 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = fals
     val views = remember(hub.machines) { hub.machines.associateBy { it.entry.id } }
     val oldKeys = remember(hub.machines) { hub.machines.filter { it.snap.usesLegacyKey } }
     val peersByConnection = remember(hub.cores, hub.machines) {
-        val direct = hub.machines.mapNotNullTo(hashSetOf()) { it.snap.localCoreId }
+        val direct = hub.machines.mapNotNullTo(hashSetOf()) { it.localCoreId }
         hub.cores.filter { it.peerAlias != null && it.coreId !in direct }.groupBy { it.connId }
     }
 
@@ -158,7 +158,7 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = fals
             }
             for (e in entries) {
                 key(e.id) {
-                    MachineCard(app, e, views[e.id]?.snap, switches.issues[e.id], e.id in switches.pending,
+                    MachineCard(app, e, views[e.id], switches.issues[e.id], e.id in switches.pending,
                         colors, peersByConnection[e.id].orEmpty(), ::setColor,
                         canSwitch = switches.pending.isEmpty(),
                         onSwitch = { app.hub.switchMachineKeys(listOf(e.id)) },
@@ -306,7 +306,7 @@ private fun PhoneKey(app: KeepApp, prominent: Boolean) {
 private fun MachineCard(
     app: KeepApp,
     e: MachineEntry,
-    snap: ConnSnapshot?,
+    machine: MachineView?,
     issue: KeySwitchIssue?,
     switching: Boolean,
     colors: Map<String, Int>,
@@ -316,6 +316,7 @@ private fun MachineCard(
     onSwitch: () -> Unit,
     onEdit: () -> Unit,
 ) {
+    val snap = machine?.snap
     val st = snap?.status ?: ConnStatus.Idle
     SettingsGroup {
         GroupBody {
@@ -399,7 +400,7 @@ private fun MachineCard(
             }
         }
         GroupDivider()
-        val coreId = snap?.localCoreId
+        val coreId = machine?.localCoreId
         MachineColorPicker(e.label, coreId?.let(colors::get)) { index -> if (coreId != null) onColor(coreId, index) }
         for (peer in peers) {
             key(peer.coreId) {

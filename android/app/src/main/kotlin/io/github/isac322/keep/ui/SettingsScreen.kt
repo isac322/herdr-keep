@@ -1,5 +1,6 @@
 package io.github.isac322.keep.ui
 
+import io.github.isac322.keep.core.Shelf
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
@@ -314,7 +315,7 @@ private fun SettingsCategory.summary(app: KeepApp, settings: Settings, version: 
     }
     SettingsCategory.Archived -> {
         val state by app.hub.state.collectAsState()
-        stringResource(R.string.st_summary_archive_count, state.archived.size)
+        stringResource(R.string.st_summary_archive_count, state.sessions.count { it.shelf == Shelf.ARCHIVED })
     }
     SettingsCategory.About -> stringResource(R.string.st_version, version)
 }

@@ -272,12 +272,26 @@ def check_android_guards() -> None:
                 fail(f"{path} is listed for {guard} but has no test tagged 'Guards: {guard}'")
 
 
+# Kotlin that may handle JSON: files the app itself writes or bundles.
+APP_JSON = {"data/Json.kt", "data/Store.kt", "ui/LicenseNotices.kt", "ui/keybar/KeyBarConfig.kt", "ui/keybar/KeyBarEditorScreen.kt"}
+
+
+def check_android_shared_core() -> None:
+    """What machines send is read in android/core, so that every platform shares it."""
+    root = ROOT / "android/app/src/main/kotlin/io/github/isac322/keep"
+    json_use = re.compile(r"kotlinx\.serialization\.json|org\.json|android\.util\.Json|keep\.data\.json\b|parseToJsonElement")
+    found = {p.relative_to(root).as_posix() for p in root.rglob("*.kt") if json_use.search(p.read_text())}
+    if extra := sorted(found - APP_JSON):
+        fail(f"{extra} handle JSON in Kotlin. Read it in android/core; see 'Shared core' in .agents/rules/android-invariants.md")
+
+
 def main() -> None:
     check_versions_and_mods()
     check_settings_parity()
     check_flake_fileset()
     check_android_version_line()
     check_android_guards()
+    check_android_shared_core()
     print("All herdr-keep parity checks PASSED.")
 
 

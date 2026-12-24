@@ -1,5 +1,6 @@
 package io.github.isac322.keep.ui
 
+import io.github.isac322.keep.core.SessionCommand
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -29,7 +30,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.PersistableBundle
-import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -118,14 +118,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.core.TermKey
-import io.github.isac322.keep.data.Attention
-import io.github.isac322.keep.data.ChildAgent
+import io.github.isac322.keep.core.terminalAddress
+import io.github.isac322.keep.core.Attention
+import io.github.isac322.keep.core.ChildAgent
 import io.github.isac322.keep.data.FitMode
 import io.github.isac322.keep.data.MachineConn
-import io.github.isac322.keep.data.Session
+import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.data.Settings
-import io.github.isac322.keep.data.get
-import io.github.isac322.keep.data.str
 import io.github.isac322.keep.term.AttachState
 import io.github.isac322.keep.term.GridSize
 import io.github.isac322.keep.term.TerminalCanvasView
@@ -155,8 +154,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 data class TermTab(val address: String, val label: String, val status: String?, val child: ChildAgent? = null)
 
@@ -187,28 +184,20 @@ internal fun SessionScreen(
         }
         return
     }
-    val connState by conn.state.collectAsState()
-    val layout = connState.layouts[session.coreId]?.get(session.tabId)
-    val tabs = remember(layout, session.children, connState.terminals, session.agent, locale) {
-        val out = ArrayList<TermTab>()
-        layout?.panes?.forEachIndexed { i, p ->
-            val addr = hub.address(session, p.terminal)
-            val rec = connState.terminals[addr]
-            val label = if (i == 0) session.agent ?: rec?.foreground ?: resources.getString(R.string.ss_main_tab)
-            else rec?.foreground ?: resources.getString(R.string.ss_pane_tab, i + 1)
-            out += TermTab(addr, label, rec?.status)
-        }
-        for (c in session.children) {
-            val addr = hub.address(session, c.address)
-            if (out.none { it.address == addr }) {
-                out += TermTab(addr, c.name ?: c.agent ?: c.address, c.status, c)
+    val tabs = remember(session.tabs, locale) {
+        session.tabs.map { tab ->
+            val label = tab.name ?: when (val pane = tab.pane) {
+                null, 0u -> resources.getString(R.string.ss_main_tab)
+                else -> resources.getString(R.string.ss_pane_tab, pane.toInt() + 1)
             }
+            TermTab(tab.address, label, tab.status, tab.child)
         }
-        out
     }
     var selectedAddress by rememberSaveable { mutableStateOf<String?>(null) }
     val requestedTab = childAddress?.let { child ->
-        tabs.indexOfFirst { it.child?.address == child || it.address == hub.address(session, child) }.takeIf { it >= 0 }
+        // A helper that is no longer listed can still be a pane.
+        val terminal = terminalAddress(session.peerAlias, child)
+        tabs.indexOfFirst { it.child?.address == child || it.address == terminal }.takeIf { it >= 0 }
     }
     val activeIndex = requestedTab ?: tabs.indexOfFirst { it.address == selectedAddress }.coerceAtLeast(0)
     val current = tabs.getOrNull(activeIndex)
@@ -218,8 +207,8 @@ internal fun SessionScreen(
     LaunchedEffect(visible, session.key, session.lastTurn, session.attention) {
         if (!visible) return@LaunchedEffect
         try {
-            if (session.unread || session.lastTurn > session.seenTurn) hub.markSeen(session)
-            if (session.attention == Attention.Woke) hub.dismissWoke(session)
+            if (session.unread || session.lastTurn > session.seenTurn) hub.run(session, SessionCommand.MarkSeen)
+            if (session.attention == Attention.WOKE) hub.run(session, SessionCommand.DismissWoke)
         } catch (e: Exception) {
             android.util.Log.w("KeepUi", "Cannot mark a thread as seen: ${e.javaClass.simpleName}")
         }
@@ -266,7 +255,7 @@ internal fun SessionScreen(
                 }
             }
         }
-        controls.endChildTab = { child -> if (activeAddress == hub.address(session, child.address)) selectedAddress = null }
+        controls.endChildTab = { child -> if (activeAddress == child.terminal) selectedAddress = null }
         onDispose {
             if (controls.key == session.key) {
                 controls.key = null
@@ -334,7 +323,7 @@ internal fun SessionScreen(
                 c = it, settings = settings, wide = wide, ime = ime, barFits = showKeyBar,
                 padFits = budget?.pad == true && fullHeight >= 420.dp, padOpen = padOpen, visible = visible,
                 focused = inputFocused || terminalFocused,
-                approval = session.attention == Attention.Approval || session.attention == Attention.Input,
+                approval = session.attention == Attention.APPROVAL || session.attention == Attention.INPUT,
                 onAttachImage = { attachImage[0]() }, onEdit = onEditKeyBar, toast = toast,
                 shared = keyShared,
                 onRequestInputFocus = requestInputFocus,
@@ -873,15 +862,7 @@ private suspend fun uploadImage(
     val mime = ctx.contentResolver.getType(uri) ?: "image/png"
     val ext = mime.substringAfter('/').replace("jpeg", "jpg")
     if (!canSend()) return null
-    val res = conn.hc(
-        "terminal.put",
-        buildJsonObject {
-            put("terminal", address)
-            put("name", "phone-${System.currentTimeMillis()}.$ext")
-            put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
-        },
-    )
-    res["path"].str()?.takeIf(::isPlainPath) ?: error(ctx.getString(R.string.ss_image_no_path))
+    conn.use { it.putFile(address, "phone-${System.currentTimeMillis()}.$ext", bytes) }?.takeIf(::isPlainPath) ?: error(ctx.getString(R.string.ss_image_no_path))
 }.onFailure {
     if (it is CancellationException) throw it
     toast(ctx.getString(R.string.ss_upload_error, it.message ?: it.toString()))
@@ -912,7 +893,7 @@ private fun DormantCard(app: KeepApp, s: Session, toast: (String) -> Unit, activ
         KButton(stringResource(if (busy) R.string.ss_resuming else R.string.ss_resume), {
             busy = true
             scope.launch {
-                runCatching { app.hub.resume(s) }.onFailure {
+                runCatching { app.hub.run(s, SessionCommand.Resume) }.onFailure {
                     if (it is CancellationException) throw it
                     toast(resources.getString(R.string.ss_resume_error, it.message ?: it.toString()))
                 }

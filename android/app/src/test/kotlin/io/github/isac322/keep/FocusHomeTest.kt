@@ -7,11 +7,9 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performSemanticsAction
-import io.github.isac322.keep.data.bool
-import io.github.isac322.keep.data.get
-import io.github.isac322.keep.data.json
-import io.github.isac322.keep.data.long
-import io.github.isac322.keep.ui.ThreadAction
+import io.github.isac322.keep.core.SessionCommand
+import io.github.isac322.keep.core.ThreadAction
+import io.github.isac322.keep.ui.label
 import io.github.isac322.keep.ui.sidebar.formatRelative
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
@@ -45,11 +43,13 @@ class FocusHomeTest(qualifiers: String) : KeepAppTest(qualifiers) {
         row(id).click()
         expand(false)
     }
-    /** The last request that moved a thread to another shelf. */
-    private fun lastMove() = keep.machines.getValue("a").keepCalls.last { it.first in setOf("session.settle", "session.snooze", "session.wake", "session.pin") }
-        .let { (method, params) -> method to json.parseToJsonElement(params) }
+    /** The last command that moved a thread to another shelf. */
+    private fun lastMove() = keep.machines.getValue("a").commands.last {
+        it !is SessionCommand.MarkSeen && it !is SessionCommand.DismissWoke
+    }
+
     private fun settleOpenThread() =
-        rule.onNode(hasContentDescription(text(ThreadAction.Settle.label)) and hasClickAction()).click()
+        rule.onNode(hasContentDescription(text(ThreadAction.SETTLE.label)) and hasClickAction()).click()
 
     // Guards: W7, S1
     @Test
@@ -119,7 +119,7 @@ class FocusHomeTest(qualifiers: String) : KeepAppTest(qualifiers) {
         val conn = checkNotNull(keep.app.hub.conn("a"))
         conn.javaClass.getDeclaredField("machine").apply { isAccessible = true }.set(conn, null)
         settleOpenThread()
-        rule.onNode(hasText(text(R.string.sb_action_error, text(ThreadAction.Settle.label), "Machine a is offline"))).assertIsDisplayed()
+        rule.onNode(hasText(text(R.string.sb_action_error, text(ThreadAction.SETTLE.label), "Machine a is offline"))).assertIsDisplayed()
         assertOpen("one")
     }
 
@@ -130,10 +130,9 @@ class FocusHomeTest(qualifiers: String) : KeepAppTest(qualifiers) {
         keep.addMachine("a", listOf(thread("one", ""","shelf":"snoozed","snoozedUntil":$deadline""")))
         openFromShelf("one")
         settleOpenThread()
-        assertEquals("session.settle", lastMove().first)
+        assertTrue(lastMove() is SessionCommand.Settle)
         choose(text(R.string.sb_undo))
-        val (method, params) = lastMove()
-        assertEquals("session.snooze" to deadline, method to params["until_ms"].long())
+        assertEquals(SessionCommand.Snooze(deadline), lastMove())
     }
 
     // Guards: W6
@@ -142,12 +141,11 @@ class FocusHomeTest(qualifiers: String) : KeepAppTest(qualifiers) {
         keep.addMachine("a", listOf(thread("one", settled)))
         openFromShelf("one")
         rule.onNode(hasContentDescription(text(R.string.ss_thread_actions))).click()
-        choose(text(ThreadAction.Snooze.label))
+        choose(text(ThreadAction.SNOOZE.label))
         choose(text(R.string.sb_snooze_hour))
-        assertEquals("session.snooze", lastMove().first)
+        assertTrue(lastMove() is SessionCommand.Snooze)
         choose(text(R.string.sb_undo))
-        val (method, params) = lastMove()
-        assertEquals("session.settle" to true, method to params["settled"].bool())
+        assertEquals(SessionCommand.Settle(killChildren = false), lastMove())
     }
 
     // Guards: W6
@@ -155,12 +153,12 @@ class FocusHomeTest(qualifiers: String) : KeepAppTest(qualifiers) {
     fun anotherActionMeanwhileDoesNotCancelTheAdvance() {
         keep.addMachine("a", listOf(thread("one", asking), thread("two", input), thread("three", plan)))
         openThread()
-        val gate = CompletableDeferred<Unit>().also { keep.machines.getValue("a").keepGate = it }
+        val gate = CompletableDeferred<Unit>().also { keep.machines.getValue("a").commandGate = it }
         settleOpenThread()
         expand(true)
         row("three").performSemanticsAction(SemanticsActions.OnLongClick)
         keep.settle()
-        choose(text(ThreadAction.Pin.label))
+        choose(text(ThreadAction.PIN.label))
         expand(false)
         assertOpen("one")
         gate.complete(Unit)
@@ -223,7 +221,7 @@ class FocusHomeTest(qualifiers: String) : KeepAppTest(qualifiers) {
         val conn = checkNotNull(keep.app.hub.conn("a"))
         conn.javaClass.getDeclaredField("machine").apply { isAccessible = true }.set(conn, null)
         choose(text(R.string.sb_undo))
-        rule.onNode(hasText(text(R.string.sb_action_error, text(ThreadAction.Unsettle.label), "Machine a is offline"))).assertIsDisplayed()
+        rule.onNode(hasText(text(R.string.sb_action_error, text(ThreadAction.UNSETTLE.label), "Machine a is offline"))).assertIsDisplayed()
         assertOpen("two")
     }
 

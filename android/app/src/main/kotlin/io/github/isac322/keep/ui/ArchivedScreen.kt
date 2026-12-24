@@ -1,5 +1,6 @@
 package io.github.isac322.keep.ui
 
+import io.github.isac322.keep.core.ThreadAction
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,7 +54,7 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) 
     val dispatch = rememberThreadActions(app, settings) { session, action, error ->
         result = threadResult(context, session, action, error)
     }
-    val rows = rememberThreadListData(state, settings, assets).archived
+    val rows = rememberThreadListData(state, settings).archived
     Column(Modifier.fillMaxSize().background(K.canvas)) {
         if (!embedded) KeepPageHeader(stringResource(R.string.sb_archived_threads), onBack)
         Box(
@@ -74,7 +75,7 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) 
                             modifier = Modifier.weight(1f), machineTag = machineTags.of(row.session), titleMaxLines = 2,
                             age = formatTimestamp(context, row.session.archivedAt ?: row.session.lastActivityAt, settings.timestampFormat, now.value))
                         KIcon(Icons.Default.Restore, stringResource(R.string.sb_restore_named, row.title),
-                            { dispatch(row.session, ThreadAction.Restore) })
+                            { dispatch(row.session, ThreadAction.RESTORE) })
                     }
                 }
             }

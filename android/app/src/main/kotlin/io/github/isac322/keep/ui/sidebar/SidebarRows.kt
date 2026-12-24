@@ -4,6 +4,12 @@ import android.content.Context
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.animateColorAsState
+import io.github.isac322.keep.core.ThreadMark
+import io.github.isac322.keep.core.knownAgents
+import io.github.isac322.keep.core.ListWording
+import io.github.isac322.keep.core.ProjectFavicon
+import io.github.isac322.keep.core.UnifiedProject
+import io.github.isac322.keep.core.Shelf
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -82,8 +88,13 @@ import kotlinx.coroutines.CancellationException
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-internal data class SidebarAssets(val agents: SidebarAgents, private val files: Set<String>) {
-    fun icon(key: String?): String? = key?.let { name ->
+internal class SidebarAssets(private val files: Set<String>) {
+    private val agents = knownAgents().associateBy { it.id }
+
+    fun agentName(id: String): String? = agents[id]?.name
+
+    /** The asset of an agent's icon. */
+    fun agentIcon(id: String?): String? = agents[id]?.icon?.let { name ->
         when {
             name in files -> name
             "$name.svg" in files -> "$name.svg"
@@ -93,36 +104,14 @@ internal data class SidebarAssets(val agents: SidebarAgents, private val files: 
     }
 }
 
-private fun loadAssets(context: Context): SidebarAssets {
-    val files = context.assets.list("").orEmpty().toHashSet()
-    val registry = context.assets.open("agents.json").bufferedReader().use { json.parseToJsonElement(it.readText()) }
-    val entries = buildMap {
-        for (entry in registry["agents"].arr().orEmpty()) {
-            val id = entry["id"].str() ?: continue
-            val name = entry["name"].str() ?: continue
-            val title = entry["title"]
-            put(id, SidebarAgent(
-                name, entry["icon"].str(),
-                transcriptFirst = title["priority"].str() == "transcript-over-osc",
-                prefixes = title["prefixes"].arr().orEmpty().mapNotNull { it.str() },
-                genericTokens = title["genericTokens"].arr().orEmpty().mapNotNull { it.str() },
-                marks = title["marks"].arr().orEmpty().mapNotNull { it.str() },
-                spinnerClasses = title["spinnerClasses"].arr().orEmpty().mapNotNull { it.str() },
-                configurableSpinner = title["configurableSpinner"].bool() == true,
-            ))
-        }
-    }
-    return SidebarAssets(SidebarAgents(entries), files)
-}
-
 @Composable
 internal fun rememberSidebarAssets(): SidebarAssets {
     val context = LocalContext.current.applicationContext
-    return remember(context) { loadAssets(context) }
+    return remember(context) { SidebarAssets(context.assets.list("").orEmpty().toHashSet()) }
 }
 
 @Composable
-internal fun rememberSidebarWording(): SidebarWording {
+internal fun rememberListWording(): ListWording {
     val resources = androidx.compose.ui.platform.LocalResources.current
     val noProject = stringResource(R.string.sb_no_project)
     val project = stringResource(R.string.sb_project)
@@ -130,7 +119,7 @@ internal fun rememberSidebarWording(): SidebarWording {
     val untitled = stringResource(R.string.sb_untitled)
     val newShell = stringResource(R.string.sb_new_shell)
     return remember(resources, noProject, project, shell, untitled, newShell) {
-        SidebarWording(noProject, project, shell, untitled, newShell) { resources.getString(R.string.sb_new_agent_session, it) }
+        ListWording(noProject, project, shell, untitled, newShell, resources.getString(R.string.sb_new_agent_session, "{agent}"))
     }
 }
 
@@ -160,7 +149,7 @@ private fun AssetIcon(path: String, size: Dp, title: String?, tint: Color? = nul
     )
 }
 
-private fun projectColor(project: UnifiedProject?, name: String): Color = project?.color?.let { Color(it) }
+private fun projectColor(project: UnifiedProject?, name: String): Color = project?.color?.let { Color(it.toInt()) }
     ?: when (Math.floorMod((project?.key ?: name).hashCode(), 6)) {
         0 -> K.accentText
         1 -> K.working
@@ -238,7 +227,7 @@ internal fun ProjectMark(
 
 @Composable
 internal fun ThreadAgentMark(row: SidebarRow, assets: SidebarAssets, modifier: Modifier = Modifier, size: Dp = 16.dp) {
-    val icon = assets.icon(assets.agents.get(row.session.agent)?.icon)
+    val icon = assets.agentIcon(row.session.agent)
     if (icon == null) Icon(Icons.Default.Terminal, null, tint = K.muted, modifier = modifier.size(size))
     else AssetIcon(icon, size, null, K.muted, modifier)
 }
@@ -343,11 +332,11 @@ internal fun SidebarThreadRow(
     titleMaxLines: Int = 1,
 ) {
     val session = row.session
-    val mark = threadMark(session)
-    val working = !session.unloaded && (mark == ThreadMark.Working || session.shelf == Shelf.Pinned && session.working)
+    val mark = session.mark
+    val working = !session.unloaded && (mark == ThreadMark.WORKING || session.shelf == Shelf.PINNED && session.working)
     val status = mark.attentionWord() ?: when {
-        mark == ThreadMark.Working -> workingLabel ?: stringResource(R.string.j_working)
-        mark == ThreadMark.Done -> stringResource(R.string.sb_status_done)
+        mark == ThreadMark.WORKING -> workingLabel ?: stringResource(R.string.j_working)
+        mark == ThreadMark.DONE -> stringResource(R.string.sb_status_done)
         else -> null
     }
     var preview by remember { mutableStateOf(false) }
@@ -389,9 +378,9 @@ internal fun SidebarThreadRow(
                 val idle = if (K.isLight) 0.65f else 0.60f
                 val opacity = when {
                     active || mark.needsYou -> 1f
-                    mark == ThreadMark.Dormant -> idle - 0.10f
+                    mark == ThreadMark.DORMANT -> idle - 0.10f
                     working -> 0.75f
-                    mark == ThreadMark.Idle -> idle
+                    mark == ThreadMark.IDLE -> idle
                     else -> 1f
                 }
                 val ring by animateColorAsState(K.accentText.copy(alpha = if (active) 1f else 0f), motion.timing(200), label = "Selection ring")
@@ -404,7 +393,7 @@ internal fun SidebarThreadRow(
                 Box(Modifier.align(Alignment.BottomStart).size(16.dp).cutout(surface), contentAlignment = Alignment.Center) {
                     ThreadAgentMark(row, assets, Modifier.graphicsLayer { alpha = opacity.coerceAtLeast(idle) }, size = 12.dp)
                 }
-                AnimatedContent(mark.takeIf { it.needsYou || it == ThreadMark.Done },
+                AnimatedContent(mark.takeIf { it.needsYou || it == ThreadMark.DONE },
                     // High enough to leave the letter and the number of the mark uncovered.
                     Modifier.align(Alignment.TopEnd).offset(2.dp, (-5).dp),
                     transitionSpec = {
@@ -435,7 +424,7 @@ internal fun SidebarThreadRow(
                 }
             }
         }
-        val dormant = mark == ThreadMark.Dormant
+        val dormant = mark == ThreadMark.DORMANT
         val metaColor = if (dormant && !active) K.dim else K.muted
         Column(Modifier.weight(1f).padding(end = 12.dp, top = 4.dp, bottom = 4.dp).clearAndSetSemantics {},
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -449,7 +438,7 @@ internal fun SidebarThreadRow(
                 }, 15.sp, Modifier.weight(1f).alignByBaseline(),
                     weight = if (emphasized) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = titleMaxLines, overflow = overflow)
-                if (session.shelf == Shelf.Pinned) Icon(Icons.Default.PushPin, null, tint = metaColor,
+                if (session.shelf == Shelf.PINNED) Icon(Icons.Default.PushPin, null, tint = metaColor,
                     modifier = Modifier.align(Alignment.CenterVertically).size(12.dp))
                 if (age.isNotEmpty()) SidebarText(age, metaColor, 12.sp, Modifier.padding(start = 4.dp).alignByBaseline(), tabular = true)
             }
@@ -475,21 +464,21 @@ private object ThreadNamePosition : PopupPositionProvider {
 
 @Composable
 internal fun ThreadMark.attentionWord(): String? = when (this) {
-    ThreadMark.Approval -> stringResource(R.string.j_approval)
-    ThreadMark.Input -> stringResource(R.string.j_input)
-    ThreadMark.Plan -> stringResource(R.string.j_plan)
-    ThreadMark.Failed -> stringResource(R.string.j_failed)
-    ThreadMark.Woke -> stringResource(R.string.j_woke)
+    ThreadMark.APPROVAL -> stringResource(R.string.j_approval)
+    ThreadMark.INPUT -> stringResource(R.string.j_input)
+    ThreadMark.PLAN -> stringResource(R.string.j_plan)
+    ThreadMark.FAILED -> stringResource(R.string.j_failed)
+    ThreadMark.WOKE -> stringResource(R.string.j_woke)
     else -> null
 }
 
 internal fun ThreadMark.wordColor(): Color = when (this) {
-    ThreadMark.Approval, ThreadMark.Woke -> K.attentionWord
-    ThreadMark.Input -> if (K.isLight) Color(0xff4446a8) else Color(0xffaeb3ff)
-    ThreadMark.Failed -> K.error
-    ThreadMark.Plan -> K.violet
-    ThreadMark.Working -> K.working
-    ThreadMark.Done -> K.done
+    ThreadMark.APPROVAL, ThreadMark.WOKE -> K.attentionWord
+    ThreadMark.INPUT -> if (K.isLight) Color(0xff4446a8) else Color(0xffaeb3ff)
+    ThreadMark.FAILED -> K.error
+    ThreadMark.PLAN -> K.violet
+    ThreadMark.WORKING -> K.working
+    ThreadMark.DONE -> K.done
     else -> K.muted
 }
 
@@ -497,9 +486,9 @@ internal fun ThreadMark.wordColor(): Color = when (this) {
 internal fun ThreadStateMark(mark: ThreadMark) {
     val color = mark.wordColor()
     when (mark) {
-        ThreadMark.Idle, ThreadMark.Dormant -> Unit
-        ThreadMark.Done -> Box(Modifier.size(6.dp).background(color, CircleShape))
-        ThreadMark.Working -> Canvas(Modifier.size(10.dp)) {
+        ThreadMark.IDLE, ThreadMark.DORMANT -> Unit
+        ThreadMark.DONE -> Box(Modifier.size(6.dp).background(color, CircleShape))
+        ThreadMark.WORKING -> Canvas(Modifier.size(10.dp)) {
             drawArc(color, -90f, 240f, false, style = Stroke(1.4.dp.toPx()))
         }
         else -> AttentionGlyph(mark, color, K.chrome, 12.dp, onBadge = false)
@@ -513,28 +502,28 @@ internal fun ThreadStateBadge(mark: ThreadMark) {
     if (mark.needsYou) Box(Modifier.size(18.dp).background(color, CircleShape), contentAlignment = Alignment.Center) {
         // The canvas is the far end of the scale from every state color in both themes.
         AttentionGlyph(mark, K.canvas, color, 11.dp, onBadge = true)
-    } else if (mark == ThreadMark.Done) Box(Modifier.size(9.dp).background(color, CircleShape))
+    } else if (mark == ThreadMark.DONE) Box(Modifier.size(9.dp).background(color, CircleShape))
 }
 
 /** A silhouette per kind, so that kinds differ without color. [hole] is the color behind the glyph. */
 @Composable
 private fun AttentionGlyph(mark: ThreadMark, ink: Color, hole: Color, size: Dp, onBadge: Boolean) {
     val icon = when (mark) {
-        ThreadMark.Approval -> Icons.Default.GppMaybe
+        ThreadMark.APPROVAL -> Icons.Default.GppMaybe
         // The badge is already a circle.
-        ThreadMark.Input -> if (onBadge) Icons.Default.QuestionMark else Icons.AutoMirrored.Filled.Help
-        ThreadMark.Woke -> Icons.Default.Notifications
+        ThreadMark.INPUT -> if (onBadge) Icons.Default.QuestionMark else Icons.AutoMirrored.Filled.Help
+        ThreadMark.WOKE -> Icons.Default.Notifications
         else -> null
     }
     if (icon != null) Icon(icon, null, tint = ink, modifier = Modifier.size(size))
     else when (mark) {
-        ThreadMark.Failed, ThreadMark.Plan -> Canvas(Modifier.size(size)) {
+        ThreadMark.FAILED, ThreadMark.PLAN -> Canvas(Modifier.size(size)) {
             val size = this.size
             val w = size.width
             val h = size.height
             val path = Path().apply {
                 moveTo(w / 2f, 0f)
-                if (mark == ThreadMark.Failed) {
+                if (mark == ThreadMark.FAILED) {
                     lineTo(w, h)
                     lineTo(0f, h)
                 } else {
@@ -545,7 +534,7 @@ private fun AttentionGlyph(mark: ThreadMark, ink: Color, hole: Color, size: Dp, 
                 close()
             }
             drawPath(path, ink)
-            if (mark == ThreadMark.Failed) {
+            if (mark == ThreadMark.FAILED) {
                 drawLine(hole, Offset(w * .36f, h * .49f), Offset(w * .64f, h * .80f), 1.2.dp.toPx())
                 drawLine(hole, Offset(w * .64f, h * .49f), Offset(w * .36f, h * .80f), 1.2.dp.toPx())
             }

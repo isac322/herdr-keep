@@ -74,12 +74,14 @@ One SSH connection per machine carries two channels: `hc connect` for terminals,
 
 | Path | Contents |
 |---|---|
-| `core/` | Rust: SSH (`russh`), the herdr-core and herdr-keepd clients, terminal engine (`alacritty_terminal`), key encoding |
-| `app/src/main/kotlin/…/data` | Connections, reconnects, session model, Keystore key |
+| `core/` | Rust, everything another platform would share: SSH (`russh`), the herdr-core and herdr-keepd clients, terminal engine (`alacritty_terminal`), state of all machines, projects, thread list, titles, alerts, commands |
+| `app/src/main/kotlin/…/data` | When and over which network to connect, saved settings, Keystore key |
 | `…/term` | Canvas terminal renderer, IME, gestures |
 | `…/ui`, `…/notify` | Screens, sidebar, key bar; foreground service and alerts |
 
-The agent catalog (`../protocol`) and icons (`../src/icons`) are shared with the desktop mods and bundled as assets.
+New logic goes into `core/` unless it needs Android; [the rule](../.agents/rules/android-invariants.md#shared-core) lists what belongs where.
+
+The agent catalog (`../protocol/agents.json`, compiled into the core) and icons (`../src/icons`, bundled as assets) are shared with the desktop mods.
 
 ## Build
 
@@ -93,7 +95,7 @@ cd android
 
 The versions are in [toolchain.env](toolchain.env), except the NDK's, which is `ndkVersion` in `app/build.gradle.kts`.
 
-Gradle runs `scripts/build-core.sh` first, which builds the Rust library and generates its Kotlin bindings and license notices. The outputs are gitignored. Add `-Pkeep.skipCore` to reuse them when only Kotlin changed.
+Gradle runs `scripts/build-core.sh` first, which builds the Rust library and generates its Kotlin bindings and license notices. The outputs are gitignored. Add `-Pkeep.skipCore` to reuse them when only Kotlin changed. Unit tests run the same core, built for your computer.
 
 Release signing reads `android/keystore.properties` (gitignored: `storeFile`, `storePassword`, `keyAlias`, `keyPassword`) or the environment variables `KEEP_KEYSTORE_FILE`, `KEEP_KEYSTORE_PASSWORD`, `KEEP_KEY_ALIAS` and `KEEP_KEY_PASSWORD`; the environment wins. Without either, `:app:assembleRelease` writes an unsigned APK. An APK you sign yourself cannot update an installed official one.
 

@@ -1,5 +1,13 @@
 package io.github.isac322.keep.ui
 
+import io.github.isac322.keep.core.folderName
+import io.github.isac322.keep.core.ListWording
+import io.github.isac322.keep.core.ThreadMark
+import io.github.isac322.keep.core.ThreadAction
+import io.github.isac322.keep.core.UnifiedProject
+import io.github.isac322.keep.core.Project
+import io.github.isac322.keep.core.Shelf
+import io.github.isac322.keep.core.Session
 import android.content.Context
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
@@ -66,7 +74,7 @@ import kotlin.math.roundToInt
 
 @Composable
 internal fun InboxScreen(
-    app: KeepApp, state: HubState, data: ThreadListData, buckets: SidebarBuckets<SidebarRow>, assets: SidebarAssets,
+    app: KeepApp, state: HubState, data: ThreadListData, buckets: SidebarBuckets, assets: SidebarAssets,
     settings: Settings, machineTags: MachineTags, presentation: SidebarPresentation, selected: String?, wide: Boolean,
     requestSearch: Int, onExpanded: (Boolean) -> Unit,
     onOpen: (Session) -> Unit, onActions: (Session) -> Unit, onNewThread: (Project?) -> Unit,
@@ -74,7 +82,7 @@ internal fun InboxScreen(
 ) {
     val context = LocalContext.current
     val resources = androidx.compose.ui.platform.LocalResources.current
-    val wording = rememberSidebarWording()
+    val wording = rememberListWording()
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -94,21 +102,19 @@ internal fun InboxScreen(
     var settledLimit by rememberSaveable { mutableIntStateOf(10) }
     val usableCores = remember(state.cores) { state.cores.filter { it.available } }
     val activeCores = remember(usableCores) { usableCores.mapTo(hashSetOf()) { it.coreId } }
-    val projects = data.catalog.projects
-    val foldedNumbers = if (wide) remember(data.live) { foldedThreadNumbers(data.live) } else emptyMap()
+    val projects = data.projects
     val atRest = presentation.expandedAtRest
     var expandedMode by remember { mutableStateOf(atRest) }
     SideEffect { if (!presentation.moving) expandedMode = atRest }
 
     // Hold what was already on screen, including if a daemon update arrives in the down frame.
-    val current = buckets to data.catalog.byActivity
+    val current = buckets to data.recentProjects
     var lastIdle by remember { mutableStateOf(current) }
     val (ordered, orderedProjects) = if (presentation.pointerDown) lastIdle else current
     SideEffect { if (!presentation.pointerDown) lastIdle = current }
-    val filterKey = settings.projectFilter?.let { data.catalog.aliases[it] ?: it }.takeIf { expandedMode }
-    val filter = projects.firstOrNull { it.key == filterKey }
+    val filter = data.project(settings.projectFilter).takeIf { expandedMode }
     val displayed = remember(ordered, filter) {
-        if (filter == null) ordered else ordered.filter { it.project?.key == filter.key }
+        if (filter == null) ordered else ordered.of(filter)
     }
     val pinned = displayed.pinned
     val active = displayed.active
@@ -120,10 +126,10 @@ internal fun InboxScreen(
     val locked = usableCores.isEmpty() && state.machines.any { it.snap.status == ConnStatus.KeyLocked }
     val byCreated = settings.sidebarThreadSortOrder == "created_at"
     val matches = remember(displayed, queryText, searching, byCreated) {
-        if (!searching) emptyList() else searchThreads(displayed, queryText, byCreated)
+        if (!searching) emptyList() else displayed.search(queryText, byCreated)
     }
-    val byProjectRows = remember(displayed, byProject, byCreated) {
-        if (byProject) threadsByProject(displayed, byCreated, SidebarRow::session) { it.project?.key } else emptyMap()
+    val byProjectRows = remember(displayed, byProject) {
+        if (byProject) displayed.byProject.groupBy { it.project?.key } else emptyMap()
     }
     val hasWorking = working.isNotEmpty() || pinned.any { it.session.working }
     val angle = rememberWorkingAngle(hasWorking && (wide || expandedMode || presentation.moving))
@@ -142,8 +148,8 @@ internal fun InboxScreen(
             onActions = { onActions(row.session) },
             modifier = modifier, enabled = enabled, presentation = presentation, angle = angle,
             machineTag = machineTags.of(row.session), workingLabel = status,
-            age = formatTimestamp(context, ageStart(row.session), settings.timestampFormat, now.value),
-            foldedNumber = foldedNumbers[row.session.key])
+            age = formatTimestamp(context, row.session.ageSince, settings.timestampFormat, now.value),
+            foldedNumber = row.number.takeIf { wide })
     }
     fun setFilter(project: UnifiedProject?) = app.store.updateSettings { it.copy(projectFilter = project?.key) }
     fun toggleShelf(shelf: SidebarShelf, open: Boolean) {
@@ -212,7 +218,7 @@ internal fun InboxScreen(
                 } }
             }
             // Only the shelves have threads, and none of the working ones asks for the user.
-            !byProject && filter == null && listEmpty && mostUrgentMark(working) == null -> { {
+            !byProject && filter == null && listEmpty && displayed.asking == null -> { {
                 InboxEmpty(R.string.sb_sidebar_nothing, R.string.sb_new_thread, noticeModifier, R.string.inbox_nothing_detail) { onNewThread(null) }
             } }
             else -> null
@@ -380,7 +386,7 @@ internal fun InboxScreen(
                     val elapsed = started?.takeIf { expandedMode }?.let { compactDuration(now.value - it).format(context) }
                     val label = elapsed?.let { stringResource(R.string.sb_sidebar_working_elapsed, it) } ?: stringResource(R.string.j_working)
                     ShelfHeader(label, working.size, workingOpen, !presentation.moving, presentation, animateShelves, first = true,
-                        working = true, angle = angle, asking = mostUrgentMark(working)) { toggleShelf(SidebarShelf.Working, !workingOpen) }
+                        working = true, angle = angle, asking = displayed.asking) { toggleShelf(SidebarShelf.Working, !workingOpen) }
                     ShelfBody(workingOpen, animateShelves) {
                         ShelfRows(working, workingLimit.value, listState, presentation, workingOpen, rowContent)
                     }
@@ -459,7 +465,7 @@ internal fun InboxScreen(
     }
     if (addingProject) AddProjectSheet(app.hub, usableCores, onDismiss = { addingProject = false }) { _, folder ->
         addingProject = false
-        val name = folder.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifEmpty { folder }
+        val name = folderName(folder)
         result = SidebarResult(resources.getString(R.string.sb_project_added, name))
     }
     projects.firstOrNull { it.key == projectHomeKey }?.let { project ->
@@ -675,9 +681,9 @@ internal fun sidebarError(context: Context, label: Int, error: Throwable): Sideb
 internal fun threadResult(context: Context, s: Session, action: ThreadAction, error: Throwable?): SidebarResult =
     if (error != null) sidebarError(context, action.label, error) else {
         val inverse = when (action) {
-            ThreadAction.Pin -> ThreadAction.Unpin.takeIf { s.shelf == Shelf.Active }
-            ThreadAction.Unpin -> ThreadAction.Pin
-            ThreadAction.Archive -> ThreadAction.Restore
+            ThreadAction.PIN -> ThreadAction.UNPIN.takeIf { s.shelf == Shelf.ACTIVE }
+            ThreadAction.UNPIN -> ThreadAction.PIN
+            ThreadAction.ARCHIVE -> ThreadAction.RESTORE
             else -> null
         }
         SidebarResult(context.getString(action.result), inverse?.let { s to it })
@@ -706,7 +712,7 @@ internal fun SidebarResultStrip(result: SidebarResult, onDismiss: () -> Unit, on
 private fun ProjectHomeSheet(
     project: UnifiedProject,
     forLaunch: Boolean,
-    wording: SidebarWording,
+    wording: ListWording,
     activeCores: Set<String>,
     onDismiss: () -> Unit,
     onLaunch: (Project) -> Unit,

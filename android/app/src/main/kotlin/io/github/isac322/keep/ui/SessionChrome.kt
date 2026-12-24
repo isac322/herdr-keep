@@ -6,6 +6,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import io.github.isac322.keep.core.ThreadMark
+import io.github.isac322.keep.core.ThreadAction
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -51,9 +53,9 @@ import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.ConnStatus
 import io.github.isac322.keep.data.Hub
-import io.github.isac322.keep.data.Session
+import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.data.Settings
-import io.github.isac322.keep.data.Shelf
+import io.github.isac322.keep.core.Shelf
 import io.github.isac322.keep.ui.sidebar.*
 
 @Composable
@@ -64,12 +66,12 @@ internal fun compactSessionBarHeight(): Dp = with(LocalDensity.current) {
 /** The state of a thread in one or two words. */
 @Composable
 internal fun threadStatus(s: Session, mark: ThreadMark): String = mark.attentionWord() ?: when {
-    mark == ThreadMark.Dormant -> stringResource(when (s.shelf) {
-        Shelf.Snoozed -> R.string.sb_snoozed_shelf
-        Shelf.Settled -> R.string.sb_settled_shelf
+    mark == ThreadMark.DORMANT -> stringResource(when (s.shelf) {
+        Shelf.SNOOZED -> R.string.sb_snoozed_shelf
+        Shelf.SETTLED -> R.string.sb_settled_shelf
         else -> R.string.st_status_dormant
     })
-    s.handoffProgress != null -> stringResource(R.string.j_handoff)
+    s.handingOff -> stringResource(R.string.j_handoff)
     else -> statusLabel(s)
 }
 
@@ -77,7 +79,7 @@ internal fun threadStatus(s: Session, mark: ThreadMark): String = mark.attention
 internal fun SessionChrome(
     wide: Boolean, row: SidebarRow?, assets: SidebarAssets, hub: Hub, activeCores: Set<String>,
     connection: ConnStatus?, online: Boolean,
-    count: Int, waiting: List<SidebarRow>, settings: Settings,
+    count: Int, waiting: Int, urgent: ThreadMark?, settings: Settings,
     listOpen: Boolean, onList: () -> Unit, onSearch: () -> Unit, onNew: () -> Unit,
     onAction: (ThreadAction) -> Unit, onMenu: () -> Unit, onReconnect: () -> Unit, onUnlock: () -> Unit, onMachines: () -> Unit,
     tabs: @Composable () -> Unit = {}, showTabs: Boolean = false,
@@ -92,17 +94,17 @@ internal fun SessionChrome(
                 Row(Modifier.fillMaxWidth().height(chromeHeight), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
                     // The open list has the same button in its footer.
                     if (!listOpen) ChromeButton(Icons.Default.Add, stringResource(R.string.sb_new_thread), onNew, width = 48.dp, height = 48.dp)
-                    ThreadCount(count, waiting, listOpen, onList, onSearch)
+                    ThreadCount(count, waiting, urgent, listOpen, onList, onSearch)
                 }
                 Divider()
             }
             return@Column
         }
         val s = row.session
-        val mark = threadMark(s)
+        val mark = s.mark
         val status = threadStatus(s, mark)
-        val renameLabel = stringResource(ThreadAction.Rename.label)
-        val rename = { onAction(ThreadAction.Rename) }
+        val renameLabel = stringResource(ThreadAction.RENAME.label)
+        val rename = { onAction(ThreadAction.RENAME) }
         val renameSemantics = Modifier.semantics { onClick(renameLabel) { rename(); true } }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val width = maxWidth
@@ -147,18 +149,18 @@ internal fun SessionChrome(
                         }
                     }
                     if (inlineTabs) Box(Modifier.widthIn(max = tabsWidth)) { tabs() }
-                    val settle = if (s.shelf == Shelf.Settled) ThreadAction.Unsettle else ThreadAction.Settle
+                    val settle = if (s.shelf == Shelf.SETTLED) ThreadAction.UNSETTLE else ThreadAction.SETTLE
                     ChromeButton(settle.icon, stringResource(settle.label), { onAction(settle) }, tint = K.fg,
                         width = 48.dp, height = 48.dp, ink = 20.dp)
                     if (wide) {
-                        val snooze = if (s.shelf == Shelf.Snoozed) ThreadAction.Wake else ThreadAction.Snooze
-                        val pin = if (s.shelf == Shelf.Pinned) ThreadAction.Unpin else ThreadAction.Pin
-                        ChromeButton(if (s.shelf == Shelf.Pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                        val snooze = if (s.shelf == Shelf.SNOOZED) ThreadAction.WAKE else ThreadAction.SNOOZE
+                        val pin = if (s.shelf == Shelf.PINNED) ThreadAction.UNPIN else ThreadAction.PIN
+                        ChromeButton(if (s.shelf == Shelf.PINNED) Icons.Filled.PushPin else Icons.Outlined.PushPin,
                             stringResource(pin.label), { onAction(pin) }, width = 48.dp, height = 48.dp)
                         ChromeButton(snooze.icon, stringResource(snooze.label), { onAction(snooze) }, width = 48.dp, height = 48.dp)
                     }
                     ChromeButton(Icons.Default.MoreVert, stringResource(R.string.ss_thread_actions), onMenu, width = 48.dp, height = 48.dp)
-                    if (!wide) ThreadCount(count, waiting, listOpen, onList, onSearch)
+                    if (!wide) ThreadCount(count, waiting, urgent, listOpen, onList, onSearch)
                 }
                 if (showTabs && !inlineTabs) tabs()
             }
@@ -213,9 +215,8 @@ internal fun ChromeButton(
 
 /** Opens the list. It counts the threads that need the user, or all unsettled ones when none does. */
 @Composable
-private fun ThreadCount(count: Int, waiting: List<SidebarRow>, opened: Boolean, onClick: () -> Unit, onSearch: () -> Unit) {
-    val urgent = mostUrgentMark(waiting)
-    val counted = if (urgent != null) waiting.size else count
+private fun ThreadCount(count: Int, waiting: Int, urgent: ThreadMark?, opened: Boolean, onClick: () -> Unit, onSearch: () -> Unit) {
+    val counted = if (urgent != null) waiting else count
     val action = stringResource(if (opened) R.string.sb_sidebar_collapse else R.string.sb_sidebar_expand)
     val label = stringResource(R.string.sb_sidebar_toggle_count, action, counted)
     val state = listOfNotNull(stringResource(if (opened) R.string.sb_expanded else R.string.sb_collapsed), urgent?.attentionWord())

@@ -1,8 +1,9 @@
 //! End-to-end smoke test against a real machine:
 //! `KEEP_SMOKE_HOST=127.0.0.1 KEEP_SMOKE_PORT=2222 KEEP_SMOKE_KEY=path-to-p256-key cargo run --example smoke`
 //!
-//! Pins the host key on first contact, starts a shell terminal, attaches,
-//! types Korean text, checks the screen, then kills the terminal.
+//! Pins the host key on first contact, starts a thread with a shell, waits until the
+//! merged state lists it, renames it, attaches, types Korean text, checks the screen,
+//! then deletes the thread.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,20 +45,38 @@ impl KeySigner for FileSigner {
 
 struct L;
 impl MachineListener for L {
-    fn on_hc_event(&self, json: String) {
-        if !json.contains("heartbeat") {
-            println!("hc event: {}", &json[..json.len().min(160)]);
-        }
-    }
-    fn on_keep_event(&self, json: String) {
-        println!("keep event: {}", &json[..json.len().min(160)]);
-    }
-    fn on_keep_closed(&self, reason: String) {
-        println!("keepd closed: {reason}");
+    fn on_keepd(&self, info: KeepdInfo) {
+        println!("keepd: {} {:?}", info.available, info.error);
     }
     fn on_disconnected(&self, reason: String) {
         println!("disconnected: {reason}");
     }
+}
+impl StateListener for L {
+    fn on_changed(&self) {}
+}
+
+/// Merge the state until `found` gives an answer.
+async fn until<R>(
+    what: &str,
+    state: &Arc<MachineState>,
+    found: impl Fn(&[Session]) -> Option<R>,
+) -> (Arc<HubView>, R) {
+    for _ in 0..100 {
+        let machine = MachineInput {
+            conn_id: "smoke".into(),
+            label: "Smoke".into(),
+            online: true,
+            keepd: true,
+            state: state.clone(),
+        };
+        let view = derive_hub(None, vec![machine]).expect("a first state");
+        if let Some(r) = found(&view.sessions()) {
+            return (view, r);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never: {what}");
 }
 
 #[derive(Default)]
@@ -70,8 +89,8 @@ impl TerminalListener for T {
         println!("title: {title}");
     }
     fn on_bell(&self) {}
-    fn on_closed(&self, reason: String) {
-        println!("closed: {reason}");
+    fn on_closed(&self, end: TerminalEnd) {
+        println!("closed: {end:?}");
     }
 }
 
@@ -114,7 +133,8 @@ fn main() {
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async move {
-        let m = Machine::new(cfg.clone(), Arc::new(L));
+        let state = MachineState::new("Smoke".into(), Arc::new(L));
+        let m = Machine::new(cfg.clone(), state.clone(), Arc::new(L));
         let fp = match m.clone().connect(signer.clone(), None).await {
             Err(CoreError::HostKeyUnknown { fingerprint }) => fingerprint,
             other => panic!(
@@ -124,8 +144,8 @@ fn main() {
         };
         println!("pinning {fp}");
         cfg.pinned_host_key = Some(fp);
-        let m = Machine::new(cfg, Arc::new(L));
-        let info = m.clone().connect(signer, None).await.unwrap();
+        let m = Machine::new(cfg.clone(), state.clone(), Arc::new(L));
+        let info = m.clone().connect(signer.clone(), None).await.unwrap();
         println!(
             "core {} {} keepd={} {:?} {:?}",
             info.core_name,
@@ -134,26 +154,43 @@ fn main() {
             info.keepd.version,
             info.keepd.error
         );
-        let snap = m
-            .clone()
-            .keep_call("state.snapshot".into(), "{}".into())
+        m.clone().activate();
+        let agents = m.clone().probe_agents(info.core_id.clone()).await;
+        assert!(agents.contains(&"shell".to_string()), "{agents:?}");
+        // The phone changes networks: what was asked of the old connection goes on over the new one.
+        let old = m;
+        let m = Machine::new(cfg, state.clone(), Arc::new(L));
+        m.clone().connect(signer, None).await.unwrap();
+        m.clone().activate();
+        old.clone().disconnect().await;
+        let tab_id = old
+            .new_thread(NewThread {
+                core_id: info.core_id.clone(),
+                mode: ThreadMode::Scratch,
+                folder: String::new(),
+                project_name: None,
+                agent: "shell".into(),
+                branch: String::new(),
+            })
             .await
             .unwrap();
-        println!("keep snapshot bytes: {}", snap.len());
-        let run = m
-            .clone()
-            .hc_call("terminal.run".into(), r#"{"argv":[],"keep":false}"#.into())
-            .await
-            .unwrap();
-        let run: serde_json::Value = serde_json::from_str(&run).unwrap();
-        let addr = run
-            .pointer("/terminal/address")
-            .or_else(|| run.pointer("/record/address"))
-            .or_else(|| run.get("address"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| panic!("no address in {run}"))
-            .to_owned();
+        let key = format!("{}/{tab_id}", info.core_id);
+        let find = |sessions: &[Session]| sessions.iter().find(|s| s.key == key).cloned();
+        let (view, addr) = until("the new thread's terminal", &state, |sessions| {
+            Some(find(sessions)?.tabs.first()?.address.clone())
+        })
+        .await;
         println!("started {addr}");
+        let rename = SessionCommand::Rename {
+            title: Some("smoke".into()),
+        };
+        let session = find(&view.sessions()).unwrap();
+        let run = m.clone().run_session(view.clone(), session.clone(), rename);
+        run.await.unwrap();
+        until("the new title", &state, |sessions| {
+            find(sessions).filter(|s| s.title == "smoke")
+        })
+        .await;
         let tl = Arc::new(T::default());
         let theme = TermTheme {
             fg: 0xffe6e6e6,
@@ -199,13 +236,12 @@ fn main() {
         screen(&f).for_each(|line| println!("{line}"));
         println!("---");
         s.detach();
-        m.clone()
-            .hc_call(
-                "terminal.kill".into(),
-                format!(r#"{{"terminal":"{addr}"}}"#),
-            )
-            .await
-            .unwrap();
+        let delete = m.clone().run_session(view, session, SessionCommand::Delete);
+        delete.await.unwrap();
+        until("the thread is gone", &state, |sessions| {
+            find(sessions).is_none().then_some(())
+        })
+        .await;
         m.clone().disconnect().await;
         assert!(ok, "echoed line not found");
         println!("SMOKE OK");

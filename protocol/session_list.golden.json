@@ -1,5 +1,5 @@
 {
-  "description": "How a thread list is grouped and ordered. Desktop Keep defines the expected result; tests/ui/session_list_golden.test.mjs and SharedSessionListTest.kt (Android) check it.",
+  "description": "How a thread list is grouped and ordered. Desktop Keep defines the expected result; tests/ui/session_list_golden.test.mjs and android/core/src/list.rs (mobile) check it.",
   "shelves": [
     {
       "name": "each shelf holds its own threads and archived ones are not listed",

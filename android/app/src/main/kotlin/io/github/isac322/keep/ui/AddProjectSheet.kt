@@ -1,6 +1,7 @@
 package io.github.isac322.keep.ui
 
 import androidx.compose.foundation.background
+import io.github.isac322.keep.core.parentFolder
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,9 +49,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.R
-import io.github.isac322.keep.data.CoreRoute
-import io.github.isac322.keep.data.FolderEntry
-import io.github.isac322.keep.data.FolderPage
+import io.github.isac322.keep.core.CoreRoute
+import io.github.isac322.keep.core.FolderEntry
+import io.github.isac322.keep.core.FolderPage
 import io.github.isac322.keep.data.Hub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -225,24 +226,4 @@ internal fun AddProjectSheet(
 internal fun FlowError(message: String) {
     Text(message, color = K.error, fontSize = 13.sp,
         modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite })
-}
-
-internal fun parentFolder(folder: String): String? {
-    val path = folder.trimEnd('/', '\\')
-    val end = maxOf(path.lastIndexOf('/'), path.lastIndexOf('\\'))
-    if (end < 0) return null
-    // A UNC share is its own root; the server name above it is not a directory.
-    if (path.startsWith("\\\\") && path.substring(2, end.coerceAtLeast(2)).none { it == '\\' || it == '/' }) return null
-    return when {
-        end == 0 -> path.substring(0, 1)
-        end == 2 && path[1] == ':' -> path.substring(0, 3)
-        else -> path.substring(0, end)
-    }
-}
-
-internal fun sameProjectFolder(first: String, second: String): Boolean {
-    val a = first.replace('\\', '/').trimEnd('/')
-    val b = second.replace('\\', '/').trimEnd('/')
-    val windows = a.length > 1 && a[1] == ':' && b.length > 1 && b[1] == ':'
-    return a.equals(b, ignoreCase = windows)
 }

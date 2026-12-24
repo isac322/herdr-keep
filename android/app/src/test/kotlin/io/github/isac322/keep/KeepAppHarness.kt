@@ -12,9 +12,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ApplicationProvider
 import io.github.isac322.keep.core.AttachRequest
 import io.github.isac322.keep.core.ConnectInfo
+import io.github.isac322.keep.core.FolderPage
+import io.github.isac322.keep.core.HubView
 import io.github.isac322.keep.core.KeepdInfo
 import io.github.isac322.keep.core.Machine
+import io.github.isac322.keep.core.MachineState
 import io.github.isac322.keep.core.NoHandle
+import io.github.isac322.keep.core.Session
+import io.github.isac322.keep.core.SessionCommand
 import io.github.isac322.keep.core.TermFrame
 import io.github.isac322.keep.core.TermKey
 import io.github.isac322.keep.core.TermLine
@@ -22,15 +27,13 @@ import io.github.isac322.keep.core.TermRun
 import io.github.isac322.keep.core.TermTheme
 import io.github.isac322.keep.core.TerminalListener
 import io.github.isac322.keep.core.TerminalSession
+import io.github.isac322.keep.core.defaultAgents
 import io.github.isac322.keep.data.ConnSnapshot
 import io.github.isac322.keep.data.ConnStatus
 import io.github.isac322.keep.data.Hub
 import io.github.isac322.keep.data.MachineConn
 import io.github.isac322.keep.data.MachineEntry
-import io.github.isac322.keep.data.PaneRef
 import io.github.isac322.keep.data.Store
-import io.github.isac322.keep.data.TabLayout
-import io.github.isac322.keep.data.TermRecord
 import io.github.isac322.keep.data.get
 import io.github.isac322.keep.data.json
 import io.github.isac322.keep.data.str
@@ -40,27 +43,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.serialization.json.JsonObject
 import org.robolectric.Robolectric
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.android.controller.ActivityController
-import org.robolectric.annotation.Implementation
-import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowLooper
 import java.util.concurrent.TimeUnit
 
 const val WIDE = "w875dp-h971dp-320dpi"
 const val COVER = "w411dp-h900dp-420dpi"
-
-/** The Rust library is only built for arm64 Android. */
-@Implements(className = "io.github.isac322.keep.core.Keep_mobile_coreKt", isInAndroidSdk = false)
-class ShadowCore {
-    companion object {
-        @JvmStatic
-        @Implementation
-        fun initCore() = Unit
-    }
-}
 
 /** Records what the app sends to one attached terminal. */
 class FakeTerminal(first: GridSizeArgs, private val word: String = "word", private val link: String? = null) : TerminalSession(NoHandle) {
@@ -113,11 +103,9 @@ class FakeTerminal(first: GridSizeArgs, private val word: String = "word", priva
 class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
     val attached = mutableListOf<FakeTerminal>()
 
-    /** What the app asked herdr-keepd: method and parameters. */
-    val keepCalls = mutableListOf<Pair<String, String>>()
-
-    /** Holds the answers of herdr-keepd back until it completes. */
-    var keepGate: CompletableDeferred<Unit>? = null
+val commands = mutableListOf<SessionCommand>()
+    /** Holds the end of every command back until it completes. */
+    var commandGate: CompletableDeferred<Unit>? = null
 
     /** Holds an attach back until it completes. */
     var attachGate: CompletableDeferred<Unit>? = null
@@ -132,21 +120,42 @@ class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
             listener.onFrame()
         }
     }
+    override fun activate() = Unit
+    override fun retire() = Unit
+    override fun refresh() = Unit
+    override fun checkKeepd() = Unit
     override suspend fun disconnect() = Unit
-    override suspend fun hcCall(method: String, paramsJson: String) = "{}"
-    override suspend fun keepCall(method: String, paramsJson: String): String {
-        keepCalls += method to paramsJson
-        keepGate?.await()
-        return "{}"
-    }
+    override suspend fun finish() = Unit
     override suspend fun ping(timeoutMs: UInt) = true
     override fun isConnected() = true
-    override suspend fun reopenKeepd() = KeepdInfo(true, null, null, false)
+    override suspend fun runSession(view: HubView, session: Session, command: SessionCommand) {
+        commands += command
+        commandGate?.await()
+    }
+    override suspend fun preview(coreId: String, tabId: String) = emptyList<String>()
+    override suspend fun readFavicon(coreId: String, path: String): ByteArray? = null
+    override suspend fun probeAgents(coreId: String) = defaultAgents()
+    override suspend fun listFolders(coreId: String, path: String, query: String, offset: Int) =
+        FolderPage(path, emptyList(), false)
+}
+
+/** Reports the threads [sessions] of machine [core] to this state, each with the terminal `<id>-term`. */
+fun MachineState.playThreads(core: String, sessions: List<String>) {
+    val views = sessions.associateBy { json.parseToJsonElement(it)["id"].str()!! }
+    fun <T> Iterable<T>.array(text: (T) -> String) = joinToString(",", "[", "]", transform = text)
+    val tabs = views.keys.array { """{"id":"$it","name":"$it","root":{"id":"$it-pane","content":{"terminal":"$it-term"}}}""" }
+    play(
+        terminals = views.keys.array { """{"address":"$it-term","cols":80,"rows":24}""" },
+        docs = mapOf(core to """{"spaces":[{"id":"space","name":"tool","folder":"/work/tool","tabs":$tabs}]}"""),
+        keep = """{"local_core_id":"$core","machines":[{"core_id":"$core","sessions":{${
+            views.entries.joinToString(",") { (id, view) -> "\"$id\":$view" }
+        }}}]}""",
+    )
 }
 
 /**
- * Runs the real activity over a machine that is already online, without a core or network.
- * Everything above the UniFFI objects is production code.
+ * Runs the real activity over a machine that is already online, without a network. The core's rules
+ * are the real ones; only the connection and its terminals are played.
  */
 class KeepAppHarness(private val rule: ComposeTestRule) {
     val app: KeepApp = ApplicationProvider.getApplicationContext()
@@ -166,20 +175,12 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
     fun addMachine(core: String, sessions: List<String>) {
         val entry = MachineEntry(core, "Machine $core", "$core.test", user = "me", pinnedHostKey = "SHA256:$core")
         val conn = MachineConn(entry, app.store, scope, unlock = { false }, onPinned = {})
-        val views = views(sessions)
         val machine = FakeMachine().also { machines[core] = it }
         set(conn, "machine", machine)
         flow<ConnSnapshot>(conn, "_state").value = ConnSnapshot(
             status = ConnStatus.Online(ConnectInfo("SHA256:$core", false, core, core, "0", emptyList(), KeepdInfo(true, "0", null, false))),
-            localCoreId = core,
-            keep = mapOf(core to JsonObject(mapOf("sessions" to views))),
-            aliases = mapOf(core to null),
-            names = mapOf(core to entry.label),
-            terminals = views.keys.associate { "$it-term" to TermRecord("$it-term", null, null, "live", 80, 24, null, emptyMap()) },
-            layouts = mapOf(core to views.keys.associateWith { id ->
-                TabLayout("space", "tool", "/work/tool", id, id, listOf(PaneRef("$id-pane", "$id-term")))
-            }),
         )
+        conn.reported.playThreads(core, sessions)
         // The hub leaves a connection it already has alone, so nothing dials.
         val conns = flow<Map<String, MachineConn>>(app.hub, "conns")
         conns.value += entry.id to conn
@@ -206,14 +207,8 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
 
     /** The daemon reports a new state of the threads on [core]. */
     fun update(core: String, sessions: List<String>) {
-        val state = flow<ConnSnapshot>(checkNotNull(app.hub.conn(core)), "_state")
-        state.value = state.value.copy(keep = mapOf(core to JsonObject(mapOf("sessions" to views(sessions)))))
+        checkNotNull(app.hub.conn(core)).reported.playThreads(core, sessions)
     }
-
-    private fun views(sessions: List<String>) = JsonObject(sessions.associate { text ->
-        val view = json.parseToJsonElement(text) as JsonObject
-        view["id"].str()!! to view
-    })
 
     fun launch() {
         activity = Robolectric.buildActivity(MainActivity::class.java).setup()

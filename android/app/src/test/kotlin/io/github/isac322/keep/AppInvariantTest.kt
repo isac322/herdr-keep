@@ -17,9 +17,11 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeDown
 import io.github.isac322.keep.data.FitMode
-import io.github.isac322.keep.data.buildProjectCatalog
+import io.github.isac322.keep.core.ListWording
+import io.github.isac322.keep.ui.sidebar.ThreadListData
 import io.github.isac322.keep.ui.sidebar.RailWidthDp
-import io.github.isac322.keep.ui.ThreadAction
+import io.github.isac322.keep.core.ThreadAction
+import io.github.isac322.keep.ui.label
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -130,7 +132,8 @@ class AppInvariantTest(qualifiers: String) : KeepAppTest(qualifiers) {
         fun sessions(last: Int) = listOf(thread("one", ""","lastActivityAt":$last"""))
         keep.addMachine("a", sessions(1))
         keep.launch()
-        val project = buildProjectCatalog(keep.app.hub.state.value, "repository").projects.single()
+        val words = ListWording("", "", "", "", "", "")
+        val project = ThreadListData(keep.app.hub.state.value, "repository", words).projects.single()
         keep.app.store.updateSettings { it.copy(boringSidebarEnabled = true, projectFilter = project.key) }
         expand(true)
         row("one").performTouchInput { down(center) }
@@ -286,7 +289,7 @@ class AppInvariantTest(qualifiers: String) : KeepAppTest(qualifiers) {
             return (title + sheet) to (title + sheet + list)
         }
         val (thread, all) = offered()
-        assertTrue("$all", text(R.string.sb_settings) in all && text(ThreadAction.Archive.label) in thread)
+        assertTrue("$all", text(R.string.sb_settings) in all && text(ThreadAction.ARCHIVE.label) in thread)
         keep.resizeTo(if (wide) COVER else WIDE)
         val (otherThread, otherAll) = offered()
         assertEquals("for the open thread", thread, otherThread)

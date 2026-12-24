@@ -39,36 +39,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.R
+import io.github.isac322.keep.core.ThreadMark
 import io.github.isac322.keep.data.Hub
-import io.github.isac322.keep.data.Session
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.ui.sidebar.ProjectMark
 import io.github.isac322.keep.ui.sidebar.SidebarBuckets
 import io.github.isac322.keep.ui.sidebar.SidebarRow
 import io.github.isac322.keep.ui.sidebar.SidebarText
-import io.github.isac322.keep.ui.sidebar.ThreadMark
-import io.github.isac322.keep.ui.sidebar.ageStart
 import io.github.isac322.keep.ui.sidebar.formatTimestamp
-import io.github.isac322.keep.ui.sidebar.threadMark
 import io.github.isac322.keep.ui.sidebar.wordColor
-
-private const val RecentThreads = 3
-
-/** The threads that wait for the user, in the order of the list: pinned first, then by urgency. */
-internal fun threadsNeedingYou(buckets: SidebarBuckets<SidebarRow>): List<SidebarRow> {
-    val asks = { row: SidebarRow -> threadMark(row.session).needsYou }
-    // The sort is stable, so equally urgent threads keep the order of the list.
-    return buckets.pinned.filter(asks) + (buckets.active + buckets.working).filter(asks)
-        .sortedByDescending { it.session.primaryAttention?.urgencyRank ?: 0 }
-}
-
-/** The helper whose request a thread shows as its own, while it has a tab to open. */
-internal fun askingHelper(s: Session): String? {
-    val request = s.primaryAttention?.takeIf { it.source == "child" } ?: return null
-    // An older daemon doesn't name the helper; then only a single match is certain.
-    return if (request.childAddress != null) request.childAddress.takeIf { asks -> s.children.any { it.address == asks } }
-    else s.children.singleOrNull { it.status == request.kind }?.address
-}
 
 internal val SidebarRow.branchName: String?
     get() = session.branch?.takeUnless(String::isBlank)
@@ -84,14 +63,12 @@ internal val SidebarRow.place: String
  */
 @Composable
 internal fun FocusHome(
-    waiting: List<SidebarRow>, buckets: SidebarBuckets<SidebarRow>, settings: Settings, hub: Hub, activeCores: Set<String>,
+    buckets: SidebarBuckets, settings: Settings, hub: Hub, activeCores: Set<String>,
     machineTags: MachineTags, wide: Boolean, offline: String?, unreachable: List<String>, entering: Boolean, onEntered: () -> Unit,
     onOpen: (SidebarRow) -> Unit, onNew: () -> Unit,
 ) {
-    val recent = remember(buckets) {
-        (buckets.pinned + buckets.active).filterNot { threadMark(it.session).needsYou }
-            .sortedByDescending { it.session.lastActivityAt }.take(RecentThreads)
-    }
+    val waiting = buckets.waiting
+    val recent = buckets.recent
     val now = rememberSidebarClock(seconds = false)
     val motion = LocalKeepMotion.current
     val entrance = remember { Animatable(if (entering && !motion.reduced) 0f else 1f) }
@@ -165,7 +142,7 @@ private fun HomeRow(
     machineTag: MachineTag?, onClick: () -> Unit,
 ) {
     val session = row.session
-    val mark = threadMark(session)
+    val mark = session.mark
     val color = mark.wordColor()
     Row(
         Modifier.fillMaxWidth().heightIn(min = if (loud) 64.dp else 52.dp).pressScale().clip(KShape.control)
@@ -180,14 +157,14 @@ private fun HomeRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             SidebarText(row.title, size = 15.sp, weight = if (loud) FontWeight.SemiBold else FontWeight.Normal, maxLines = if (loud) 2 else 1)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (mark != ThreadMark.Idle) SidebarText(threadStatus(session, mark), color, 12.sp, weight = FontWeight.Medium)
+                if (mark != ThreadMark.IDLE) SidebarText(threadStatus(session, mark), color, 12.sp, weight = FontWeight.Medium)
                 if (machineTag != null) {
                     Box(Modifier.size(6.dp).background(machineTag.color, CircleShape))
                 }
                 SidebarText(listOfNotNull(machineTag?.label, row.place).joinToString(" · "), K.muted, 12.sp, Modifier.weight(1f))
             }
         }
-        val age = formatTimestamp(LocalContext.current, ageStart(session), settings.timestampFormat, now.value)
+        val age = formatTimestamp(LocalContext.current, session.ageSince, settings.timestampFormat, now.value)
         if (age.isNotEmpty()) Text(age, color = K.muted, fontSize = 12.sp, maxLines = 1, style = TextStyle(fontFeatureSettings = "tnum"))
     }
 }

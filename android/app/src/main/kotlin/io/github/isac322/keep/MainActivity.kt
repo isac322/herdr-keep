@@ -1,5 +1,7 @@
 package io.github.isac322.keep
 
+import io.github.isac322.keep.core.ThreadAction
+import io.github.isac322.keep.core.Shelf
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -70,10 +72,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import io.github.isac322.keep.data.ConnStatus
-import io.github.isac322.keep.data.Project
-import io.github.isac322.keep.data.Session
+import io.github.isac322.keep.core.Project
+import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.data.Settings
-import io.github.isac322.keep.data.Shelf
 import io.github.isac322.keep.ui.EmphasizedAccelerate
 import io.github.isac322.keep.ui.EmphasizedDecelerate
 import io.github.isac322.keep.ui.FadeThroughInMillis
@@ -93,7 +94,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonObject
 
 class MainActivity : FragmentActivity() {
     private val openRequest = MutableStateFlow<String?>(null)
@@ -160,13 +160,13 @@ private data class Undo(
 
 /** Returns [s], as it was before it was settled or snoozed by [action], to its shelf. */
 private fun putBack(s: Session, action: ThreadAction): Undo {
-    val until = s.snoozedUntil?.takeIf { s.shelf == Shelf.Snoozed && it > System.currentTimeMillis() }
+    val until = s.snoozedUntil?.takeIf { s.shelf == Shelf.SNOOZED && it > System.currentTimeMillis() }
     return when {
-        s.shelf == Shelf.Pinned -> Undo(s, ThreadAction.Pin)
-        s.shelf == Shelf.Settled -> Undo(s, ThreadAction.Settle)
-        until != null -> Undo(s, ThreadAction.Snooze, until)
-        action == ThreadAction.Settle -> Undo(s, ThreadAction.Unsettle)
-        else -> Undo(s, ThreadAction.Wake)
+        s.shelf == Shelf.PINNED -> Undo(s, ThreadAction.PIN)
+        s.shelf == Shelf.SETTLED -> Undo(s, ThreadAction.SETTLE)
+        until != null -> Undo(s, ThreadAction.SNOOZE, until)
+        action == ThreadAction.SETTLE -> Undo(s, ThreadAction.UNSETTLE)
+        else -> Undo(s, ThreadAction.WAKE)
     }
 }
 
@@ -200,15 +200,12 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val motion = LocalKeepMotion.current
     val context = LocalContext.current
     val assets = rememberSidebarAssets()
-    val data = rememberThreadListData(state, settings, assets)
+    val data = rememberThreadListData(state, settings)
     val machineTags = rememberMachineTags(state, settings)
-    val buckets = remember(data.live, pendingDeletes, settings.sidebarThreadSortOrder) {
-        bucketThreads(data.live, pendingDeletes, settings.sidebarThreadSortOrder == "created_at", SidebarRow::session)
+    val buckets = remember(data, pendingDeletes, settings.sidebarThreadSortOrder) {
+        data.buckets(pendingDeletes, settings.sidebarThreadSortOrder == "created_at")
     }
     val available = remember(state.cores) { state.cores.filter { it.available }.mapTo(hashSetOf()) { it.coreId } }
-    // Working threads whose helper needs an answer.
-    val asking = remember(buckets) { buckets.working.count { threadMark(it.session).needsYou } }
-    val waiting = remember(buckets) { threadsNeedingYou(buckets) }
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var undo by remember { mutableStateOf<Undo?>(null) }
     // The first screen of this run has been shown, so the focus home no longer makes an entrance.
@@ -216,11 +213,13 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     LaunchedEffect(selected) { if (selected != null) homeEntered = true }
     // Threads that the daemon agreed to put away, with the last state it reported before that. Until it reports
     // a new one, they still look open, and the way to the next thread must not lead back to them.
-    var putAway by remember { mutableStateOf(emptyMap<String, JsonObject>()) }
-    fun leaving(s: Session) = putAway[s.key].let { it != null && it == s.raw }
-    val homeBuckets = remember(buckets, putAway) { if (putAway.isEmpty()) buckets else buckets.filter { !leaving(it.session) } }
-    val homeWaiting = remember(homeBuckets) { if (homeBuckets === buckets) waiting else threadsNeedingYou(homeBuckets) }
-    val waitingNow by rememberUpdatedState(waiting)
+    var putAway by remember { mutableStateOf(emptyMap<String, Session>()) }
+    fun leaving(s: Session) = putAway[s.key].let { it != null && it == s }
+    val homeBuckets = remember(buckets, data, putAway) {
+        val left = putAway.keys.filterTo(hashSetOf()) { key -> data.row(key)?.session?.let(::leaving) == true }
+        if (left.isEmpty()) buckets else data.buckets(pendingDeletes + left, settings.sidebarThreadSortOrder == "created_at")
+    }
+    val waitingNow by rememberUpdatedState(buckets.waiting)
     // The thread that took the place of a handled one.
     var advancedTo by remember { mutableStateOf<String?>(null) }
     /**
@@ -229,11 +228,11 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
      */
     fun finished(s: Session, action: ThreadAction, error: Throwable?, advance: Boolean = false, undone: Boolean = false) {
         // The selected thread already shows the reason and the Resume action in place.
-        if (action == ThreadAction.Unload && error == null && selected == s.key && !settingsOpen) return
+        if (action == ThreadAction.UNLOAD && error == null && selected == s.key && !settingsOpen) return
         val result = threadResult(context, s, action, error)
-        if (action == ThreadAction.Delete && error != null) pendingDeletes = pendingDeletes - s.key
-        if ((action == ThreadAction.Archive || action == ThreadAction.Delete) && error == null && selected == s.key) selected = null
-        val handled = !undone && error == null && (action == ThreadAction.Settle || action == ThreadAction.Snooze)
+        if (action == ThreadAction.DELETE && error != null) pendingDeletes = pendingDeletes - s.key
+        if ((action == ThreadAction.ARCHIVE || action == ThreadAction.DELETE) && error == null && selected == s.key) selected = null
+        val handled = !undone && error == null && (action == ThreadAction.SETTLE || action == ThreadAction.SNOOZE)
         val advanced = handled && advance && selected == s.key
         val inverse = when {
             undone -> null
@@ -241,14 +240,14 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
             else -> result.undo?.let { (thread, inverse) -> Undo(thread, inverse, restores = false) }
         }
         val sessions = app.hub.state.value.sessions
-        if (handled) sessions.firstOrNull { it.key == s.key }?.let { putAway = putAway + (it.key to it.raw) }
+        if (handled) sessions.firstOrNull { it.key == s.key }?.let { putAway = putAway + (it.key to it) }
         if (advanced) {
             focus.clearFocus(force = true)
             keyboard?.hide()
             val next = waitingNow.firstNotNullOfOrNull { row ->
-                sessions.firstOrNull { it.key == row.session.key && it.key != s.key && threadMark(it).needsYou && !leaving(it) }
+                sessions.firstOrNull { it.key == row.session.key && it.key != s.key && it.mark.needsYou && !leaving(it) }
             }
-            childAddress = next?.let(::askingHelper)
+            childAddress = next?.askingHelper
             selected = next?.key
             advancedTo = next?.key
         }
@@ -317,7 +316,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         fun openThread(key: String, child: String? = null) {
             selected = key
             advancedTo = null
-            childAddress = child ?: app.hub.state.value.sessions.firstOrNull { it.key == key }?.let(::askingHelper)
+            childAddress = child ?: app.hub.state.value.sessions.firstOrNull { it.key == key }?.askingHelper
             // On a narrow screen the list covers the thread.
             if (!wide) expandList(false)
         }
@@ -337,7 +336,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
             val key = unknownThread ?: return@LaunchedEffect
             if (selected == key) {
                 val thread = app.hub.state.mapNotNull { hub -> hub.sessions.firstOrNull { it.key == key } }.first()
-                if (childAddress == null) childAddress = askingHelper(thread)
+                if (childAddress == null) childAddress = thread.askingHelper
             }
             unknownThread = null
         }
@@ -360,7 +359,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
             }.then(if (settingsOpen) Modifier.semantics { hideFromAccessibility() } else Modifier),
         ) {
             Box(Modifier.fillMaxSize()) {
-                val row = data.live.firstOrNull { it.session.key == selected }
+                val row = data.row(selected)?.takeIf { it.session.shelf != Shelf.ARCHIVED }
                 val session = row?.session
                 val machine = state.machines.firstOrNull { it.entry.id == session?.connId }?.snap?.status
                 // Created with the new content, so that no frame shows it in full before it fades in.
@@ -387,7 +386,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                 }
                 val header: @Composable (@Composable () -> Unit, Boolean) -> Unit = { tabs, showTabs ->
                     SessionChrome(wide, row, assets, app.hub, available, machine, session?.coreId in available,
-                        buckets.needsFocus + asking, waiting, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
+                        buckets.focusCount, buckets.waiting.size, buckets.mostUrgent, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
                         { action -> if (session != null) act(session, action, fromList = false) }, { if (session != null) openActions(session, fromList = false) },
                         onReconnect = { session?.let {
                             if (machine == ConnStatus.KeyUnavailable) app.hub.retryKeys()
@@ -448,13 +447,13 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                                         val unreachable = remember(state.machines, state.cores) {
                                             val known = state.cores.mapTo(hashSetOf()) { it.coreId }
                                             (state.cores.filterNot { it.available }.map { it.machineName } +
-                                                state.machines.filter { it.snap.localCoreId?.let(known::contains) != true }
+                                                state.machines.filter { it.localCoreId?.let(known::contains) != true }
                                                     .map { it.entry.label }).distinct()
                                         }
                                         when {
                                             selected != null -> CenterNote(stringResource(R.string.ss_waiting_thread))
-                                            offline == null || data.live.isNotEmpty() -> FocusHome(
-                                                homeWaiting, homeBuckets, settings, app.hub, available, machineTags, wide,
+                                            offline == null || data.hasLive -> FocusHome(
+                                                homeBuckets, settings, app.hub, available, machineTags, wide,
                                                 offline, unreachable, entering = !homeEntered, onEntered = { homeEntered = true },
                                                 onOpen = { openThread(it.session.key) }, onNew = { newThread() },
                                             )
@@ -475,8 +474,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                     },
                 )
                 if (!settingsOpen && actionKey != null) {
-                    val actionRow = data.live.firstOrNull { it.session.key == actionKey }
-                        ?: data.archived.firstOrNull { it.session.key == actionKey }
+                    val actionRow = data.row(actionKey)
                     if (actionRow != null) ThreadActionsSheet(app, actionRow, settings, controls, scope, onDismiss = { actionKey = null },
                         onOpenChild = { target, child -> openThread(target.key, child.address) },
                         onAction = { s, action -> act(s, action, actionsFromList) }, toast = toast)

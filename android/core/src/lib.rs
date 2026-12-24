@@ -5,22 +5,52 @@
 //! - one SSH connection per machine (`russh`, platform signer, pinned host key),
 //! - herdr-core over `hc connect` in framed mode (JSON-RPC, events, attach streams),
 //! - herdr-keepd v3 NDJSON over the daemon's Unix socket (direct-streamlocal),
-//! - a terminal engine (`alacritty_terminal`) that turns attach bytes into frames.
+//! - a terminal engine (`alacritty_terminal`) that turns attach bytes into frames,
+//! - Keep's rules: the state of all machines, threads, projects, order, titles, alerts
+//!   and commands. An app only draws them and supplies words, storage and platform facts.
 
+mod commands;
 mod hc;
+mod hub;
 mod keepd;
 mod keys;
 mod lines;
+mod list;
 mod machine;
+mod model;
+mod projects;
+mod snooze;
 mod ssh;
+mod state;
 mod term;
+mod titles;
 
 use std::sync::LazyLock;
 
-pub use machine::{AttachRequest, ConnectInfo, KeepdInfo, Machine, MachineConfig, MachineListener};
-pub use term::{
-    TermFrame, TermKey, TermLine, TermRun, TermTheme, TerminalListener, TerminalSession,
+pub use commands::{FolderEntry, FolderPage, NewThread, SessionCommand, ThreadMode, ThreadStep};
+pub use hub::{
+    Alert, AlertKind, AlertTracker, CoreRoute, HubCounts, HubView, MachineInput, MachineName,
+    derive_hub, machine_color_indices,
 };
+pub use list::{ListWording, ThreadBuckets, ThreadList, ThreadRow};
+pub use machine::{
+    AttachRequest, ConnectInfo, KeepdInfo, Machine, MachineConfig, MachineListener,
+    reconnect_delay_ms,
+};
+pub use model::{
+    Attention, ChildAgent, PullRequest, Session, Shelf, ThreadAction, ThreadMark, ThreadTab,
+};
+pub use projects::{
+    Project, ProjectFavicon, ProjectGrouping, UnifiedProject, folder_name, parent_folder,
+    project_grouping, same_folder,
+};
+pub use snooze::{SnoozePreset, custom_snooze};
+pub use state::{GridSize, MachineState, StateListener};
+pub use term::{
+    TermFrame, TermKey, TermLine, TermRun, TermTheme, TerminalEnd, TerminalListener,
+    TerminalSession,
+};
+pub use titles::{AgentInfo, known_agents};
 
 uniffi::setup_scaffolding!();
 
@@ -49,6 +79,8 @@ pub enum CoreError {
     /// the server still accepts it from somewhere else.
     #[error("the old SSH key must be removed on the machine itself")]
     LegacyKeyUnmanaged,
+    #[error("cannot start the thread: {step:?}")]
+    NewThread { step: ThreadStep },
     #[error("connection closed")]
     Closed,
     #[error("{detail}")]

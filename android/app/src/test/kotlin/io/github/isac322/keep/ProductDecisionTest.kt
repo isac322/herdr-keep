@@ -26,7 +26,8 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import io.github.isac322.keep.ui.K
 import io.github.isac322.keep.ui.SettingsCategory
-import io.github.isac322.keep.ui.ThreadAction
+import io.github.isac322.keep.core.ThreadAction
+import io.github.isac322.keep.ui.label
 import io.github.isac322.keep.ui.keybar.KeyBarAction
 import io.github.isac322.keep.ui.keybar.KeyBarConfig
 import io.github.isac322.keep.ui.keybar.KeyBarKey
@@ -477,9 +478,9 @@ class ProductDecisionTest(qualifiers: String) : KeepAppTest(qualifiers) {
         }
         fun labels(vararg actions: ThreadAction) = actions.map { text(it.label) }
         assertEquals("what it is, how it runs, what removes it", listOf(
-            labels(ThreadAction.Pin, ThreadAction.Snooze, ThreadAction.Settle, ThreadAction.MarkUnread, ThreadAction.Rename),
-            labels(ThreadAction.Unload) + listOf(text(R.string.ss_copy_screen), text(R.string.ss_fit_desktop)),
-            labels(ThreadAction.Archive, ThreadAction.Delete),
+            labels(ThreadAction.PIN, ThreadAction.SNOOZE, ThreadAction.SETTLE, ThreadAction.MARK_UNREAD, ThreadAction.RENAME),
+            labels(ThreadAction.UNLOAD) + listOf(text(R.string.ss_copy_screen), text(R.string.ss_fit_desktop)),
+            labels(ThreadAction.ARCHIVE, ThreadAction.DELETE),
         ), groups)
     }
 }
