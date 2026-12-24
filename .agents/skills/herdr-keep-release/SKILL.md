@@ -7,13 +7,15 @@ description: >-
 
 # `herdr-keep` Release Workflow
 
+This covers the desktop client and daemon (`vX.Y.Z`). Keep for Android has its own version line and `android-vX.Y.Z` tags: use [herdr-keep-android-release](../herdr-keep-android-release/SKILL.md), and do not bump `android/` here.
+
 ## 1. Synchronize All 6 Version Locations (`X.Y.Z`)
 1. `manifest.json` -> `"version": "X.Y.Z"`
 2. `protocol/schema_version.json` -> `client.release_version` & `server.release_version`
 3. `server/Cargo.toml` -> `[package].version = "X.Y.Z"`
 4. `server/Cargo.lock` -> update via `cargo check --manifest-path server/Cargo.toml`
-5. `src/keep_schema_version.ts` (and rebuilt `dist/`) -> `CLIENT_RELEASE_VERSION = "X.Y.Z"`
-6. `scripts/install.py` -> fallback default version strings (`rel_v`, `ledger["version"]`, `server_rel`)
+5. `src/keep_schema_version.ts` -> `CLIENT_RELEASE_VERSION = "X.Y.Z"` (written by `bun run build` from step 2)
+6. `scripts/install.py` -> fallback default version strings (`ledger["version"]`, `server_rel`)
 
 Run `bun run build && python3 scripts/check_parity.py` to verify version, schema, mod count (**26**), and settings key parity.
 

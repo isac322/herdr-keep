@@ -10,7 +10,7 @@ bun check
 bun run build
 python3 scripts/check_parity.py
 python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py scripts/check_parity.py
-for f in bin/*.sh scripts/verify.sh .agents/skills/herdr-keep-real-gui-qa/scripts/*.sh; do
+for f in bin/*.sh scripts/verify.sh .agents/skills/*/scripts/*.sh; do
   sh -n "$f"
 done
 

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kbd_joystick">Joystick, Enter</string>
+    <string name="kbd_grip">Move joystick</string>
+    <string name="kbd_hold_ctrl">Change Ctrl mode</string>
+    <string name="kbd_hold_modifier">Toggle modifier lock</string>
+    <string name="kbd_locked">Locked</string>
+    <string name="kbd_keys">Keys</string>
+    <string name="kbd_control">Control shortcuts</string>
+    <string name="kbd_navigation">Navigation</string>
+    <string name="kbd_terminal_actions">Terminal actions</string>
+    <string name="kbd_top_left">Top left</string>
+    <string name="kbd_top_right">Top right</string>
+    <string name="kbd_bottom_left">Bottom left</string>
+    <string name="kbd_bottom_right">Bottom right</string>
+</resources>

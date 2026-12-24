@@ -1,0 +1,103 @@
+name: Android
+
+# Always runs, so that "Lint, Test & Assemble (Android)" can be a required check. The job is
+# skipped when nothing relevant changed, and GitHub counts a skipped required check as passed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect Android changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      android: ${{ steps.diff.outputs.android }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # protocol/ and src/icons/ are bundled into the APK, and protocol/ holds the cases shared
+      # with desktop. keep_core.ts and keep-sidebar are the thread list that Android must match.
+      - name: Compare with the base
+        id: diff
+        env:
+          # The checkout of a pull request is its merge commit, whose first parent is the base.
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          android=true
+          if git diff --quiet "$BASE" HEAD -- \
+            android protocol src/icons src/keep_core.ts mods/keep-sidebar/main.ts \
+            .agents/skills/herdr-keep-android-qa/scripts .github/workflows/android.yml; then
+            android=false
+          fi
+          echo "android=$android" | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    name: Lint, Test & Assemble (Android)
+    needs: changes
+    # Skip only on a definite "false". If detection fails, a skip would pass the required check.
+    if: ${{ !cancelled() && needs.changes.outputs.android != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Setup JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle.kts
+            android/gradle/libs.versions.toml
+            android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Cache Rust toolchain & Cargo tools
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/keep-android/rustup
+            ~/.cache/keep-android/cargo/bin
+            ~/.cache/keep-android/tools
+          key: android-tools-${{ runner.os }}-${{ hashFiles('android/toolchain.env') }}
+
+      - name: Setup toolchain
+        run: KEEP_ANDROID_SDK="$ANDROID_HOME" .agents/skills/herdr-keep-android-qa/scripts/setup.sh
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "android/core -> target"
+          shared-key: "ci-android"
+          cache-bin: false
+
+      - name: Run checks
+        run: .agents/skills/herdr-keep-android-qa/scripts/check.sh
+
+      - name: Upload reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-reports
+          path: |
+            android/app/build/reports/
+            android/app/build/test-results/
+          retention-days: 7
+          if-no-files-found: ignore

@@ -121,11 +121,11 @@ export default class KeepSubtabs extends View {
     this._computeOverflowMetrics = null;
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._cancelWheelRefresh?.();
     this._cancelWheelRefresh = null;
     this._computeOverflowMetrics = null;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.scroll?.release();
     this.scroll = null;
@@ -138,6 +138,7 @@ export default class KeepSubtabs extends View {
     this._pickerPress = null;
     this._dragCandidate = null;
     this._dragActive = null;
+    return closing;
   }
 
   render(_cx: Context): Element {

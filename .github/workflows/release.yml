@@ -49,7 +49,7 @@ jobs:
           bun run build
           python3 scripts/check_parity.py
           python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py scripts/check_parity.py
-          for f in bin/*.sh scripts/verify.sh .agents/skills/herdr-keep-real-gui-qa/scripts/*.sh; do sh -n "$f"; done
+          for f in bin/*.sh scripts/verify.sh .agents/skills/*/scripts/*.sh; do sh -n "$f"; done
           cargo test --manifest-path server/Cargo.toml --locked
           cargo build --manifest-path server/Cargo.toml --locked
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs
@@ -196,16 +196,12 @@ jobs:
           bun run build
           mkdir -p dist/herdr-keep/src dist/herdr-keep/mods
           cp -R manifest.json protocol layouts themes config agent-hooks bin scripts README.md RECIPE.md LICENSE dist/herdr-keep/
-          cp dist/src/*.js dist/herdr-keep/src/
-          rm -f dist/herdr-keep/src/keep_ui_bridge.js
           cp -R src/icons src/fonts dist/herdr-keep/src/
-          for m in dist/mods/*; do
-            name=$(basename "$m")
-            mkdir -p "dist/herdr-keep/mods/$name"
-            cp "$m"/*.js "dist/herdr-keep/mods/$name/"
-          done
+          cp -R dist/bundle/. dist/herdr-keep/mods/
           rm -f dist/herdr-keep/scripts/build.ts
           tar -C dist -czf dist/herdr-keep-client.tar.gz herdr-keep
+          # Source maps for reading minified stack traces; never installed.
+          tar -C dist -czf dist/herdr-keep-client-maps.tar.gz bundle-maps
           mkdir -p /tmp/client-smoke
           tar -xzf dist/herdr-keep-client.tar.gz -C /tmp/client-smoke
           python3 /tmp/client-smoke/herdr-keep/scripts/install.py --app-home /tmp/test-app --no-native --no-check --no-keys --no-programs
@@ -213,7 +209,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: asset-client
-          path: dist/herdr-keep-client.tar.gz
+          path: |
+            dist/herdr-keep-client.tar.gz
+            dist/herdr-keep-client-maps.tar.gz
 
   release:
     name: Publish GitHub Release
@@ -221,6 +219,15 @@ jobs:
     if: always() && needs.verify.result == 'success' && needs.build-daemon.result == 'success' && needs.package-client.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # GitHub would otherwise compare with the newest release, which may be an android-v* one.
+      - name: Find previous desktop tag
+        id: previous
+        run: echo "tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@v8
         with:
           path: release-assets
@@ -240,3 +247,4 @@ jobs:
             release-assets/*.tar.gz
             release-assets/SHA256SUMS.txt
           generate_release_notes: true
+          previous_tag: ${{ steps.previous.outputs.tag }}

@@ -1,19 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle, Size } from "gpui-kit";
 import { v_flex, h_flex, EditorState, type InputState, ScrollHandle } from "gpui-base";
-import {
-  checking,
-  focused,
-  nextCommand,
-  props,
-  readTextFile,
-  setShared,
-  shared,
-  spaces,
-  watchFolder,
-  layout,
-  home,
-} from "herdr";
+import { checking, focused, props, readTextFile, setShared, shared, spaces, watchFolder, layout, home } from "herdr";
 import type { FolderWatch } from "herdr";
 import {
   C,
@@ -370,23 +358,16 @@ export default class KeepFileViewer extends View {
     this._cancelFocusTimer = null;
     this._focusPendingOnLoad = false;
 
-    if (!checking()) {
-      this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
-        while (!isClosed()) {
-          const cmd = await nextCommand().catch(() => null);
-          if (!cmd || isClosed()) break;
-          // Every copy gets the command; the undrawn slot must not take the keyboard.
-          if (cmd === "focus" && this.wasVisible) {
-            this._focusPendingOnLoad = false;
-            this.cancelViewerFocusTimer();
-            const tabId = this.activeTabId();
-            if (tabId) setFileStageFocus(tabId, "files");
-            this.focusHandle?.focus();
-            c2.notify();
-          }
-        }
-      });
-    }
+    this._scope.onCommand((cmd, c2) => {
+      // Every copy gets the command; the undrawn slot must not take the keyboard.
+      if (cmd !== "focus" || !this.wasVisible) return;
+      this._focusPendingOnLoad = false;
+      this.cancelViewerFocusTimer();
+      const tabId = this.activeTabId();
+      if (tabId) setFileStageFocus(tabId, "files");
+      this.focusHandle?.focus();
+      c2.notify();
+    });
   }
 
   makeFindInput(value: string): InputState {
@@ -436,7 +417,7 @@ export default class KeepFileViewer extends View {
     }
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._closed = true;
     this._focusPendingOnLoad = false;
     this.cancelViewerFocusTimer();
@@ -447,7 +428,7 @@ export default class KeepFileViewer extends View {
     this.releasePrimaryEditor();
     this.releaseSecondaryEditor();
     this._loader?.cancel();
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.scroll?.release();
     this.scroll = null;
@@ -462,26 +443,29 @@ export default class KeepFileViewer extends View {
     this._secTriggerPress = null;
     this._ovPickerPress = null;
     this._lastActiveTabKey = "";
+    return closing;
+  }
+
+  releaseEditor(es: EditorState | null): void {
+    if (!es) return;
+    try {
+      es.blur?.();
+    } catch {
+      // A reload can release the state before close() runs; throwing here would skip the rest of close().
+    }
+    es.release();
   }
 
   releasePrimaryEditor(): void {
     for (const cancel of this._revealCancels) cancel();
     this._revealCancels = [];
-    const es = this.editorState;
-    if (es) {
-      if (typeof es.blur === "function") es.blur();
-      es.release();
-      this.editorState = null;
-    }
+    this.releaseEditor(this.editorState);
+    this.editorState = null;
   }
 
   releaseSecondaryEditor(): void {
-    const es = this.secondaryEditorState;
-    if (es) {
-      if (typeof es.blur === "function") es.blur();
-      es.release();
-      this.secondaryEditorState = null;
-    }
+    this.releaseEditor(this.secondaryEditorState);
+    this.secondaryEditorState = null;
   }
 
   buildEditorState(spec: EditorSpec): EditorState {

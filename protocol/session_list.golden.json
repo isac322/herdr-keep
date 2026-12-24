@@ -1,0 +1,247 @@
+{
+  "description": "How a thread list is grouped and ordered. Desktop Keep defines the expected result; tests/ui/session_list_golden.test.mjs and android/core/src/list.rs (mobile) check it.",
+  "shelves": [
+    {
+      "name": "each shelf holds its own threads and archived ones are not listed",
+      "threads": [
+        { "id": "settled", "shelf": "settled", "settledAt": 5 },
+        { "id": "archived", "shelf": "archived", "archivedAt": 9 },
+        { "id": "snoozed", "shelf": "snoozed", "snoozedUntil": 4102444800000 },
+        { "id": "working", "isWorkingEffective": true, "workingSince": 4 },
+        { "id": "active" },
+        { "id": "pinned", "shelf": "pinned", "pinnedAt": 3 },
+        { "id": "pinned-working", "shelf": "pinned", "pinnedAt": 2, "isWorkingEffective": true, "workingSince": 1 }
+      ],
+      "expect": {
+        "pinned": ["pinned", "pinned-working"],
+        "active": ["active"],
+        "working": ["working"],
+        "snoozed": ["snoozed"],
+        "settled": ["settled"]
+      }
+    },
+    {
+      "name": "attention goes first by urgency and unread does not",
+      "threads": [
+        { "id": "recent", "lastActivityAt": 90 },
+        { "id": "unread", "lastActivityAt": 80, "unread": true },
+        { "id": "plan", "lastActivityAt": 5, "attention": "plan_ready" },
+        { "id": "woke", "lastActivityAt": 4, "attention": "woke" },
+        { "id": "failed", "lastActivityAt": 3, "attention": "failed" },
+        { "id": "input", "lastActivityAt": 2, "attention": "awaiting_input" },
+        { "id": "approval", "lastActivityAt": 1, "attention": "pending_approval" }
+      ],
+      "expect": { "active": ["approval", "input", "failed", "woke", "plan", "recent", "unread"] }
+    },
+    {
+      "name": "active threads sort by last activity",
+      "threads": [
+        { "id": "a", "lastActivityAt": 10, "createdAt": 30, "updatedAt": 99 },
+        { "id": "b", "lastActivityAt": 30, "createdAt": 10 },
+        { "id": "c", "lastActivityAt": 20, "createdAt": 20 }
+      ],
+      "expect": { "active": ["b", "c", "a"] }
+    },
+    {
+      "name": "active threads sort by creation when asked",
+      "settings": { "sidebarThreadSortOrder": "created_at" },
+      "threads": [
+        { "id": "a", "lastActivityAt": 10, "createdAt": 30 },
+        { "id": "b", "lastActivityAt": 30, "createdAt": 10 },
+        { "id": "c", "lastActivityAt": 20, "createdAt": 20 },
+        { "id": "input", "lastActivityAt": 1, "createdAt": 1, "attention": "awaiting_input" }
+      ],
+      "expect": { "active": ["input", "a", "c", "b"] }
+    },
+    {
+      "name": "the other shelves have their own order",
+      "threads": [
+        { "id": "pin-old", "shelf": "pinned", "pinnedAt": 1, "lastActivityAt": 9 },
+        { "id": "pin-new", "shelf": "pinned", "pinnedAt": 2, "lastActivityAt": 1 },
+        { "id": "wakes-late", "shelf": "snoozed", "snoozedUntil": 4102444900000, "lastActivityAt": 9 },
+        { "id": "wakes-soon", "shelf": "snoozed", "snoozedUntil": 4102444800000, "lastActivityAt": 1 },
+        { "id": "settled-old", "shelf": "settled", "settledAt": 1, "lastActivityAt": 9 },
+        { "id": "settled-new", "shelf": "settled", "settledAt": 2, "lastActivityAt": 1 }
+      ],
+      "expect": {
+        "pinned": ["pin-new", "pin-old"],
+        "snoozed": ["wakes-soon", "wakes-late"],
+        "settled": ["settled-new", "settled-old"]
+      }
+    },
+    {
+      "name": "equal urgency sorts by last activity",
+      "threads": [
+        { "id": "asked-first", "lastActivityAt": 20, "attention": "awaiting_input", "attentionSince": 1 },
+        { "id": "asked-last", "lastActivityAt": 10, "attention": "awaiting_input", "attentionSince": 2 }
+      ],
+      "expect": { "active": ["asked-first", "asked-last"] }
+    },
+    {
+      "name": "working threads sort by last activity",
+      "threads": [
+        { "id": "long-run", "lastActivityAt": 10, "isWorkingEffective": true, "workingSince": 1 },
+        { "id": "new-run", "lastActivityAt": 20, "isWorkingEffective": true, "workingSince": 2 }
+      ],
+      "expect": { "working": ["new-run", "long-run"] }
+    },
+    {
+      "name": "a working thread whose helper asks for approval stays in Working",
+      "threads": [
+        { "id": "helper-asks", "isWorkingEffective": true, "workingSince": 1, "attention": "pending_approval" }
+      ],
+      "expect": { "working": ["helper-asks"] }
+    },
+    {
+      "name": "ties keep the workspace order",
+      "threads": [
+        { "id": "z", "lastActivityAt": 1 },
+        { "id": "a", "lastActivityAt": 1 },
+        { "id": "working-z", "lastActivityAt": 1, "isWorkingEffective": true, "workingSince": 2 },
+        { "id": "working-a", "lastActivityAt": 1, "isWorkingEffective": true, "workingSince": 1 }
+      ],
+      "expect": { "active": ["z", "a"], "working": ["working-z", "working-a"] }
+    }
+  ],
+  "search": [
+    {
+      "name": "a search lists every match by last activity",
+      "query": "coDeX",
+      "threads": [
+        { "id": "title", "title": "Codex", "lastActivityAt": 1 },
+        { "id": "branch", "title": "Rebuild", "branch": "codex-fix", "lastActivityAt": 3 },
+        { "id": "agent", "title": "Plain", "liveAgent": "codex", "lastActivityAt": 2 },
+        { "id": "unrelated", "title": "Release", "lastActivityAt": 9 },
+        { "id": "settled", "title": "Old codex run", "shelf": "settled", "settledAt": 1, "lastActivityAt": 4 }
+      ],
+      "expect": ["settled", "branch", "agent", "title"]
+    },
+    {
+      "name": "search ties keep the workspace order across shelves",
+      "query": "fix",
+      "threads": [
+        { "id": "settled", "title": "Fix a", "shelf": "settled", "settledAt": 1, "lastActivityAt": 5 },
+        { "id": "active", "title": "Fix b", "lastActivityAt": 5 },
+        { "id": "pinned", "title": "Fix c", "shelf": "pinned", "pinnedAt": 1, "lastActivityAt": 5 },
+        { "id": "archived", "title": "Fix d", "shelf": "archived", "archivedAt": 1, "lastActivityAt": 5 }
+      ],
+      "expect": ["settled", "active", "pinned"]
+    }
+  ],
+  "projects": [
+    {
+      "name": "a worktree joins its repository",
+      "mode": "repository",
+      "spaces": [
+        { "id": "main", "folder": "/work/tool", "git": { "root": "/work/tool", "commonDir": "/work/tool/.git" } },
+        {
+          "id": "tree",
+          "folder": "/work/tool-fix",
+          "git": { "root": "/work/tool-fix", "commonDir": "/work/tool/.git", "isWorktree": true }
+        },
+        { "id": "other", "folder": "/work/other", "git": { "root": "/work/other", "commonDir": "/work/other/.git" } }
+      ],
+      "threads": [
+        { "id": "a", "space": "main", "lastActivityAt": 3 },
+        { "id": "b", "space": "tree", "lastActivityAt": 2 },
+        { "id": "c", "space": "other", "lastActivityAt": 1 }
+      ],
+      "expect": [["a", "b"], ["c"]]
+    },
+    {
+      "name": "a worktree stays apart when grouping by path",
+      "mode": "repository_path",
+      "spaces": [
+        { "id": "main", "folder": "/work/tool", "git": { "root": "/work/tool", "commonDir": "/work/tool/.git" } },
+        {
+          "id": "tree",
+          "folder": "/work/tool-fix",
+          "git": { "root": "/work/tool-fix", "commonDir": "/work/tool/.git", "isWorktree": true }
+        }
+      ],
+      "threads": [
+        { "id": "a", "space": "main", "lastActivityAt": 2 },
+        { "id": "b", "space": "tree", "lastActivityAt": 1 }
+      ],
+      "expect": [["a"], ["b"]]
+    },
+    {
+      "name": "one repository on two machines is one project",
+      "mode": "repository",
+      "spaces": [
+        {
+          "id": "here",
+          "folder": "/work/tool",
+          "git": { "root": "/work/tool", "commonDir": "/work/tool/.git", "repoIdentity": "forge.example/team/tool" }
+        },
+        {
+          "id": "there",
+          "machine": "gpu-box",
+          "folder": "/srv/tool",
+          "git": { "root": "/srv/tool", "commonDir": "/srv/tool/.git", "repoIdentity": "forge.example/team/tool" }
+        },
+        {
+          "id": "same-path",
+          "machine": "gpu-box",
+          "folder": "/work/tool",
+          "git": { "root": "/work/tool", "commonDir": "/work/tool/.git" }
+        }
+      ],
+      "threads": [
+        { "id": "a", "space": "here", "lastActivityAt": 3 },
+        { "id": "b", "space": "there", "lastActivityAt": 2 },
+        { "id": "c", "space": "same-path", "lastActivityAt": 1 }
+      ],
+      "expect": [["a", "b"], ["c"]]
+    },
+    {
+      "name": "separate mode never merges machines",
+      "mode": "separate",
+      "spaces": [
+        {
+          "id": "here",
+          "folder": "/work/tool",
+          "git": { "root": "/work/tool", "commonDir": "/work/tool/.git", "repoIdentity": "forge.example/team/tool" }
+        },
+        {
+          "id": "there",
+          "machine": "gpu-box",
+          "folder": "/srv/tool",
+          "git": { "root": "/srv/tool", "commonDir": "/srv/tool/.git", "repoIdentity": "forge.example/team/tool" }
+        }
+      ],
+      "threads": [
+        { "id": "a", "space": "here", "lastActivityAt": 2 },
+        { "id": "b", "space": "there", "lastActivityAt": 1 }
+      ],
+      "expect": [["a"], ["b"]]
+    },
+    {
+      "name": "projects sort by last activity",
+      "mode": "repository",
+      "spaces": [
+        { "id": "quiet", "folder": "/work/quiet" },
+        { "id": "busy", "folder": "/work/busy" }
+      ],
+      "threads": [
+        { "id": "a", "space": "quiet", "lastActivityAt": 1 },
+        { "id": "b", "space": "busy", "lastActivityAt": 2 }
+      ],
+      "expect": [["b"], ["a"]]
+    },
+    {
+      "name": "a project lists its threads by urgency and activity without a pinned or working section",
+      "mode": "repository",
+      "spaces": [{ "id": "main", "folder": "/work/tool" }],
+      "threads": [
+        { "id": "pinned", "space": "main", "lastActivityAt": 1, "shelf": "pinned", "pinnedAt": 9 },
+        { "id": "active", "space": "main", "lastActivityAt": 3 },
+        { "id": "working", "space": "main", "lastActivityAt": 4, "isWorkingEffective": true, "workingSince": 1 },
+        { "id": "input", "space": "main", "lastActivityAt": 2, "attention": "awaiting_input" },
+        { "id": "snoozed", "space": "main", "lastActivityAt": 9, "shelf": "snoozed", "snoozedUntil": 4102444800000 },
+        { "id": "settled", "space": "main", "lastActivityAt": 8, "shelf": "settled", "settledAt": 1 }
+      ],
+      "expect": [["input", "working", "active", "pinned"]]
+    }
+  ]
+}

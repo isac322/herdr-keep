@@ -580,7 +580,7 @@ export default class KeepDiff extends View {
     this._cancelHeadSync = null;
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._loader?.cancel();
     this.filesScroll?.release();
     this.filesScroll = null;
@@ -588,9 +588,10 @@ export default class KeepDiff extends View {
     this._cancelHeadSync = null;
     for (const handle of this._patchScrolls.values()) handle.release();
     this._patchScrolls.clear();
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.stopWatch();
+    return closing;
   }
 
   stopWatch(): void {

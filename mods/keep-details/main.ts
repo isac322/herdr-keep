@@ -100,12 +100,13 @@ export default class KeepDetails extends View {
     this.bodyScroll = ScrollHandle.new();
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this.cancelSinceTick();
     this.bodyScroll?.release();
     this.bodyScroll = null;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
+    return closing;
   }
 
   cancelSinceTick(): void {

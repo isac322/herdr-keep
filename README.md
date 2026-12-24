@@ -1,3 +1,12 @@
+<p align="center">
+  <a href="https://github.com/isac322/herdr-keep">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/social/readme-banner-dark.svg">
+      <img src="assets/brand/social/readme-banner-light.svg" alt="herdr-keep — An inbox for your coding agents in Herdr." width="640">
+    </picture>
+  </a>
+</p>
+
 # herdr-keep
 
 Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-connection SDK (`KeepClient`), light/dark themes, session hooks, and 26 workspace mods (`keep-*`) for [Herdr](https://herdr.dev) (`0.1.17+`) across **macOS and Linux** (plus best-effort **Windows `x86_64`** support with lower maintenance priority).
@@ -24,6 +33,10 @@ See [RECIPE.md](RECIPE.md) for the exact layout specification, agent checklist, 
 - Each host runs its own `herdr-keepd` storing only that host's SQLite WAL state (`state.db`).
 - The client's local `herdr-keepd` automatically discovers remote hosts registered in `hc machine ls` and maintains persistent SSH pipes (`ssh -T -o BatchMode=yes <target> ... herdr-keepd connect`), streaming `state.patch` and `sync.since` updates into a unified UI stream and forwarding remote RPCs transparently.
 - If a remote machine in Herdr does not have `herdr-keepd` installed yet, the banner and **Settings → Machines** flag it (`Not installed`) with a copyable remote install prompt.
+
+### Android App
+
+[Herdr Keep for Android](android/README.md) shows the same threads and live terminals on your phone over SSH. It is released separately, under `android-v*` tags.
 
 ## Manual Install
 
@@ -107,7 +120,7 @@ nix run github:isac322/herdr-keep#install-client -- --use-path-daemon --reset-la
 - `--no-check`: Skip running `herdr-app check` on installed mods
 - `--reset-layout-state`: Clear cached `layouts/.state/keep.json` before activating
 - `--activate`: Switch the running Herdr window to the `keep` layout
-- `--qa-bridge`: Install the optional QA/test UI bridge helper (`keep_ui_bridge.js`) alongside mods
+- `--qa-bridge`: Install mods built with the optional QA/test UI bridge (source checkout only)
 
 ## Verify Tests
 

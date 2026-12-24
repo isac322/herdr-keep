@@ -577,6 +577,7 @@ export function createUiDriver(opts = {}) {
             if (prop === "id") {
               m.id = args[0];
             } else if (prop === "tooltip") {
+              assert.ok(m.tag !== "svg" && m.tag !== "image", `tooltip on a bare ${m.tag} is ignored by the host`);
               m.tooltip = args[0];
             } else if (prop === "child") {
               if (args[0] !== null && args[0] !== undefined && args[0] !== false) attach(m, args[0], "child");

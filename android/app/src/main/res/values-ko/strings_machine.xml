@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="machine_color_change">색상 변경</string>
+    <string name="machine_color_change_for">%1$s 색상 변경</string>
+    <string name="machine_color_unknown">연결 후 색상 선택 가능</string>
+    <string name="machine_color_teal">청록색</string>
+    <string name="machine_color_violet">보라색</string>
+    <string name="machine_color_blue">파란색</string>
+    <string name="machine_color_pink">분홍색</string>
+    <string name="machine_color_green">초록색</string>
+    <string name="machine_color_indigo">남색</string>
+</resources>

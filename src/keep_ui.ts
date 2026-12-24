@@ -1,8 +1,18 @@
 // Shared UI kit, palette tokens, layout helpers, and View lifecycle primitives for all keep-* mods.
 // Authoritative copy: src/keep_ui.ts (synced into each mods/keep-* folder by scripts/install.py).
 
-import { div, svg } from "gpui-kit";
-import type { ClickEvent, Color, Context, Element, FocusHandle, KeyEvent, MouseButtonEvent } from "gpui-kit";
+import { div, svg, View } from "gpui-kit";
+import type {
+  AsyncContext,
+  ClickEvent,
+  Color,
+  Context,
+  Element,
+  Entity,
+  FocusHandle,
+  KeyEvent,
+  MouseButtonEvent,
+} from "gpui-kit";
 import {
   h_flex,
   v_flex,
@@ -15,7 +25,7 @@ import {
   type EditorState,
   type ScrollHandle,
 } from "gpui-base";
-import { settings as hostSettings, theme, shared, setShared, checking } from "herdr";
+import { settings as hostSettings, theme, shared, setShared, checking, nextCommand } from "herdr";
 import { normalizeLocale, translate, type Locale } from "./keep_i18n.ts";
 import { scheduleSafeTimer, setDefaultTimerProvider, registerLiveTimerResolver } from "./keep_client.ts";
 import {
@@ -1051,7 +1061,7 @@ interface ModTimerEntry {
 
 let _syncTimerProvider: TimerProvider | null = null;
 const _modTimerEntries: ModTimerEntry[] = [];
-const _timerDisposeHooks = new Set<() => void>();
+const _timerDisposeHooks = new Set<() => void | Promise<void>>();
 const _timerMountHooks = new Set<() => void>();
 
 registerLiveTimerResolver(() => {
@@ -1071,7 +1081,7 @@ registerLiveTimerResolver(() => {
   return live;
 });
 
-export function registerTimerDisposeHook(fn: () => void): () => void {
+export function registerTimerDisposeHook(fn: () => void | Promise<void>): () => void {
   if (typeof fn === "function") {
     _timerDisposeHooks.add(fn);
   }
@@ -1165,7 +1175,7 @@ export function hasActiveModTimerEntries(): boolean {
 export function bindModTimerContext(
   cx: KeepCx | Record<string, any> | null | undefined,
   owner: string | null = null
-): () => void {
+): () => void | Promise<void> {
   if ((typeof checking === "function" && checking()) || !cx) {
     return () => {};
   }
@@ -1238,11 +1248,14 @@ export function bindModTimerContext(
     const idx = _modTimerEntries.indexOf(entry);
     if (idx >= 0) _modTimerEntries.splice(idx, 1);
     syncDefaultTimerProvider();
+    const waits: Promise<void>[] = [];
     for (const hook of _timerDisposeHooks) {
       try {
-        hook();
+        const wait = hook();
+        if (wait) waits.push(wait);
       } catch {}
     }
+    if (waits.length > 0) return Promise.all(waits).then(() => {});
   };
 }
 
@@ -1257,6 +1270,20 @@ function trackOpenDialog(scope: ViewScope, modName: string, overlay: string): vo
     delete open[modName];
     setShared(OPEN_DIALOGS_KEY, open);
   });
+}
+
+/**
+ * Hidden child view that owns a wait with no cancel handle. The host cancels a released child's tasks quietly;
+ * the same wait owned by the mod's own view is reported as stranded each time the mod closes.
+ */
+class OwnedTaskView extends View {
+  init(props: Record<string, any> | undefined, cx: AsyncContext): void {
+    cx.spawn(props?.run);
+  }
+
+  render(): Element {
+    return div();
+  }
 }
 
 /**
@@ -1363,6 +1390,25 @@ export function createViewScope(
       cleanups.add(cancel);
       return cancel;
     },
+    onCommand(handler) {
+      if (typeof checking === "function" && checking()) return;
+      scope.spawn(async (taskCx) => {
+        const run = async (): Promise<void> => {
+          while (!scope.closed) {
+            const cmd = await nextCommand().catch(() => null);
+            if (!cmd || scope.closed) break;
+            handler(cmd, taskCx);
+          }
+        };
+        // gpui-kit.d.ts spells this method `new(...)`, which TypeScript reads as a construct signature.
+        const host = taskCx as unknown as { new?: (view: typeof OwnedTaskView, props: object) => Entity };
+        if (typeof host.new !== "function") return run();
+        const owner = host.new(OwnedTaskView, { run });
+        scope.track(() => {
+          owner.release();
+        });
+      });
+    },
     notify(targetCx = cx) {
       if (scope.closed) return;
       try {
@@ -1396,8 +1442,9 @@ export function createViewScope(
           task?.cancel?.();
         } catch {}
       }
+      let closing: void | Promise<void> = undefined;
       try {
-        unbindTimers?.();
+        closing = unbindTimers?.();
       } catch {}
       const pending = [...cleanups];
       cleanups.clear();
@@ -1406,6 +1453,7 @@ export function createViewScope(
           fn?.();
         } catch {}
       }
+      return closing;
     },
   };
   if (qaSlot) {

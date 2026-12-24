@@ -99,9 +99,10 @@ export default class KeepToast extends View {
     }
   }
 
-  close() {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
+    return closing;
   }
 
   /** The session a toast is about: Keep's own notices name the tab, host agent alerts name the terminal. */

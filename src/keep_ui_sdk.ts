@@ -55,7 +55,9 @@ export function definePrimitive<
     const state = spec.state(props);
     const set = (patch: Partial<S>): S => Object.assign(state, patch);
     const get = (): S => state;
-    const rawApi = spec.api({ props, get, set });
+    // Built on first use: a render mounts hundreds of controls and almost none are pressed.
+    let rawApi: A | null = null;
+    const getApi = (): A => (rawApi ??= spec.api({ props, get, set }));
 
     const role: QaNodeRole = typeof spec.role === "function" ? spec.role(props, state) : spec.role;
 
@@ -96,7 +98,7 @@ export function definePrimitive<
       if (!gate.ok) {
         return { ok: false, error: { code: gate.code, message: gate.message } };
       }
-      const res = spec.dispatch(action, payload, { props, state, api: rawApi, meta });
+      const res = spec.dispatch(action, payload, { props, state, api: getApi(), meta });
       if (!res.handled) {
         return {
           ok: false,
@@ -106,12 +108,16 @@ export function definePrimitive<
       return { ok: true, ...(res.result !== undefined ? { result: res.result } : {}) };
     };
 
-    const instance: UiPrimitiveInstance<S, A> = {
+    // Methods must reach the instance through `this`, never a captured variable: a closure over the object that
+    // holds it is a reference cycle, and only a full QuickJS collection (inside some render) can free one.
+    return {
       id,
       component: spec.name,
       role,
       state,
-      api: rawApi,
+      get api() {
+        return getApi();
+      },
       allow,
       invoke,
       toQaNode(): QaNodeInput {
@@ -122,13 +128,10 @@ export function definePrimitive<
           component: spec.name,
           ...desc,
           actions: spec.actions(props, state),
-          // `this`, not a closure over `instance`: a cycle per control per frame makes the GC pause inside renders.
           primitive: this,
         };
       },
     };
-
-    return instance;
   };
 }
 

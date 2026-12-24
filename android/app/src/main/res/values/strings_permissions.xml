@@ -1,0 +1,5 @@
+<resources>
+    <string name="allow_nearby">Allow nearby devices</string>
+    <string name="alerts_permission_help">Allow notifications to see when a thread needs you or finishes a turn.</string>
+    <string name="allow_alerts">Allow notifications</string>
+</resources>

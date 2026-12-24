@@ -801,7 +801,7 @@ export default class KeepSidebar extends View {
     }
   }
 
-  close() {
+  close(): void | Promise<void> {
     this.cancelWorkTick();
     this.cancelClosingShelves();
     this.cancelScrollEdgeTimers();
@@ -809,7 +809,7 @@ export default class KeepSidebar extends View {
     this._sashHovered = false;
     this._sashDragging = false;
     this._dragPreviewRatio = null;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.search?.release();
     clearFocusedField("sidebar-search");
@@ -822,6 +822,7 @@ export default class KeepSidebar extends View {
     this.clearMoves();
     this.clearFlips();
     this._motionPrev = null;
+    return closing;
   }
 
   cancelClosingShelves(): void {
@@ -3054,7 +3055,6 @@ export default class KeepSidebar extends View {
         const visible = items.filter((i) => !i.archived && (!resolvedFilterKey || i.projectKey === resolvedFilterKey));
         const sortBy = s.sidebarThreadSortOrder === "created_at" ? "createdAt" : "lastActivityAt";
 
-        const isDormant = (item: ResolvedSession) => item.settled || item.snoozedActive;
         const byUrgency = (a: ResolvedSession, b: ResolvedSession) =>
           activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy];
         const attnSet = new Set<string>();
@@ -3086,12 +3086,7 @@ export default class KeepSidebar extends View {
                   hostStr.includes(q)
                 );
               })
-              .sort(
-                (a, b) =>
-                  activeUrgency(b) - activeUrgency(a) ||
-                  Number(isDormant(a)) - Number(isDormant(b)) ||
-                  b[sortBy] - a[sortBy]
-              )
+              .sort((a, b) => b[sortBy] - a[sortBy])
           : [];
 
         const titleEms = new Map(visible.map((i) => [i.tabId, estimateTextW(i.title, 1)]));
@@ -3106,7 +3101,7 @@ export default class KeepSidebar extends View {
                   ...p,
                   rows: [...pinnedRows, ...activeRows, ...workingRows]
                     .filter((r) => r.projectKey === p.key)
-                    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || byUrgency(a, b)),
+                    .sort(byUrgency),
                   attnCount: attnRows.filter((r) => r.projectKey === p.key).length,
                 })
               )

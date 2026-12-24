@@ -61,7 +61,7 @@ For daemon-to-daemon SSH pipes (`ssh <target> herdr-keepd connect`), peers excha
    - `settings.update` and `settings.reset_machine` accept an optional `scope` (`"fleet"` or `"machine"`). Fleet-scoped writes/tombstones replicate `FLEET_SYNCED_KEYS` (18 automation, storage, base path, snooze, and handoff keys out of the 22 `SYNCED_SETTINGS_KEYS`) via `settings.sync_fleet { entries }` using `uhlc` HLC timestamps (`(NTP64, ID)`) and reject peer drift exceeding 1 hour.
    - `MachineStateSnapshot` includes optional `fleet_settings` and sparse `settings_overrides` maps; effective per-machine settings layer `defaults -> fleet_settings -> machine_settings`.
    - A machine override of a Fleet key exists only while it differs from what the machine inherits (Fleet Common, else the default). The daemon drops overrides that equal the inherited value after every machine write, Fleet write, Fleet reset, and peer merge, and once at startup. A `worktreeCleanup` override holds only the fields that differ and layers over the inherited rule field by field.
-4. `server/src/protocol/v3.rs` implements `WireCodec` for schema `3` (`protocol/v3.schema.json`), `protocol/session_semantics.json` defines shared semantics, and `protocol/session_transitions.golden.json` holds cross-language golden cases.
+4. `server/src/protocol/v3.rs` implements `WireCodec` for schema `3` (`protocol/v3.schema.json`), `protocol/session_semantics.json` defines shared semantics, and `protocol/session_transitions.golden.json` holds cross-language golden cases. `protocol/session_list.golden.json` holds the thread and project order that the desktop sidebar and the Android app share.
 
 ## 5. Layout-Agnostic SDK (`src/keep_client.ts`)
 

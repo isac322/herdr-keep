@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="machine_color_change">Change color</string>
+    <string name="machine_color_change_for">Change color for %1$s</string>
+    <string name="machine_color_unknown">Connect to choose a color</string>
+    <string name="machine_color_teal">Teal</string>
+    <string name="machine_color_violet">Violet</string>
+    <string name="machine_color_blue">Blue</string>
+    <string name="machine_color_pink">Pink</string>
+    <string name="machine_color_green">Green</string>
+    <string name="machine_color_indigo">Indigo</string>
+</resources>

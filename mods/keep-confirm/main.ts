@@ -44,10 +44,11 @@ export default class KeepConfirm extends View {
     this.handle.focus();
   }
 
-  close(): void {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
     this.handle?.release();
+    return closing;
   }
 
   async runAction(act: Record<string, any> | null | undefined, cx: KeepCx | null = null): Promise<void> {

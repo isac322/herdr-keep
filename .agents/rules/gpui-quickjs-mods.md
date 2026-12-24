@@ -14,9 +14,13 @@ paths:
 
 See [docs/UI_FRAMEWORK.md](../../docs/UI_FRAMEWORK.md) for the complete 3-layer UI SDK, `zed*` adapter reference, and `tests/ui` cookbook.
 
+`bun run build` emits `dist/src` + `dist/mods` (readable, loaded by tests) and `dist/bundle` (one minified, tree-shaken `main.js` per mod, the only JS installed; `dist/bundle-qa` adds the UI bridge). Read minified stack traces with `dist/bundle-maps`. Module state is therefore private to each entry, including `main.js` vs `link.js`: share through `shared()`/`setShared()`.
+
 ## 1. QuickJS Timers, Leaks & WebSocket Ownership
 - Never call global `setTimeout`/`clearTimeout`/`setInterval` inside `mods/**`. Route timers through `createViewScope(this, cx)` (`cx.timer.after` / `cx.sleep` / `scheduleSafeTimer`), and pause display/watch loops via `isWindowVisible()` (never pause `keep-header` sync loop, outbox flush, reconnects, or notifications).
 - Release every timer, `InputState`, `EditorState`, `FocusHandle`, `ScrollHandle`, `FolderBrowserController`, and `watchFolder` subscription inside `close()`. `bun test tests/ui` must pass with **0 leaked handles**.
+- Anything built per render must not reference itself (a closure stored on the object it captures, e.g. a method naming its own `instance` instead of `this`). QuickJS frees such cycles only in a full collection, which runs inside some `render()` and can alone exceed the host's 50 ms limit ("This view could not be re-rendered").
+- Return `this._scope?.close()` from a mod's `close()`, use `scope.onCommand(...)` instead of a `nextCommand()` loop when the handler only moves focus or sets fields, and put `.tooltip()` on a plain element, never on `svg`/`image`: each of these otherwise logs a host warning.
 - `keep-header` is the sole owner of `startDaemonSync` / `stopDaemonSync`, `keep.rpcOutbox` (`_outboxFlushToken`), and focus-retention timers; sidebar and overlays delegate RPCs via `keep.rpcActions`.
 - Never reintroduce client `pane.split`/`pane.close` layout reconciliation. In `src/keep_client.ts`, reset `_writeChain` on write errors while keeping `!_retried` retry and `closeSocketWithTimeout(500)`.
 

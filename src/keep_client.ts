@@ -491,6 +491,7 @@ export class KeepClient {
   private _wsSlotWaiters: WsSlotWaiter[];
   private _wsPeerCores: Map<string, string> | null;
   _closed: boolean;
+  private _lifecycle: Promise<void> = Promise.resolve();
   _gen: number;
   _nextId: number;
   _writeChain: Promise<void> | null;
@@ -887,7 +888,7 @@ export class KeepClient {
     this._connectingGen = gen;
     const waitPromise = addWaiter();
 
-    this._runLifecycle(gen);
+    this._startLifecycle(gen);
     return waitPromise;
   }
 
@@ -933,6 +934,15 @@ export class KeepClient {
     if (ws) {
       await closeSocketWithTimeout(ws, 500, this.timerProvider);
     }
+  }
+
+  _startLifecycle(gen: number): void {
+    this._lifecycle = this._runLifecycle(gen);
+  }
+
+  /** Settles once the current connection's read loop has ended (right after `disconnect()` shuts the socket). */
+  whenReadLoopEnds(): Promise<void> {
+    return this._lifecycle;
   }
 
   async _runLifecycle(gen: number): Promise<void> {
@@ -1433,7 +1443,7 @@ export class KeepClient {
         if (freshKey && freshKey !== staleKey) {
           this._authFailureKey = null;
           this._backoffMs = MIN_RECONNECT_MS;
-          this._runLifecycle(gen);
+          this._startLifecycle(gen);
         } else {
           this._scheduleAuthProbe(gen, staleKey);
         }
@@ -1454,7 +1464,7 @@ export class KeepClient {
       () => {
         this._reconnectTimer = null;
         if (!this._closed && gen === this._gen) {
-          this._runLifecycle(gen);
+          this._startLifecycle(gen);
         }
       },
       this.timerProvider

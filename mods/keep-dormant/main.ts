@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle, Size } from "gpui-kit";
 import { v_flex, h_flex, Popup, ScrollHandle } from "gpui-base";
-import { checking, focused, nextCommand, props, spaces } from "herdr";
+import { checking, focused, props, spaces } from "herdr";
 import type { HandoffTransferView, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -185,27 +185,21 @@ export default class KeepDormant extends View {
     this._paneW = 0;
     this._paneH = 0;
     this._advance = null;
-    if (!checking()) {
-      this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
-        while (!isClosed()) {
-          const cmd = await nextCommand().catch(() => null);
-          if (!cmd || isClosed()) break;
-          if (cmd === "focus") {
-            this.handle.focus();
-            c2.notify();
-          }
-        }
-      });
-    }
+    this._scope.onCommand((cmd, c2) => {
+      if (cmd !== "focus") return;
+      this.handle.focus();
+      c2.notify();
+    });
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._closed = true;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.logScroll?.release?.();
     this.logScroll = null;
     this.handle?.release();
+    return closing;
   }
 
   ensurePreviewLoaded(

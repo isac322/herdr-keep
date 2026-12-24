@@ -41,9 +41,10 @@ export default class KeepPanelHead extends View {
     this._headW = 0;
   }
 
-  close(): void {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
+    return closing;
   }
 
   render(_cx: Context): Element {

@@ -123,16 +123,6 @@ describe("UI structural contracts & SDK architectural lint", () => {
         `${modName} manifest matches expected overlay config`
       );
     }
-    assert.equal(
-      manifest.mods.find((m) => m.name === "keep-settings")?.folderBrowser,
-      true,
-      "keep-settings enables folderBrowser for remote location picking"
-    );
-    assert.equal(
-      manifest.mods.find((m) => m.name === "keep-new-project")?.folderBrowser,
-      true,
-      "keep-new-project enables folderBrowser"
-    );
 
     const darkThemeJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", "keep.json"), "utf8"));
     assert.equal(darkThemeJson.colors?.chrome, "#0e1016", "Dark theme Monotone Step Bleed chrome #0e1016");

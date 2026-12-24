@@ -4286,6 +4286,7 @@ let _stateBatchDepth = 0;
 let _stateBatchDraft: KeepDomainState | null = null;
 let _stateBatchDirty = false;
 let _stateBatchCommitPending = false;
+const STATE_REV_KEY = "keep.stateRev";
 let _cachedStateRev = 0;
 let _cachedDomainState: KeepDomainState | null = null;
 let _lastWrittenStateJson: string | null = null;
@@ -6257,7 +6258,14 @@ export async function releaseTransientRpcClient(): Promise<void> {
 }
 
 registerTimerDisposeHook(() => {
-  releaseTransientRpcClient().catch(() => {});
+  const client = _daemonClient;
+  if (_daemonSyncOwner || !client || hasActiveModTimerEntries()) return;
+  return (
+    releaseTransientRpcClient()
+      // The release keeps the client when another owner took it over; its read loop then outlives this view.
+      .then(() => (client._closed ? client.whenReadLoopEnds() : undefined))
+      .catch(() => {})
+  );
 });
 
 function recheckTransientResults(): void {
@@ -7685,7 +7693,6 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
   _lastHandledReconnectTs = Number((shared("keep.daemonReconnectReq") as { ts?: number } | null)?.ts) || 0;
   setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
   for (const legacyKey of [
-    "keep.stateRev",
     "keep.gitCache",
     "keep.gitCacheRev",
     "keep.prCache",
@@ -8257,11 +8264,13 @@ function normalizeUiState(rawUi: any): KeepUiState {
 export function getUi(): KeepUiState {
   const snap = getActiveFrameSnapshot();
   if (snap && "ui" in snap.core) return snap.core.ui;
-  const uiRaw = shared("keep.ui");
-  const res =
-    uiRaw && typeof uiRaw === "object"
-      ? normalizeUiState(uiRaw)
-      : normalizeUiState((shared("keep.state") as Record<string, any> | null | undefined)?.ui);
+  let uiRaw = shared("keep.ui") as Record<string, unknown> | null | undefined;
+  // Before the first UI change there is no `keep.ui`. Only a document from before the split still carries `ui`, and
+  // a current revision key means a newer header wrote it.
+  if ((!uiRaw || typeof uiRaw !== "object") && !isCachedStateCurrent()) {
+    uiRaw = (shared("keep.state") as { ui?: Record<string, unknown> } | null | undefined)?.ui;
+  }
+  const res = normalizeUiState(uiRaw);
   if (snap) snap.core.ui = res;
   return res;
 }
@@ -8512,17 +8521,22 @@ function sanitizeDomainStateShape(raw: any): KeepDomainState {
 }
 
 /**
- * Reads the monotonic revision embedded inside `keep.state._rev` (falling back
- * to legacy `keep.stateRev` if present). Allows views to cache derived models
- * without requiring a second `setShared("keep.stateRev", ...)` write.
+ * Whether the parsed state this mod holds is still the published one. `shared("keep.state")` copies the whole
+ * document (100+ KB) into this VM on every call, so renders compare the small `keep.stateRev` key first.
  */
+function isCachedStateCurrent(): boolean {
+  return _cachedDomainState !== null && _cachedStateRev > 0 && shared(STATE_REV_KEY) === _cachedStateRev;
+}
+
+/** The monotonic revision embedded in `keep.state._rev`, so views can cache derived models. */
 export function readStateRev(): number {
+  if (isCachedStateCurrent()) return _cachedStateRev;
   const raw = shared("keep.state") as Record<string, unknown> | null | undefined;
   if (raw && typeof raw === "object") {
     const embedded = Number(raw._rev) || 0;
     if (embedded > 0) return embedded;
   }
-  return Number(shared("keep.stateRev")) || 0;
+  return Number(shared(STATE_REV_KEY)) || 0;
 }
 
 /**
@@ -8711,9 +8725,10 @@ function rawDomainState(): KeepDomainState {
   if (_stateBatchDepth > 0 && _stateBatchDraft) {
     return _stateBatchDraft;
   }
+  if (isCachedStateCurrent()) return _cachedDomainState!;
   const raw = shared("keep.state") as Record<string, unknown> | null | undefined;
   const rev =
-    raw && typeof raw === "object" && Number(raw._rev) > 0 ? Number(raw._rev) : Number(shared("keep.stateRev")) || 0;
+    raw && typeof raw === "object" && Number(raw._rev) > 0 ? Number(raw._rev) : Number(shared(STATE_REV_KEY)) || 0;
   if (rev > 0 && rev === _cachedStateRev && _cachedDomainState !== null) {
     return _cachedDomainState;
   }
@@ -8734,13 +8749,17 @@ function commitDomainStateToShared(cleanState: KeepDomainState): void {
   }
   const nextRev = Math.max(curRev, _nextStateRev) + 1;
   _nextStateRev = nextRev;
+  const nextState = sanitizeDomainStateShape(lightState);
+  // The key goes first: if the watchdog stops this call between the writes, readers see a revision they do not
+  // hold and read the document. The other order could leave them on their old copy. Older keep-header builds write
+  // only the document, but clear the key when they start.
+  setShared(STATE_REV_KEY, nextRev);
+  setShared("keep.state", { ...lightState, _rev: nextRev });
+  // Only a finished commit counts as written; otherwise a retry of the same state would be skipped as a duplicate.
   _cachedStateRev = nextRev;
-  _cachedDomainState = sanitizeDomainStateShape(lightState);
+  _cachedDomainState = nextState;
   _lastWrittenStateJson = serialized;
   _lastWrittenStateRev = nextRev;
-  // Single atomic setShared write with embedded _rev: avoids whole-file write
-  // amplification and multi-wake-up storms across mounted mods.
-  setShared("keep.state", { ...lightState, _rev: nextRev });
 }
 
 function withStateBatch(fn: () => void, cx: KeepCx | Record<string, any> | null = null): void {

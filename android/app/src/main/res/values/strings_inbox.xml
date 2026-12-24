@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="inbox_nothing_detail">Threads appear here when they ask for you or finish.</string>
+    <string name="inbox_no_threads_detail">Start an agent in one of your projects.</string>
+    <string name="inbox_locked">SSH key locked</string>
+    <string name="inbox_locked_detail">Unlock it to connect and see your threads.</string>
+    <string name="inbox_unlock">Unlock</string>
+</resources>

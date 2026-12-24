@@ -1,5 +1,5 @@
-// Auto-synced from protocol/schema_version.json by scripts/install.py.
+// Auto-synced from protocol/schema_version.json by scripts/build.ts.
 // Clients pin a SINGLE schema version and contain zero backwards-compatibility code.
 
 export const CLIENT_SCHEMA_VERSION = 3;
-export const CLIENT_RELEASE_VERSION = "0.19.0";
+export const CLIENT_RELEASE_VERSION = "0.19.1";

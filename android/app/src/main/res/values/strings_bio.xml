@@ -1,0 +1,34 @@
+<resources>
+    <string name="bio_unlock_title">Unlock Herdr Keep to connect</string>
+    <string name="bio_unlock_subtitle">Use your fingerprint or screen lock to unlock the SSH key.</string>
+    <string name="bio_key_protection">Your fingerprint or screen lock protects this key. It stays unlocked for 5 minutes.</string>
+    <string name="bio_key_locked">Locked</string>
+    <string name="bio_key_locked_help">Unlock your SSH key to connect.</string>
+    <string name="bio_unlock_action">Unlock</string>
+    <string name="bio_key_unavailable">SSH key unavailable</string>
+    <string name="bio_key_unavailable_help">Check that your device has a screen lock, then try again.</string>
+    <string name="bio_key_loading">Loading SSH key…</string>
+    <string name="bio_key_retry">Try again</string>
+    <string name="bio_uses_old_key">Uses an old SSH key</string>
+    <string name="bio_old_key_remains">Connected with the new key, but this machine may still accept the old one</string>
+    <string name="bio_remove_old_key">Remove old key</string>
+    <string name="bio_old_key_removed">I removed the old key myself</string>
+    <string name="bio_switch_unmanaged">Herdr Keep can\'t replace the old key because it isn\'t in an ~/.ssh/authorized_keys file Herdr Keep can edit. On the machine, or with its administrator, add this phone\'s new key with the same restrictions and remove the old one. Then reconnect.</string>
+    <string name="bio_switch_key">Switch to fingerprint key</string>
+    <string name="bio_switch_all">Switch all to fingerprint key</string>
+    <string name="bio_switch_help">Herdr Keep removes the old key from each machine after it connects with the new one.</string>
+    <string name="bio_switch_in_progress">Switching key…</string>
+    <string name="bio_switch_locked">Unlock the SSH key to finish switching.</string>
+    <string name="bio_switch_offline">Connect this machine before switching its key.</string>
+    <string name="bio_switch_failed">Could not switch keys. Check ~/.ssh/authorized_keys and try again.</string>
+    <string name="bio_unlock_notification">Unlock Herdr Keep to reconnect</string>
+    <string name="bio_key_storage_strongbox">Stored in StrongBox</string>
+    <string name="bio_key_storage_hardware">Stored in secure hardware</string>
+    <string name="bio_key_storage_software">Stored in Android Keystore (software)</string>
+    <string name="bio_key_storage_software_note">Secure hardware is unavailable for this key.</string>
+    <string name="bio_key_storage_unknown">Android Keystore security level unknown</string>
+    <string name="bio_unlock_credential_subtitle">Confirm your screen lock to unlock the SSH key.</string>
+    <string name="bio_key_protection_credential">Your screen lock protects this key. It stays unlocked for 5 minutes.</string>
+    <string name="bio_key_reset_pending">Your screen lock changed. Check that a screen lock is set, then try again to make a new key.</string>
+    <string name="bio_key_reset_complete">Your screen lock changed, so Herdr Keep made a new key. Add it to each machine again.</string>
+</resources>

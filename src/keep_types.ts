@@ -179,7 +179,13 @@ export interface ViewScope {
   ): unknown;
   after(delayMs: number, fn: () => void, cxOverride?: KeepCx | null): () => void;
   notify(targetCx?: KeepCx | null): void;
-  close(): void;
+  /**
+   * Runs `handler` for every command sent to this mod. It runs inside a hidden child view, so it may only move
+   * focus, set fields and use the `cx` it is given: an InputState made there would report to that child.
+   */
+  onCommand(handler: (cmd: string, cx: AsyncContext) => void): void;
+  /** Return the result from the mod's `close()`: the host then waits for the daemon socket to finish closing. */
+  close(): void | Promise<void>;
 }
 
 export interface NormalizedKey {

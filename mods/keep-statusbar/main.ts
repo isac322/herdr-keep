@@ -108,10 +108,11 @@ export default class KeepStatusbar extends View {
     this._handoffPress = null;
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     this._handoffPress = null;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
+    return closing;
   }
 
   render(_cx: Context): Element {
