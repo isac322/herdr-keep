@@ -473,7 +473,7 @@ impl Machine {
             params["on"] = json!(alias);
         }
         match self.hc("doc.get", params).await {
-            Ok(doc) => self.state.set_doc(core, doc.at("value")),
+            Ok(doc) => self.state.set_doc(core, alias, doc.at("value")),
             Err(_) => log::info!("cannot read a herdr-app document"),
         }
     }

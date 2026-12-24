@@ -777,7 +777,7 @@ pub(crate) mod tests {
             {"id": "t", "root": {"content": {"terminal": "t1"}}},
         ]}]}});
         let peer = input(&seen("y", Some("x-peer")));
-        peer.state.set_doc("x", doc.at("value"));
+        peer.state.set_doc("x", None, doc.at("value"));
         let direct = input(&Seen {
             keepd: false,
             known: false,
@@ -790,7 +790,7 @@ pub(crate) mod tests {
         assert_eq!(t.space_name.as_deref(), Some("tool"));
         assert!(t.session.tabs.is_empty());
 
-        state.set_doc("x", doc.at("value"));
+        state.set_doc("x", None, doc.at("value"));
         let peer = input(&seen("y", Some("x-peer")));
         let direct = MachineInput {
             conn_id: "x".into(),
