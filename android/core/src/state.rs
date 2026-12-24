@@ -3,7 +3,7 @@
 //! Snapshots and events reach the phone in any order. Everything is applied under one
 //! lock, and events that arrive while a snapshot is on its way are replayed over it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -95,6 +95,8 @@ struct Inner {
     seq: HashMap<Option<String>, i64>,
     /// Events since a snapshot was requested; None when none is on its way.
     held: Option<Vec<Value>>,
+    /// Aliases whose herdr-app document changed before a snapshot named their core.
+    unnamed_docs: HashSet<String>,
     /// Which connection reads the snapshots; each new one has the next number.
     follower: u64,
 }
@@ -169,16 +171,18 @@ impl MachineState {
                         return None;
                     }
                     let alias = params.text("machine");
-                    let snap = self.snapshot();
+                    let mut s = self.inner.lock().unwrap();
                     let core_id = match &alias {
-                        Some(_) => snap
-                            .aliases
-                            .iter()
-                            .find(|(_, a)| **a == alias)
-                            .map(|(core, _)| core.clone()),
-                        None => None,
-                    }
-                    .or_else(|| snap.local_core_id.clone())?;
+                        Some(name) => {
+                            let known = s.snap.aliases.iter().find(|(_, a)| **a == alias);
+                            let core = known.map(|(core, _)| core.clone());
+                            if core.is_none() {
+                                s.unnamed_docs.insert(name.clone());
+                            }
+                            core
+                        }
+                        None => s.snap.local_core_id.clone(),
+                    }?;
                     return Some(DocTarget { core_id, alias });
                 }
                 self.apply_terminal_event(kind, params.at("terminal").as_str()?, data);
@@ -240,6 +244,26 @@ impl MachineState {
                 .layouts
                 .insert(core.to_owned(), layouts)
         });
+    }
+
+    /// The peers' documents to read after a snapshot: those never read, and those that
+    /// changed before it named their core.
+    pub(crate) fn unread_docs(&self) -> Vec<DocTarget> {
+        let mut s = self.inner.lock().unwrap();
+        let Inner {
+            snap, unnamed_docs, ..
+        } = &mut *s;
+        snap.aliases
+            .iter()
+            .filter_map(|(core, alias)| {
+                let alias = alias.as_ref()?;
+                let changed = unnamed_docs.remove(alias);
+                (changed || !snap.layouts.contains_key(core)).then(|| DocTarget {
+                    core_id: core.clone(),
+                    alias: Some(alias.clone()),
+                })
+            })
+            .collect()
     }
 
     // --- herdr-keepd ---
@@ -486,20 +510,6 @@ impl MachineState {
     }
 }
 
-/// The aliases whose documents a new snapshot still needs.
-pub(crate) fn unread_docs(snap: &Snapshot) -> Vec<DocTarget> {
-    snap.aliases
-        .iter()
-        .filter(|(core, _)| !snap.layouts.contains_key(*core))
-        .filter_map(|(core, alias)| {
-            Some(DocTarget {
-                core_id: core.clone(),
-                alias: Some(alias.clone()?),
-            })
-        })
-        .collect()
-}
-
 pub(crate) fn facts<'a>(
     m: &'a KeepMachine,
     key: &str,
@@ -730,26 +740,52 @@ pub(crate) mod tests {
         assert_eq!(s.terminal_size("t1".into()), None);
     }
 
+    fn doc_changed(s: &MachineState, machine: Value, name: &str) -> Option<DocTarget> {
+        s.apply_hc_event(&json!({"method": "event", "params": {"type": "doc", "machine": machine, "data": {"name": name}}}))
+    }
+    fn target(core: &str, alias: Option<&str>) -> DocTarget {
+        DocTarget {
+            core_id: core.into(),
+            alias: alias.map(Into::into),
+        }
+    }
+    fn peer_known_as(s: &MachineState, alias: &str) {
+        end(
+            s,
+            Some(json!({
+                "local_core_id": "hub", "machines": [{"core_id": "hub"}, {"core_id": "p", "machine": alias}],
+            })),
+        );
+    }
+
     #[test]
     fn a_changed_document_names_the_machine_it_is_on() {
         let s = state();
-        end(
-            &s,
-            Some(json!({
-                "local_core_id": "hub", "machines": [{"core_id": "hub"}, {"core_id": "p", "machine": "box"}],
-            })),
+        peer_known_as(&s, "box");
+        let doc = |machine, name| doc_changed(&s, machine, name);
+        assert_eq!(doc(Value::Null, "herdr-app"), Some(target("hub", None)));
+        assert_eq!(
+            doc(json!("box"), "herdr-app"),
+            Some(target("p", Some("box")))
         );
-        let doc = |machine: Value, name: &str| {
-            s.apply_hc_event(&json!({"method": "event", "params": {"type": "doc", "machine": machine, "data": {"name": name}}}))
-        };
-        let target = |core: &str, alias: Option<&str>| {
-            Some(DocTarget {
-                core_id: core.into(),
-                alias: alias.map(Into::into),
-            })
-        };
-        assert_eq!(doc(Value::Null, "herdr-app"), target("hub", None));
-        assert_eq!(doc(json!("box"), "herdr-app"), target("p", Some("box")));
         assert_eq!(doc(Value::Null, "other"), None);
+    }
+
+    #[test]
+    fn a_document_of_an_unknown_peer_waits_for_the_snapshot_that_names_it() {
+        let s = state();
+        s.set_local_core("hub");
+        assert_eq!(doc_changed(&s, json!("box"), "herdr-app"), None);
+        peer_known_as(&s, "box");
+        assert_eq!(s.unread_docs(), [target("p", Some("box"))]);
+        s.set_doc("p", &json!({}));
+        assert_eq!(s.unread_docs(), []);
+
+        // A peer that was read before, under a name that no snapshot had yet.
+        assert_eq!(doc_changed(&s, json!("renamed"), "herdr-app"), None);
+        assert_eq!(s.unread_docs(), []);
+        peer_known_as(&s, "renamed");
+        assert_eq!(s.unread_docs(), [target("p", Some("renamed"))]);
+        assert_eq!(s.unread_docs(), []);
     }
 }

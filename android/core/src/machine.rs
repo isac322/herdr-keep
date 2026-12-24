@@ -15,7 +15,7 @@ use crate::keepd::Keepd;
 use crate::lines::MAX_LINE;
 use crate::model::Json;
 use crate::ssh::{self, SshHandle, Target};
-use crate::state::{DocTarget, MachineState, unread_docs};
+use crate::state::{DocTarget, MachineState};
 use crate::term::{AttachStream, TermTheme, TerminalListener, TerminalSession};
 use crate::{CoreError, KeySigner, runtime};
 
@@ -538,7 +538,7 @@ impl Machine {
             self.state.end_snapshot(follower, answer);
             drop(read);
             if ok {
-                for target in unread_docs(&self.state.snapshot()) {
+                for target in self.state.unread_docs() {
                     let _ = self.feed.docs.send(target);
                 }
             }
