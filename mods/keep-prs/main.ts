@@ -63,7 +63,7 @@ import {
 type PrFilter = "YOURS" | "OPEN" | "MERGED" | "CLOSED" | "ALL";
 
 /** A pull request with a thread behind it has a second line that names the thread. */
-const LINKED_ROW_H = 52;
+const LINKED_ROW_H = 44;
 /** Room for the message of an empty list. */
 const EMPTY_H = 72;
 const ERROR_STRIP_H = 80;

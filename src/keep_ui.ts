@@ -959,9 +959,9 @@ export const UI = {
    *  are flush: they fill the bar's height and touch each other and its edges. */
   dlgHeadH: 32,
   /** Bars of a dialog: its head, tabs, search row and foot, and each row of a launch bar. */
-  modalBarH: 40,
+  modalBarH: 32,
   /** One row of a list in a dialog. */
-  modalRowH: 36,
+  modalRowH: 28,
   /** Shortest list dialog, so that a short list does not leave a flat strip. */
   dialogMinH: 400,
   /** Tallest dialog. Every dialog but a confirmation keeps the top edge this height gives. */

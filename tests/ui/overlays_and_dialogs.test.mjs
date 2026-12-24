@@ -1937,6 +1937,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         // The searchable base picker is unchanged and leaves the branch name alone.
         view.branches = Array.from({ length: 500 }, (_, i) => ({ name: `topic/${i}`, kind: "local" }));
         clickElement(view.render(cx), "nt-base-toggle");
+        assert.ok(
+          findById(nodeProps(findById(view.render(cx), "nt-base-pop").node).content, "nt-base-popover").node,
+          "The base list is in the popup layer, so the projects under it do not react to the pointer"
+        );
         view.baseInput.set_value("topic/498");
         view.baseInput.emit("change", {}, cx);
         pressKey(view.render(cx), null, "enter");
@@ -3382,7 +3386,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         phU2View.agentsProbed = true;
         phU2View._viewW = 400; // the agent control is a dropdown
-        phU2View._viewH = 377; // 152px are left under the launch bar, less Shell or the fetch row
+        phU2View._viewH = 353; // 152px are left under the launch bar, less Shell or the fetch row
         phU2View.popover = "agent";
         const shortAgTree = phU2View.render(phU2Cx);
         const shortAgContent = nodeProps(findById(shortAgTree, "ph-agent-pop").node)?.content;

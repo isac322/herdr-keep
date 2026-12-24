@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, type InputState, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, type InputState, Popup, ScrollHandle } from "gpui-base";
 import { spaces, focused, knownAgents, home, checking, nextCommand } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
@@ -1659,56 +1659,56 @@ export default class KeepNewThread extends View {
                             const hostOnline = getMachineHealth(this.machine).online;
                             const hostLabel = formatHostLabel(this.machine);
                             return el.child(
-                              div()
-                                .relative()
+                              Popup.new(
+                                "nt-machine-pop",
+                                zedInteractive(
+                                  h_flex()
+                                    .w(isScratch ? 172 : 124)
+                                    .h_full()
+                                    .px(UI.inset)
+                                    .border_l(1)
+                                    .border_color(c.border)
+                                    .gap(4)
+                                    .items_center()
+                                    .bg(hostActive ? c.hover : c.raised)
+                                    .hover((sh) => {
+                                      if (!hostActive) sh.bg(c.hover);
+                                    })
+                                    .child(
+                                      svg(I(machineIcon(this.machine)))
+                                        .size(UI.iconSm)
+                                        .flex_none()
+                                        .text_color(c.muted)
+                                    )
+                                    .child(
+                                      flexTruncateText(hostLabel, {
+                                        size: UI.fsSub,
+                                        weight: "medium",
+                                        color: hostOnline ? c.fg : c.blocked,
+                                      })
+                                    )
+                                    .child(
+                                      svg(I(hostActive ? "chevron-up" : "chevron-down"))
+                                        .size(UI.iconXs)
+                                        .flex_none()
+                                        .text_color(c.dim)
+                                    ),
+                                  {
+                                    id: "nt-machine-toggle",
+                                    role: "button",
+                                    label: hostLabel,
+                                    meta: { expanded: hostActive },
+                                    onClick: (_e, c2) => {
+                                      if (hostActive) this.dismissHostPicker();
+                                      else this.openHostPicker(c2);
+                                      c2.notify();
+                                    },
+                                  }
+                                )
+                              )
                                 .flex_none()
                                 .h_full()
-                                .child(
-                                  zedInteractive(
-                                    h_flex()
-                                      .w(isScratch ? 172 : 124)
-                                      .h_full()
-                                      .px(UI.inset)
-                                      .border_l(1)
-                                      .border_color(c.border)
-                                      .gap(4)
-                                      .items_center()
-                                      .bg(hostActive ? c.hover : c.raised)
-                                      .hover((sh) => {
-                                        if (!hostActive) sh.bg(c.hover);
-                                      })
-                                      .child(
-                                        svg(I(machineIcon(this.machine)))
-                                          .size(UI.iconSm)
-                                          .flex_none()
-                                          .text_color(c.muted)
-                                      )
-                                      .child(
-                                        flexTruncateText(hostLabel, {
-                                          size: UI.fsSub,
-                                          weight: "medium",
-                                          color: hostOnline ? c.fg : c.blocked,
-                                        })
-                                      )
-                                      .child(
-                                        svg(I(hostActive ? "chevron-up" : "chevron-down"))
-                                          .size(UI.iconXs)
-                                          .flex_none()
-                                          .text_color(c.dim)
-                                      ),
-                                    {
-                                      id: "nt-machine-toggle",
-                                      role: "button",
-                                      label: hostLabel,
-                                      meta: { expanded: hostActive },
-                                      onClick: (_e, c2) => {
-                                        if (hostActive) this.dismissHostPicker();
-                                        else this.openHostPicker(c2);
-                                        c2.notify();
-                                      },
-                                    }
-                                  )
-                                )
+                                .anchor("bottom_left")
                                 .when(hostActive, (e2) => {
                                   const opts = this.getHostOptions(selectedItem);
                                   const cursor = Math.min(this.hostCursor, opts.length - 1);
@@ -1729,12 +1729,8 @@ export default class KeepNewThread extends View {
                                       onClick: (_ev, c3) => this.pickHost(i, c3),
                                     })
                                   );
-                                  // Anchored to the toggle (bottom 100%); width keeps it inside the card.
-                                  return e2.child(
+                                  return e2.content(
                                     div()
-                                      .absolute()
-                                      .left(0)
-                                      .bottom("100%")
                                       .pb(4)
                                       .id("nt-machine-reveal")
                                       .opacity(this.pickerOpening ? 0.4 : 1)
@@ -1774,53 +1770,53 @@ export default class KeepNewThread extends View {
                             return (
                               el
                                 .child(
-                                  div()
-                                    .relative()
+                                  Popup.new(
+                                    "nt-base-pop",
+                                    zedInteractive(
+                                      h_flex()
+                                        .h_full()
+                                        .px(UI.inset)
+                                        .border_l(1)
+                                        .border_color(c.border)
+                                        .gap(4)
+                                        .items_center()
+                                        .bg(this.showBasePicker ? c.hover : c.raised)
+                                        .hover((sh) => {
+                                          if (!this.showBasePicker) sh.bg(c.hover);
+                                        })
+                                        .child(
+                                          div().text_size(UI.fsSub).text_color(c.muted).child(t("newThread.baseFrom"))
+                                        )
+                                        .child(
+                                          flexTruncateText(baseLabel, {
+                                            size: UI.fsSub,
+                                            weight: "medium",
+                                            color: c.fg,
+                                            flex: false,
+                                            maxW: 180,
+                                          })
+                                        )
+                                        .child(
+                                          svg(I(this.showBasePicker ? "chevron-up" : "chevron-down"))
+                                            .size(UI.iconXs)
+                                            .flex_none()
+                                            .text_color(c.dim)
+                                        ),
+                                      {
+                                        id: "nt-base-toggle",
+                                        role: "button",
+                                        label: baseLabel,
+                                        meta: { expanded: this.showBasePicker },
+                                        onClick: (_e, c2) => {
+                                          if (this.showBasePicker) this.closeBasePicker(c2);
+                                          else this.openBasePicker(c2);
+                                        },
+                                      }
+                                    )
+                                  )
                                     .flex_none()
                                     .h_full()
-                                    .child(
-                                      zedInteractive(
-                                        h_flex()
-                                          .h_full()
-                                          .px(UI.inset)
-                                          .border_l(1)
-                                          .border_color(c.border)
-                                          .gap(4)
-                                          .items_center()
-                                          .bg(this.showBasePicker ? c.hover : c.raised)
-                                          .hover((sh) => {
-                                            if (!this.showBasePicker) sh.bg(c.hover);
-                                          })
-                                          .child(
-                                            div().text_size(UI.fsSub).text_color(c.muted).child(t("newThread.baseFrom"))
-                                          )
-                                          .child(
-                                            flexTruncateText(baseLabel, {
-                                              size: UI.fsSub,
-                                              weight: "medium",
-                                              color: c.fg,
-                                              flex: false,
-                                              maxW: 180,
-                                            })
-                                          )
-                                          .child(
-                                            svg(I(this.showBasePicker ? "chevron-up" : "chevron-down"))
-                                              .size(UI.iconXs)
-                                              .flex_none()
-                                              .text_color(c.dim)
-                                          ),
-                                        {
-                                          id: "nt-base-toggle",
-                                          role: "button",
-                                          label: baseLabel,
-                                          meta: { expanded: this.showBasePicker },
-                                          onClick: (_e, c2) => {
-                                            if (this.showBasePicker) this.closeBasePicker(c2);
-                                            else this.openBasePicker(c2);
-                                          },
-                                        }
-                                      )
-                                    )
+                                    .anchor("bottom_left")
                                     .when(baseActive, (e2) => {
                                       const opts = this.getBaseOptions();
                                       const activeVal = this.activeBaseValue();
@@ -1836,11 +1832,8 @@ export default class KeepNewThread extends View {
                                           onClick: (_ev, c2) => this.pickBase(rIdx, c2),
                                         })
                                       );
-                                      return e2.child(
+                                      return e2.content(
                                         div()
-                                          .absolute()
-                                          .left(0)
-                                          .bottom("100%")
                                           .pb(4)
                                           .id("nt-base-reveal")
                                           .opacity(this.pickerOpening ? 0.4 : 1)

@@ -857,9 +857,9 @@ const LC_ACTIONS: Record<string, readonly [string, string]> = {
 };
 
 /** Between settings sections. */
-const SECTION_GAP = 28;
+const SECTION_GAP = 12;
 /** Space above and below the text of a settings row. */
-const ROW_PAD_Y = 10;
+const ROW_PAD_Y = 6;
 /** Tallest the settings dialog gets: the lifecycle graph and a pane under it need more than `UI.dialogH`. */
 const SETTINGS_DIALOG_MAX_H = 1000;
 /** The tab bar with its bottom line. */
@@ -883,23 +883,6 @@ const rowSwitch = (
   onToggle: () => void,
   { label, disabled = false }: { label: string; disabled?: boolean }
 ): RowEnd => ({ insetEl: zedSwitch(c, id, on, onToggle, { label, disabled }) });
-
-function flushSeg<T extends string = string>(
-  c: ThemePalette,
-  id: string,
-  options: Array<{ value: T; label: string }>,
-  value: T,
-  onSelect: (value: T, cx: Context) => void,
-  opts: { enabled?: boolean } = {}
-): Element {
-  // Only the choice has a fill: tracks down the right edge would weigh more than the settings.
-  return zedSeg(c, id, options, value, onSelect, { ...opts, flush: true, plain: true });
-}
-
-const flushStepper = (...args: Parameters<typeof zedStepper>): Element =>
-  zedStepper(...args)
-    .h_full()
-    .bg("#00000000");
 
 /** Controls that touch each other, parted by hairlines of the surface under them. */
 function joined(bg: Color, items: Element[]): Element[] {
@@ -2103,7 +2086,7 @@ export default class KeepSettings extends View {
         ? h_flex().flex_none().pl(6).pr(UI.inset).items_center().child(control.insetEl)
         : stacked
           ? control
-          : flushEnd(rowBg, control);
+          : h_flex().flex_none().pr(UI.inset).items_center().child(control);
     const innerBody = stacked
       ? v_flex().flex_1().min_w(0).child(line.child(resetSlot)).child(end)
       : line.flex_1().child(h_flex().flex_none().items_stretch().child(resetSlot).child(end));
@@ -2606,7 +2589,7 @@ export default class KeepSettings extends View {
             "set-appearance",
             t("settings.appearanceTitle"),
             t("settings.appearanceDesc"),
-            flushSeg(
+            zedSeg(
               c,
               "appearance",
               [
@@ -2642,7 +2625,7 @@ export default class KeepSettings extends View {
             "set-language",
             t("settings.languageTitle"),
             t("settings.languageDesc"),
-            flushSeg(
+            zedSeg(
               c,
               "lang",
               [
@@ -2688,7 +2671,7 @@ export default class KeepSettings extends View {
             "set-subtabs-placement",
             t("settings.subtabsPlacementTitle"),
             t("settings.subtabsPlacementDesc"),
-            flushSeg(
+            zedSeg(
               c,
               "set-subtabs-placement-seg",
               [
@@ -2717,7 +2700,7 @@ export default class KeepSettings extends View {
             "set-file-open-mode",
             t("settings.fileOpenModeTitle"),
             t("settings.fileOpenModeDesc"),
-            flushSeg(
+            zedSeg(
               c,
               "set-file-open-mode-seg",
               [
@@ -2784,7 +2767,7 @@ export default class KeepSettings extends View {
             "set-pgroup",
             t("settings.pgroupTitle"),
             t("settings.pgroupDesc"),
-            flushSeg(
+            zedSeg(
               c,
               "pgroup",
               [
@@ -2861,7 +2844,7 @@ export default class KeepSettings extends View {
             "set-tsort",
             t("settings.tsortTitle"),
             t("settings.tsortDesc"),
-            flushSeg(
+            zedSeg(
               c,
               "tsort",
               [
@@ -2886,7 +2869,7 @@ export default class KeepSettings extends View {
             "set-tsfmt",
             t("settings.tsfmtTitle"),
             t("settings.tsfmtDesc"),
-            flushSeg(
+            zedSeg(
               c,
               "tsfmt",
               [
@@ -2987,7 +2970,7 @@ export default class KeepSettings extends View {
               "set-ux-sel",
               t("settings.selTitle"),
               t("settings.selDesc"),
-              flushSeg(
+              zedSeg(
                 c,
                 "uxsel",
                 [
@@ -4135,7 +4118,7 @@ export default class KeepSettings extends View {
           "set-snooze-wake-policy",
           t("settings.lcWakeTitle"),
           t("settings.lcWakeDesc"),
-          flushSeg(
+          zedSeg(
             c,
             "set-snooze-wake-policy",
             [
@@ -4156,7 +4139,7 @@ export default class KeepSettings extends View {
           "set-as-days",
           t("settings.lcSettleDaysTitle"),
           t("settings.lcSettleDaysDesc"),
-          flushStepper(
+          zedStepper(
             c,
             "set-as-days",
             days(v.settleDays),
@@ -4201,7 +4184,7 @@ export default class KeepSettings extends View {
           "set-child-await",
           t("settings.lcChildTitle"),
           v.childAuto ? t("settings.lcChildAutoDesc") : t("settings.lcChildManualDesc"),
-          flushSeg(
+          zedSeg(
             c,
             "set-child-await",
             [
@@ -4241,7 +4224,7 @@ export default class KeepSettings extends View {
           "set-mem-grace",
           t("settings.lcGraceTitle"),
           t("settings.lcGraceDesc"),
-          flushStepper(
+          zedStepper(
             c,
             "set-mem-grace",
             t("settings.lcSecs", { n: v.grace }),
@@ -4316,7 +4299,7 @@ export default class KeepSettings extends View {
           "set-wc-act",
           t("settings.lcActionTitle"),
           t(LC_ACTIONS[v.action][1]),
-          flushSeg(
+          zedSeg(
             c,
             "wcact",
             Object.entries(LC_ACTIONS).map(([value, [label]]) => ({ value, label: t(label) })),
@@ -4334,7 +4317,7 @@ export default class KeepSettings extends View {
           "set-wc-stld",
           t("settings.lcSettledDaysTitle"),
           t("settings.lcSettledDaysDesc"),
-          flushStepper(
+          zedStepper(
             c,
             "set-wc-stld",
             days(v.wcSettledDays, true),
@@ -5043,7 +5026,7 @@ export default class KeepSettings extends View {
         title,
         desc,
         h_flex()
-          .h_full()
+          .h(UI.ctlH)
           .items_stretch()
           .child(
             zedInputBar(c, {
@@ -5061,7 +5044,6 @@ export default class KeepSettings extends View {
               id: `${idPrefix}-pick`,
               label: t("newProject.browse"),
               icon: "folder",
-              variant: "ghost",
               flush: true,
               onClick: (_e, c2) => {
                 if (!isKeepLayoutActive()) {
@@ -5150,7 +5132,7 @@ export default class KeepSettings extends View {
           "git-auto-fetch",
           t("settings.gitAutoFetchTitle"),
           t("settings.gitAutoFetchDesc"),
-          flushSeg(c, "git-auto-fetch", fetchIntervalOptions(fetchMinutes, true), String(fetchMinutes), (v) =>
+          zedSeg(c, "git-auto-fetch", fetchIntervalOptions(fetchMinutes, true), String(fetchMinutes), (v) =>
             updateScopeSettings(this._targetScope, { gitAutoFetchMinutes: Number(v) })
           ),
           {
@@ -5268,7 +5250,7 @@ export default class KeepSettings extends View {
         .border_l(1)
         .border_color(c.popover)
         .child(div().px(UI.inset).pt(6).pb(4).text_size(UI.fsSub).text_color(c.muted).child(label))
-        .child(h_flex().flex_1().min_h(34).items_stretch().child(control));
+        .child(h_flex().px(UI.inset).pb(8).child(control));
     // The rows of a custom rule start under the project name, on the tone of a card's head.
     const editor = () => v_flex().w_full().bg(c.chrome);
     const editorRow = { bg: c.chrome, indent: PROJECT_ICON + 10 };
@@ -5451,7 +5433,7 @@ export default class KeepSettings extends View {
                                 `pc-cleanup-${idx}`,
                                 t("settings.pcCleanup"),
                                 onOff(pWc.mode !== "off"),
-                                flushSeg(c, `pcmode-${idx}`, ruleModeOpts, cMode, (v) => {
+                                zedSeg(c, `pcmode-${idx}`, ruleModeOpts, cMode, (v) => {
                                   if (v === "inherit") setPcRule(null);
                                   else if (v === "off") setPcRule({ mode: "off" });
                                   else {
@@ -5474,7 +5456,7 @@ export default class KeepSettings extends View {
                                 `pc-fetch-${idx}`,
                                 t("settings.gitAutoFetchTitle"),
                                 pFetchDefault ? t("time.min", { n: pFetchDefault }) : onOff(false),
-                                flushSeg(c, `pc-fetch-mode-${idx}`, ruleModeOpts, fMode, (v) => {
+                                zedSeg(c, `pc-fetch-mode-${idx}`, ruleModeOpts, fMode, (v) => {
                                   if (v === "inherit") setPfRule(null);
                                   else if (v === "off") setPfRule({ mode: "off" });
                                   else setPfRule({ mode: "custom", minutes: fMin });
@@ -5486,7 +5468,7 @@ export default class KeepSettings extends View {
                                 `pc-handoff-${idx}`,
                                 t("settings.pcHandoffLabel"),
                                 hoModeLabel[pMs.sessionHandoff?.mode || "auto"],
-                                flushSeg(c, `pc-handoff-mode-${idx}`, hoProjModeOpts, hoProjMode, (v) => {
+                                zedSeg(c, `pc-handoff-mode-${idx}`, hoProjModeOpts, hoProjMode, (v) => {
                                   if (v === "inherit") setPhoRule(null);
                                   else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
                                 })
@@ -5513,7 +5495,7 @@ export default class KeepSettings extends View {
                                         flush: true,
                                         onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
                                       })
-                                    : flushSeg(
+                                    : zedSeg(
                                         c,
                                         `pc-keep-${idx}`,
                                         [
@@ -5546,7 +5528,7 @@ export default class KeepSettings extends View {
                                 pcRow(
                                   `pc-stld-${idx}`,
                                   t("settings.wcStldTitle"),
-                                  flushStepper(
+                                  zedStepper(
                                     c,
                                     `pc-stld-${idx}`,
                                     effC.worktreeSettledAfterDays == null
@@ -5639,7 +5621,7 @@ export default class KeepSettings extends View {
                               pcRow(
                                 `pc-fetch-interval-${idx}`,
                                 t("settings.pcFetchInterval"),
-                                flushSeg(
+                                zedSeg(
                                   c,
                                   `pc-fetch-interval-${idx}`,
                                   fetchIntervalOptions(fMin, false),
@@ -5662,7 +5644,7 @@ export default class KeepSettings extends View {
                                 pcRow(
                                   `pc-ho-mode-${idx}`,
                                   `${t("settings.pcHandoffLabel")} · ${t("settings.handoffMode")}`,
-                                  flushSeg(
+                                  zedSeg(
                                     c,
                                     `pc-ho-mode-${idx}`,
                                     [
@@ -5680,7 +5662,7 @@ export default class KeepSettings extends View {
                                 pcRow(
                                   `pc-ho-disp-${idx}`,
                                   `${t("settings.pcHandoffLabel")} · ${t("settings.handoffDisposition")}`,
-                                  flushSeg(
+                                  zedSeg(
                                     c,
                                     `pc-ho-disp-${idx}`,
                                     [
@@ -6615,7 +6597,7 @@ export default class KeepSettings extends View {
             "set-ho-mode",
             t("settings.handoffMode"),
             t("settings.handoffModeDesc"),
-            flushSeg(
+            zedSeg(
               c,
               "set-ho-mode",
               [
@@ -6636,7 +6618,7 @@ export default class KeepSettings extends View {
             "set-ho-disp",
             t("settings.handoffDisposition"),
             t("settings.handoffDispositionDesc"),
-            flushSeg(
+            zedSeg(
               c,
               "set-ho-disp",
               [
@@ -6679,7 +6661,7 @@ export default class KeepSettings extends View {
                       "set-ho-scope",
                       t("settings.handoffCodeScope"),
                       t("settings.handoffCodeScopeDesc"),
-                      flushSeg(
+                      zedSeg(
                         c,
                         "set-ho-scope",
                         [
@@ -6714,7 +6696,7 @@ export default class KeepSettings extends View {
                       "set-ho-gitignored",
                       t("settings.handoffGitignoredPolicy"),
                       t("settings.handoffGitignoredDesc"),
-                      flushSeg(
+                      zedSeg(
                         c,
                         "set-ho-gitignored",
                         [
