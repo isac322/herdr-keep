@@ -1756,7 +1756,7 @@ def main() -> int:
     ledger = dict(prev_ledger)
 
     ledger["name"] = manifest.get("name", "herdr-keep")
-    ledger["version"] = manifest.get("version", "0.19.1")
+    ledger["version"] = manifest.get("version", "0.20.0")
     layout_name = manifest.get("layout", "keep")
     mods_dir = app_home / "mods"
     daemon_name = "herdr-keepd.exe" if platform == "windows" else "herdr-keepd"
@@ -2223,7 +2223,7 @@ def main() -> int:
                     )
                 else:
                     server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
-                    server_rel = str((server_cfg or {}).get("release_version") or "0.19.1")
+                    server_rel = str((server_cfg or {}).get("release_version") or "0.20.0")
                     tag = args.release_tag or f"v{server_rel}"
                     base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
                     failures = []
