@@ -5,7 +5,7 @@
     <string name="kb_close_more">다른 키 닫기</string>
     <string name="kb_no_overflow">이곳에 표시할 키가 없습니다</string>
     <string name="kb_edit">키 바 편집</string>
-    <string name="kb_not_connected">아직 터미널에 연결되지 않았습니다</string>
+    <string name="kb_not_connected">보내지 못했습니다. 터미널이 연결된 뒤 다시 시도하세요.</string>
     <string name="kb_clipboard_empty">클립보드가 비어 있습니다</string>
     <string name="kb_labeled_action">%1$s: %2$s</string>
     <string name="kb_latched">다음 키에 적용</string>
@@ -55,16 +55,16 @@
 
     <string name="kb_editor_title">키 바</string>
     <string name="kb_back">뒤로</string>
-    <string name="kb_save_current">현재 배치 저장</string>
+    <string name="kb_save_current">키 저장</string>
     <string name="kb_save_error">키 바 설정을 저장하지 못했습니다. 다시 시도하세요.</string>
     <string name="kb_preview_style">미리보기 · %1$s</string>
     <string name="kb_preview_scroll">옆으로 스크롤하면 미리보기 전체를 볼 수 있습니다.</string>
     <string name="kb_cut_marker">현재 배치에서 너비가 %1$d dp이면 이 아래 키는 ⋯에 표시됩니다.</string>
-    <string name="kb_customize_current">현재 배치 편집</string>
-    <string name="kb_custom_current">저장하면 변경 내용이 현재 배치에 적용됩니다.</string>
-    <string name="kb_custom_other">이 설정은 현재 배치에만 적용됩니다. 선택한 배치는 자체 키를 사용합니다.</string>
-    <string name="kb_unsaved">현재 배치에 저장하지 않은 변경이 있습니다</string>
-    <string name="kb_discard_title">현재 배치의 변경을 취소할까요?</string>
+    <string name="kb_customize_current">키 편집</string>
+    <string name="kb_custom_current">상시 키 줄과 현재 배치가 이 키를 함께 사용합니다. 저장하면 변경 내용이 적용됩니다.</string>
+    <string name="kb_custom_other">이 키는 상시 키 줄과 현재 배치에만 사용됩니다. 선택한 배치는 자체 키를 사용합니다.</string>
+    <string name="kb_unsaved">저장하지 않은 키 변경이 있습니다</string>
+    <string name="kb_discard_title">키 변경을 취소할까요?</string>
     <string name="kb_discard_description">선택한 배치는 그대로 유지됩니다.</string>
     <string name="kb_discard">변경 취소</string>
     <string name="kb_rows">줄 수</string>
@@ -74,9 +74,8 @@
     <string name="kb_choose_preset">프리셋 선택</string>
     <string name="kb_reset_description">편집 중인 줄과 키가 프리셋으로 바뀝니다. 저장하기 전까지는 터미널에 적용되지 않습니다.</string>
     <string name="kb_replace_keys">프리셋 적용</string>
-    <string name="kb_preset_agent">에이전트 TUI (기본)</string>
+    <string name="kb_preset_agent">에이전트 TUI</string>
     <string name="kb_preset_shell">셸</string>
-    <string name="kb_order">키 순서</string>
     <string name="kb_add_key">키 추가</string>
     <string name="kb_add_app_command">앱 명령 추가</string>
     <string name="kb_app_description">앱 명령은 Keep을 제어하며, 터미널에 키 입력을 보내지 않습니다.</string>
@@ -87,9 +86,6 @@
     <string name="kb_size_s">S</string>
     <string name="kb_size_m">M</string>
     <string name="kb_size_l">L</string>
-    <string name="kb_drag">%1$s 키를 길게 눌러 끌어서 순서 변경</string>
-    <string name="kb_move_up">%1$s 키 위로 이동</string>
-    <string name="kb_move_down">%1$s 키 아래로 이동</string>
     <string name="kb_remove">%1$s 키 제거</string>
     <string name="kb_action">동작</string>
     <string name="kb_named">특수 키</string>
@@ -117,7 +113,7 @@
     <string name="kb_cancel">취소</string>
     <string name="kb_add">추가</string>
     <string name="kb_layout">키 바 배치</string>
-    <string name="kb_layout_immediate">배치 선택은 즉시 적용됩니다. 현재 배치 저장은 편집한 줄과 키만 저장합니다.</string>
+    <string name="kb_layout_immediate">배치 선택은 즉시 적용됩니다. 키 저장은 편집한 키만 저장합니다.</string>
     <string name="kb_layout_current">현재</string>
     <string name="kb_layout_current_desc">키보드가 열려 있으면 입력칸 위에 키가 표시됩니다. 다른 키는 ⋯을 누르세요.</string>
     <string name="kb_layout_grid">스와이프 그리드</string>

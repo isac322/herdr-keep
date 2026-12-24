@@ -62,7 +62,7 @@ internal data class KeyBarKey(
     val size: KeyBarSize = KeyBarSize.S,
 )
 
-internal enum class KeyBarPreset { Agent, Shell }
+internal enum class KeyBarPreset { Deck, Agent, Shell }
 
 @Serializable
 internal data class KeyBarConfig(val version: Int, val rows: Int, val keys: List<KeyBarKey>) {
@@ -77,12 +77,12 @@ internal data class KeyBarConfig(val version: Int, val rows: Int, val keys: List
         private val codec = Json { ignoreUnknownKeys = true }
 
         /** A bad key is local damage; a bad envelope can never affect the rest of Settings. */
-        fun decode(value: JsonElement?): KeyBarConfig {
-            val obj = value as? JsonObject ?: return default
-            val version = obj.integer("version") ?: return default
-            val rows = obj.integer("rows") ?: return default
-            val items = obj["keys"] as? JsonArray ?: return default
-            if (version != VERSION || rows !in 1..2 || items.size > MAX_KEYS) return default
+        fun decode(value: JsonElement?, fallback: KeyBarConfig = default): KeyBarConfig {
+            val obj = value as? JsonObject ?: return fallback
+            val version = obj.integer("version") ?: return fallback
+            val rows = obj.integer("rows") ?: return fallback
+            val items = obj["keys"] as? JsonArray ?: return fallback
+            if (version != VERSION || rows !in 1..2 || items.size > MAX_KEYS) return fallback
 
             val ids = HashSet<String>(items.size)
             val keys = buildList(items.size) {
@@ -95,13 +95,14 @@ internal data class KeyBarConfig(val version: Int, val rows: Int, val keys: List
                     if (key.isValid() && ids.add(key.id)) add(key)
                 }
             }
-            if (keys.isEmpty() && items.isNotEmpty()) return default
+            if (keys.isEmpty() && items.isNotEmpty()) return fallback
             return KeyBarConfig(version, rows, keys)
         }
 
         val default: KeyBarConfig get() = preset(KeyBarPreset.Agent)
 
         fun preset(preset: KeyBarPreset): KeyBarConfig = when (preset) {
+            KeyBarPreset.Deck -> deckPreset
             KeyBarPreset.Agent -> agentPreset
             KeyBarPreset.Shell -> shellPreset
         }
@@ -122,16 +123,25 @@ internal data class KeyBarConfig(val version: Int, val rows: Int, val keys: List
         private val home = named("home", KeyBarNamedKey.Home, KeyBarSize.M)
         private val end = named("end", KeyBarNamedKey.End)
         private val paste = KeyBarKey("paste", KeyBarAction.App(KeyBarAppAction.Paste), size = KeyBarSize.M)
+        private val shiftTab = named("shift-tab", KeyBarNamedKey.Tab, KeyBarSize.M, shift = true)
+        private val slash = KeyBarKey("slash", KeyBarAction.Char("/"))
+        private val pageUp = named("page-up", KeyBarNamedKey.PageUp, KeyBarSize.M)
+        private val pageDown = named("page-down", KeyBarNamedKey.PageDown, KeyBarSize.M)
+
+        // Without Ctrl, Alt, up and down: the Deck layout always shows those itself.
+        private val deckPreset = KeyBarConfig(VERSION, 1, listOf(
+            escape, shiftTab, ctrlChar("c"), slash, tab,
+            left.copy(size = KeyBarSize.S), right.copy(size = KeyBarSize.S),
+            paste, home, end, pageUp, pageDown, ctrlChar("d"), ctrlChar("r"), ctrlChar("l"), ctrlChar("z"),
+        ))
 
         // Priority order: the bar shows the longest prefix that fits, so keys an agent TUI
         // needs most (interrupt, mode cycle, menu navigation, confirm, stop) come first.
         private val agentPreset = KeyBarConfig(VERSION, 1, listOf(
             escape,
-            named("shift-tab", KeyBarNamedKey.Tab, KeyBarSize.M, shift = true),
+            shiftTab,
             up, down, named("enter", KeyBarNamedKey.Enter), ctrlChar("c"), tab, ctrl, left, right,
-            alt, KeyBarKey("slash", KeyBarAction.Char("/")), home, end,
-            named("page-up", KeyBarNamedKey.PageUp, KeyBarSize.M),
-            named("page-down", KeyBarNamedKey.PageDown, KeyBarSize.M),
+            alt, slash, home, end, pageUp, pageDown,
             paste, KeyBarKey("attach-image", KeyBarAction.App(KeyBarAppAction.AttachImage), size = KeyBarSize.M),
             ctrlChar("l"), ctrlChar("r"), ctrlChar("d"), ctrlChar("z"),
         ))

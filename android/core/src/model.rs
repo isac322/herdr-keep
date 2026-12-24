@@ -1,5 +1,7 @@
 //! What the UI shows, and how it is read from daemon and herdr-core JSON.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use serde_json::{Map, Value};
 
 pub(crate) trait Json {
@@ -136,6 +138,12 @@ impl ThreadMark {
     }
 }
 
+/// Whether a thread with this mark waits for the user.
+#[uniffi::export]
+pub fn mark_needs_you(mark: ThreadMark) -> bool {
+    mark.needs_you()
+}
+
 /// Something the user can do with a thread.
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadAction {
@@ -200,6 +208,8 @@ pub struct Session {
     /// Stable key across machines: `<core_id>/<tab_id>`.
     pub key: String,
     pub tab_id: String,
+    /// Changes with whatever the daemon says about this thread, and with nothing else.
+    pub report: u64,
     pub core_id: String,
     /// The connection that carries this thread's terminals.
     pub conn_id: String,
@@ -224,11 +234,15 @@ pub struct Session {
     pub last_turn: i64,
     pub seen_turn: i64,
     pub last_activity_at: i64,
+    /// What the row's age counts from: when the thread began to need you, otherwise its last activity.
+    pub age_since: i64,
     pub working_since: Option<i64>,
     pub snoozed_until: Option<i64>,
     pub settled_at: Option<i64>,
     pub archived_at: Option<i64>,
     pub children: Vec<ChildAgent>,
+    /// The address of the helper whose request the thread shows as its own, while that helper is listed.
+    pub asking_helper: Option<String>,
     /// Helpers that settling this thread would affect.
     pub active_child_count: i32,
     pub settle_needs_confirm: bool,
@@ -241,7 +255,8 @@ pub struct Session {
     pub handoff_target: Option<String>,
     pub handing_off: bool,
     pub tabs: Vec<ThreadTab>,
-    /// The actions of the thread's menu that change where it is listed or what it says.
+    /// The actions of the thread's menu that change where it is listed or what it says. The first three move it
+    /// between shelves: pin, snooze, settle, or the way back from each.
     pub actions: Vec<ThreadAction>,
     /// Wait for the helpers, or stop waiting for them.
     pub await_action: Option<ThreadAction>,
@@ -399,8 +414,31 @@ pub(crate) fn parse_thread(v: &Value, route: &Route) -> Option<(Thread, TitleSou
             Attention::None => ThreadMark::Idle,
         }
     };
+    let last_activity_at = v.int("lastActivityAt").unwrap_or(0);
+    let age_since = mark
+        .needs_you()
+        .then(|| attention_view.int("sinceMs"))
+        .flatten()
+        .unwrap_or(last_activity_at);
+    let asking_helper = if attention_view.at("source").as_str() == Some("child") {
+        let mut asks = children
+            .iter()
+            .filter(|c| match attention_view.text("childAddress") {
+                Some(address) => c.address == address,
+                // An older daemon doesn't name the helper; then only a single match is certain.
+                None => c.status.as_deref() == attention_view.at("kind").as_str(),
+            });
+        asks.next()
+            .filter(|_| asks.next().is_none())
+            .map(|c| c.address.clone())
+    } else {
+        None
+    };
     let snapshot_title = snap.text("title");
+    let mut report = DefaultHasher::new();
+    v.hash(&mut report);
     let session = Session {
+        report: report.finish(),
         key: format!("{}/{tab_id}", route.core_id),
         tab_id,
         core_id: route.core_id.into(),
@@ -425,12 +463,14 @@ pub(crate) fn parse_thread(v: &Value, route: &Route) -> Option<(Thread, TitleSou
         unread,
         last_turn: v.int("lastTurn").unwrap_or(0),
         seen_turn: v.int("seenTurn").unwrap_or(0),
-        last_activity_at: v.int("lastActivityAt").unwrap_or(0),
+        last_activity_at,
+        age_since,
         working_since: v.int("workingSince").or(awaiting),
         snoozed_until: v.int("snoozedUntil").or_else(|| v.int("snoozeUntil")),
         settled_at: v.int("settledAt"),
         archived_at: v.int("archivedAt"),
         children,
+        asking_helper,
         active_child_count: if active_children > 0 {
             active_children
         } else {
@@ -647,6 +687,73 @@ pub(crate) mod tests {
         ] {
             assert_eq!(with(blocked.clone()).await_action, None, "{blocked}");
         }
+    }
+
+    // Guards: W6, W7
+    #[test]
+    fn the_asking_helper_is_the_one_the_daemon_names_or_the_only_match() {
+        let asking = |source: Value, statuses: [&str; 2]| {
+            let mut attention =
+                json!({"kind": "pending_approval", "urgencyRank": 6, "elevatesInActive": true});
+            attention
+                .as_object_mut()
+                .unwrap()
+                .extend(source.as_object().unwrap().clone());
+            let items = json!([{"address": "a", "status": statuses[0]}, {"address": "b", "status": statuses[1]}]);
+            let v = json!({"id": "t", "primaryAttention": attention, "children": {"items": items}});
+            thread(v).session.asking_helper
+        };
+        let (busy, asks) = ("working", "pending_approval");
+        let named = |address: &str| json!({"source": "child", "childAddress": address});
+        assert_eq!(asking(named("b"), [asks, asks]).as_deref(), Some("b"));
+        assert_eq!(asking(named("gone"), [asks, busy]), None);
+        assert_eq!(
+            asking(json!({"source": "child"}), [busy, asks]).as_deref(),
+            Some("b")
+        );
+        assert_eq!(asking(json!({"source": "child"}), [asks, asks]), None);
+        assert_eq!(
+            asking(json!({}), [busy, asks]),
+            None,
+            "the thread itself asks"
+        );
+    }
+
+    #[test]
+    fn a_report_changes_only_with_what_the_daemon_says() {
+        let report = |machine_name: &str, updated: i64| {
+            let route = Route {
+                core_id: "core",
+                peer_alias: None,
+                conn_id: machine_name,
+                machine_name,
+            };
+            parse_thread(&json!({"id": "t", "updatedAt": updated}), &route)
+                .unwrap()
+                .0
+                .session
+                .report
+        };
+        assert_eq!(report("a", 1), report("b", 1));
+        assert_ne!(report("a", 1), report("a", 2));
+    }
+
+    #[test]
+    fn age_counts_from_when_the_thread_began_to_wait() {
+        let age = |attention: Value| {
+            thread(json!({"id": "t", "lastActivityAt": 5, "primaryAttention": attention}))
+                .session
+                .age_since
+        };
+        assert_eq!(
+            age(json!({"kind": "failed", "elevatesInActive": true, "sinceMs": 3})),
+            3
+        );
+        assert_eq!(age(json!({"kind": "failed", "elevatesInActive": true})), 5);
+        assert_eq!(
+            age(json!({"kind": "failed", "elevatesInActive": false, "sinceMs": 3})),
+            5
+        );
     }
 
     #[test]

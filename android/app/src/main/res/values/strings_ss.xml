@@ -1,14 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="ss_toggle_sidebar">Toggle main sidebar</string>
-    <string name="ss_pick_thread">Pick a thread</string>
     <string name="ss_waiting_thread">Waiting for the thread…</string>
     <string name="ss_starting_thread">Starting thread…</string>
     <string name="ss_main_tab">Main</string>
     <string name="ss_pane_tab">Pane %1$d</string>
     <string name="ss_helper">Helper</string>
     <string name="ss_thread_actions">Thread actions</string>
-    <string name="ss_end_helper">End this helper</string>
     <string name="ss_helper_open">Open</string>
     <string name="ss_helper_end">End</string>
     <string name="ss_open_helper_named">Open helper: %1$s</string>
@@ -20,7 +17,6 @@
     <string name="ss_terminal_address">Terminal %1$s</string>
     <string name="ss_jump_to_latest">Jump to latest</string>
     <string name="ss_attaching">Attaching…</string>
-    <string name="ss_reconnecting">Reconnecting…</string>
     <string name="ss_attach_error">Could not attach: %1$s</string>
     <string name="ss_exited">Program exited</string>
     <string name="ss_killed">Program was stopped</string>
@@ -30,10 +26,10 @@
     <string name="ss_message">Live input</string>
     <string name="ss_message_agent">Type to the agent (sent as you type)</string>
     <string name="ss_send">Send</string>
-    <string name="ss_image_too_large">Image is larger than 8 MB.</string>
-    <string name="ss_image_no_path">The machine did not return a path.</string>
-    <string name="ss_image_unreadable">Could not read the image.</string>
-    <string name="ss_upload_error">Could not upload the image: %1$s</string>
+    <string name="ss_image_too_large">It is larger than 8 MB. Choose a smaller image.</string>
+    <string name="ss_image_no_path">The machine didn\'t return a usable file path. Try again.</string>
+    <string name="ss_image_unreadable">This phone couldn\'t open it. Choose another image.</string>
+    <string name="ss_upload_error">The image wasn\'t attached. %1$s</string>
     <string name="ss_dormant">Dormant</string>
     <string name="ss_dormant_body">This thread was unloaded to save resources. Resume to restart %1$s where it left off.</string>
     <string name="ss_default_agent">the agent</string>

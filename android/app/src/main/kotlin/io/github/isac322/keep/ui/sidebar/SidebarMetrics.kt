@@ -5,7 +5,6 @@ internal const val ListHoldMs = 420L
 internal const val RailWidthDp = 56
 internal const val SidebarToolbarDp = 48
 internal const val WideMinDp = 600
-internal const val CompactBarDp = 48
 
 internal fun clampSidebarWidth(width: Float, compactLimit: Float = 360f): Float {
     val maxWidth = compactLimit.coerceIn(0f, 360f)

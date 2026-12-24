@@ -1,14 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="ss_toggle_sidebar">사이드바 토글</string>
-    <string name="ss_pick_thread">스레드를 선택하세요</string>
     <string name="ss_waiting_thread">스레드를 기다리는 중…</string>
     <string name="ss_starting_thread">스레드 시작 중…</string>
     <string name="ss_main_tab">기본</string>
     <string name="ss_pane_tab">패널 %1$d</string>
     <string name="ss_helper">보조 에이전트</string>
     <string name="ss_thread_actions">스레드 작업</string>
-    <string name="ss_end_helper">이 보조 에이전트 종료</string>
     <string name="ss_helper_open">열기</string>
     <string name="ss_helper_end">종료</string>
     <string name="ss_open_helper_named">헬퍼 열기: %1$s</string>
@@ -20,7 +17,6 @@
     <string name="ss_terminal_address">터미널 %1$s</string>
     <string name="ss_jump_to_latest">최신 출력으로 이동</string>
     <string name="ss_attaching">연결 중…</string>
-    <string name="ss_reconnecting">다시 연결 중…</string>
     <string name="ss_attach_error">터미널을 연결할 수 없습니다: %1$s</string>
     <string name="ss_exited">프로그램 종료됨</string>
     <string name="ss_killed">프로그램 중지됨</string>
@@ -30,10 +26,10 @@
     <string name="ss_message">실시간 입력</string>
     <string name="ss_message_agent">입력하는 대로 에이전트에 전달됩니다</string>
     <string name="ss_send">보내기</string>
-    <string name="ss_image_too_large">이미지 크기가 8 MB를 초과합니다.</string>
-    <string name="ss_image_no_path">머신에서 경로를 반환하지 않았습니다.</string>
-    <string name="ss_image_unreadable">이미지를 읽을 수 없습니다.</string>
-    <string name="ss_upload_error">이미지를 업로드할 수 없습니다: %1$s</string>
+    <string name="ss_image_too_large">크기가 8 MB를 초과합니다. 더 작은 이미지를 선택하세요.</string>
+    <string name="ss_image_no_path">머신이 사용할 수 있는 파일 경로를 반환하지 않았습니다. 다시 시도하세요.</string>
+    <string name="ss_image_unreadable">휴대전화에서 이미지를 열지 못했습니다. 다른 이미지를 선택하세요.</string>
+    <string name="ss_upload_error">이미지를 첨부하지 못했습니다. %1$s</string>
     <string name="ss_dormant">메모리 해제됨</string>
     <string name="ss_dormant_body">리소스를 절약하기 위해 이 스레드의 메모리를 해제했습니다. 재개하면 %1$s 실행을 중단한 지점부터 이어갑니다.</string>
     <string name="ss_default_agent">에이전트</string>

@@ -2,12 +2,12 @@ package io.github.isac322.keep.ui
 
 import io.github.isac322.keep.core.ThreadAction
 import io.github.isac322.keep.core.customSnooze
+import io.github.isac322.keep.core.snoozeDeadline
 import io.github.isac322.keep.core.SnoozePreset
 import io.github.isac322.keep.core.SessionCommand
 import androidx.compose.foundation.background
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Delete
@@ -41,8 +40,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.foundation.border
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
@@ -69,6 +70,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
@@ -129,25 +131,18 @@ fun SnoozeSheet(
                     target.dayOfWeek == DayOfWeek.MONDAY && days in 2L..7L -> stringResource(R.string.sb_snooze_next_week)
                     else -> target.dayOfWeek.getDisplayName(JavaTextStyle.FULL, locale)
                 }
-                val sub = snoozeTargetLabel(context, option.untilMs, timestampFormat, now, locale)
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
-                        val current = System.currentTimeMillis()
-                        if (option.afterMinutes != null) onPick(current + option.afterMinutes * 60_000)
-                        else if (option.untilMs > current) onPick(option.untilMs)
-                    }.padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    MenuIcon(Icons.Default.Alarm)
-                    Column(Modifier.weight(1f)) {
-                        Text(label, color = K.fg, fontSize = 15.sp)
-                        Text(sub, color = K.muted, fontSize = 13.sp)
-                    }
+                ThreadSheetRow(label, Icons.Default.Alarm,
+                    trailing = snoozeTargetLabel(context, option.untilMs, timestampFormat, now, locale)) {
+                    val until = snoozeDeadline(option, System.currentTimeMillis())
+                    // The time may have passed while the sheet was open, and the sheet has already left.
+                    if (until != null) onPick(until) else onDismiss()
                 }
             }
         }
+        val exitThen = LocalExitSheet.current
         ThreadSheetGroups(
+            ThreadSheetGroup(after.size) { presetRows(after) },
+            ThreadSheetGroup(at.size) { presetRows(at) },
             ThreadSheetGroup(1) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -159,16 +154,13 @@ fun SnoozeSheet(
                         stringResource(R.string.flow_snooze_preview, snoozeTargetLabel(context, preview, timestampFormat, now, locale)),
                         color = K.fg, fontSize = 14.sp,
                     )
-                    KButton(stringResource(R.string.sb_snooze_set), {
+                    SheetPrimaryButton(stringResource(R.string.sb_snooze_set), enabled = value.isNotBlank(), icon = Icons.Default.Alarm) {
                         val input = field.text.toString()
                         val until = customSnooze(input, System.currentTimeMillis(), ZoneId.systemDefault().id)
-                        if (until != null) onPick(until) else invalidFor = input
-                    }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), tone = Tone.Primary,
-                        icon = Icons.Default.Alarm, enabled = value.isNotBlank())
+                        if (until != null) exitThen { onPick(until) } else invalidFor = input
+                    }
                 }
             },
-            ThreadSheetGroup(after.size) { presetRows(after) },
-            ThreadSheetGroup(at.size) { presetRows(at) },
         )
     }
 }
@@ -201,20 +193,26 @@ fun RenameDialog(
 ) {
     val state = remember { TextFieldState(current, TextRange(0, current.length)) }
     val focus = remember { FocusRequester() }
-    ThreadSheet(onDismiss, title, form = true) {
+    val save = { onSave(state.text.toString().trim().ifEmpty { null }) }
+    ThreadSheet(onDismiss, title, form = true, footer = {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ThreadSheetButton(stringResource(R.string.sb_cancel), Modifier.weight(1f), action = onDismiss)
+            ThreadSheetButton(stringResource(R.string.sb_save), Modifier.weight(1f), Tone.Primary, action = save)
+        }
+    }) {
+        val exitThen = LocalExitSheet.current
         LaunchedEffect(Unit) { focus.requestFocus() }
         BasicTextField(
             state = state,
             lineLimits = TextFieldLineLimits.SingleLine,
             textStyle = TextStyle(color = K.fg, fontSize = 15.sp),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            onKeyboardAction = { exitThen(save) },
             cursorBrush = SolidColor(K.ring),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).border(1.dp, K.border)
-                .heightIn(min = 44.dp).padding(12.dp).focusRequester(focus).semantics { contentDescription = title },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).background(K.input, KShape.control)
+                .border(2.dp, K.ring, KShape.control).heightIn(min = 48.dp).padding(12.dp)
+                .focusRequester(focus).semantics { contentDescription = title },
         )
-        ThreadSheetRow(stringResource(R.string.sb_save), Icons.Default.Check) {
-            onSave(state.text.toString().trim().ifEmpty { null })
-        }
-        ThreadSheetCancel(onDismiss)
     }
 }
 
@@ -230,14 +228,22 @@ private fun ConfirmThreadSheet(
     danger: Boolean = true,
     onConfirm: () -> Unit,
 ) {
-    ThreadSheet(onDismiss, title) {
-        Text(body, color = K.muted, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-        ThreadSheetDivider()
-        ThreadSheetRow(confirm, icon, destructive = danger, action = onConfirm)
-        if (alt != null) ThreadSheetRow(alt, Icons.Default.HourglassTop, action = onAlt)
-        ThreadSheetDivider()
-        ThreadSheetCancel(onDismiss)
+    // The safe choice comes last, where the thumb rests.
+    ThreadSheet(onDismiss, title, footer = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ThreadSheetButton(confirm, tone = if (danger) Tone.Danger else Tone.Primary, icon = icon, action = onConfirm)
+            if (alt != null) ThreadSheetButton(alt, icon = Icons.Default.HourglassTop, action = onAlt)
+            ThreadSheetButton(stringResource(R.string.sb_cancel), action = onDismiss)
+        }
+    }) {
+        SheetMessage(body)
     }
+}
+
+@Composable
+private fun SheetMessage(text: String) {
+    Text(text, color = K.muted, fontSize = 14.sp, lineHeight = 20.sp,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp))
 }
 
 /** How an action is written and drawn. */
@@ -273,75 +279,92 @@ internal fun MenuIcon(icon: ImageVector, tint: Color = K.muted) {
     Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = tint)
 }
 
+internal typealias ThreadActionResult = (Session, ThreadAction, Throwable?) -> Unit
+
+private class ThreadRequest(val session: Session, val action: ThreadAction, val onResult: ThreadActionResult?)
+
+internal class ThreadActions(
+    private val request: (Session, ThreadAction, ThreadActionResult?) -> Unit,
+    /** Puts a settled or snoozed thread back without asking. */
+    val restore: (Session, ThreadAction, SessionCommand, ThreadActionResult) -> Unit,
+) {
+    /** Asks first where the action needs it. [onResult] replaces the shared callback for this request alone. */
+    operator fun invoke(s: Session, action: ThreadAction, onResult: ThreadActionResult? = null) = request(s, action, onResult)
+}
+
 /** Shared by sidebar rows, the session header, and Archive. */
 @Composable
-fun rememberThreadActions(
+internal fun rememberThreadActions(
     app: KeepApp,
     settings: Settings,
     onDeleting: (Session) -> Unit = {},
-    onResult: (Session, ThreadAction, Throwable?) -> Unit = { _, _, _ -> },
-): (Session, ThreadAction) -> Unit {
-    var pending by remember { mutableStateOf<Pair<Session, ThreadAction>?>(null) }
+    onResult: ThreadActionResult = { _, _, _ -> },
+): ThreadActions {
+    var pending by remember { mutableStateOf<ThreadRequest?>(null) }
     val scope = rememberCoroutineScope()
     val result by rememberUpdatedState(onResult)
     val deleting by rememberUpdatedState(onDeleting)
     val hub = app.hub
     val inFlight = remember { mutableSetOf<String>() }
     fun latest(s: Session): Session = hub.state.value.sessions.firstOrNull { it.key == s.key } ?: s
-    fun invoke(s: Session, action: ThreadAction, until: Long? = null, title: String? = null, kill: Boolean? = null) {
+    fun send(request: ThreadRequest, command: SessionCommand) {
+        val s = latest(request.session)
+        val action = request.action
+        val report = request.onResult ?: { session, done, error -> result(session, done, error) }
         pending = null
         if (!inFlight.add(s.key)) return
         if (action == ThreadAction.DELETE) deleting(s)
         scope.launch {
             try {
-                hub.run(s, when (action) {
-                    ThreadAction.PIN -> SessionCommand.Pin
-                    ThreadAction.UNPIN -> SessionCommand.Unpin
-                    ThreadAction.SNOOZE -> SessionCommand.Snooze(requireNotNull(until))
-                    ThreadAction.WAKE -> SessionCommand.Wake
-                    ThreadAction.SETTLE -> SessionCommand.Settle(kill)
-                    ThreadAction.UNSETTLE -> SessionCommand.Unsettle
-                    ThreadAction.ARCHIVE -> SessionCommand.Archive
-                    ThreadAction.RESTORE -> SessionCommand.Restore
-                    ThreadAction.DELETE -> SessionCommand.Delete
-                    ThreadAction.RENAME -> SessionCommand.Rename(title)
-                    ThreadAction.DISMISS_WOKE -> SessionCommand.DismissWoke
-                    ThreadAction.AWAIT_CHILDREN -> SessionCommand.AwaitChildren(true)
-                    ThreadAction.STOP_AWAITING -> SessionCommand.AwaitChildren(false)
-                    ThreadAction.MARK_READ -> SessionCommand.MarkSeen
-                    ThreadAction.MARK_UNREAD -> SessionCommand.MarkUnread
-                    ThreadAction.UNLOAD -> SessionCommand.Unload
-                })
-                result(s, action, null)
+                hub.run(s, command)
+                report(s, action, null)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                result(s, action, error)
+                report(s, action, error)
             } finally {
                 inFlight.remove(s.key)
             }
         }
     }
 
-    pending?.let { (request, action) ->
-        val session = latest(request)
+    fun invoke(request: ThreadRequest, until: Long? = null, title: String? = null, kill: Boolean? = null) =
+        send(request, when (request.action) {
+            ThreadAction.PIN -> SessionCommand.Pin
+            ThreadAction.UNPIN -> SessionCommand.Unpin
+            ThreadAction.SNOOZE -> SessionCommand.Snooze(requireNotNull(until))
+            ThreadAction.WAKE -> SessionCommand.Wake
+            ThreadAction.SETTLE -> SessionCommand.Settle(kill)
+            ThreadAction.UNSETTLE -> SessionCommand.Unsettle
+            ThreadAction.ARCHIVE -> SessionCommand.Archive
+            ThreadAction.RESTORE -> SessionCommand.Restore
+            ThreadAction.DELETE -> SessionCommand.Delete
+            ThreadAction.RENAME -> SessionCommand.Rename(title)
+            ThreadAction.DISMISS_WOKE -> SessionCommand.DismissWoke
+            ThreadAction.AWAIT_CHILDREN -> SessionCommand.AwaitChildren(true)
+            ThreadAction.STOP_AWAITING -> SessionCommand.AwaitChildren(false)
+            ThreadAction.MARK_READ -> SessionCommand.MarkSeen
+            ThreadAction.MARK_UNREAD -> SessionCommand.MarkUnread
+            ThreadAction.UNLOAD -> SessionCommand.Unload
+        })
+
+    pending?.let { request ->
+        val action = request.action
+        val session = latest(request.session)
         val dismiss = { pending = null }
         when {
-            action == ThreadAction.ARCHIVE && !session.canArchive -> ThreadSheet(dismiss, stringResource(R.string.sb_archive_blocked)) {
-                Text(stringResource(if (session.archiveBlockedReason == "self_busy") R.string.sb_archive_blocked_working
-                    else R.string.sb_archive_blocked_children), color = K.muted, modifier = Modifier.padding(horizontal = 16.dp))
-                ThreadSheetDivider()
-                ThreadSheetRow(stringResource(R.string.sb_ok), Icons.Default.Info) {
-                    dismiss()
-                }
+            action == ThreadAction.ARCHIVE && !session.canArchive -> ThreadSheet(dismiss, stringResource(R.string.sb_archive_blocked),
+                footer = { ThreadSheetButton(stringResource(R.string.sb_ok), action = dismiss) }) {
+                SheetMessage(stringResource(if (session.archiveBlockedReason == "self_busy") R.string.sb_archive_blocked_working
+                    else R.string.sb_archive_blocked_children))
             }
             action == ThreadAction.SNOOZE -> SnoozeSheet(
                 dismiss, { now, zone -> hub.state.value.view.snoozePresets(session.coreId, now, zone) }, settings.timestampFormat,
             ) {
-                invoke(latest(session), action, until = it)
+                invoke(request, until = it)
             }
             action == ThreadAction.RENAME -> RenameDialog(session.storedTitle.orEmpty(), dismiss) { title ->
-                invoke(latest(session), action, title = title)
+                invoke(request, title = title)
             }
             action == ThreadAction.SETTLE -> {
                 val count = session.activeChildCount
@@ -352,8 +375,8 @@ fun rememberThreadActions(
                     icon = action.icon,
                     alt = stringResource(R.string.sb_leave_running),
                     onDismiss = dismiss,
-                    onAlt = { invoke(latest(session), action, kill = false) },
-                    onConfirm = { invoke(latest(session), action, kill = true) },
+                    onAlt = { invoke(request, kill = false) },
+                    onConfirm = { invoke(request, kill = true) },
                 )
             }
             else -> {
@@ -363,13 +386,13 @@ fun rememberThreadActions(
                     else -> R.string.sb_confirm_delete_title to R.string.sb_confirm_delete_body
                 }
                 ConfirmThreadSheet(stringResource(title), stringResource(body), stringResource(action.label), action.icon, dismiss,
-                    danger = action == ThreadAction.DELETE, onConfirm = { invoke(latest(session), action) })
+                    danger = action == ThreadAction.DELETE, onConfirm = { invoke(request) })
             }
         }
     }
 
-    return { request, action ->
-        val session = latest(request)
+    return ThreadActions(request = { s, action, onResult ->
+        val session = latest(s)
         val confirm = when (action) {
             ThreadAction.UNPIN -> settings.confirmThreadUnpin
             ThreadAction.ARCHIVE -> settings.confirmThreadArchive || !session.canArchive
@@ -378,8 +401,11 @@ fun rememberThreadActions(
             ThreadAction.SNOOZE, ThreadAction.RENAME -> true
             else -> false
         }
-        if (confirm) pending = session to action else invoke(session, action)
-    }
+        val request = ThreadRequest(session, action, onResult)
+        if (confirm) pending = request else invoke(request)
+    }, restore = { s, action, command, onResult ->
+        send(ThreadRequest(s, action, onResult), command)
+    })
 }
 
 /** Mutually exclusive controls which wrap rather than compress their labels. */
@@ -390,8 +416,8 @@ internal fun <T> Segmented(options: List<Pair<T, String>>, selected: T, enabled:
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((v, label) in options) {
             val sel = v == selected
-            Row(Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).background(if (sel) K.selected else K.input)
-                .border(1.dp, if (sel) K.ring else K.border)
+            Row(Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).clip(KShape.control).background(if (sel) K.selected else K.input)
+                .border(1.dp, if (sel) K.ring else K.border, KShape.control)
                 .selectable(sel, enabled = enabled, role = Role.RadioButton) { onSelect(v) }
                 .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {

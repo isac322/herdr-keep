@@ -143,6 +143,25 @@ class ProductDecisionTest(qualifiers: String) : KeepAppTest(qualifiers) {
         assertEquals("after closing it", emptyList<String>(), open())
     }
 
+    @Test
+    fun anOpenShelfUsesTheFreeSpaceAndLeavesRoomForTheList() {
+        fun working(count: Int) = List(count) { thread("w$it", ""","isWorkingEffective":true,"workingSince":1""") }
+        fun shown(id: String) = rule.onAllNodes(hasContentDescription("Thread $id ·", substring = true))
+            .fetchSemanticsNodes().any { it.boundsInRoot.height >= 59 * density }
+        keep.addMachine("a", working(6) + thread("one"))
+        keep.launch()
+        expand(true)
+        shelves().first().click()
+        repeat(6) { assertTrue("w$it shows without scrolling", shown("w$it")) }
+        assertTrue(shown("one"))
+
+        keep.update("a", working(30) + List(30) { thread("idle$it") })
+        keep.settle()
+        val list = shelves().first().bounds().top - rule.onAllNodes(hasContentDescription("Thread idle", substring = true))
+            .fetchSemanticsNodes().minOf { it.boundsInRoot.top }
+        assertTrue("the list keeps its floor: ${list / density}dp", list >= 167 * density)
+    }
+
     // Guards: S4
     @Test
     fun theWideSidebarStartsCollapsedAndSurvivesARestart() {
@@ -184,6 +203,47 @@ class ProductDecisionTest(qualifiers: String) : KeepAppTest(qualifiers) {
         assertEquals("a stable picture", base, drawn("alpha", "main"))
         assertNotEquals("the title shows", base, drawn("omega", "main"))
         assertNotEquals("the branch shows", base, drawn("alpha", "topic"))
+    }
+
+    @Test
+    fun theHeaderKeepsTheWholeProjectNameNextToALongBranchAndMachine() {
+        fun session(branch: String) = thread("one", ""","snapshot":{"branch":"$branch"}""")
+        keep.addMachine("a", listOf(session("main")))
+        keep.addMachine("machine-with-a-long-name-".repeat(3), listOf(thread("two")))
+        openThread()
+        val project = rule.onNode(hasText("tool"), useUnmergedTree = true)
+        project.assertIsDisplayed()
+        val whole = project.bounds().width
+        keep.update("a", listOf(session("feature/a-very-long-branch-name-".repeat(4))))
+        keep.settle()
+        project.assertIsDisplayed()
+        assertEquals("the branch gives way", whole, project.bounds().width, 1f)
+        val title = rule.onAllNodes(hasText("Thread one"), useUnmergedTree = true).fetchSemanticsNodes()
+            .map { it.boundsInRoot }.filterNot { it.isEmpty }.minBy { it.top }
+        assertTrue("the title keeps room", title.width > 60 * density)
+    }
+
+    @Test
+    fun aLongProjectNameLeavesRoomForTheMachine() {
+        keep.addMachine("a", listOf(thread("one")), project = "a-project-with-quite-a-long-name-".repeat(3))
+        keep.addMachine("b", listOf(thread("two")))
+        openThread()
+        // The lists name machines in one text with the project; only the header has a label of its own.
+        val machine = rule.onNode(hasText("Machine a"), useUnmergedTree = true)
+        machine.assertIsDisplayed()
+        assertTrue("${machine.bounds().width / density}dp", machine.bounds().width >= 40 * density)
+    }
+
+    @Test
+    fun theRailGivesWorkingTheSpaceOfTheShelvesItHides() {
+        assumeTrue(wide)
+        val rest = List(3) { thread("idle$it") } + oneOfEach().takeLast(3)
+        keep.app.store.updateSettings { it.copy(collapsedShelves = emptySet()) }
+        keep.addMachine("a", rest)
+        keep.launch()
+        keep.resizeTo("w875dp-h420dp-320dpi")
+        row("working").assertIsDisplayed()
+        assertTrue(row("working").bounds().height > 30 * density)
     }
 
     // Guards: S6, S10

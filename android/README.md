@@ -48,7 +48,10 @@ On Android 17 or later, allow **Nearby devices** to reach machines on your Wi-Fi
 - **Layout:** from 600 dp wide, such as an unfolded foldable, a 56 dp sidebar sits beside the terminal. Swipe right to widen it over the terminal and left to collapse it. Narrower screens show one pane with a title bar.
 - **Terminal size:** *Fit to phone* resizes the program to the phone's grid. *Keep desktop size* never resizes it and scales the text instead. Opening the keyboard does not resize the program in either mode.
 - **Input:** text goes to the program as you type, and IME compositions such as Hangul are sent when committed. Attach an image to upload it to the machine and insert its path.
-- **Key bar:** choose a layout under **Settings → Key bar**, or edit the keys, sizes and rows of the Current layout.
+- **Keys:** a row of terminal keys stays above the input field, with or without the keyboard. Tap Ctrl or Alt for the next key, and the row shows useful combinations; hold it to lock, tap to unlock. You can also hold it and press another key with a second finger.
+- **Key pad:** the button left of the input field swaps the keyboard for numbers, arrows, Enter and Ctrl+C, enough to answer an agent without typing.
+- **Key bar settings:** edit the keys, their order and sizes, or choose another layout, under **Settings → Key bar**.
+- **Focus:** with no thread open, the app lists the threads that need you. Settling or snoozing the open thread moves on to the next one; **Undo** brings it back.
 - **Alerts:** with **Stay connected in the background** on, a foreground service keeps the SSH connections open and shows an ongoing notification. There is no push server.
 
 The app does not have the desktop's diff, file and pull request panels.

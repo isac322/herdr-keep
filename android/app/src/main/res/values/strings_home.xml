@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="home_need_you">
+        <item quantity="one">%1$d thread needs you</item>
+        <item quantity="other">%1$d threads need you</item>
+    </plurals>
+    <string name="home_nothing">Nothing needs you now</string>
+    <string name="home_working">%1$d working</string>
+    <string name="home_snoozed">%1$d snoozed</string>
+    <string name="home_continue">Continue</string>
+    <string name="home_loading">Loading threads…</string>
+    <string name="home_last_known">Showing the last known state</string>
+    <string name="home_unreachable">No current state from %1$s</string>
+</resources>

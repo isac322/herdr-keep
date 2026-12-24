@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="home_need_you">
+        <item quantity="other">확인이 필요한 스레드 %1$d개</item>
+    </plurals>
+    <string name="home_nothing">지금 확인할 스레드가 없습니다</string>
+    <string name="home_working">작업 중 %1$d개</string>
+    <string name="home_snoozed">다시 알림 %1$d개</string>
+    <string name="home_continue">이어서 하기</string>
+    <string name="home_loading">스레드 불러오는 중…</string>
+    <string name="home_last_known">마지막으로 확인한 상태입니다</string>
+    <string name="home_unreachable">현재 상태를 확인할 수 없음: %1$s</string>
+</resources>

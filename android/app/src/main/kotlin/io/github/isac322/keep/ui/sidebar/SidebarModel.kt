@@ -4,12 +4,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import io.github.isac322.keep.core.ListWording
 import io.github.isac322.keep.core.Session
+import io.github.isac322.keep.core.Shelf
 import io.github.isac322.keep.core.ThreadList
 import io.github.isac322.keep.core.ThreadMark
 import io.github.isac322.keep.core.UnifiedProject
+import io.github.isac322.keep.core.markNeedsYou
 import io.github.isac322.keep.core.projectGrouping
 import io.github.isac322.keep.data.HubState
 import io.github.isac322.keep.data.Settings
+import java.util.EnumSet
 
 internal data class SidebarRow(
     val session: Session, val project: UnifiedProject?, val projectName: String, val title: String,
@@ -21,6 +24,9 @@ internal fun ListWording.projectName(project: UnifiedProject?): String = when {
     project?.isScratch == true -> noProject
     else -> project?.name?.takeIf(String::isNotBlank) ?: this.project
 }
+
+private val marksThatNeedYou = ThreadMark.entries.filterTo(EnumSet.noneOf(ThreadMark::class.java), ::markNeedsYou)
+internal val ThreadMark.needsYou get() = this in marksThatNeedYou
 
 /** The core's thread list of one [HubState], with a row for each key. */
 internal class ThreadListData(state: HubState, grouping: String, wording: ListWording) {
@@ -34,6 +40,7 @@ internal class ThreadListData(state: HubState, grouping: String, wording: ListWo
     /** Projects as the by-project view lists them. */
     val recentProjects = list.recentProjects().mapNotNull(projectByKey::get)
     val archived = rows(list.archived())
+    val hasLive = rows.values.any { it.session.shelf != Shelf.ARCHIVED }
 
     fun row(key: String?): SidebarRow? = rows[key]
 
@@ -44,7 +51,8 @@ internal class ThreadListData(state: HubState, grouping: String, wording: ListWo
         val b = list.buckets(pendingDeletes.toList(), sortByCreated)
         return SidebarBuckets(
             this, rows(b.all), rows(b.pinned), rows(b.active), rows(b.working), rows(b.snoozed), rows(b.settled), rows(b.byProject),
-            b.focusCount, b.needsAttention,
+            rows(b.waiting), rows(b.recent),
+            b.focusCount,
         )
     }
 
@@ -63,14 +71,19 @@ internal class SidebarBuckets(
     val snoozed: List<SidebarRow>, val settled: List<SidebarRow>,
     /** Pinned, active and working rows in the order of the by-project view. */
     val byProject: List<SidebarRow>,
-    val focusCount: Int, val needsAttention: Boolean,
+    /** The threads that need the user, in the order they are offered. */
+    val waiting: List<SidebarRow>,
+    /** A few others to go on with. */
+    val recent: List<SidebarRow>,
+    val focusCount: Int,
 ) {
     /** The rows of one project; the counts stay those of the whole list. */
     fun of(project: UnifiedProject): SidebarBuckets {
         fun List<SidebarRow>.own() = filter { it.project?.key == project.key }
         return SidebarBuckets(
             data, all.own(), pinned.own(), active.own(), working.own(), snoozed.own(), settled.own(), byProject.own(),
-            focusCount, needsAttention,
+            waiting.own(), recent.own(),
+            focusCount,
         )
     }
 
@@ -81,6 +94,8 @@ internal class SidebarBuckets(
 
     /** What the closed Working shelf shows about its rows. */
     val asking: ThreadMark? by lazy(LazyThreadSafetyMode.NONE) { data.urgentMark(working) }
+
+    val mostUrgent: ThreadMark? by lazy(LazyThreadSafetyMode.NONE) { data.urgentMark(waiting) }
 }
 
 @Composable

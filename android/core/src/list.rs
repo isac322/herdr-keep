@@ -34,6 +34,8 @@ pub struct ThreadRow {
     pub number: Option<i32>,
 }
 
+const RECENT_THREADS: usize = 3;
+
 /// Session keys of each shelf, in order.
 #[derive(uniffi::Record, Clone, Debug, Default)]
 pub struct ThreadBuckets {
@@ -46,10 +48,12 @@ pub struct ThreadBuckets {
     pub settled: Vec<String>,
     /// Pinned, active and working threads in the one order that the by-project view uses.
     pub by_project: Vec<String>,
+    /// The threads that need you: pinned first, then by urgency.
+    pub waiting: Vec<String>,
+    /// A few open threads to go on with that don't need you, most recently used first.
+    pub recent: Vec<String>,
     /// How many threads wait for attention: pinned, active, and working ones that ask.
     pub focus_count: i32,
-    /// One of them needs you or has an unread result.
-    pub needs_attention: bool,
 }
 
 #[derive(uniffi::Object)]
@@ -210,13 +214,26 @@ impl ThreadList {
         by_project.sort_by_key(|t| urgency(t, by_created));
         let asks = |t: &&Thread| t.session.mark.needs_you();
         let asking = working.iter().copied().filter(|t| asks(t)).count();
+        let mut waiting: Vec<_> = [&active[..], &working].concat();
+        waiting.sort_by_key(|t| Reverse(t.attention_rank));
+        let waiting: Vec<_> = pinned
+            .iter()
+            .chain(&waiting)
+            .copied()
+            .filter(asks)
+            .collect();
+        let mut recent: Vec<_> = pinned
+            .iter()
+            .chain(&active)
+            .copied()
+            .filter(|t| !asks(t))
+            .collect();
+        recent.sort_by_key(|t| Reverse(t.session.last_activity_at));
+        recent.truncate(RECENT_THREADS);
         ThreadBuckets {
+            waiting: keys(&waiting),
+            recent: keys(&recent),
             focus_count: (pinned.len() + active.len() + asking) as i32,
-            needs_attention: asking > 0
-                || pinned
-                    .iter()
-                    .any(|t| asks(t) || t.session.unread && !t.session.working)
-                || active.iter().any(|t| asks(t) || t.session.unread),
             all: keys(&all),
             pinned: keys(&pinned),
             active: keys(&active),
@@ -431,7 +448,7 @@ mod tests {
         let b = list.buckets(vec!["local/gone".into()], false);
         assert_eq!(ids(&b.active), ["failed"]);
         assert_eq!(ids(&b.working), ["unread", "asks"]);
-        assert_eq!((b.focus_count, b.needs_attention), (2, true));
+        assert_eq!(b.focus_count, 2);
         assert_eq!(list.urgent_mark(b.working), Some(ThreadMark::Approval));
         assert_eq!(list.urgent_mark(vec!["local/unread".into()]), None);
     }
@@ -455,6 +472,29 @@ mod tests {
             json!({"id": "new", "lastActivityAt": 2}),
         ]);
         assert_eq!(ids(&b.buckets(vec![], false).active), ["new", "odd"]);
+    }
+
+    // Guards: W7, S1
+    #[test]
+    fn what_needs_you_comes_first_and_the_rest_by_recent_use() {
+        let list = local(&[
+            json!({"id": "idle", "lastActivityAt": 1}),
+            json!({"id": "plan", "attention": "plan_ready"}),
+            json!({"id": "helper", "attention": "pending_approval", "isWorkingEffective": true}),
+            json!({"id": "input", "attention": "awaiting_input"}),
+            json!({"id": "pinned", "attention": "plan_ready", "shelf": "pinned"}),
+            json!({"id": "busy", "isWorkingEffective": true, "lastActivityAt": 9}),
+            json!({"id": "asleep", "attention": "failed", "shelf": "snoozed", "lastActivityAt": 9}),
+            json!({"id": "kept", "shelf": "pinned", "lastActivityAt": 3}),
+            json!({"id": "a", "lastActivityAt": 4}),
+            json!({"id": "b", "lastActivityAt": 2}),
+        ]);
+        let b = list.buckets(vec![], false);
+        assert_eq!(ids(&b.waiting), ["pinned", "helper", "input", "plan"]);
+        assert_eq!(ids(&b.recent), ["a", "kept", "b"]);
+        let left = list.buckets(vec!["local/pinned".into(), "local/a".into()], false);
+        assert_eq!(ids(&left.waiting), ["helper", "input", "plan"]);
+        assert_eq!(ids(&left.recent), ["kept", "b", "idle"]);
     }
 
     #[test]

@@ -72,6 +72,14 @@ internal class TerminalGridReport {
     }
 }
 
+/**
+ * Pixels that app controls take from the bottom of the terminal in place of the soft keyboard.
+ * The controls write it during layout, before the terminal gets its size.
+ */
+internal class TerminalOcclusion {
+    var bottom = 0
+}
+
 private fun currentTerminalTheme() = TermTheme(
     fg = K.termFg.toUInt(),
     bg = K.termBg.toUInt(),
@@ -128,8 +136,19 @@ class TerminalController(
 
     val cellWidthPx: Float? get() = canvas?.get()?.takeIf { it.isAttachedToWindow }?.cellW
 
+    internal val occlusion = TerminalOcclusion()
+
     internal fun bindCanvas(view: TerminalCanvasView) {
         canvas = WeakReference(view)
+        view.occlusion = occlusion
+    }
+
+    /** Hides the soft keyboard, whichever view it serves, and takes the focus off the terminal. */
+    internal fun dismissKeyboard() {
+        canvas?.get()?.run {
+            clearFocus()
+            hideKeyboard()
+        }
     }
 
     internal fun toggleKeyboard() {
@@ -488,10 +507,10 @@ class TerminalController(
         return true
     }
 
-    internal fun fieldKey(k: TermKey): Boolean {
+    internal fun fieldKey(k: TermKey, ctrl: Boolean = false, alt: Boolean = false): Boolean {
         val s = liveSession() ?: return false
-        val (ctrl, alt) = takeModifiers()
-        s.sendKey(k, ctrl, alt, false)
+        val (latchedCtrl, latchedAlt) = takeModifiers()
+        s.sendKey(k, ctrl || latchedCtrl, alt || latchedAlt, false)
         return true
     }
 

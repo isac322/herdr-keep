@@ -59,6 +59,9 @@ class FakeTerminal(first: GridSizeArgs, private val word: String = "word", priva
     var size = first
     val resizes = mutableListOf<GridSizeArgs>()
     val sent = mutableListOf<String>()
+
+    /** Input sent with a modifier, such as `ctrl+c`. It is in [sent] too, without the modifiers. */
+    val chords = mutableListOf<String>()
     var scrolled = 0
     var selections = 0
     var detached = false
@@ -76,8 +79,14 @@ class FakeTerminal(first: GridSizeArgs, private val word: String = "word", priva
     override fun scrollToBottom() = Unit
     override fun select(startRow: Int, startCol: UShort, endRow: Int, endCol: UShort) { selections++ }
     override fun selectionText() = ""
-    override fun sendKey(key: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean) { sent += "<$key>" }
-    override fun sendText(text: String, ctrl: Boolean, alt: Boolean) { sent += text }
+    override fun sendKey(key: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean) = record("<$key>", ctrl, alt, shift)
+    override fun sendText(text: String, ctrl: Boolean, alt: Boolean) = record(text, ctrl, alt)
+    private fun record(input: String, ctrl: Boolean, alt: Boolean, shift: Boolean = false) {
+        sent += input
+        if (ctrl || alt || shift) {
+            chords += (if (ctrl) "ctrl+" else "") + (if (alt) "alt+" else "") + (if (shift) "shift+" else "") + input
+        }
+    }
     override fun setLocalSize(cols: UShort, rows: UShort) = Unit
     override fun setTheme(theme: TermTheme) = Unit
     override fun snapshot() = TermFrame(
@@ -93,6 +102,10 @@ class FakeTerminal(first: GridSizeArgs, private val word: String = "word", priva
 
 class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
     val attached = mutableListOf<FakeTerminal>()
+
+val commands = mutableListOf<SessionCommand>()
+    /** Holds the end of every command back until it completes. */
+    var commandGate: CompletableDeferred<Unit>? = null
 
     /** Holds an attach back until it completes. */
     var attachGate: CompletableDeferred<Unit>? = null
@@ -115,7 +128,10 @@ class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
     override suspend fun finish() = Unit
     override suspend fun ping(timeoutMs: UInt) = true
     override fun isConnected() = true
-    override suspend fun runSession(view: HubView, session: Session, command: SessionCommand) = Unit
+    override suspend fun runSession(view: HubView, session: Session, command: SessionCommand) {
+        commands += command
+        commandGate?.await()
+    }
     override suspend fun preview(coreId: String, tabId: String) = emptyList<String>()
     override suspend fun readFavicon(coreId: String, path: String): ByteArray? = null
     override suspend fun probeAgents(coreId: String) = defaultAgents()
@@ -124,13 +140,13 @@ class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
 }
 
 /** Reports the threads [sessions] of machine [core] to this state, each with the terminal `<id>-term`. */
-fun MachineState.playThreads(core: String, sessions: List<String>) {
+fun MachineState.playThreads(core: String, sessions: List<String>, project: String = "tool") {
     val views = sessions.associateBy { json.parseToJsonElement(it)["id"].str()!! }
     fun <T> Iterable<T>.array(text: (T) -> String) = joinToString(",", "[", "]", transform = text)
     val tabs = views.keys.array { """{"id":"$it","name":"$it","root":{"id":"$it-pane","content":{"terminal":"$it-term"}}}""" }
     play(
         terminals = views.keys.array { """{"address":"$it-term","cols":80,"rows":24}""" },
-        docs = mapOf(core to """{"spaces":[{"id":"space","name":"tool","folder":"/work/tool","tabs":$tabs}]}"""),
+        docs = mapOf(core to """{"spaces":[{"id":"space","name":"$project","folder":"/work/tool","tabs":$tabs}]}"""),
         keep = """{"local_core_id":"$core","machines":[{"core_id":"$core","sessions":{${
             views.entries.joinToString(",") { (id, view) -> "\"$id\":$view" }
         }}}]}""",
@@ -156,7 +172,7 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
     }
 
     /** Adds an online machine whose daemon reports [sessions]; each thread gets the terminal `<id>-term`. */
-    fun addMachine(core: String, sessions: List<String>) {
+    fun addMachine(core: String, sessions: List<String>, project: String = "tool") {
         val entry = MachineEntry(core, "Machine $core", "$core.test", user = "me", pinnedHostKey = "SHA256:$core")
         val conn = MachineConn(entry, app.store, scope, unlock = { false }, onPinned = {})
         val machine = FakeMachine().also { machines[core] = it }
@@ -164,7 +180,7 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         flow<ConnSnapshot>(conn, "_state").value = ConnSnapshot(
             status = ConnStatus.Online(ConnectInfo("SHA256:$core", false, core, core, "0", emptyList(), KeepdInfo(true, "0", null, false))),
         )
-        conn.reported.playThreads(core, sessions)
+        conn.reported.playThreads(core, sessions, project)
         // The hub leaves a connection it already has alone, so nothing dials.
         val conns = flow<Map<String, MachineConn>>(app.hub, "conns")
         conns.value += entry.id to conn
@@ -181,6 +197,12 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         state.value = state.value.copy(status = online.copy(generation = online.generation + 1))
         settle()
         return machine
+    }
+
+    /** [core] can no longer be reached; the app keeps what it reported last. */
+    fun loseConnection(core: String) {
+        val state = flow<ConnSnapshot>(checkNotNull(app.hub.conn(core)), "_state")
+        state.value = state.value.copy(status = ConnStatus.Failed("gone", null))
     }
 
     /** The daemon reports a new state of the threads on [core]. */

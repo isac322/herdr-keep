@@ -1,6 +1,7 @@
 package io.github.isac322.keep.ui
 
 import android.os.SystemClock
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
@@ -20,7 +21,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
@@ -41,6 +41,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -165,6 +166,30 @@ internal fun Modifier.keepClickable(
     )
 }
 
+/** Shrinks a control slightly while a finger is on it. It only watches the touch and never consumes it. */
+@Composable
+internal fun Modifier.pressScale(enabled: Boolean = true, pressedScale: Float = 0.97f): Modifier {
+    if (!enabled) return this
+    var pressed by remember { mutableStateOf(false) }
+    val motion = LocalKeepMotion.current
+    val scale by animateFloatAsState(
+        if (pressed) pressedScale else 1f, motion.timing(if (pressed) 60 else 180, EmphasizedDecelerate), label = "Press",
+    )
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            pressed = true
+            try {
+                // The control consumes the down itself; only a consumed move means that a scroll took over.
+                do { val event = awaitPointerEvent(PointerEventPass.Final) }
+                while (event.changes.any { it.pressed } && event.changes.none { it.isConsumed && it.position != it.previousPosition })
+            } finally {
+                pressed = false
+            }
+        }
+    }.graphicsLayer { scaleX = scale; scaleY = scale }
+}
+
 /** Square icon button, with an optional indicator for attention outside the current view. */
 @Composable
 fun KIcon(
@@ -210,7 +235,9 @@ fun KButton(
     Row(
         modifier
             .heightIn(min = 48.dp)
-            .background(if (enabled) bg else K.raised)
+            .pressScale(enabled)
+            .clip(KShape.control)
+            .background(if (enabled || tone == Tone.Quiet) bg else K.raised)
             .keepClickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -229,10 +256,10 @@ fun Pill(text: String, color: Color = K.muted, bg: Color = K.raised) {
     Text(
         text,
         color = color,
-        fontSize = 11.sp,
+        fontSize = 12.sp,
         fontWeight = FontWeight.Medium,
         modifier = Modifier
-            .clip(RoundedCornerShape(2.dp))
+            .clip(KShape.mark)
             .background(bg)
             .padding(horizontal = 6.dp, vertical = 2.dp),
         maxLines = 1,
@@ -242,13 +269,13 @@ fun Pill(text: String, color: Color = K.muted, bg: Color = K.raised) {
 @Composable
 fun SectionHeader(text: String, count: Int? = null, trailing: @Composable RowScope.() -> Unit = {}) {
     Row(
-        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 6.dp),
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 20.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text.uppercase(), color = K.dim, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp)
+        Text(text, color = K.muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         if (count != null) {
             Box(Modifier.size(6.dp))
-            Text("$count", color = K.dim, fontSize = 11.sp)
+            Text("$count", color = K.dim, fontSize = 13.sp)
         }
         Box(Modifier.weight(1f))
         trailing()
@@ -279,9 +306,9 @@ fun KField(
             cursorBrush = SolidColor(K.ring),
             modifier = Modifier
                 .fillMaxWidth()
-                .background(K.input)
+                .background(K.input, KShape.control)
                 .onFocusChanged { focused = it.isFocused }
-                .border(if (focused) 2.dp else 1.dp, if (invalid) K.error else if (focused) K.ring else K.dim)
+                .border(if (focused) 2.dp else 1.dp, if (invalid) K.error else if (focused) K.ring else K.dim, KShape.control)
                 .sizeIn(minHeight = 48.dp)
                 .padding(horizontal = 12.dp, vertical = 12.dp)
                 .semantics { contentDescription = label },

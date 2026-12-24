@@ -61,7 +61,7 @@ The daemon owns thread state. The app never keeps its own version of it.
 | T1 | A visible input field sends each keystroke as it is typed; there is no compose-then-send mode. | Test |
 | T2 | The user chooses *Fit to phone* or *Keep desktop size*. | Test |
 | T3 | Text is selected in the terminal itself, without opening another window. URLs are links that open on tap. | Test |
-| T4 | The user can customize the keys above the keyboard, including the size of each key, so that many fit on screen. Today only the Current layout is customizable; see section 6. | Test |
+| T4 | The user can customize the keys above the keyboard, including the size of each key, so that many fit on screen. Today the Deck and Current layouts are customizable and share one set of keys; see section 6. | Test |
 
 ### Screens and look
 
@@ -92,8 +92,11 @@ The daemon owns thread state. The app never keeps its own version of it.
 | W1 | Approvals are answered in the terminal; there are no Allow or Deny buttons. | The daemon does not report what a button would approve. |
 | W2 | A recently seen thread shows its last screen while the live terminal attaches. | Switching threads feels immediate; I6 keeps it safe. |
 | W3 | Alerts hide thread content on the lock screen. | Titles can reveal work. |
-| W4 | On the cover, the top bar shows the title, state and a thread count that opens the sidebar. | One line covers S10 and L1. |
+| W4 | On the cover, the top bar shows the title, state, a settle button and a count that opens the sidebar. The count shows how many threads need you, in the color and sign of the most urgent one; when none does, it shows how many are unsettled. | One bar covers S10 and L1, and what waits stays visible while a thread is open. |
 | W5 | Desktop is the reference for grouping and order wherever section 3 says nothing. | I3 |
+| W6 | Settling or snoozing the open thread from its own header or menu opens the next thread that needs you, or the focus home when none is left. Undo puts the thread back on the shelf it came from and returns to it. A failed action, or the menu of a row in the list, leaves the open thread in place. | Moving threads between states is the main job of the app (section 1), and the next one should not need a search. |
+| W7 | While no thread is open, the session area is the focus home: the threads that need you in the order of S1, including working threads whose helper asks, then up to three recent unsettled threads. A thread whose helper asks opens at that helper. Without a live machine it shows the connection state and calls the rest the last known state. It is the empty state, not a screen or tab of its own. | What waits is visible as soon as the app opens (I2). A separate Inbox screen stays rejected (section 5). |
+| W8 | An open shelf is as tall as its threads. When space runs out, the list above keeps its rows or 35% of the space (at least 168dp), and the open shelves share the rest: a short one takes only what it needs. | No free space is wasted, and what needs you stays in view. The shelves follow the same sharing rule as on desktop. |
 
 ## 5. Rejected directions
 
@@ -115,7 +118,7 @@ Do not bring these back without new evidence and the owner's approval.
 
 Do not settle these in code; the owner decides.
 
-- **Key bar layout.** Five layouts ship as a setting so that the owner can compare them in daily use: Current, Grid, Ring, Pills and Rail. Keep all of them working until one is chosen.
+- **Key bar layout.** Six layouts ship as a setting so that the owner can compare them in daily use: Deck, Current, Grid, Ring, Pills and Rail. Keep all of them working until one is chosen. Deck is the default meanwhile: its keys stay visible without the keyboard, and its key pad replaces the keyboard for running an agent.
 - **A working thread whose helper needs approval.** It stays in Working, as on desktop, and the Working header shows the approval mark. The alternative is to move it to the top, because S1 puts threads that need you first.
 
 ## 7. Out of scope for now

@@ -171,6 +171,15 @@ pub(crate) fn snooze_presets(
     options
 }
 
+/// Until when a preset picked at `now_ms` snoozes, however long ago it was offered. None when its time has passed.
+#[uniffi::export]
+pub fn snooze_deadline(preset: SnoozePreset, now_ms: i64) -> Option<i64> {
+    match preset.after_minutes {
+        Some(minutes) => Some(now_ms + minutes * MINUTE),
+        None => Some(preset.until_ms).filter(|until| *until > now_ms),
+    }
+}
+
 static DURATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(\d+(?:\.\d+)?)\s*(m|min|mins|분|h|hr|hrs|시간|d|day|days|일)?\z").unwrap()
 });
@@ -211,6 +220,17 @@ mod tests {
     fn ms(iso: &str) -> i64 {
         iso.parse::<Timestamp>().unwrap().as_millisecond()
     }
+    #[test]
+    fn a_preset_counts_from_when_it_is_picked() {
+        let preset = |after_minutes| SnoozePreset {
+            until_ms: 60_000,
+            after_minutes,
+        };
+        assert_eq!(snooze_deadline(preset(Some(2)), 90_000), Some(210_000));
+        assert_eq!(snooze_deadline(preset(None), 59_999), Some(60_000));
+        assert_eq!(snooze_deadline(preset(None), 60_000), None);
+    }
+
     fn presets(specs: Value, now: &str) -> Vec<SnoozePreset> {
         snooze_presets(Some(&specs), ms(now), "UTC")
     }

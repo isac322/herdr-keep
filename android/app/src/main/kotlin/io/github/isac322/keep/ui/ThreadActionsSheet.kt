@@ -1,10 +1,24 @@
 package io.github.isac322.keep.ui
 
+import androidx.annotation.StringRes
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import io.github.isac322.keep.core.ThreadAction
 import io.github.isac322.keep.core.SessionCommand
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.Icons
@@ -12,9 +26,19 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.core.ChildAgent
@@ -23,9 +47,12 @@ import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.core.Shelf
 import io.github.isac322.keep.ui.sidebar.SidebarRow
+import io.github.isac322.keep.core.ThreadMark
+import io.github.isac322.keep.ui.sidebar.attentionWord
 import io.github.isac322.keep.ui.sidebar.compactDuration
 import io.github.isac322.keep.ui.sidebar.formatTimestamp
 import io.github.isac322.keep.ui.sidebar.timeLeft
+import io.github.isac322.keep.ui.sidebar.wordColor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -78,12 +105,13 @@ internal fun ThreadActionsSheet(
             }
         }
     } else ThreadSheet(onDismiss, row.title) {
-        ThreadMetadata(row, settings, dividerAfter = true)
+        ThreadMetadata(row, settings)
         if (session.shelf == Shelf.ARCHIVED) {
             ArchivedThreadActions(dispatch)
         } else {
-        val listActions = session.actions
-        val awaitAction = session.awaitAction
+            val listActions = session.actions
+            val otherActions = listActions.drop(TriageCount)
+            val awaitAction = session.awaitAction
             val sessionCount = (if (session.unloaded) 0 else 1) + (if (awaitAction != null) 1 else 0) + (if (hasHelpers) 1 else 0)
             val screenCount = 2
             val splitScreen = splitThreadScreenActions(sessionCount, screenCount)
@@ -101,6 +129,10 @@ internal fun ThreadActionsSheet(
                 }
             }
             ThreadSheetGroups(
+                ThreadSheetGroup(if (session.unloaded) TriageCount else listActions.size) {
+                    TriageTiles(listActions.take(TriageCount), dispatch)
+                    if (!session.unloaded) otherActions.forEach { action -> ThreadActionRow(action, dispatch) }
+                },
                 ThreadSheetGroup(if (session.unloaded) 1 else 0) {
                     ThreadSheetRow(stringResource(R.string.ss_resume), Icons.Default.PlayArrow,
                         detail = stringResource(R.string.flow_resume_detail)) {
@@ -112,8 +144,8 @@ internal fun ThreadActionsSheet(
                         }
                     }
                 },
-                ThreadSheetGroup(listActions.size) {
-                    listActions.forEach { action -> ThreadActionRow(action, dispatch) }
+                ThreadSheetGroup(if (session.unloaded) otherActions.size else 0) {
+                    otherActions.forEach { action -> ThreadActionRow(action, dispatch) }
                 },
                 ThreadSheetGroup(sessionCount + if (splitScreen) 0 else screenCount) {
                     if (!session.unloaded) ThreadActionRow(ThreadAction.UNLOAD, dispatch)
@@ -136,6 +168,48 @@ internal fun ThreadActionsSheet(
 internal fun splitThreadScreenActions(sessionCount: Int, screenCount: Int): Boolean =
     sessionCount > 0 && screenCount > 0 && sessionCount + screenCount >= 4
 
+/** [Session.actions] start with the actions that move a thread between states: pin, snooze, settle. */
+private const val TriageCount = 3
+
+@StringRes
+private fun ThreadAction.shortLabel(): Int = when (this) {
+    ThreadAction.PIN -> R.string.sheet_pin
+    ThreadAction.UNPIN -> R.string.sheet_unpin
+    ThreadAction.SNOOZE -> R.string.sheet_snooze
+    ThreadAction.WAKE -> R.string.sheet_wake
+    ThreadAction.SETTLE -> R.string.sheet_settle
+    ThreadAction.UNSETTLE -> R.string.sheet_unsettle
+    else -> label
+}
+
+@Composable
+private fun TriageTiles(actions: List<ThreadAction>, dispatch: (ThreadAction) -> Unit) {
+    val exitThen = LocalExitSheet.current
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp).height(IntrinsicSize.Min),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (action in actions) {
+            val name = stringResource(action.label)
+            Column(
+                Modifier.weight(1f).fillMaxHeight().heightIn(min = 64.dp).pressScale()
+                    .clip(KShape.control).background(K.raised)
+                    .keepClickable(immediate = true) { exitThen { dispatch(action) } }
+                    .semantics {
+                        contentDescription = name
+                        text = AnnotatedString(name)
+                    }
+                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+            ) {
+                Icon(action.icon, contentDescription = null, tint = K.fg, modifier = Modifier.size(20.dp))
+                Text(stringResource(action.shortLabel()), color = K.fg, fontSize = 13.sp, lineHeight = 16.sp,
+                    fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clearAndSetSemantics {})
+            }
+        }
+    }
+}
+
 @Composable
 internal fun ThreadActionRow(action: ThreadAction, dispatch: (ThreadAction) -> Unit) {
     ThreadSheetRow(stringResource(action.label), action.icon, destructive = action == ThreadAction.DELETE,
@@ -152,14 +226,34 @@ internal fun ArchivedThreadActions(dispatch: (ThreadAction) -> Unit) {
 }
 
 @Composable
-internal fun ThreadMetadata(row: SidebarRow, settings: Settings, dividerAfter: Boolean = false) {
+internal fun ThreadMetadata(row: SidebarRow, settings: Settings) {
     val context = LocalContext.current
     val session = row.session
     val now by rememberSidebarClock(seconds = session.workingSince != null && session.working)
     val age = formatTimestamp(context, session.lastActivityAt, settings.timestampFormat, now)
     val subtitle = listOfNotNull(row.projectName, session.branch, session.machineName, age)
         .filter(String::isNotBlank).joinToString(" · ")
-    if (subtitle.isNotEmpty()) Text(subtitle, color = K.dim, fontSize = 12.sp,
+    val mark = session.mark
+    val status = mark.attentionWord() ?: when {
+        session.shelf == Shelf.ARCHIVED -> null
+        mark == ThreadMark.DORMANT -> stringResource(when (session.shelf) {
+            Shelf.SNOOZED -> R.string.sb_snoozed_shelf
+            Shelf.SETTLED -> R.string.sb_settled_shelf
+            else -> R.string.st_status_dormant
+        })
+        session.handingOff -> stringResource(R.string.j_handoff)
+        else -> statusLabel(session)
+    }
+    val line = buildAnnotatedString {
+        if (status != null) {
+            withStyle(SpanStyle(color = mark.wordColor(), fontWeight = FontWeight.SemiBold)) { append(status) }
+            if (subtitle.isNotEmpty()) append(" · ")
+        }
+        append(subtitle)
+    }
+    // Long branch names may take a second line; the age at the end must stay readable.
+    if (line.isNotEmpty()) Text(line, color = K.muted, fontSize = 13.sp, lineHeight = 18.sp,
+        style = TextStyle(fontFeatureSettings = "tnum"),
         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp))
     val timing = when {
         session.shelf == Shelf.SNOOZED && session.snoozedUntil != null -> {
@@ -184,7 +278,6 @@ internal fun ThreadMetadata(row: SidebarRow, settings: Settings, dividerAfter: B
     val handoff = session.handoffTarget?.let { stringResource(R.string.sb_handoff_to, it) }
     val text = listOfNotNull(timing?.takeUnless { it == age }, prLabel, handoff)
         .filter(String::isNotBlank).joinToString(" · ")
-    if (text.isNotEmpty()) Text(text, color = K.dim, fontSize = 12.sp,
+    if (text.isNotEmpty()) Text(text, color = K.dim, fontSize = 12.sp, style = TextStyle(fontFeatureSettings = "tnum"),
         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp))
-    if (dividerAfter && (subtitle.isNotEmpty() || text.isNotEmpty())) ThreadSheetDivider()
 }

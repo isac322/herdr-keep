@@ -74,56 +74,24 @@ internal object GridKeyBar : KeyBarLayoutSpec {
         val haptic = LocalHapticFeedback.current
         val ctrl by c.ctrlLatched.collectAsState()
         val alt by c.altLatched.collectAsState()
-        val locks = remember(c) { GridLocks() }
+        val locks = remember(c) { KeyBarLocks(c) }
         val ctrlLocked = locks.ctrl
         val altLocked = locks.alt
         val visible = ctx.ime && ctx.focused && ctx.barFits
         val state = ctx.shared.get(this, ::GridState)
 
-        LaunchedEffect(c, ctrlLocked) {
-            if (ctrlLocked) c.ctrlLatched.collect { if (locks.ctrl && !c.ctrlLatched.value) c.ctrlLatched.value = true }
-        }
-        LaunchedEffect(c, altLocked) {
-            if (altLocked) c.altLatched.collect { if (locks.alt && !c.altLatched.value) c.altLatched.value = true }
-        }
-        DisposableEffect(c) {
-            onDispose {
-                if (locks.ctrl) c.ctrlLatched.value = false
-                if (locks.alt) c.altLatched.value = false
-                state.textPage = false
-            }
-        }
+        locks.KeepArmed()
+        DisposableEffect(c) { onDispose { state.textPage = false } }
         LaunchedEffect(visible) { if (!visible) state.textPage = false }
 
         if (!visible || state.textPage) return
-        val armLocks = {
-            if (locks.ctrl) c.ctrlLatched.value = true
-            if (locks.alt) c.altLatched.value = true
-        }
         val send: (KeyBarAction) -> Unit = { action ->
             haptic.performHapticFeedback(HapticFeedbackType.VirtualKey)
-            val modifier = (action as? KeyBarAction.Latch)?.modifier
-            if (modifier != null && locks[modifier]) {
-                locks[modifier] = false
-                when (modifier) {
-                    KeyBarModifier.Ctrl -> c.ctrlLatched.value = false
-                    KeyBarModifier.Alt -> c.altLatched.value = false
-                }
-            } else {
-                armLocks()
-                c.dispatchKeyBarAction(action, context, ctx.onAttachImage, ctx.toast)
-                // Re-arm synchronously for rapid key-bar presses, and via the collectors for IME input.
-                armLocks()
-            }
+            locks.dispatch(action, context, ctx.onAttachImage, ctx.toast)
         }
         val toggleLock: (KeyBarModifier) -> Unit = { modifier ->
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            val locked = !locks[modifier]
-            locks[modifier] = locked
-            when (modifier) {
-                KeyBarModifier.Ctrl -> c.ctrlLatched.value = locked
-                KeyBarModifier.Alt -> c.altLatched.value = locked
-            }
+            locks.toggle(modifier)
         }
         val showText = {
             state.textPage = true
@@ -161,23 +129,6 @@ internal fun GridKeyBarPreview(wide: Boolean, modifier: Modifier = Modifier) {
     Column(modifier.fillMaxWidth().background(K.chrome)) {
         GridRow(PrimaryGridRow)
         if (wide) GridRow(ExtendedGridRow)
-    }
-}
-
-private class GridLocks {
-    var ctrl by mutableStateOf(false)
-    var alt by mutableStateOf(false)
-
-    operator fun get(modifier: KeyBarModifier) = when (modifier) {
-        KeyBarModifier.Ctrl -> ctrl
-        KeyBarModifier.Alt -> alt
-    }
-
-    operator fun set(modifier: KeyBarModifier, locked: Boolean) {
-        when (modifier) {
-            KeyBarModifier.Ctrl -> ctrl = locked
-            KeyBarModifier.Alt -> alt = locked
-        }
     }
 }
 

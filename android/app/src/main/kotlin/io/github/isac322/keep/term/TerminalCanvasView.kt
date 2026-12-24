@@ -206,11 +206,14 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         invalidate()
     }
 
+    var occlusion: TerminalOcclusion? = null
+
     private fun imeOcclusion(insets: WindowInsetsCompat?): Int {
-        if (insets == null) return 0
+        val controls = occlusion?.bottom ?: 0
+        if (insets == null) return controls
         val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
         val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
-        return (ime - systemBars).coerceAtLeast(0)
+        return (ime - systemBars).coerceAtLeast(0) + controls
     }
 
     private fun updateGrid(reason: GridReason? = null) {

@@ -60,6 +60,9 @@ object K {
     val error get() = palette.error
     val errorSurface get() = palette.errorSurface
 
+    /** Quiet background for a row or control in the state that [color] stands for. */
+    fun wash(color: Color): Color = color.copy(alpha = if (isLight) 0.08f else 0.12f)
+
     val termBg get() = palette.termBg
     val termFg get() = palette.termFg
     val termCursor get() = palette.termFg
@@ -146,24 +149,24 @@ private class KeepPalette(
         bodySmall = base.copy(fontSize = 12.sp),
         labelLarge = base.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
         labelMedium = base.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-        labelSmall = base.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+        labelSmall = base.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
     )
 }
 
 // themes/keep.json and themes/keep-light.json; error follows the desktop palette fallback.
 private val DarkPalette = KeepPalette(
     isLight = false,
-    canvas = Color(0xFF0A0A0A),
-    chrome = Color(0xFF171717),
-    popover = Color(0xFF171717),
-    raised = Color(0xFF222222),
-    hover = Color(0xFF252525),
-    selected = Color(0xFF1B3556),
-    border = Color(0xFF444B55),
-    input = Color(0xFF171717),
-    fg = Color(0xFFFAFAFA),
-    muted = Color(0xFFACACAC),
-    dim = Color(0xFFA5B1C0),
+    canvas = Color(0xFF0B0C0F),
+    chrome = Color(0xFF121317),
+    popover = Color(0xFF191B20),
+    raised = Color(0xFF1F2228),
+    hover = Color(0xFF282B33),
+    selected = Color(0xFF1A3050),
+    border = Color(0xFF2B2F37),
+    input = Color(0xFF1B1D23),
+    fg = Color(0xFFF3F4F6),
+    muted = Color(0xFFB1B6C0),
+    dim = Color(0xFF9FA7B5),
     accent = Color(0xFF2461CD),
     accentText = Color(0xFFA8CCFF),
     ring = Color(0xFF80B7FF),
@@ -185,15 +188,15 @@ private val DarkPalette = KeepPalette(
 private val LightPalette = KeepPalette(
     isLight = true,
     canvas = Color(0xFFFFFFFF),
-    chrome = Color(0xFFFFFFFF),
+    chrome = Color(0xFFF7F8FA),
     popover = Color(0xFFFFFFFF),
-    raised = Color(0xFFF5F5F5),
-    hover = Color(0xFFF2F2F2),
+    raised = Color(0xFFECEEF2),
+    hover = Color(0xFFE3E6EC),
     selected = Color(0xFFDBEAFF),
-    border = Color(0xFFCCD2DB),
+    border = Color(0xFFD9DDE4),
     input = Color(0xFFFFFFFF),
-    fg = Color(0xFF0A0A0A),
-    muted = Color(0xFF525252),
+    fg = Color(0xFF0E1116),
+    muted = Color(0xFF4B5260),
     dim = Color(0xFF566273),
     accent = Color(0xFF225BE3),
     accentText = Color(0xFF1248AB),
@@ -233,13 +236,26 @@ fun statusLabel(s: Session): String = stringResource(
     },
 )
 
-private val square = RoundedCornerShape(0.dp)
+/** Corner radii by role. A nested surface never has a larger radius than the one around it. */
+object KShape {
+    /** Badges, counts and small marks. */
+    val mark = RoundedCornerShape(6.dp)
+    /** Keys of the key bar and other dense controls. */
+    val key = RoundedCornerShape(8.dp)
+    /** Buttons, fields, rows and menu items. */
+    val control = RoundedCornerShape(10.dp)
+    /** Menus, dialogs, hints and grouped settings. */
+    val panel = RoundedCornerShape(14.dp)
+    /** Sheets that rise from the bottom edge. */
+    val sheet = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+}
+
 private val keepShapes = Shapes(
-    extraSmall = square,
-    small = square,
-    medium = square,
-    large = square,
-    extraLarge = square,
+    extraSmall = KShape.key,
+    small = KShape.key,
+    medium = KShape.control,
+    large = KShape.panel,
+    extraLarge = KShape.panel,
 )
 
 @Composable

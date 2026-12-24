@@ -1,7 +1,7 @@
 package io.github.isac322.keep.ui
 
+import androidx.compose.foundation.background
 import io.github.isac322.keep.core.parentFolder
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,14 +39,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.R
@@ -67,10 +66,14 @@ internal fun AddProjectSheet(
     onAdded: (coreId: String, folder: String) -> Unit,
 ) {
     var selection by rememberSaveable { mutableStateOf(initialCore) }
-    val target = cores.firstOrNull { it.coreId == selection } ?: cores.firstOrNull()
-    var path by rememberSaveable(target?.coreId) { mutableStateOf("~") }
-    val query = key(target?.coreId) { rememberTextFieldState() }
-    val address = key(target?.coreId, path) { rememberTextFieldState() }
+    // As in a new thread, only the user moves the target to another machine.
+    val targetCore = selection ?: cores.firstOrNull()?.coreId
+    LaunchedEffect(targetCore) { selection = targetCore }
+    val target = cores.firstOrNull { it.coreId == targetCore }
+    val state by hub.state.collectAsState()
+    var path by rememberSaveable(targetCore) { mutableStateOf("~") }
+    val query = key(targetCore) { rememberTextFieldState() }
+    val address = key(targetCore, path) { rememberTextFieldState() }
     val text = query.text.toString().trim()
     val proposedPath = address.text.toString().trim()
     var requestOffset by remember(target?.coreId, path, text) { mutableIntStateOf(0) }
@@ -107,10 +110,12 @@ internal fun AddProjectSheet(
         val keyboard = LocalSoftwareKeyboardController.current
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             saveError?.let { FlowError(stringResource(it)) }
-            KButton(stringResource(if (saving) R.string.sb_adding_project else R.string.sb_use_folder), {
-                val core = target ?: return@KButton
-                val folder = page?.cwd ?: return@KButton
-                if (saving) return@KButton
+            if (proposedPath.isNotEmpty()) Text(stringResource(R.string.sheet_open_path_first), color = K.muted, fontSize = 13.sp)
+            SheetPrimaryButton(stringResource(if (saving) R.string.sb_adding_project else R.string.sb_use_folder),
+                enabled = !loading && !saving && page != null && proposedPath.isEmpty()) {
+                val core = target ?: return@SheetPrimaryButton
+                val folder = page?.cwd ?: return@SheetPrimaryButton
+                if (saving) return@SheetPrimaryButton
                 focus.clearFocus()
                 keyboard?.hide()
                 saving = true
@@ -128,8 +133,7 @@ internal fun AddProjectSheet(
                         saving = false
                     }
                 }
-            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), tone = Tone.Primary,
-                enabled = !loading && !saving && page != null && proposedPath.isEmpty())
+            }
         }
     }
     ThreadSheet(onDismiss, stringResource(R.string.sb_add_project), dismissible = !saving,
@@ -144,18 +148,19 @@ internal fun AddProjectSheet(
             path = folder
         }
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (target == null) {
-                val state by hub.state.collectAsState()
-            Text(stringResource(noCoreLabel(state.machines.map { it.snap.status })), color = K.muted, fontSize = 14.sp)
+            if (cores.isEmpty()) {
+                Text(stringResource(noCoreLabel(state.machines.map { it.snap.status })), color = K.muted, fontSize = 14.sp)
                 return@Column
             }
-            Text(stringResource(R.string.flow_project_folder_help), color = K.muted, fontSize = 14.sp)
-            if (cores.size == 1) {
-                Text(stringResource(R.string.flow_project_machine, target.machineName), color = K.fg, fontSize = 14.sp)
+            Text(stringResource(R.string.flow_project_folder_help), color = K.muted, fontSize = 13.sp, lineHeight = 18.sp)
+            val machineName = target?.machineName ?: state.cores.firstOrNull { it.coreId == targetCore }?.machineName
+                ?: stringResource(R.string.nt_machine)
+            if (cores.size == 1 && target != null) {
+                Text(stringResource(R.string.flow_project_machine, machineName), color = K.fg, fontSize = 13.sp)
             } else Box {
-                KButton(stringResource(R.string.flow_project_machine, target.machineName), { machineMenu = true },
-                    modifier = Modifier.heightIn(min = 48.dp), enabled = !saving, icon = Icons.Default.Computer)
-                DropdownMenu(machineMenu, onDismissRequest = { machineMenu = false }, shape = RectangleShape, containerColor = K.popover) {
+                KButton(stringResource(R.string.flow_project_machine, machineName), { machineMenu = true },
+                    enabled = !saving, icon = Icons.Default.Computer)
+                DropdownMenu(machineMenu, onDismissRequest = { machineMenu = false }, shape = KShape.panel, containerColor = K.popover) {
                     for (core in cores) DropdownMenuItem(
                         text = { Text(core.machineName, color = K.fg) },
                         leadingIcon = { MenuIcon(Icons.Default.Computer) },
@@ -166,46 +171,52 @@ internal fun AddProjectSheet(
                     )
                 }
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (target == null) {
+                FlowError(stringResource(R.string.sheet_machine_offline, machineName))
+                return@Column
+            }
+            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(KShape.control).background(K.raised)
+                .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 val cwd = page?.cwd ?: path
                 val parent = parentFolder(cwd)
                 KIcon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.sb_parent_folder),
                     { if (parent != null) open(parent) }, enabled = parent != null && !saving, target = 48.dp)
                 Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.flow_project_current_folder), color = K.fg, fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium)
-                    SelectionContainer { Text(cwd, color = K.muted, fontSize = 13.sp, fontFamily = Mono) }
+                    Text(stringResource(R.string.flow_project_current_folder), color = K.muted, fontSize = 12.sp)
+                    SelectionContainer { Text(cwd, color = K.fg, fontSize = 13.sp, fontFamily = Mono) }
                 }
             }
-            KField(address, stringResource(R.string.flow_project_path),
-                placeholder = stringResource(R.string.flow_project_path_example), mono = true)
-            if (proposedPath.isNotEmpty()) KButton(stringResource(R.string.flow_project_open_path), { open(proposedPath) },
-                modifier = Modifier.heightIn(min = 48.dp), enabled = !saving)
             KField(query, stringResource(R.string.sb_search_folders), placeholder = stringResource(R.string.sb_search))
             if (browseError) {
                 FlowError(stringResource(R.string.flow_project_browse_error))
-                KButton(stringResource(R.string.sb_retry), { retry++ }, modifier = Modifier.heightIn(min = 48.dp))
+                KButton(stringResource(R.string.sb_retry), { retry++ })
             }
             if (loading || folders.isEmpty() && !browseError) {
                 Text(stringResource(if (loading) R.string.sb_loading_folders else R.string.sb_no_folders),
                     color = K.muted, fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
             }
-            if (folders.isNotEmpty()) LazyColumn(Modifier.fillMaxWidth().heightIn(max = 240.dp).border(1.dp, K.border)) {
+            // Half a row stays visible at the end, which shows that the list goes on.
+            if (folders.isNotEmpty()) LazyColumn(Modifier.fillMaxWidth().heightIn(max = 286.dp)) {
                 items(folders, key = { it.path }) { folder ->
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).keepClickable(enabled = !saving) { open(folder.path) }
+                    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(KShape.control)
+                        .keepClickable(enabled = !saving, immediate = true) { open(folder.path) }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Icon(if (folder.isGit) Icons.Default.FolderSpecial else Icons.Default.Folder, null,
-                            tint = if (folder.isGit) K.accentText else K.muted, modifier = Modifier.size(18.dp))
-                        Text(folder.name, color = K.fg, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                            tint = if (folder.isGit) K.fg else K.muted, modifier = Modifier.size(20.dp))
+                        Text(folder.name, color = K.fg, fontSize = 15.sp, modifier = Modifier.weight(1f))
                     }
                 }
                 if (page?.hasMore == true && !browseError) item(key = "more") {
                     KButton(stringResource(R.string.sb_show_more_folders), { requestOffset = folders.size },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !loading && !saving)
+                        modifier = Modifier.fillMaxWidth(), enabled = !loading && !saving)
                 }
             }
+            KField(address, stringResource(R.string.flow_project_path),
+                placeholder = stringResource(R.string.flow_project_path_example), mono = true)
+            if (proposedPath.isNotEmpty()) KButton(stringResource(R.string.flow_project_open_path), { open(proposedPath) },
+                modifier = Modifier.fillMaxWidth(), enabled = !saving)
             Spacer(Modifier.height(4.dp))
         }
     }

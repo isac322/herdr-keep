@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sheet_pin">고정</string>
+    <string name="sheet_unpin">고정 해제</string>
+    <string name="sheet_snooze">다시 알림</string>
+    <string name="sheet_wake">깨우기</string>
+    <string name="sheet_settle">정리</string>
+    <string name="sheet_unsettle">다시 열기</string>
+    <string name="sheet_machine_offline">%1$s 연결이 끊겼습니다. 계속하려면 다른 머신을 선택하세요.</string>
+    <string name="sheet_open_path_first">이 폴더를 사용하려면 입력한 경로를 열거나 지우세요.</string>
+</resources>

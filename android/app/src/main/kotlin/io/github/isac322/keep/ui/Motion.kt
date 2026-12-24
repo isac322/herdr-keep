@@ -52,6 +52,9 @@ internal class KeepMotion(val reduced: Boolean) {
     fun <T> spatial(): FiniteAnimationSpec<T> =
         if (reduced) snap() else spring(dampingRatio = 1f, stiffness = 700f)
 
+    /** For small controls that answer a finger: arrives fast, with a barely visible overshoot. */
+    fun <T> snappy(): FiniteAnimationSpec<T> = if (reduced) snap() else spring(dampingRatio = 0.82f, stiffness = 900f)
+
     fun item(scope: LazyItemScope): Modifier = with(scope) {
         Modifier.animateItem(fadeInSpec = itemEnter, placementSpec = placement, fadeOutSpec = itemExit)
     }

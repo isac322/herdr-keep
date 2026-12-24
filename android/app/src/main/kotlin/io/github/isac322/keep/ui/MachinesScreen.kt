@@ -8,10 +8,10 @@ import android.provider.Settings
 import android.widget.Toast
 import android.os.Build
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
@@ -33,12 +33,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,10 +51,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -75,7 +73,6 @@ import io.github.isac322.keep.data.DeviceKeySecurity
 import io.github.isac322.keep.data.KeySwitchIssue
 import io.github.isac322.keep.data.MachineEntry
 import io.github.isac322.keep.notify.WatchService
-import io.github.isac322.keep.ui.sidebar.SidebarText
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -107,35 +104,35 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = fals
         app.store.updateSettings { it.copy(machineColors = it.machineColors + (coreId to index)) }
     }
 
+    val listing = !firstRun && !adding && editing == null
     Column(Modifier.fillMaxSize().background(K.canvas)) {
-        if (!embedded) {
+        // The first run inside the session area has its own heading and nowhere to go back to.
+        if (!embedded && !(firstRun && onBack == null)) {
             KeepPageHeader(stringResource(R.string.mc_title), onBack) {
-                if (!firstRun && !adding && editing == null) IconButton(onClick = { adding = true }) {
-                    Icon(Icons.Default.Add, stringResource(R.string.mc_add), tint = K.fg)
-                }
+                if (listing) KIcon(Icons.Default.Add, stringResource(R.string.mc_add), { adding = true }, tint = K.fg)
             }
         }
         Column(
             Modifier.fillMaxSize().imePadding().verticalScroll(scroll).wrapContentWidth()
-                .widthIn(max = 640.dp).fillMaxWidth().padding(16.dp),
+                .widthIn(max = 640.dp).fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
         ) {
             if (firstRun) {
-                Text(stringResource(R.string.flow_machine_setup), color = K.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Text(stringResource(R.string.flow_machine_setup), color = K.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 8.dp).semantics { heading() })
                 Text(stringResource(R.string.flow_machine_setup_help), color = K.muted, fontSize = 14.sp,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 12.dp))
-                PhoneKeyCard(app)
-                Spacer(Modifier.height(12.dp))
+                    modifier = Modifier.padding(top = 4.dp, bottom = 8.dp))
             }
             NetworkPermissionNotice()
-            if (embedded && !firstRun && !adding && editing == null) {
-                KButton(stringResource(R.string.mc_add), { adding = true }, Modifier.align(Alignment.End).heightIn(min = 48.dp),
-                    icon = Icons.Default.Add)
-                Spacer(Modifier.height(12.dp))
+            if (firstRun) Step(1, stringResource(R.string.flow_step_key)) { PhoneKey(app, prominent = true) }
+            if (embedded && listing) {
+                KButton(stringResource(R.string.mc_add), { adding = true }, Modifier.align(Alignment.End), icon = Icons.Default.Add)
+                Spacer(Modifier.height(8.dp))
             }
             if (firstRun || adding || editing != null) key(editingId) {
                 MachineForm(
                     initial = editing,
-                    onCancel = if (firstRun) null else ({ adding = false; editingId = null }),
+                    guided = firstRun,
+                    onCancel = { adding = false; editingId = null },
                     onSave = { m ->
                         app.store.upsertMachine(m)
                         adding = false
@@ -147,40 +144,61 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = fals
                 Spacer(Modifier.height(16.dp))
             }
             if (oldKeys.isNotEmpty()) {
-                Text(stringResource(R.string.bio_switch_help), color = K.muted, fontSize = 13.sp)
-                KButton(
-                    stringResource(R.string.bio_switch_all),
-                    { app.hub.switchMachineKeys(oldKeys.map { it.entry.id }) },
-                    Modifier.padding(top = 4.dp),
-                    tone = Tone.Quiet,
-                    enabled = switches.pending.isEmpty() && oldKeys.any { it.snap.status is ConnStatus.Online },
-                )
-                Spacer(Modifier.height(12.dp))
+                SettingsGroup {
+                    GroupBody {
+                        Text(stringResource(R.string.bio_switch_help), color = K.muted, fontSize = 13.sp)
+                        KButton(
+                            stringResource(R.string.bio_switch_all),
+                            { app.hub.switchMachineKeys(oldKeys.map { it.entry.id }) },
+                            enabled = switches.pending.isEmpty() && oldKeys.any { it.snap.status is ConnStatus.Online },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
             }
             for (e in entries) {
                 key(e.id) {
-                    MachineCard(
-                        app, e, views[e.id], switches.issues[e.id], e.id in switches.pending,
+                    MachineCard(app, e, views[e.id], switches.issues[e.id], e.id in switches.pending,
                         colors, peersByConnection[e.id].orEmpty(), ::setColor,
                         canSwitch = switches.pending.isEmpty(),
                         onSwitch = { app.hub.switchMachineKeys(listOf(e.id)) },
                         onEdit = { editingId = e.id; adding = false },
                     )
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(16.dp))
             }
             if (!firstRun) {
-                PhoneKeyCard(app)
-                Spacer(Modifier.height(12.dp))
                 NotificationPermissionNotice()
+                GroupHeader(stringResource(R.string.mc_ssh_key))
+                SettingsGroup { GroupBody { PhoneKey(app, prominent = false) } }
             }
         }
     }
 }
 
+@Composable
+private fun GroupBody(content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+}
+
+/** One step of the first run, which must be done in order. */
+@Composable
+private fun Step(number: Int, title: String, content: @Composable ColumnScope.() -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp).semantics(mergeDescendants = true) { heading() },
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(24.dp).background(K.raised, KShape.mark), contentAlignment = Alignment.Center) {
+            Text(number.toString(), color = K.fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Text(title, color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+    }
+    SettingsGroup { GroupBody(content) }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PhoneKeyCard(app: KeepApp) {
+private fun PhoneKey(app: KeepApp, prominent: Boolean) {
     val ctx = LocalContext.current
     val deviceKey = app.store.deviceKey
     val generation by deviceKey.generation.collectAsState()
@@ -210,17 +228,14 @@ private fun PhoneKeyCard(app: KeepApp) {
             Toast.makeText(ctx, resources.getString(R.string.flow_copied, label), Toast.LENGTH_SHORT).show()
         }
     }
-    Column(Modifier.fillMaxWidth().background(K.chrome).border(1.dp, K.border).padding(16.dp)) {
-        Text(stringResource(R.string.mc_ssh_key), color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(4.dp))
-        val protection = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            R.string.bio_key_protection_credential
-        } else {
-            R.string.bio_key_protection
-        }
-        Text(stringResource(protection), color = K.muted, fontSize = 13.sp)
+    val protection = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        R.string.bio_key_protection_credential
+    } else {
+        R.string.bio_key_protection
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (keyInfo == null) {
-            Spacer(Modifier.height(10.dp))
+            Text(stringResource(protection), color = K.muted, fontSize = 13.sp)
             if (result?.isFailure != true) {
                 Text(stringResource(R.string.bio_key_loading), color = K.muted, fontSize = 13.sp)
             } else {
@@ -231,63 +246,56 @@ private fun PhoneKeyCard(app: KeepApp) {
                     else -> R.string.bio_key_unavailable_help
                 }
                 FlowError(stringResource(help))
-                FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (lockMissing) KButton(stringResource(R.string.flow_screen_lock_settings), {
                         openingLockSettings = true
                         ctx.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
-                    }, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Primary)
+                    }, tone = Tone.Primary)
                     KButton(stringResource(R.string.bio_key_retry), { retry++; app.hub.retryKeys() },
-                        modifier = Modifier.heightIn(min = 48.dp), tone = if (lockMissing) Tone.Neutral else Tone.Primary)
+                        tone = if (lockMissing) Tone.Neutral else Tone.Primary)
                 }
             }
         } else {
             val key = keyInfo.openssh
             val software = keyInfo.security == DeviceKeySecurity.Software
+            val replaced = keyInfo.generation != 0L
             val storageLabel = when (keyInfo.security) {
                 DeviceKeySecurity.StrongBox -> R.string.bio_key_storage_strongbox
                 DeviceKeySecurity.TrustedEnvironment, DeviceKeySecurity.Hardware -> R.string.bio_key_storage_hardware
                 DeviceKeySecurity.Software -> R.string.bio_key_storage_software
                 DeviceKeySecurity.Unknown -> R.string.bio_key_storage_unknown
             }
-            Spacer(Modifier.height(4.dp))
-            Text(stringResource(storageLabel), color = if (software) K.blocked else K.muted, fontSize = 13.sp)
-            if (software) {
-                Text(stringResource(R.string.bio_key_storage_software_note), color = K.muted, fontSize = 13.sp)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(protection), color = K.muted, fontSize = 13.sp)
+                Text(stringResource(storageLabel), color = if (software) K.blocked else K.muted, fontSize = 13.sp)
+                if (software) Text(stringResource(R.string.bio_key_storage_software_note), color = K.muted, fontSize = 13.sp)
             }
-            Spacer(Modifier.height(10.dp))
-            if (keyInfo.generation != 0L) {
-                Text(stringResource(R.string.bio_key_reset_complete), color = K.blocked, fontSize = 13.sp)
-            }
-            Text(stringResource(R.string.flow_install_command_help), color = K.muted, fontSize = 14.sp)
-            Spacer(Modifier.height(10.dp))
+            if (replaced) Text(stringResource(R.string.bio_key_reset_complete), color = K.blocked, fontSize = 13.sp)
+            Text(stringResource(R.string.flow_install_command_help), color = K.fg, fontSize = 14.sp)
             KButton(stringResource(R.string.mc_copy_install_command), {
                 val file = "~/.ssh/authorized_keys"
                 val cmd = "umask 077; mkdir -p ~/.ssh && " +
                     "(grep -Fqx '$key' $file 2>/dev/null || printf '\\n%s\\n' '$key' >> $file) && chmod 600 $file"
                 copyPublicMaterial(resources.getString(R.string.mc_install_command), cmd)
-            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), tone = Tone.Primary, icon = Icons.Default.ContentCopy)
+            }, modifier = Modifier.fillMaxWidth(), tone = if (prominent || replaced) Tone.Primary else Tone.Neutral,
+                icon = Icons.Default.ContentCopy)
             KButton(stringResource(if (showKey) R.string.flow_hide_public_key else R.string.flow_show_public_key),
-                { showKey = !showKey }, modifier = Modifier.padding(top = 8.dp).heightIn(min = 48.dp),
-                tone = Tone.Neutral)
+                { showKey = !showKey }, tone = Tone.Quiet)
             if (showKey) {
                 Text(
                     key,
                     color = K.fg,
                     fontFamily = Mono,
-                    fontSize = 12.sp,
-                    modifier = Modifier.fillMaxWidth().background(K.input).padding(10.dp),
+                    fontSize = 13.sp,
+                    modifier = Modifier.fillMaxWidth().background(K.input, KShape.control).padding(12.dp),
                 )
-                FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     KButton(stringResource(R.string.flow_copy_public_key), { copyPublicMaterial(publicKeyLabel, key) },
-                        modifier = Modifier.heightIn(min = 48.dp), icon = Icons.Default.ContentCopy)
-                    IconButton(onClick = {
+                        modifier = Modifier.weight(1f, fill = false), icon = Icons.Default.ContentCopy)
+                    KIcon(Icons.Default.Share, shareLabel, {
                         ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
                             .putExtra(Intent.EXTRA_TEXT, key), shareLabel))
-                    }) {
-                        Icon(Icons.Default.Share, shareLabel, tint = K.muted)
-                    }
+                    })
                 }
             }
         }
@@ -310,70 +318,88 @@ private fun MachineCard(
 ) {
     val snap = machine?.snap
     val st = snap?.status ?: ConnStatus.Idle
-    Column(Modifier.fillMaxWidth().background(K.chrome).border(1.dp, K.border).padding(16.dp)) {
-        Text(e.label, color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            val (c, label) = when (st) {
-                is ConnStatus.Online -> K.done to R.string.mc_online
-                is ConnStatus.Connecting -> K.working to R.string.mc_connecting
-                is ConnStatus.NeedsHostKey -> K.blocked to R.string.mc_confirm_host_key
-                is ConnStatus.HostKeyChanged -> K.error to R.string.mc_host_key_changed
-                ConnStatus.KeyLocked -> K.blocked to R.string.bio_key_locked
-                ConnStatus.KeyUnavailable -> K.error to R.string.bio_key_unavailable
-                is ConnStatus.Failed -> K.error to R.string.mc_offline
-                ConnStatus.Idle -> K.idle to R.string.mc_idle
+    SettingsGroup {
+        GroupBody {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(e.label, color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val (c, label) = when (st) {
+                        is ConnStatus.Online -> K.done to R.string.mc_online
+                        is ConnStatus.Connecting -> K.working to R.string.mc_connecting
+                        is ConnStatus.NeedsHostKey -> K.blocked to R.string.mc_confirm_host_key
+                        is ConnStatus.HostKeyChanged -> K.error to R.string.mc_host_key_changed
+                        ConnStatus.KeyLocked -> K.blocked to R.string.bio_key_locked
+                        ConnStatus.KeyUnavailable -> K.error to R.string.bio_key_unavailable
+                        is ConnStatus.Failed -> K.error to R.string.mc_offline
+                        ConnStatus.Idle -> K.idle to R.string.mc_idle
+                    }
+                    StatusDot(c)
+                    Text(stringResource(label), color = K.fg, fontSize = 13.sp)
+                }
+                Text("${e.user}@${e.host}:${e.port}", color = K.muted, fontSize = 13.sp, fontFamily = Mono)
+                if (st is ConnStatus.Online) {
+                    val i = st.info
+                    Text(
+                        if (i.keepd.available) stringResource(R.string.mc_core_and_keepd, i.coreVersion, i.keepd.version.orEmpty())
+                        else stringResource(R.string.mc_core_without_keepd, i.coreVersion, i.keepd.error.orEmpty()),
+                        color = K.dim,
+                        fontSize = 12.sp,
+                    )
+                }
             }
-            StatusDot(c)
-            Spacer(Modifier.width(10.dp))
-            Text(stringResource(label), color = K.fg, fontSize = 13.sp)
-        }
-        Spacer(Modifier.height(4.dp))
-        Text("${e.user}@${e.host}:${e.port}", color = K.muted, fontSize = 13.sp, fontFamily = Mono)
-        when (st) {
-            is ConnStatus.Online -> {
-                val i = st.info
-                Text(
-                    if (i.keepd.available) stringResource(R.string.mc_core_and_keepd, i.coreVersion, i.keepd.version.orEmpty())
-                    else stringResource(R.string.mc_core_without_keepd, i.coreVersion, i.keepd.error.orEmpty()),
-                    color = K.dim,
-                    fontSize = 12.sp,
+            when (st) {
+                ConnStatus.KeyLocked -> {
+                    Text(stringResource(R.string.bio_key_locked_help), color = K.muted, fontSize = 13.sp)
+                    KButton(stringResource(R.string.bio_unlock_action), app.hub::unlockKey, tone = Tone.Primary)
+                }
+                ConnStatus.KeyUnavailable -> {
+                    Text(stringResource(R.string.bio_key_unavailable_help), color = K.muted, fontSize = 13.sp)
+                    KButton(stringResource(R.string.bio_key_retry), app.hub::retryKeys)
+                }
+                is ConnStatus.Failed -> {
+                    Text(st.message, color = K.error, fontSize = 13.sp)
+                    Text(stringResource(R.string.flow_machine_retry_help), color = K.muted, fontSize = 13.sp)
+                    KButton(stringResource(R.string.flow_machine_retry), { app.hub.conn(e.id)?.kick() })
+                }
+                is ConnStatus.NeedsHostKey -> {
+                    Text(stringResource(R.string.mc_first_fingerprint), color = K.fg, fontSize = 13.sp)
+                    Fingerprint(st.fingerprint)
+                    KButton(stringResource(R.string.mc_trust), { app.hub.conn(e.id)?.acceptHostKey(st.fingerprint) }, tone = Tone.Primary)
+                }
+                is ConnStatus.HostKeyChanged -> {
+                    Text(stringResource(R.string.mc_changed_fingerprint), color = K.error, fontSize = 13.sp)
+                    Fingerprint(st.expected, stringResource(R.string.mc_fingerprint_before))
+                    Fingerprint(st.actual, stringResource(R.string.mc_fingerprint_now))
+                    KButton(stringResource(R.string.mc_trust_new), { app.hub.conn(e.id)?.acceptHostKey(st.actual) }, tone = Tone.Danger)
+                }
+                else -> {}
+            }
+            if (snap?.usesLegacyKey == true) {
+                val signedInWithNewKey = st is ConnStatus.Online && !st.info.usedLegacyKey
+                Text(stringResource(if (signedInWithNewKey) R.string.bio_old_key_remains else R.string.bio_uses_old_key),
+                    color = K.blocked, fontSize = 13.sp)
+                if (issue != null) {
+                    val message = when (issue) {
+                        KeySwitchIssue.Locked -> R.string.bio_switch_locked
+                        KeySwitchIssue.Offline -> R.string.bio_switch_offline
+                        KeySwitchIssue.Unmanaged -> R.string.bio_switch_unmanaged
+                        KeySwitchIssue.Failed -> R.string.bio_switch_failed
+                    }
+                    Text(stringResource(message), color = K.muted, fontSize = 13.sp)
+                }
+                KButton(
+                    stringResource(when {
+                        switching -> R.string.bio_switch_in_progress
+                        signedInWithNewKey -> R.string.bio_remove_old_key
+                        else -> R.string.bio_switch_key
+                    }),
+                    onSwitch, enabled = canSwitch && st is ConnStatus.Online,
                 )
+                if (signedInWithNewKey) KButton(stringResource(R.string.bio_old_key_removed),
+                    { app.hub.confirmOldKeyRemoved(e.id) }, tone = Tone.Quiet, enabled = canSwitch)
             }
-            ConnStatus.KeyLocked -> {
-                Spacer(Modifier.height(8.dp))
-                Text(stringResource(R.string.bio_key_locked_help), color = K.muted, fontSize = 13.sp)
-                KButton(stringResource(R.string.bio_unlock_action), app.hub::unlockKey, tone = Tone.Primary)
-            }
-            ConnStatus.KeyUnavailable -> {
-                Spacer(Modifier.height(8.dp))
-                Text(stringResource(R.string.bio_key_unavailable_help), color = K.muted, fontSize = 13.sp)
-                KButton(stringResource(R.string.bio_key_retry), app.hub::retryKeys, tone = Tone.Quiet)
-            }
-            is ConnStatus.Failed -> {
-                Spacer(Modifier.height(8.dp))
-                Text(st.message, color = K.error, fontSize = 13.sp)
-                Text(stringResource(R.string.flow_machine_retry_help), color = K.muted, fontSize = 13.sp,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 8.dp))
-                KButton(stringResource(R.string.flow_machine_retry), { app.hub.conn(e.id)?.kick() },
-                    modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Neutral)
-            }
-            is ConnStatus.NeedsHostKey -> {
-                Spacer(Modifier.height(8.dp))
-                Text(stringResource(R.string.mc_first_fingerprint), color = K.muted, fontSize = 12.sp)
-                Text(st.fingerprint, color = K.fg, fontFamily = Mono, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
-                KButton(stringResource(R.string.mc_trust), { app.hub.conn(e.id)?.acceptHostKey(st.fingerprint) }, tone = Tone.Primary)
-            }
-            is ConnStatus.HostKeyChanged -> {
-                Spacer(Modifier.height(8.dp))
-                Text(stringResource(R.string.mc_changed_fingerprint), color = K.error, fontSize = 12.sp)
-                Text(stringResource(R.string.mc_compare_fingerprints, st.expected, st.actual),
-                    color = K.fg, fontFamily = Mono, fontSize = 11.sp, modifier = Modifier.padding(vertical = 6.dp),
-                )
-                KButton(stringResource(R.string.mc_trust_new), { app.hub.conn(e.id)?.acceptHostKey(st.actual) }, tone = Tone.Danger)
-            }
-            else -> {}
         }
-        KButton(stringResource(R.string.mc_edit), onEdit, modifier = Modifier.heightIn(min = 48.dp), icon = Icons.Default.Edit)
+        GroupDivider()
         val coreId = machine?.localCoreId
         MachineColorPicker(e.label, coreId?.let(colors::get)) { index -> if (coreId != null) onColor(coreId, index) }
         for (peer in peers) {
@@ -381,33 +407,19 @@ private fun MachineCard(
                 MachineColorPicker(peer.machineName, colors[peer.coreId], showName = true) { onColor(peer.coreId, it) }
             }
         }
-        if (snap?.usesLegacyKey == true) {
-            Spacer(Modifier.height(8.dp))
-            val signedInWithNewKey = st is ConnStatus.Online && !st.info.usedLegacyKey
-            Text(stringResource(if (signedInWithNewKey) R.string.bio_old_key_remains else R.string.bio_uses_old_key),
-                color = K.blocked, fontSize = 13.sp)
-            if (issue != null) {
-                val message = when (issue) {
-                    KeySwitchIssue.Locked -> R.string.bio_switch_locked
-                    KeySwitchIssue.Offline -> R.string.bio_switch_offline
-                    KeySwitchIssue.Unmanaged -> R.string.bio_switch_unmanaged
-                    KeySwitchIssue.Failed -> R.string.bio_switch_failed
-                }
-                Text(stringResource(message), color = K.muted, fontSize = 13.sp)
-            }
-            KButton(
-                stringResource(when {
-                    switching -> R.string.bio_switch_in_progress
-                    signedInWithNewKey -> R.string.bio_remove_old_key
-                    else -> R.string.bio_switch_key
-                }),
-                onSwitch,
-                tone = Tone.Quiet,
-                enabled = canSwitch && st is ConnStatus.Online,
-            )
-            if (signedInWithNewKey) KButton(stringResource(R.string.bio_old_key_removed),
-                { app.hub.confirmOldKeyRemoved(e.id) }, tone = Tone.Quiet, enabled = canSwitch)
-        }
+        GroupDivider()
+        GroupLink(stringResource(R.string.mc_edit), onEdit)
+    }
+}
+
+private const val FingerprintLine = 25
+
+/** Fixed line breaks, half of a SHA-256 fingerprint each, so that two of them line up character by character. */
+@Composable
+private fun Fingerprint(value: String, label: String? = null) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (label != null) Text(label, color = K.muted, fontSize = 12.sp)
+        Text(value.chunked(FingerprintLine).joinToString("\n"), color = K.fg, fontFamily = Mono, fontSize = 13.sp)
     }
 }
 
@@ -420,26 +432,27 @@ private fun MachineColorPicker(name: String, index: Int?, showName: Boolean = fa
     val current = stringResource(swatch?.label ?: R.string.machine_color_unknown)
     Box {
         Row(
-            Modifier.heightIn(min = 48.dp).keepClickable(enabled = swatch != null, onClick = { open = true })
+            Modifier.fillMaxWidth().heightIn(min = 52.dp).keepClickable(enabled = swatch != null, onClick = { open = true })
                 .semantics { contentDescription = changeLabel; stateDescription = current }
-                .padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusDot(swatch?.color(isLight) ?: K.dim, size = 10.dp)
-            SidebarText(
+            Text(
                 when {
                     swatch == null -> current
                     showName -> name
                     else -> stringResource(R.string.machine_color_change)
                 },
-                K.muted,
-                modifier = Modifier.weight(1f, fill = false),
+                color = if (swatch == null) K.muted else K.fg, fontSize = 15.sp, modifier = Modifier.weight(1f),
             )
-            if (swatch != null) Icon(Icons.Default.ExpandMore, contentDescription = null, tint = K.muted, modifier = Modifier.width(18.dp))
+            if (swatch != null) {
+                StatusDot(swatch.color(isLight), size = 12.dp)
+                Icon(Icons.Default.ExpandMore, contentDescription = null, tint = K.muted, modifier = Modifier.size(20.dp))
+            }
         }
         DropdownMenu(expanded = open && swatch != null, onDismissRequest = { open = false },
-            shape = RectangleShape, containerColor = K.popover) {
+            shape = KShape.panel, containerColor = K.popover) {
             for ((position, option) in machinePalette.withIndex()) {
                 val chosen = index == position
                 DropdownMenuItem(
@@ -461,7 +474,8 @@ private fun MachineColorPicker(name: String, index: Int?, showName: Boolean = fa
 @Composable
 private fun MachineForm(
     initial: MachineEntry?,
-    onCancel: (() -> Unit)?,
+    guided: Boolean,
+    onCancel: () -> Unit,
     onSave: (MachineEntry) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
@@ -474,42 +488,61 @@ private fun MachineForm(
     val portNum = port.text.toString().toIntOrNull()
     val portOk = portNum != null && portNum in 1..65535
     val ok = hostText.isNotEmpty() && userText.isNotEmpty() && portOk
-    Column(Modifier.fillMaxWidth().background(K.chrome).border(1.dp, K.border).padding(16.dp)) {
-        Text(stringResource(if (initial == null) R.string.mc_add else R.string.mc_edit), color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        Text(stringResource(R.string.flow_machine_form_help), color = K.muted, fontSize = 14.sp,
-            modifier = Modifier.padding(top = 4.dp, bottom = 12.dp))
-        KField(host, stringResource(R.string.flow_machine_host), placeholder = stringResource(R.string.mc_host_example), keyboard = KeyboardType.Uri)
-        Text(stringResource(R.string.flow_machine_host_help), color = K.muted, fontSize = 13.sp,
-            modifier = Modifier.padding(top = 4.dp, bottom = 10.dp))
+    val fields: @Composable () -> Unit = {
+        Text(stringResource(R.string.flow_machine_form_help), color = K.muted, fontSize = 13.sp)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            KField(host, stringResource(R.string.flow_machine_host), placeholder = stringResource(R.string.mc_host_example), keyboard = KeyboardType.Uri)
+            Text(stringResource(R.string.flow_machine_host_help), color = K.muted, fontSize = 13.sp)
+        }
         KField(user, stringResource(R.string.flow_machine_user), placeholder = stringResource(R.string.mc_user_example))
-        Spacer(Modifier.height(10.dp))
-        KField(
-            port,
-            stringResource(R.string.flow_machine_port),
-            keyboard = KeyboardType.Number,
-            invalid = !portOk,
-            inputTransformation = { if (!asCharSequence().all(Char::isDigit)) revertAllChanges() },
-        )
-        if (!portOk) FlowError(stringResource(R.string.flow_machine_port_error))
-        Spacer(Modifier.height(10.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            KField(
+                port,
+                stringResource(R.string.flow_machine_port),
+                keyboard = KeyboardType.Number,
+                invalid = !portOk,
+                inputTransformation = { if (!asCharSequence().all(Char::isDigit)) revertAllChanges() },
+            )
+            if (!portOk) FlowError(stringResource(R.string.flow_machine_port_error))
+        }
         KField(label, stringResource(R.string.flow_machine_name), placeholder = hostText.ifBlank { stringResource(R.string.mc_name_example) })
-        Spacer(Modifier.height(16.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            KButton(stringResource(if (initial == null) R.string.flow_machine_connect else R.string.mc_save), {
-                val savedPort = portNum ?: return@KButton
-                onSave(
-                    MachineEntry(
-                        id = initial?.id ?: UUID.randomUUID().toString(),
-                        label = label.text.toString().trim().ifBlank { hostText },
-                        host = hostText,
-                        port = savedPort,
-                        user = userText,
-                        pinnedHostKey = initial?.takeIf { it.host == hostText && it.port == savedPort }?.pinnedHostKey,
-                    ),
-                )
-            }, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Primary, enabled = ok)
-            if (onCancel != null) KButton(stringResource(R.string.mc_cancel), onCancel, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet)
-            if (onDelete != null) KButton(stringResource(R.string.mc_remove), onDelete, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Danger)
+    }
+    val save: @Composable (Modifier) -> Unit = { modifier ->
+        KButton(stringResource(if (initial == null) R.string.flow_machine_connect else R.string.mc_save), {
+            val savedPort = portNum ?: return@KButton
+            onSave(
+                MachineEntry(
+                    id = initial?.id ?: UUID.randomUUID().toString(),
+                    label = label.text.toString().trim().ifBlank { hostText },
+                    host = hostText,
+                    port = savedPort,
+                    user = userText,
+                    pinnedHostKey = initial?.takeIf { it.host == hostText && it.port == savedPort }?.pinnedHostKey,
+                ),
+            )
+        }, modifier = modifier, tone = Tone.Primary, enabled = ok)
+    }
+    if (guided) {
+        Step(2, stringResource(R.string.flow_step_address)) { fields() }
+        Step(3, stringResource(R.string.flow_step_connect)) {
+            Text(stringResource(if (ok) R.string.flow_step_connect_help else R.string.flow_step_connect_missing),
+                color = K.muted, fontSize = 13.sp)
+            save(Modifier.fillMaxWidth())
+        }
+        return
+    }
+    GroupHeader(stringResource(if (initial == null) R.string.mc_add else R.string.mc_edit))
+    SettingsGroup {
+        GroupBody {
+            fields()
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                save(Modifier)
+                KButton(stringResource(R.string.mc_cancel), onCancel, tone = Tone.Quiet)
+            }
+        }
+        if (onDelete != null) {
+            GroupDivider()
+            KButton(stringResource(R.string.mc_remove), onDelete, modifier = Modifier.padding(16.dp), tone = Tone.Danger)
         }
     }
 }
