@@ -1776,6 +1776,69 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       });
     }
   });
+  test("keep-new-thread previews the threads of the selected project and opens them", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, clickElement, pressKey, flushAsync } = drv;
+    drv.seedWorkspace();
+    const now = Date.now();
+    core.mutateState((d) => {
+      d.sessions = {
+        tb1: drv.mkSessionView({ id: "tb1", title: "Read one", lastActivityAt: now - 5000 }),
+        tb2: drv.mkSessionView({ id: "tb2", title: "Busy one", ownActivity: "working", workingSince: now - 1000 }),
+        tb3: drv.mkSessionView({ id: "tb3", title: "Settled one", settled: true, settledAt: now }),
+        tb4: drv.mkSessionView({ id: "tb4", title: "Asking one", ownActivity: "pending_approval" }),
+      };
+    });
+    const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/alpha" });
+    await flushAsync();
+    const tree = () => view.render(cx);
+    const threadIds = () => collectIds(tree()).filter((id) => id.startsWith("nt-thread-"));
+    const previewText = () => collectText(findById(tree(), "nt-preview").node).join(" | ");
+    const alphaKey = view.selectedProjKey;
+
+    assert.deepEqual(
+      threadIds(),
+      ["nt-thread-tb4", "nt-thread-tb2", "nt-thread-tb1", "nt-thread-tb3"],
+      "What waits comes first, then the working, the read and the dormant threads"
+    );
+    const row = collectText(findById(tree(), `nt-pr-${alphaKey}`).node);
+    assert.equal(row.filter((s) => s === "1").length, 2, "The row counts one waiting and one working thread");
+
+    // The preview follows the keyboard; a project without threads says so.
+    pressKey(tree(), "keep-new-thread-card-wrap", "down", {}, cx);
+    assert.notEqual(view.selectedProjKey, alphaKey);
+    assert.deepEqual(threadIds(), []);
+    assert.ok(previewText().includes(core.t("projectHome.emptyThreads")));
+
+    // A project whose threads are all dormant is not an empty one.
+    view.selectItem(
+      view.getTargetItems().find((it) => it.key === alphaKey),
+      cx
+    );
+    core.mutateState((d) => {
+      for (const id of ["tb1", "tb2", "tb4"]) {
+        d.sessions[id] = drv.mkSessionView({ id, title: id, archivedAt: now });
+      }
+    });
+    assert.deepEqual(threadIds(), ["nt-thread-tb3"]);
+    assert.ok(!previewText().includes(core.t("projectHome.emptyThreads")));
+
+    // A search without matches leaves nothing to preview.
+    view.searchInput.set_value("zzz");
+    view.searchInput.emit("change", {}, cx);
+    assert.ok(!collectIds(tree()).includes("nt-preview"));
+    view.searchInput.set_value("");
+    view.searchInput.emit("change", {}, cx);
+
+    const closed = host.closedOverlays.length;
+    clickElement(tree(), "nt-thread-tb3");
+    await flushAsync();
+    assert.equal(host.closedOverlays.length, closed + 1, "Opening a thread closes the launcher");
+    assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb3"));
+    view.close();
+  });
+
   test("3-(10c): keep-new-thread target viewport height, 55-host picker, plain branch field & Enter safety", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

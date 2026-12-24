@@ -1,8 +1,8 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, type InputState, Popup, ScrollHandle } from "gpui-base";
-import { spaces, focused, knownAgents, home, checking, nextCommand } from "herdr";
-import type { SpaceInfo } from "herdr";
+import { agents, spaces, focused, knownAgents, home, checking, nextCommand, panes, terminals } from "herdr";
+import type { PaneInfo, SpaceInfo } from "herdr";
 import {
   C,
   I,
@@ -92,6 +92,17 @@ import {
   type UnifiedBinding,
   type UnifiedProject,
   overlayProps,
+  lookupSessionView,
+  resolveSessionView,
+  isTabPendingDeletion,
+  activeUrgency,
+  formatRelativeAge,
+  renderThreadStatus,
+  renderThreadRowStatus,
+  renderAgentIcon,
+  agentMeta,
+  zedSectionHead,
+  selectThread,
 } from "../../src/keep_core.ts";
 import type {
   AgentDef,
@@ -99,6 +110,7 @@ import type {
   NormalizedKey,
   ProjectMeta,
   ResolvedMachineAgent,
+  ResolvedSession,
   ThemePalette,
   ViewScope,
 } from "../../src/keep_types.ts";
@@ -111,6 +123,10 @@ const CONTROLS_H = 1 + LAUNCH_BAR_H;
 const ADD_ROW_H = 1 + UI.modalRowH;
 /** Everything around the project rows: card border, search bar with its line, list padding, the add row, controls. */
 const LAUNCH_CHROME_H = 2 + UI.modalBarH + 1 + UI.menuPadY + UI.listEndPad + ADD_ROW_H + CONTROLS_H;
+/** The project list beside the preview of the selected project. */
+const LIST_W = 236;
+/** The preview's head: a large icon with the name and folder. */
+const PREVIEW_HEAD_H = 62;
 /** Band pickers never show fewer rows than this before scrolling, nor more than the max. */
 const PICK_MIN_ROWS = 3;
 const PICK_MAX_ROWS = 10;
@@ -137,6 +153,11 @@ type NewThreadTargetItem = ProjectMeta & {
   memberKeys?: string[];
   remote?: { forge: string; slug: string; url: string } | null;
 };
+
+/** The threads of a project, and how many of them wait for the user or work. */
+type ProjectThreads = { rows: ResolvedSession[]; waiting: number; working: number };
+
+const isDormant = (v: ResolvedSession): boolean => Boolean(v.settled || v.snoozedActive);
 
 export default class KeepNewThread extends View {
   _closed!: boolean;
@@ -182,6 +203,7 @@ export default class KeepNewThread extends View {
   baseInput!: InputState;
   hostInput!: InputState;
   listScroll!: ScrollHandle | null;
+  previewScroll!: ScrollHandle | null;
   agentPopScroll!: ScrollHandle | null;
   /** Row count frozen at first render so filtering never resizes; the window cap is live. */
   private launchNeed = 0;
@@ -206,6 +228,7 @@ export default class KeepNewThread extends View {
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
       this.listScroll = null;
+      this.previewScroll = null;
       this.agentPopScroll = null;
       this.basePopScroll = null;
       this.hostPopScroll = null;
@@ -229,6 +252,7 @@ export default class KeepNewThread extends View {
       });
     }
     this.listScroll = ScrollHandle.new();
+    this.previewScroll = ScrollHandle.new();
     this.agentPopScroll = ScrollHandle.new();
     this.basePopScroll = ScrollHandle.new();
     this.hostPopScroll = ScrollHandle.new();
@@ -349,6 +373,8 @@ export default class KeepNewThread extends View {
     this.hostInput?.release();
     this.listScroll?.release();
     this.listScroll = null;
+    this.previewScroll?.release();
+    this.previewScroll = null;
     this.agentPopScroll?.release();
     this.agentPopScroll = null;
     this.basePopScroll?.release();
@@ -605,7 +631,9 @@ export default class KeepNewThread extends View {
   }
 
   getTargetItems(): NewThreadTargetItem[] {
-    const unified = getUnifiedProjects().filter((up) => !up.isScratch && up.projectId !== SCRATCH_PROJECT_KEY);
+    const all = getUnifiedProjects();
+    const isScratch = (up: UnifiedProject) => up.isScratch || up.projectId === SCRATCH_PROJECT_KEY;
+    const unified = all.filter((up) => !isScratch(up));
     const items: NewThreadTargetItem[] = [
       ...unified.map((up): NewThreadTargetItem => {
         const defB = getDefaultOnlineBinding(up) || up.bindings[0];
@@ -634,7 +662,14 @@ export default class KeepNewThread extends View {
           remote: up.remote,
         };
       }),
-      { key: SCRATCH_PROJECT_KEY, name: "No project", isScratch: true, machine: null, folder: "" },
+      {
+        key: SCRATCH_PROJECT_KEY,
+        name: "No project",
+        isScratch: true,
+        machine: null,
+        folder: "",
+        spaceIds: all.filter(isScratch).flatMap((up) => up.spaceIds),
+      },
     ];
     const q = this.query.trim().toLowerCase();
     if (!q) return items;
@@ -673,6 +708,7 @@ export default class KeepNewThread extends View {
     { skipNotify = false }: { skipNotify?: boolean } = {}
   ): void {
     if (!item || item.key === this.selectedProjKey) return;
+    this.previewScroll?.scroll_to_item(0);
     const prevMachine = this.machine ?? null;
     this.dismissBasePicker();
     this.dismissHostPicker();
@@ -1287,11 +1323,227 @@ export default class KeepNewThread extends View {
     }
   }
 
+  /** Threads by project: what waits for the user first, then the working ones, the recent, and the dormant. */
+  private threadsByProject(c: ThemePalette, items: NewThreadTargetItem[]): Map<string, ProjectThreads> {
+    const owner = new Map<string, string>();
+    for (const it of items) for (const id of it.spaceIds || []) owner.set(id, it.key);
+    const st = getState();
+    const settings = getSettings();
+    const termMap = new Map(terminals().map((x) => [x.address, x]));
+    const agentMap = new Map(agents().map((x) => [x.address, x]));
+    const panesByTab = new Map<string, PaneInfo[]>();
+    for (const p of panes()) {
+      if (!p?.tab) continue;
+      const list = panesByTab.get(p.tab);
+      if (list) list.push(p);
+      else panesByTab.set(p.tab, [p]);
+    }
+    const out = new Map<string, ProjectThreads>();
+    for (const sp of spaces()) {
+      const key = owner.get(sp.id);
+      if (!key) continue;
+      let threads = out.get(key);
+      if (!threads) {
+        threads = { rows: [], waiting: 0, working: 0 };
+        out.set(key, threads);
+      }
+      for (const tab of sp.tabs || []) {
+        if (isTabPendingDeletion(tab.id)) continue;
+        const v = resolveSessionView(
+          tab,
+          sp,
+          lookupSessionView(st.sessions, tab.id),
+          settings,
+          st,
+          panesByTab.get(tab.id) || [],
+          termMap,
+          agentMap,
+          c
+        );
+        if (v.archived) continue;
+        threads.rows.push(v);
+        if (isDormant(v)) continue;
+        if (activeUrgency(v) > 0) threads.waiting++;
+        else if (v.isWorkingNow) threads.working++;
+      }
+    }
+    for (const { rows } of out.values()) {
+      rows.sort(
+        (a, b) =>
+          Number(isDormant(a)) - Number(isDormant(b)) ||
+          activeUrgency(b) - activeUrgency(a) ||
+          Number(b.isWorkingNow) - Number(a.isWorkingNow) ||
+          (Number(b.lastActivityAt) || 0) - (Number(a.lastActivityAt) || 0)
+      );
+    }
+    return out;
+  }
+
+  private itemIcon(c: ThemePalette, item: NewThreadTargetItem, size: number): Element {
+    return renderProjectIcon(item.name, {
+      isScratch: item.isScratch,
+      size,
+      c,
+      showFavicons: getSettings().showRepoFavicons !== false,
+      color: item.color,
+      faviconPath: item.faviconPath,
+      faviconMachine: item.faviconMachine ?? null,
+      icon: item.icon || null,
+      seed: item.repoIdentity || item.key || item.name,
+    });
+  }
+
+  /** The checkout the launcher would use for this project. */
+  private itemBinding(item: NewThreadTargetItem): UnifiedBinding | null {
+    if (item.isScratch || !item.bindings) return null;
+    const selected =
+      item.key === this.selectedProjKey ? item.bindings.find((b) => b.bindingKey === this.selectedBindingKey) : null;
+    return (
+      selected ||
+      getDefaultOnlineBinding({ projectId: item.key, bindings: item.bindings } as any) ||
+      item.bindings[0] ||
+      null
+    );
+  }
+
+  /** The machines of a project; nothing when it is only on this computer. */
+  private itemHost(item: NewThreadTargetItem): string | null {
+    if (item.isScratch) return null;
+    const bindings = item.bindings || [];
+    if (bindings.length > 1) {
+      return formatBindingCountLabel(new Set(bindings.map((b) => b.machine || "__local__")).size, bindings.length);
+    }
+    const machine = this.itemBinding(item)?.machine ?? item.machine;
+    return machine ? formatHostLabel(machine, { namedLocal: false }) : null;
+  }
+
+  private renderProjectRow(c: ThemePalette, item: NewThreadTargetItem, threads: ProjectThreads | undefined): Element {
+    const on = this.selectedProjKey === item.key;
+    const label = item.isScratch ? t("common.noProject") : item.name;
+    const host = this.itemHost(item);
+    return zedListRow(
+      h_flex()
+        .w_full()
+        .flex_none()
+        .h(UI.modalRowH)
+        .px(UI.inset)
+        .gap(8)
+        .items_center()
+        .when(on, (el) => activeRowLook(c, el))
+        .hover((sh) => {
+          if (!on) sh.bg(c.hover);
+        })
+        .child(this.itemIcon(c, item, 14))
+        .child(flexTruncateText(label, { size: UI.fsControl, color: c.fg }))
+        .when(Boolean(host), (el) =>
+          el.child(flexTruncateText(host, { size: UI.fsMeta, color: c.dim, flex: false, maxW: 72 }))
+        )
+        .when(Boolean(threads?.waiting), (el) =>
+          el.child(zedPill(c, { label: String(threads!.waiting), icon: "alert-circle", tone: "blocked", size: "xs" }))
+        )
+        .when(Boolean(threads?.working), (el) =>
+          el.child(renderThreadStatus(c, { icon: "spinner", color: c.working, label: String(threads!.working) }))
+        ),
+      {
+        id: item.isScratch ? "nt-no-project" : `nt-pr-${item.key}`,
+        label,
+        selected: on,
+        onClick: (_e, c2) => this.selectItem(item, c2),
+        onDoubleClick: (_e, c2) => {
+          this.selectItem(item, c2);
+          this.triggerSubmit(c2);
+        },
+      }
+    );
+  }
+
+  /** The selected project and its threads: an existing one opens from here instead of starting another. */
+  private renderPreview(c: ThemePalette, item: NewThreadTargetItem, threads: ProjectThreads | undefined): Element {
+    const rows = threads?.rows ?? [];
+    const binding = this.itemBinding(item);
+    const where = item.isScratch
+      ? t("newThread.scratchPill")
+      : [
+          shortFolder(binding?.folder || item.folder || item.root || "", binding?.machine ?? item.machine ?? null),
+          this.itemHost(item),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+    return v_flex()
+      .id("nt-preview")
+      .flex_1()
+      .min_w(0)
+      .h_full()
+      .child(
+        h_flex()
+          .flex_none()
+          .h(PREVIEW_HEAD_H)
+          .px(UI.inset)
+          .gap(12)
+          .items_center()
+          .child(this.itemIcon(c, item, 32))
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .child(
+                flexTruncateText(item.isScratch ? t("common.noProject") : item.name, {
+                  size: 15,
+                  weight: "semibold",
+                  color: c.fg,
+                  flex: false,
+                })
+              )
+              .child(flexTruncateText(where, { size: UI.fsSub, color: c.muted, flex: false }))
+          )
+      )
+      .when(rows.length === 0, (el) =>
+        el.child(zedEmpty(c, { title: t("projectHome.emptyThreads"), hint: t("projectHome.emptyThreadsHint") }))
+      )
+      .when(rows.length > 0, (el) =>
+        el.child(zedSectionHead(c, { label: t("projectHome.threads"), count: rows.length })).child(
+          zedScrollRegion(v_flex(), "nt-threads", this.previewScroll, {
+            trackScroll: true,
+            bar: "fill",
+            padY: [0, UI.listEndPad],
+            children: rows.map((v) => this.renderThreadRow(c, v)),
+          })
+        )
+      );
+  }
+
+  private renderThreadRow(c: ThemePalette, v: ResolvedSession): Element {
+    const kind = String(v.agentKind || "shell");
+    const title = v.title || t("thread.untitled");
+    return zedListRow(
+      h_flex()
+        .w_full()
+        .flex_none()
+        .h(UI.listRowH)
+        .px(UI.inset)
+        .gap(8)
+        .items_center()
+        .hover((sh) => sh.bg(c.hover))
+        .child(renderAgentIcon(AGENT_DEFS[kind] ? agentMeta(kind, c) : shellAgentDef(c), UI.icon, { c }))
+        .child(flexTruncateText(title, { size: UI.fsControl, color: isDormant(v) ? c.muted : c.fg }))
+        .child(
+          renderThreadRowStatus(c, v, { now: Date.now(), age: formatRelativeAge(v.lastActivityAt), grouped: false })
+        ),
+      {
+        id: `nt-thread-${v.tabId}`,
+        label: title,
+        onClick: () => {
+          safeCloseOverlay(this.liveProps().overlay);
+          selectThread(v.tabId);
+        },
+      }
+    );
+  }
+
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
       this.liveProps();
       const c = C();
-      const showFavicons = getSettings().showRepoFavicons !== false;
       if (this._keepLayoutRequired || !isKeepLayoutActive()) {
         setQaScopeMeta(this._scope, { busy: false });
         return renderKeepLayoutRequiredDialog(c, {
@@ -1315,6 +1567,8 @@ export default class KeepNewThread extends View {
       }
       this.launchHeight = launchDialogHeight(this.launchNeed, UI.dialogMinH, UI.dialogH);
       const noMatches = filtered.length === 0;
+      const threads = this.threadsByProject(c, filtered);
+      const previewed = filtered.find((it) => it.key === this.selectedProjKey) || filtered[0];
       const machineOpts = getMachineOptions();
       const agentBuckets = this.getLauncherAgentBuckets();
       const agentSlots = this.getAgentSlots(agentBuckets);
@@ -1477,131 +1731,56 @@ export default class KeepNewThread extends View {
               )
               .child(div().w_full().flex_none().border_b(1).border_color(c.ruleOnPopover))
               .child(
-                zedScrollRegion(v_flex().bg(c.popover), "nt-list", this.listScroll, {
-                  trackScroll: true,
-                  bar: "fill",
-                  padY: noMatches ? 0 : [UI.menuPadY, UI.listEndPad],
-                  children: [
-                    ...(noMatches ? [zedEmpty(c, { title: t("newThread.noMatches", { q: this.query }) })] : []),
-                    ...filtered.map((item) => {
-                      const on = this.selectedProjKey === item.key;
-                      const rowId = item.isScratch ? "nt-no-project" : `nt-pr-${item.key}`;
-                      const activeItemBinding =
-                        !item.isScratch && item.bindings
-                          ? (on ? item.bindings.find((b) => b.bindingKey === this.selectedBindingKey) : null) ||
-                            getDefaultOnlineBinding({ projectId: item.key, bindings: item.bindings } as any) ||
-                            item.bindings[0]
-                          : null;
-                      const rowMachine = activeItemBinding ? activeItemBinding.machine : item.machine;
-                      const isMultiBindingRow = Boolean(!item.isScratch && item.bindings && item.bindings.length > 1);
-                      const bindingHostsCount = isMultiBindingRow
-                        ? new Set((item.bindings || []).map((b) => b.machine || "__local__")).size
-                        : 1;
-                      const hostLabel = isMultiBindingRow
-                        ? formatBindingCountLabel(bindingHostsCount, item.bindings!.length)
-                        : rowMachine && !item.isScratch
-                          ? formatHostLabel(rowMachine, { namedLocal: false })
-                          : null;
-                      const label = item.isScratch ? t("common.noProject") : item.name;
-
-                      return zedListRow(
-                        h_flex()
-                          .w_full()
-                          .flex_none()
-                          .h(UI.modalRowH)
-                          .relative()
-                          .px(UI.inset)
-                          .when(on, (el) => activeRowLook(c, el))
-                          .items_center()
-                          .justify_between()
-                          .gap(8)
-                          .hover((sh) => {
-                            if (!on) sh.bg(c.hover);
-                          })
-                          .child(
-                            h_flex()
-                              .flex_1()
-                              .min_w(0)
-                              .gap(8)
-                              .items_center()
-                              .child(
-                                renderProjectIcon(item.name, {
-                                  isScratch: item.isScratch,
-                                  size: 14,
-                                  c,
-                                  showFavicons,
-                                  color: item.color,
-                                  faviconPath: item.faviconPath,
-                                  faviconMachine: item.faviconMachine ?? null,
-                                  icon: item.icon || null,
-                                  seed: item.repoIdentity || item.key || item.name,
-                                })
-                              )
-                              .child(
-                                flexTruncateText(label, {
-                                  size: UI.fsControl,
-                                  color: c.fg,
-                                })
-                              )
-                          )
-                          .child(
-                            h_flex()
-                              .flex_none()
-                              .gap(6)
-                              .items_center()
-                              .when(Boolean(hostLabel), (e2) =>
-                                e2.child(
-                                  flexTruncateText(hostLabel, {
-                                    size: UI.fsMeta,
-                                    color: c.dim,
-                                    flex: false,
-                                    maxW: 96,
-                                  })
-                                )
-                              )
-                              .when(item.isScratch, (e2) =>
-                                e2.child(zedPill(c, { label: t("newThread.scratchPill"), size: "xs" }))
-                              )
-                          ),
-                        {
-                          id: rowId,
-                          label,
-                          selected: on,
-                          onClick: (_e, c2) => this.selectItem(item, c2),
-                          onDoubleClick: (_e, c2) => {
-                            this.selectItem(item, c2);
-                            this.triggerSubmit(c2);
-                          },
-                        }
-                      );
-                    }),
-                  ],
-                })
-              )
-              .child(
-                zedInteractive(
-                  h_flex()
-                    .w_full()
-                    .flex_none()
-                    .h(ADD_ROW_H)
-                    .px(UI.inset)
-                    .border_t(1)
-                    .border_color(c.ruleOnPopover)
-                    .items_center()
-                    .gap(8)
-                    .hover((sh) => sh.bg(c.hover))
-                    .child(svg(I("plus")).size(UI.icon).flex_none().text_color(c.muted))
-                    .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("newThread.addProjectRow"))),
-                  {
-                    id: "nt-add-proj-link",
-                    role: "button",
-                    label: t("newThread.addProjectRow"),
-                    onClick: () => {
-                      safeCloseOverlay(this.liveProps().overlay);
-                      openNewProjectDialog({});
-                    },
-                  }
-                )
+                h_flex()
+                  .flex_1()
+                  .min_h(0)
+                  .w_full()
+                  .items_stretch()
+                  .child(
+                    v_flex()
+                      .h_full()
+                      .min_h(0)
+                      .when(noMatches, (el) => el.flex_1())
+                      .when(!noMatches, (el) => el.w(LIST_W).flex_none().border_r(1).border_color(c.ruleOnPopover))
+                      .child(
+                        zedScrollRegion(v_flex().bg(c.popover), "nt-list", this.listScroll, {
+                          trackScroll: true,
+                          bar: "fill",
+                          padY: noMatches ? 0 : [UI.menuPadY, UI.listEndPad],
+                          children: noMatches
+                            ? [zedEmpty(c, { title: t("newThread.noMatches", { q: this.query }) })]
+                            : filtered.map((item) => this.renderProjectRow(c, item, threads.get(item.key))),
+                        })
+                      )
+                      .child(
+                        zedInteractive(
+                          h_flex()
+                            .w_full()
+                            .flex_none()
+                            .h(ADD_ROW_H)
+                            .px(UI.inset)
+                            .border_t(1)
+                            .border_color(c.ruleOnPopover)
+                            .items_center()
+                            .gap(8)
+                            .hover((sh) => sh.bg(c.hover))
+                            .child(svg(I("plus")).size(UI.icon).flex_none().text_color(c.muted))
+                            .child(
+                              div().text_size(UI.fsControl).text_color(c.muted).child(t("newThread.addProjectRow"))
+                            ),
+                          {
+                            id: "nt-add-proj-link",
+                            role: "button",
+                            label: t("newThread.addProjectRow"),
+                            onClick: () => {
+                              safeCloseOverlay(this.liveProps().overlay);
+                              openNewProjectDialog({});
+                            },
+                          }
+                        )
+                      )
+                  )
+                  .when(!noMatches, (el) => el.child(this.renderPreview(c, previewed, threads.get(previewed.key))))
               )
               .when(Boolean(this.error), (el) =>
                 el.child(zedNotice(c, { id: "nt-error", tone: "error", text: this.error! }))

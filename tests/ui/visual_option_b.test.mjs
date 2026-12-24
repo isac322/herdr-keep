@@ -331,25 +331,13 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           view.close?.();
         }
 
-        // 3. keep-new-project checkbox uses 0px corners; scratch pill in keep-new-thread uses rounded(2)
+        // 3. keep-new-project checkbox uses 0px corners
         const { view: npOptBView, cx: npOptBCx } = mountView("keep-new-project", {});
         const npOptBTree = npOptBView.render(npOptBCx);
         const chkRow = findById(npOptBTree, "np-open-tab")?.node;
         const chkBox = nodeChildren(chkRow)?.[0];
         assert.equal(nodeProps(chkBox)?.rounded, 0, "Option B: np-open-tab checkbox uses rounded(0)");
         npOptBView.close?.();
-
-        const { view: ntOptBView, cx: ntOptBCx } = mountView("keep-new-thread", {});
-        const ntOptBTree = ntOptBView.render(ntOptBCx);
-        let scratchPillRounded = null;
-        walkTree(ntOptBTree, (n) => {
-          const txt = collectText(n).join("");
-          if (txt === core.t("newThread.scratchPill") && nodeProps(n)?.rounded === 2) {
-            scratchPillRounded = nodeProps(n).rounded;
-          }
-        });
-        assert.equal(scratchPillRounded, 2, "Option B: keep-new-thread scratch tag uses zedPill rounded(2)");
-        ntOptBView.close?.();
 
         // 4. keep-header state track & winControls use 0px; startRename focuses hdr-rename-wrap with border_b(2)
         const savedWin = host.window;
