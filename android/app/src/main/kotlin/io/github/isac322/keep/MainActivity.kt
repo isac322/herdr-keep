@@ -1,6 +1,8 @@
 package io.github.isac322.keep
 
+import io.github.isac322.keep.core.SessionCommand
 import io.github.isac322.keep.core.ThreadAction
+import io.github.isac322.keep.core.putBack
 import io.github.isac322.keep.core.Shelf
 import android.content.Context
 import android.content.Intent
@@ -150,25 +152,12 @@ class MainActivity : FragmentActivity() {
 }
 
 /**
- * [until] is the deadline of a snooze. [restores] puts a settled or snoozed thread back without asking;
- * any other inverse asks as the action itself does. [reopens]: the thread was open when it was put away.
+ * [back] puts a settled or snoozed thread back without asking; any other inverse asks as the action itself does.
+ * [reopens]: the thread was open when it was put away.
  */
 private data class Undo(
-    val session: Session, val action: ThreadAction, val until: Long? = null,
-    val restores: Boolean = true, val reopens: Boolean = false,
+    val session: Session, val action: ThreadAction, val back: SessionCommand? = null, val reopens: Boolean = false,
 )
-
-/** Returns [s], as it was before it was settled or snoozed by [action], to its shelf. */
-private fun putBack(s: Session, action: ThreadAction): Undo {
-    val until = s.snoozedUntil?.takeIf { s.shelf == Shelf.SNOOZED && it > System.currentTimeMillis() }
-    return when {
-        s.shelf == Shelf.PINNED -> Undo(s, ThreadAction.PIN)
-        s.shelf == Shelf.SETTLED -> Undo(s, ThreadAction.SETTLE)
-        until != null -> Undo(s, ThreadAction.SNOOZE, until)
-        action == ThreadAction.SETTLE -> Undo(s, ThreadAction.UNSETTLE)
-        else -> Undo(s, ThreadAction.WAKE)
-    }
-}
 
 /** How the content of the session area arrives: [shown] goes from 0 to 1. */
 private class Scene(val shown: Animatable<Float, AnimationVector1D>, val slides: Boolean)
@@ -213,8 +202,8 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     LaunchedEffect(selected) { if (selected != null) homeEntered = true }
     // Threads that the daemon agreed to put away, with the last state it reported before that. Until it reports
     // a new one, they still look open, and the way to the next thread must not lead back to them.
-    var putAway by remember { mutableStateOf(emptyMap<String, Session>()) }
-    fun leaving(s: Session) = putAway[s.key].let { it != null && it == s }
+    var putAway by remember { mutableStateOf(emptyMap<String, ULong>()) }
+    fun leaving(s: Session) = putAway[s.key] == s.report
     val homeBuckets = remember(buckets, data, putAway) {
         val left = putAway.keys.filterTo(hashSetOf()) { key -> data.row(key)?.session?.let(::leaving) == true }
         if (left.isEmpty()) buckets else data.buckets(pendingDeletes + left, settings.sidebarThreadSortOrder == "created_at")
@@ -236,11 +225,11 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         val advanced = handled && advance && selected == s.key
         val inverse = when {
             undone -> null
-            handled -> putBack(s, action).copy(reopens = advanced)
-            else -> result.undo?.let { (thread, inverse) -> Undo(thread, inverse, restores = false) }
+            handled -> putBack(s, action, System.currentTimeMillis()).let { Undo(s, it.action, it.command, reopens = advanced) }
+            else -> result.undo?.let { (thread, inverse) -> Undo(thread, inverse) }
         }
         val sessions = app.hub.state.value.sessions
-        if (handled) sessions.firstOrNull { it.key == s.key }?.let { putAway = putAway + (it.key to it) }
+        if (handled) sessions.firstOrNull { it.key == s.key }?.let { putAway = putAway + (it.key to it.report) }
         if (advanced) {
             focus.clearFocus(force = true)
             keyboard?.hide()
@@ -271,12 +260,12 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     LaunchedEffect(undo) {
         val request = undo ?: return@LaunchedEffect
         undo = null
-        if (!request.restores) {
+        if (request.back == null) {
             dispatch(request.session, request.action)
             return@LaunchedEffect
         }
         val from = selected
-        dispatch.restore(request.session, request.action, request.until) { s, action, error ->
+        dispatch.restore(request.session, request.action, request.back) { s, action, error ->
             finished(s, action, error, undone = true)
             if (error == null) {
                 putAway = putAway - s.key

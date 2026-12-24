@@ -1,5 +1,7 @@
 //! What the UI shows, and how it is read from daemon and herdr-core JSON.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use serde_json::{Map, Value};
 
 pub(crate) trait Json {
@@ -206,6 +208,8 @@ pub struct Session {
     /// Stable key across machines: `<core_id>/<tab_id>`.
     pub key: String,
     pub tab_id: String,
+    /// Changes with whatever the daemon says about this thread, and with nothing else.
+    pub report: u64,
     pub core_id: String,
     /// The connection that carries this thread's terminals.
     pub conn_id: String,
@@ -251,7 +255,8 @@ pub struct Session {
     pub handoff_target: Option<String>,
     pub handing_off: bool,
     pub tabs: Vec<ThreadTab>,
-    /// The actions of the thread's menu that change where it is listed or what it says.
+    /// The actions of the thread's menu that change where it is listed or what it says. The first three move it
+    /// between shelves: pin, snooze, settle, or the way back from each.
     pub actions: Vec<ThreadAction>,
     /// Wait for the helpers, or stop waiting for them.
     pub await_action: Option<ThreadAction>,
@@ -430,7 +435,10 @@ pub(crate) fn parse_thread(v: &Value, route: &Route) -> Option<(Thread, TitleSou
         None
     };
     let snapshot_title = snap.text("title");
+    let mut report = DefaultHasher::new();
+    v.hash(&mut report);
     let session = Session {
+        report: report.finish(),
         key: format!("{}/{tab_id}", route.core_id),
         tab_id,
         core_id: route.core_id.into(),
@@ -709,6 +717,25 @@ pub(crate) mod tests {
             None,
             "the thread itself asks"
         );
+    }
+
+    #[test]
+    fn a_report_changes_only_with_what_the_daemon_says() {
+        let report = |machine_name: &str, updated: i64| {
+            let route = Route {
+                core_id: "core",
+                peer_alias: None,
+                conn_id: machine_name,
+                machine_name,
+            };
+            parse_thread(&json!({"id": "t", "updatedAt": updated}), &route)
+                .unwrap()
+                .0
+                .session
+                .report
+        };
+        assert_eq!(report("a", 1), report("b", 1));
+        assert_ne!(report("a", 1), report("a", 2));
     }
 
     #[test]

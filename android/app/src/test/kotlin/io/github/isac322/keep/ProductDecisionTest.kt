@@ -223,6 +223,29 @@ class ProductDecisionTest(qualifiers: String) : KeepAppTest(qualifiers) {
         assertTrue("the title keeps room", title.width > 60 * density)
     }
 
+    @Test
+    fun aLongProjectNameLeavesRoomForTheMachine() {
+        keep.addMachine("a", listOf(thread("one")), project = "a-project-with-quite-a-long-name-".repeat(3))
+        keep.addMachine("b", listOf(thread("two")))
+        openThread()
+        // The lists name machines in one text with the project; only the header has a label of its own.
+        val machine = rule.onNode(hasText("Machine a"), useUnmergedTree = true)
+        machine.assertIsDisplayed()
+        assertTrue("${machine.bounds().width / density}dp", machine.bounds().width >= 40 * density)
+    }
+
+    @Test
+    fun theRailGivesWorkingTheSpaceOfTheShelvesItHides() {
+        assumeTrue(wide)
+        val rest = List(3) { thread("idle$it") } + oneOfEach().takeLast(3)
+        keep.app.store.updateSettings { it.copy(collapsedShelves = emptySet()) }
+        keep.addMachine("a", rest)
+        keep.launch()
+        keep.resizeTo("w875dp-h420dp-320dpi")
+        row("working").assertIsDisplayed()
+        assertTrue(row("working").bounds().height > 30 * density)
+    }
+
     // Guards: S6, S10
     @Test
     fun aSwipeOpensAndClosesTheListFromEveryPlace() {

@@ -371,28 +371,49 @@ internal object DeckKeyBar : KeyBarLayoutSpec {
             if (shown || present) DeckPad(ctx.wide, input(ctx))
         }
     }
+
+    /** The Enter key beside the field. It fills while the field holds text to submit. */
+    @Composable
+    fun Enter(ctx: KeyBarContext, filled: Boolean, onEnter: ((ctrl: Boolean, alt: Boolean) -> Unit)?) {
+        val motion = LocalKeepMotion.current
+        val enabled = onEnter != null
+        val fill by animateColorAsState(if (filled) K.accent else K.raised, motion.snappy(), label = "Enter")
+        val ink by animateColorAsState(if (filled) K.accentFg else if (enabled) K.fg else K.dim, motion.snappy(), label = "Enter icon")
+        val label = stringResource(R.string.kb_key_enter)
+        val state = state(ctx)
+        // The modifiers held when the finger came down count, even if they are let go before it lifts.
+        val pressed = remember(state) { arrayOfNulls<Set<KeyBarModifier>>(1) }
+        Box(
+            Modifier.size(48.dp)
+                .pointerInput(state) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val held = state.keyDown()
+                        pressed[0] = held
+                        try {
+                            do {
+                                val event = awaitPointerEvent(PointerEventPass.Final)
+                            } while (event.changes.any { it.pressed })
+                        } finally {
+                            pressed[0] = null
+                            state.keyUp(held)
+                        }
+                    }
+                }
+                .keepClickable(enabled = enabled, bounded = false, downHaptic = HapticFeedbackType.VirtualKey) {
+                    val held = pressed[0] ?: state.held()
+                    onEnter?.invoke(KeyBarModifier.Ctrl in held, KeyBarModifier.Alt in held)
+                }
+                .semantics { contentDescription = label }
+                .padding(2.dp).clip(KShape.control).background(fill),
+            contentAlignment = Alignment.Center,
+        ) { DeckIcon(Icons.AutoMirrored.Filled.KeyboardReturn, ink, 20.dp) }
+    }
 }
 
 @Composable
 internal fun DeckKeyBarPreview(config: KeyBarConfig, wide: Boolean, modifier: Modifier = Modifier) =
     DeckRow(config, wide, modifier, remember { DeckInput() })
-
-/** The Enter key beside the field. It fills while the field holds text to submit. */
-@Composable
-internal fun DeckEnter(filled: Boolean, onClick: (() -> Unit)?) {
-    val motion = LocalKeepMotion.current
-    val enabled = onClick != null
-    val fill by animateColorAsState(if (filled) K.accent else K.raised, motion.snappy(), label = "Enter")
-    val ink by animateColorAsState(if (filled) K.accentFg else if (enabled) K.fg else K.dim, motion.snappy(), label = "Enter icon")
-    val label = stringResource(R.string.kb_key_enter)
-    Box(
-        Modifier.size(48.dp)
-            .keepClickable(enabled = enabled, bounded = false, downHaptic = HapticFeedbackType.VirtualKey) { onClick?.invoke() }
-            .semantics { contentDescription = label }
-            .padding(2.dp).clip(KShape.control).background(fill),
-        contentAlignment = Alignment.Center,
-    ) { DeckIcon(Icons.AutoMirrored.Filled.KeyboardReturn, ink, 20.dp) }
-}
 
 /** Keys stand for fixed directions, so their icons do not mirror in right-to-left languages. */
 @Composable

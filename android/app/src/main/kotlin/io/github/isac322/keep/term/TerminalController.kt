@@ -507,10 +507,10 @@ class TerminalController(
         return true
     }
 
-    internal fun fieldKey(k: TermKey): Boolean {
+    internal fun fieldKey(k: TermKey, ctrl: Boolean = false, alt: Boolean = false): Boolean {
         val s = liveSession() ?: return false
-        val (ctrl, alt) = takeModifiers()
-        s.sendKey(k, ctrl, alt, false)
+        val (latchedCtrl, latchedAlt) = takeModifiers()
+        s.sendKey(k, ctrl || latchedCtrl, alt || latchedAlt, false)
         return true
     }
 

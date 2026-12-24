@@ -140,13 +140,13 @@ val commands = mutableListOf<SessionCommand>()
 }
 
 /** Reports the threads [sessions] of machine [core] to this state, each with the terminal `<id>-term`. */
-fun MachineState.playThreads(core: String, sessions: List<String>) {
+fun MachineState.playThreads(core: String, sessions: List<String>, project: String = "tool") {
     val views = sessions.associateBy { json.parseToJsonElement(it)["id"].str()!! }
     fun <T> Iterable<T>.array(text: (T) -> String) = joinToString(",", "[", "]", transform = text)
     val tabs = views.keys.array { """{"id":"$it","name":"$it","root":{"id":"$it-pane","content":{"terminal":"$it-term"}}}""" }
     play(
         terminals = views.keys.array { """{"address":"$it-term","cols":80,"rows":24}""" },
-        docs = mapOf(core to """{"spaces":[{"id":"space","name":"tool","folder":"/work/tool","tabs":$tabs}]}"""),
+        docs = mapOf(core to """{"spaces":[{"id":"space","name":"$project","folder":"/work/tool","tabs":$tabs}]}"""),
         keep = """{"local_core_id":"$core","machines":[{"core_id":"$core","sessions":{${
             views.entries.joinToString(",") { (id, view) -> "\"$id\":$view" }
         }}}]}""",
@@ -172,7 +172,7 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
     }
 
     /** Adds an online machine whose daemon reports [sessions]; each thread gets the terminal `<id>-term`. */
-    fun addMachine(core: String, sessions: List<String>) {
+    fun addMachine(core: String, sessions: List<String>, project: String = "tool") {
         val entry = MachineEntry(core, "Machine $core", "$core.test", user = "me", pinnedHostKey = "SHA256:$core")
         val conn = MachineConn(entry, app.store, scope, unlock = { false }, onPinned = {})
         val machine = FakeMachine().also { machines[core] = it }
@@ -180,7 +180,7 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         flow<ConnSnapshot>(conn, "_state").value = ConnSnapshot(
             status = ConnStatus.Online(ConnectInfo("SHA256:$core", false, core, core, "0", emptyList(), KeepdInfo(true, "0", null, false))),
         )
-        conn.reported.playThreads(core, sessions)
+        conn.reported.playThreads(core, sessions, project)
         // The hub leaves a connection it already has alone, so nothing dials.
         val conns = flow<Map<String, MachineConn>>(app.hub, "conns")
         conns.value += entry.id to conn

@@ -133,7 +133,6 @@ import io.github.isac322.keep.term.TerminalDisplay
 import io.github.isac322.keep.term.TerminalRange
 import io.github.isac322.keep.term.isPlainPath
 import io.github.isac322.keep.term.readUpTo
-import io.github.isac322.keep.ui.keybar.DeckEnter
 import io.github.isac322.keep.ui.keybar.DeckFieldPadding
 import io.github.isac322.keep.ui.keybar.DeckKeyBar
 import io.github.isac322.keep.ui.keybar.deckBudget
@@ -671,14 +670,14 @@ private fun SessionInput(
     LaunchedEffect(c) {
         c.lineEpoch.drop(1).collect { reset() }
     }
-    val enter = {
+    val enter = { ctrl: Boolean, alt: Boolean ->
         flush()
-        if (c.fieldKey(TermKey.ENTER)) reset()
+        if (c.fieldKey(TermKey.ENTER, ctrl, alt)) reset()
     }
     val forward = { key: TermKey, event: KeyEvent ->
         flush()
         // Resets the field: the line changed in ways the field cannot mirror.
-        c.key(key, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)
+        c.barKey(key, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed)
     }
     val pickerLease = remember(c) { arrayOfNulls<Any>(1) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
@@ -751,7 +750,7 @@ private fun SessionInput(
                         keyboardType = KeyboardType.Text,
                         imeAction = ImeAction.Send,
                     ),
-                    onKeyboardAction = { enter() },
+                    onKeyboardAction = { enter(false, false) },
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
@@ -763,7 +762,7 @@ private fun SessionInput(
                                 Key.Enter, Key.NumPadEnter -> when {
                                     event.isCtrlPressed || event.isAltPressed -> true.also { forward(TermKey.ENTER, event) }
                                     event.isShiftPressed -> false
-                                    else -> true.also { enter() }
+                                    else -> true.also { enter(false, false) }
                                 }
                                 Key.Backspace -> if (state.text.isEmpty()) true.also { c.fieldKey(TermKey.BACKSPACE) } else false
                                 else -> fieldForwardKey(event.key)?.let { forward(it, event); true } ?: false
@@ -790,8 +789,8 @@ private fun SessionInput(
                     tint = K.muted, width = 48.dp, height = 48.dp, ink = 20.dp)
             }
         }
-        if (deck) DeckEnter(filled = hasMessage && ready, onClick = enter.takeIf { ready })
-        else ChromeButton(Icons.AutoMirrored.Filled.Send, stringResource(R.string.ss_send), enter.takeIf { ready },
+        if (deck) DeckKeyBar.Enter(keyCtx, filled = hasMessage && ready, onEnter = enter.takeIf { ready })
+        else ChromeButton(Icons.AutoMirrored.Filled.Send, stringResource(R.string.ss_send), { enter(false, false) }.takeIf { ready },
             tint = if (hasMessage) K.accentText else K.muted, width = 48.dp, height = 48.dp,
         )
     }

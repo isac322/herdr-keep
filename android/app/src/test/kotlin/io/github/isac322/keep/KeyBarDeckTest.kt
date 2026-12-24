@@ -263,6 +263,38 @@ class KeyBarDeckTest(qualifiers: String) : KeepAppTest(qualifiers) {
     }
 
     @Test
+    fun enterBesideTheFieldTakesTheModifierUnderAnotherFinger() {
+        val terminal = openedThread()
+        val alt = key(R.string.kb_alt).bounds().center
+        val enter = key(R.string.kb_key_enter).bounds().center
+        for (first in 0..1) {
+            rule.onAllNodes(isRoot()).onFirst().performTouchInput {
+                down(0, alt)
+                down(1, enter)
+                up(first)
+                up(1 - first)
+            }
+            keep.settle()
+        }
+        assertEquals(listOf("alt+<ENTER>", "alt+<ENTER>"), terminal.chords)
+        key(R.string.kb_key_enter).tap()
+        assertEquals("nothing stays armed", 2, terminal.chords.size)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun aHardwareKeyUsesUpAnArmedModifier() {
+        val terminal = openedThread()
+        key(R.string.kb_control).tap()
+        field().performKeyInput { pressKey(Key.DirectionLeft) }
+        keep.settle()
+        field().performKeyInput { pressKey(Key.DirectionRight) }
+        keep.settle()
+        assertEquals(listOf("ctrl+<LEFT>"), terminal.chords)
+        assertEquals(listOf("<LEFT>", "<RIGHT>"), terminal.sent)
+    }
+
+    @Test
     fun aKeyInTheChordStripOutlivesTheModifier() {
         val terminal = openedThread()
         val root = rule.onAllNodes(isRoot()).onFirst()

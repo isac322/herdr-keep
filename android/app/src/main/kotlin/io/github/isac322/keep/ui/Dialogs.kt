@@ -2,6 +2,7 @@ package io.github.isac322.keep.ui
 
 import io.github.isac322.keep.core.ThreadAction
 import io.github.isac322.keep.core.customSnooze
+import io.github.isac322.keep.core.snoozeDeadline
 import io.github.isac322.keep.core.SnoozePreset
 import io.github.isac322.keep.core.SessionCommand
 import androidx.compose.foundation.background
@@ -132,13 +133,9 @@ fun SnoozeSheet(
                 }
                 ThreadSheetRow(label, Icons.Default.Alarm,
                     trailing = snoozeTargetLabel(context, option.untilMs, timestampFormat, now, locale)) {
-                    val current = System.currentTimeMillis()
-                    when {
-                        option.afterMinutes != null -> onPick(current + option.afterMinutes * 60_000)
-                        option.untilMs > current -> onPick(option.untilMs)
-                        // The time passed while the sheet was open, and the sheet has already left.
-                        else -> onDismiss()
-                    }
+                    val until = snoozeDeadline(option, System.currentTimeMillis())
+                    // The time may have passed while the sheet was open, and the sheet has already left.
+                    if (until != null) onPick(until) else onDismiss()
                 }
             }
         }
@@ -288,8 +285,8 @@ private class ThreadRequest(val session: Session, val action: ThreadAction, val 
 
 internal class ThreadActions(
     private val request: (Session, ThreadAction, ThreadActionResult?) -> Unit,
-    /** Puts a settled or snoozed thread back: it asks nothing and stops no helper. A snooze needs its deadline. */
-    val restore: (Session, ThreadAction, Long?, ThreadActionResult) -> Unit,
+    /** Puts a settled or snoozed thread back without asking. */
+    val restore: (Session, ThreadAction, SessionCommand, ThreadActionResult) -> Unit,
 ) {
     /** Asks first where the action needs it. [onResult] replaces the shared callback for this request alone. */
     operator fun invoke(s: Session, action: ThreadAction, onResult: ThreadActionResult? = null) = request(s, action, onResult)
@@ -310,7 +307,7 @@ internal fun rememberThreadActions(
     val hub = app.hub
     val inFlight = remember { mutableSetOf<String>() }
     fun latest(s: Session): Session = hub.state.value.sessions.firstOrNull { it.key == s.key } ?: s
-    fun invoke(request: ThreadRequest, until: Long? = null, title: String? = null, kill: Boolean? = null) {
+    fun send(request: ThreadRequest, command: SessionCommand) {
         val s = latest(request.session)
         val action = request.action
         val report = request.onResult ?: { session, done, error -> result(session, done, error) }
@@ -319,24 +316,7 @@ internal fun rememberThreadActions(
         if (action == ThreadAction.DELETE) deleting(s)
         scope.launch {
             try {
-                hub.run(s, when (action) {
-                    ThreadAction.PIN -> SessionCommand.Pin
-                    ThreadAction.UNPIN -> SessionCommand.Unpin
-                    ThreadAction.SNOOZE -> SessionCommand.Snooze(requireNotNull(until))
-                    ThreadAction.WAKE -> SessionCommand.Wake
-                    ThreadAction.SETTLE -> SessionCommand.Settle(kill)
-                    ThreadAction.UNSETTLE -> SessionCommand.Unsettle
-                    ThreadAction.ARCHIVE -> SessionCommand.Archive
-                    ThreadAction.RESTORE -> SessionCommand.Restore
-                    ThreadAction.DELETE -> SessionCommand.Delete
-                    ThreadAction.RENAME -> SessionCommand.Rename(title)
-                    ThreadAction.DISMISS_WOKE -> SessionCommand.DismissWoke
-                    ThreadAction.AWAIT_CHILDREN -> SessionCommand.AwaitChildren(true)
-                    ThreadAction.STOP_AWAITING -> SessionCommand.AwaitChildren(false)
-                    ThreadAction.MARK_READ -> SessionCommand.MarkSeen
-                    ThreadAction.MARK_UNREAD -> SessionCommand.MarkUnread
-                    ThreadAction.UNLOAD -> SessionCommand.Unload
-                })
+                hub.run(s, command)
                 report(s, action, null)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -347,6 +327,26 @@ internal fun rememberThreadActions(
             }
         }
     }
+
+    fun invoke(request: ThreadRequest, until: Long? = null, title: String? = null, kill: Boolean? = null) =
+        send(request, when (request.action) {
+            ThreadAction.PIN -> SessionCommand.Pin
+            ThreadAction.UNPIN -> SessionCommand.Unpin
+            ThreadAction.SNOOZE -> SessionCommand.Snooze(requireNotNull(until))
+            ThreadAction.WAKE -> SessionCommand.Wake
+            ThreadAction.SETTLE -> SessionCommand.Settle(kill)
+            ThreadAction.UNSETTLE -> SessionCommand.Unsettle
+            ThreadAction.ARCHIVE -> SessionCommand.Archive
+            ThreadAction.RESTORE -> SessionCommand.Restore
+            ThreadAction.DELETE -> SessionCommand.Delete
+            ThreadAction.RENAME -> SessionCommand.Rename(title)
+            ThreadAction.DISMISS_WOKE -> SessionCommand.DismissWoke
+            ThreadAction.AWAIT_CHILDREN -> SessionCommand.AwaitChildren(true)
+            ThreadAction.STOP_AWAITING -> SessionCommand.AwaitChildren(false)
+            ThreadAction.MARK_READ -> SessionCommand.MarkSeen
+            ThreadAction.MARK_UNREAD -> SessionCommand.MarkUnread
+            ThreadAction.UNLOAD -> SessionCommand.Unload
+        })
 
     pending?.let { request ->
         val action = request.action
@@ -403,8 +403,8 @@ internal fun rememberThreadActions(
         }
         val request = ThreadRequest(session, action, onResult)
         if (confirm) pending = request else invoke(request)
-    }, restore = { s, action, until, onResult ->
-        invoke(ThreadRequest(s, action, onResult), until = until, kill = if (action == ThreadAction.SETTLE) false else null)
+    }, restore = { s, action, command, onResult ->
+        send(ThreadRequest(s, action, onResult), command)
     })
 }
 

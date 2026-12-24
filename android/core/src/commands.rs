@@ -7,10 +7,10 @@ use serde_json::{Map, Value, json};
 use crate::CoreError;
 use crate::hub::HubView;
 use crate::machine::{Machine, on_rt, on_rt_while_wanted};
-use crate::model::{Json, Session, truth};
+use crate::model::{Json, Session, Shelf, ThreadAction, truth};
 use crate::projects::folder_leaf;
 
-#[derive(uniffi::Enum, Clone, Debug)]
+#[derive(uniffi::Enum, Clone, Debug, PartialEq)]
 pub enum SessionCommand {
     Pin,
     Unpin,
@@ -40,6 +40,35 @@ pub enum SessionCommand {
     KillChild {
         address: String,
     },
+}
+
+/// The way back after a thread was settled or snoozed.
+#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+pub struct PutBack {
+    /// What the user knows the command as.
+    pub action: ThreadAction,
+    pub command: SessionCommand,
+}
+
+/// Returns `s`, as it was before it was settled or snoozed by `action`, to its shelf. It stops no helper.
+#[uniffi::export]
+pub fn put_back(s: Session, action: ThreadAction, now_ms: i64) -> PutBack {
+    let until = s.snoozed_until.filter(|until| *until > now_ms);
+    let (action, command) = match (s.shelf, until) {
+        (Shelf::Pinned, _) => (ThreadAction::Pin, SessionCommand::Pin),
+        (Shelf::Settled, _) => (
+            ThreadAction::Settle,
+            SessionCommand::Settle {
+                kill_children: Some(false),
+            },
+        ),
+        (Shelf::Snoozed, Some(until_ms)) => {
+            (ThreadAction::Snooze, SessionCommand::Snooze { until_ms })
+        }
+        _ if action == ThreadAction::Settle => (ThreadAction::Unsettle, SessionCommand::Unsettle),
+        _ => (ThreadAction::Wake, SessionCommand::Wake),
+    };
+    PutBack { action, command }
 }
 
 impl SessionCommand {
@@ -489,6 +518,38 @@ mod tests {
 
     fn params(s: &Session, command: SessionCommand) -> Value {
         command.request(s, &HubView::default()).1
+    }
+
+    // Guards: W6
+    #[test]
+    fn a_handled_thread_goes_back_to_the_shelf_it_came_from() {
+        let back = |extra: Value, action| {
+            let mut v = json!({"id": "t"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let s = thread(v).session;
+            let back = put_back(s.clone(), action, 100);
+            let (method, params) = back.command.request(&s, &HubView::default());
+            (back.action, method, params)
+        };
+        let (settle, snooze) = (ThreadAction::Settle, ThreadAction::Snooze);
+        let asleep = json!({"shelf": "snoozed", "snoozedUntil": 101});
+        let (action, method, params) = back(asleep, settle);
+        assert_eq!((action, method), (snooze, "session.snooze"));
+        assert_eq!(params.int("until_ms"), Some(101));
+        let (action, method, params) = back(json!({"shelf": "settled"}), snooze);
+        assert_eq!((action, method), (settle, "session.settle"));
+        assert_eq!(params.flag("settled"), Some(true));
+        assert_eq!(params.text("cascade").as_deref(), Some("keep_children"));
+        assert_eq!(
+            back(json!({"shelf": "pinned"}), settle).0,
+            ThreadAction::Pin
+        );
+        assert_eq!(back(json!({}), settle).0, ThreadAction::Unsettle);
+        assert_eq!(back(json!({}), snooze).0, ThreadAction::Wake);
+        let overslept = json!({"shelf": "snoozed", "snoozedUntil": 100});
+        assert_eq!(back(overslept, settle).0, ThreadAction::Unsettle);
     }
 
     #[test]

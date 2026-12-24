@@ -62,6 +62,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
@@ -242,9 +243,11 @@ internal fun InboxScreen(
             val fixed = SidebarToolbarDp.dp.roundToPx() + FooterHeightDp.dp.roundToPx() + if (filter == null) 0 else 44.dp.roundToPx()
             val headers = ShelfHeaderDp.dp.roundToPx() * listOf(showWorking, showSnoozed, showSettled).count { it }
             val shared = shelfSpace(constraints.maxHeight - fixed, headers, list, ListFloorDp.dp.roundToPx())
-            contents.indices.map { shelfLimit(it, contents, shelvesOpen, shared).toDp() }
+            // The rail shows no other shelf than Working, not even its header.
+            val rail = shelfSpace(constraints.maxHeight - fixed, ShelfHeaderDp.dp.roundToPx(), list, ListFloorDp.dp.roundToPx())
+            contents.indices.map { shelfLimit(it, contents, shelvesOpen, shared).toDp() } + minOf(contents[0], rail).toDp()
         }
-        val (workingLimit, snoozedLimit, settledLimitHeight) = shelfTargets.map { target ->
+        val (workingLimit, snoozedLimit, settledLimitHeight, railLimit) = shelfTargets.map { target ->
             if (animateShelves) animateDpAsState(target, motion.spatial(), label = "Shelf limit") else rememberUpdatedState(target)
         }
 
@@ -388,7 +391,9 @@ internal fun InboxScreen(
                     ShelfHeader(label, working.size, workingOpen, !presentation.moving, presentation, animateShelves, first = true,
                         working = true, angle = angle, asking = displayed.asking) { toggleShelf(SidebarShelf.Working, !workingOpen) }
                     ShelfBody(workingOpen, animateShelves) {
-                        ShelfRows(working, workingLimit.value, listState, presentation, workingOpen, rowContent)
+                        ShelfRows(working, {
+                            lerp(railLimit.value, workingLimit.value, smoothstep(0.3f, 0.8f, presentation.fraction))
+                        }, listState, presentation, workingOpen, rowContent)
                     }
                 }
                 if (showSnoozed) {
@@ -399,7 +404,7 @@ internal fun InboxScreen(
                             toggleShelf(SidebarShelf.Snoozed, !snoozedOpen)
                         }
                         ShelfBody(snoozedOpen, animateShelves) {
-                            ShelfRows(snoozed, snoozedLimit.value, listState, presentation, snoozedOpen && atRest, rowContent)
+                            ShelfRows(snoozed, { snoozedLimit.value }, listState, presentation, snoozedOpen && atRest, rowContent)
                         }
                     }
                 }
@@ -413,7 +418,7 @@ internal fun InboxScreen(
                         ShelfBody(settledOpen, animateShelves) {
                             val visible = remember(settled, settledLimit) { settled.take(settledLimit) }
                             val enabled = settledOpen && atRest
-                            ShelfRows(visible, settledLimitHeight.value, listState, presentation, enabled, rowContent) {
+                            ShelfRows(visible, { settledLimitHeight.value }, listState, presentation, enabled, rowContent) {
                                 if (settled.size > settledLimit) item("settled-more") {
                                     val count = minOf(25, settled.size - settledLimit)
                                     ShelfPageButton(pluralStringResource(R.plurals.sb_sidebar_show_more, count, count), enabled) { settledLimit += 25 }
@@ -608,13 +613,16 @@ private fun ScaledShelf(presentation: SidebarPresentation, content: @Composable 
 
 @Composable
 private fun ShelfRows(
-    rows: List<SidebarRow>, limit: Dp, state: LazyListState, presentation: SidebarPresentation, enabled: Boolean,
+    rows: List<SidebarRow>, limit: () -> Dp, state: LazyListState, presentation: SidebarPresentation, enabled: Boolean,
     rowContent: @Composable (SidebarRow, Modifier, Boolean) -> Unit,
     footer: LazyListScope.() -> Unit = {},
 ) {
     val motion = LocalKeepMotion.current
-    LazyColumn(Modifier.fillMaxWidth().heightIn(max = limit)
-        .then(if (enabled) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
+    LazyColumn(Modifier.fillMaxWidth().layout { child, constraints ->
+        // Read here, so that a moving sidebar measures the shelf again without composing it.
+        val rows = child.measure(constraints.copy(minHeight = 0, maxHeight = minOf(constraints.maxHeight, limit().roundToPx())))
+        layout(rows.width, rows.height) { rows.place(0, 0) }
+    }.then(if (enabled) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
         state = state, userScrollEnabled = enabled) {
         items(rows, key = { it.session.key }) { row ->
             rowContent(row, if (presentation.dragging) Modifier else motion.item(this), enabled)

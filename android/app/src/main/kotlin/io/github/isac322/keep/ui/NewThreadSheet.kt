@@ -79,8 +79,7 @@ fun NewThreadSheet(
     // The machine that was shown first stays the target. If it goes offline, only the user picks another one.
     val core = requestedCore ?: routes.firstOrNull()?.coreId
     LaunchedEffect(core) { requestedCore = core }
-    val route = state.cores.firstOrNull { it.available && it.coreId == core && it.connId == initialProject?.connId }
-        ?: routes.firstOrNull { it.coreId == core }
+    val route = routes.firstOrNull { it.coreId == core }
     val machineName = route?.machineName ?: state.cores.firstOrNull { it.coreId == core }?.machineName
         ?: stringResource(R.string.nt_machine)
     val initial = initialProject?.takeIf { it.coreId == core }

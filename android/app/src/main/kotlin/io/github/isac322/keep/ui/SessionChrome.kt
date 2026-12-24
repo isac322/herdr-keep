@@ -38,6 +38,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -141,20 +143,20 @@ internal fun SessionChrome(
                                 Box(Modifier.semantics(mergeDescendants = true) { contentDescription = status }) {
                                     SidebarText(status, mark.wordColor(), 12.sp, Modifier.clearAndSetSemantics {}, weight = FontWeight.Medium)
                                 }
-                                // Without a weight, so that the branch and the machine give way first.
-                                SidebarText(row.projectName, K.fg, 12.sp, weight = FontWeight.Medium)
-                                row.branchName?.let { SidebarText(it, K.muted, 12.sp, Modifier.weight(1f, fill = false)) }
-                                if (machineTag != null) MachineLabel(machineTag, Modifier.weight(1f, fill = false))
+                                HeaderPlace(
+                                    project = { SidebarText(row.projectName, K.fg, 12.sp, weight = FontWeight.Medium) },
+                                    branch = { row.branchName?.let { SidebarText(it, K.muted, 12.sp) } },
+                                    machine = { if (machineTag != null) MachineLabel(machineTag) },
+                                    Modifier.weight(1f),
+                                )
                             }
                         }
                     }
                     if (inlineTabs) Box(Modifier.widthIn(max = tabsWidth)) { tabs() }
-                    val settle = if (s.shelf == Shelf.SETTLED) ThreadAction.UNSETTLE else ThreadAction.SETTLE
+                    val (pin, snooze, settle) = s.actions
                     ChromeButton(settle.icon, stringResource(settle.label), { onAction(settle) }, tint = K.fg,
                         width = 48.dp, height = 48.dp, ink = 20.dp)
                     if (wide) {
-                        val snooze = if (s.shelf == Shelf.SNOOZED) ThreadAction.WAKE else ThreadAction.SNOOZE
-                        val pin = if (s.shelf == Shelf.PINNED) ThreadAction.UNPIN else ThreadAction.PIN
                         ChromeButton(if (s.shelf == Shelf.PINNED) Icons.Filled.PushPin else Icons.Outlined.PushPin,
                             stringResource(pin.label), { onAction(pin) }, width = 48.dp, height = 48.dp)
                         ChromeButton(snooze.icon, stringResource(snooze.label), { onAction(snooze) }, width = 48.dp, height = 48.dp)
@@ -167,6 +169,29 @@ internal fun SessionChrome(
         }
         HeaderEdge(mark)
         if (!online) ConnectionLine(null, connection, onReconnect, onUnlock, onMachines)
+    }
+}
+
+/** The project keeps its name, the machine enough to tell it apart, and the branch takes what is left. */
+@Composable
+private fun HeaderPlace(
+    project: @Composable () -> Unit, branch: @Composable () -> Unit, machine: @Composable () -> Unit, modifier: Modifier = Modifier,
+) = Layout(listOf(project, branch, machine), modifier) { (projects, branches, machines), constraints ->
+    val gap = 6.dp.roundToPx()
+    val loose = constraints.copy(minWidth = 0, minHeight = 0)
+    fun Measurable.fit(room: Int) = measure(loose.copy(maxWidth = room.coerceAtLeast(0)))
+    val kept = machines.firstOrNull()?.let { minOf(it.maxIntrinsicWidth(loose.maxHeight), 64.dp.roundToPx()) + gap } ?: 0
+    val name = projects.single().fit(loose.maxWidth - kept)
+    val tag = machines.firstOrNull()?.fit(loose.maxWidth - name.width - gap)
+    val rest = loose.maxWidth - name.width - gap - (tag?.let { it.width + gap } ?: 0)
+    val head = branches.firstOrNull()?.takeIf { rest >= 32.dp.roundToPx() }?.fit(rest)
+    val height = maxOf(name.height, tag?.height ?: 0, head?.height ?: 0)
+    layout(constraints.maxWidth, height) {
+        var x = 0
+        for (part in listOfNotNull(name, head, tag)) {
+            part.placeRelative(x, (height - part.height) / 2)
+            x += part.width + gap
+        }
     }
 }
 
