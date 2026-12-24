@@ -2,7 +2,7 @@
 """Deterministic SVG-first brand kit generator for herdr-keep (Light + Dark).
 
 Reads `assets/brand/brand.json` and writes the full brand kit under `assets/brand/`
-plus the synchronized Herdr layout preview at `layouts/keep.svg`.
+plus the synchronized Herdr layout preview at `layouts/keep.svg` and the Android app's icons.
 
 Requires `resvg`, `usvg`, and `oxipng` on PATH:
 
@@ -256,6 +256,59 @@ def app_icon_svg(pal: dict, *, mask_safe_scale: float = 1.0) -> str:
         + mark_group(pal, transform=tr)
     )
     return svg_doc(1024, 1024, body, title="herdr-keep icon")
+
+
+ANDROID_RES = REPO / "android" / "app" / "src" / "main" / "res"
+
+
+def android_vector(size: int, viewport: float, body: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        f"<!-- {GEN_NOTE} -->\n"
+        '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
+        '    xmlns:aapt="http://schemas.android.com/aapt"\n'
+        f'    android:width="{size}dp" android:height="{size}dp"\n'
+        f'    android:viewportWidth="{viewport:g}" android:viewportHeight="{viewport:g}">\n'
+        f"{body}\n"
+        "</vector>\n"
+    )
+
+
+def android_mark(pal: dict, viewport: float, *, small: bool = False, mono: str | None = None) -> str:
+    """The mark of mark_group() as Android paths, with its center in the middle of the viewport."""
+
+    def fill(role: str, path: str) -> str:
+        return f'        <path android:fillColor="{mono or pal[role]}" android:pathData="{path}" />'
+
+    paths = [
+        fill("ink", HORN),
+        f'        <path android:strokeColor="{mono or pal["track"]}" android:strokeWidth="{18 if small else 9.68}"'
+        f' android:pathData="{TRACK}" />',
+    ]
+    if not small:
+        paths.append(fill("coil", COIL))
+    for role, cx, cy, radius in BEADS:
+        r = radius * 1.6 if small else radius
+        paths.append(fill(role, f"M{cx - r:.2f} {cy} a{r:.2f} {r:.2f} 0 1 0 {2 * r:.2f} 0 a{r:.2f} {r:.2f} 0 1 0 {-2 * r:.2f} 0 Z"))
+    paths.append(fill("emerald", ARROW))
+    offset = viewport / 2 - 512
+    return "\n".join([f'    <group android:translateX="{offset:g}" android:translateY="{offset:g}">', *paths, "    </group>"])
+
+
+def android_background(pal: dict) -> str:
+    """The ground of app_icon_svg(), sized to the 72 dp of the 108 dp layer that a launcher shows."""
+    body = (
+        '    <path android:pathData="M0 0h108v108h-108z">\n'
+        '        <aapt:attr name="android:fillColor">\n'
+        f'            <gradient android:type="radial" android:centerX="54" android:centerY="54" android:gradientRadius="{72 * 0.54:g}">\n'
+        f'                <item android:offset="0" android:color="{pal["groundHighlight"]}" />\n'
+        f'                <item android:offset="0.47" android:color="{pal["ground"]}" />\n'
+        f'                <item android:offset="1" android:color="{pal["groundEdge"]}" />\n'
+        "            </gradient>\n"
+        "        </aapt:attr>\n"
+        "    </path>"
+    )
+    return android_vector(108, 108, body)
 
 
 FAVICON_TRANSFORM = "translate(512 512) scale(1.12) translate(-512 -512)"
@@ -669,6 +722,14 @@ def main() -> int:
 
     # 7. Synchronized Herdr layout preview (layouts/keep.svg)
     write_text(REPO / "layouts" / "keep.svg", build_layout_preview_svg(dark))
+
+    # 8. Android launcher layers and notification icon. In the 1190-unit viewport the arrow tip
+    # is 28 dp from the center, inside the 33 dp that every launcher mask keeps.
+    drawable = ANDROID_RES / "drawable"
+    write_text(drawable / "ic_launcher_bg.xml", android_background(light))
+    write_text(drawable / "ic_launcher_fg.xml", android_vector(108, 1190, android_mark(light, 1190)))
+    write_text(drawable / "ic_launcher_mono.xml", android_vector(108, 1190, android_mark(light, 1190, mono="#FFFFFF")))
+    write_text(drawable / "ic_stat_keep.xml", android_vector(24, 620, android_mark(light, 620, small=True, mono="#FFFFFF")))
 
     verify_svgs()
     print("Brand kit generated successfully.")

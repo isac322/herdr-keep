@@ -32,6 +32,7 @@ Both themes share the same geometry. The light icon uses median interior colors 
 | `social/` | `readme-banner-{dark,light}.svg` | 1280×320 README header banners (`<picture>`) | Dark / Light |
 | `palette/` | `tokens.json`, `palette.css`, `palette.svg` | Role tokens, CSS vars, and WCAG contrast sheet | Both |
 | `layouts/keep.svg` | Synchronized Herdr Settings → Layouts preview | Embedded dark mini-mark on Option B wireframe | Dark |
+| `android/app/src/main/res/drawable/` | `ic_launcher_{bg,fg,mono}.xml`, `ic_stat_keep.xml` | Android launcher layers, themed icon, and notification icon | Light |
 
 ## Palette (Contrast vs Theme Ground)
 
