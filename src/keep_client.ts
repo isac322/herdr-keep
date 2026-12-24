@@ -861,15 +861,15 @@ export class KeepClient {
         const drop = (): void => {
           const idx = this._connectWaiters.indexOf(waiter);
           if (idx >= 0) this._connectWaiters.splice(idx, 1);
+          if (this._connectingGen === this._gen && this._connectWaiters.length === 0) {
+            this._connectingGen = null;
+            this._notifyPendingWaiters();
+          }
         };
         waiter.cancelTimer = scheduleSafeTimer(
           timeoutMs,
           () => {
             drop();
-            if (this._connectingGen === this._gen && this._connectWaiters.length === 0) {
-              this._connectingGen = null;
-              this._notifyPendingWaiters();
-            }
             reject(new KeepClientError("timeout", `Daemon connect timed out after ${timeoutMs}ms`));
           },
           {

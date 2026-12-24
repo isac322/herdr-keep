@@ -9526,6 +9526,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       stuck._startLifecycle = () => {};
       await assert.rejects(stuck.connect({ timeoutMs: 10 }), (err) => err.code === "cancelled");
       assert.equal(stuck._connectWaiters.length, 0, "a cancelled wait leaves the queue");
+      assert.equal(stuck._connectingGen, null, "and the next connect starts over instead of joining it");
       await stuck.disconnect();
     }
 
