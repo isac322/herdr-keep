@@ -1857,6 +1857,8 @@ export default class KeepProjectHome extends View {
                   h: UI.inputH,
                   flush: true,
                   flex: true,
+                  // The page is `canvas`, which in dark is also the fill of a field.
+                  onChrome: c.isDark,
                   leading: inputLabel(),
                   inputPadX: 10,
                   // Always reserved, so typing never changes the field's width.
