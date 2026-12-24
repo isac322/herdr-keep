@@ -139,6 +139,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         assert.equal(blinks(), true, "blinks while the request is still queued");
         u.view.hoveredRow = tabId;
         assert.equal(blinks(), true, "stays visible under the pointer");
+        const action = tabId === "tb3" ? "ra-unstl-tb3" : "ra-stl-tb1";
+        assert.ok(u.drv.findById(u.row(tabId), action).node, "hover actions stay available");
         u.view.hoveredRow = null;
 
         u.drop(tabId);
@@ -167,6 +169,26 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(nodeProps(moonOf(u.row("tb1"))).loop);
       u.host.shared.set("keep.rpcActions", []);
       assert.equal(moonOf(u.row("tb1")), null);
+    } finally {
+      u.view.close();
+    }
+  });
+
+  test("Number keys count the row of an unloading thread", () => {
+    const u = seedUnload();
+    try {
+      const before = u.rows().map((id) => id.slice("th-item-".length));
+      const at = before.indexOf("tb1");
+      assert.ok(at >= 0 && at + 1 < before.length);
+      queueUnload(u, "tb1");
+      u.drop("tb1");
+      u.rows();
+      const selected = () => u.host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id);
+      u.host.runs.length = 0;
+      u.core.runNavigationCommand(`select_thread_${at + 2}`);
+      assert.deepEqual(selected(), [before[at + 1]], "the next row keeps its number");
+      u.core.runNavigationCommand(`select_thread_${at + 1}`);
+      assert.deepEqual(selected(), [before[at + 1]], "a missing tab is not selected");
     } finally {
       u.view.close();
     }

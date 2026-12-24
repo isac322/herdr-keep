@@ -14215,8 +14215,11 @@ export function runNavigationCommand(cmd: string, cx: KeepCx | null = null): boo
     const index = Number(nth[2]) - 1;
     if (nth[1] === "tab") threadTopTabs()[index]?.open();
     else {
-      const id = navigableThreadIds("shown")[index];
-      if (id) selectThread(id);
+      const open = navigableThreadIds("shown");
+      // Number keys count the rows on screen, including one whose tab is missing while it unloads.
+      const rows = isSidebarHidden() ? open : (shared(THREAD_ORDER_KEY) as ThreadOrder | null)?.shown || [];
+      const id = rows[index];
+      if (id && open.includes(id)) selectThread(id);
     }
   }
   return true;

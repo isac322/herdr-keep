@@ -2311,6 +2311,9 @@ export default class KeepSidebar extends View {
           ? h_flex().gap(4).items_center().child(this.moonIcon(c, item)).child(ageEl)
           : ageEl;
     }
+    if (rightSlot && dormant && isHov && unloading && !fullShelf) {
+      rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
+    }
     if (!isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
       buildSlimHoverSlot();
