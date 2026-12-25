@@ -725,9 +725,13 @@ con.close()
       active: i === 0,
     });
     space.tabs.push(tab);
-    panes.push(pane);
-    // An unloaded thread keeps its tab but has no terminal.
-    if (!(withSnapshots && i % 2 === 0)) mockCore.state.terminals.set(terminal.address, terminal);
+    if (withSnapshots && i % 2 === 0) {
+      // An unloaded thread shows the dormant card; any other content makes the daemon rewrite the document.
+      tab.root.content = { mod: "keep-dormant", props: { tabId: tab.id } };
+    } else {
+      panes.push(pane);
+      mockCore.state.terminals.set(terminal.address, terminal);
+    }
   }
   mockCore.pushDocValue(spaces, panes);
 }
