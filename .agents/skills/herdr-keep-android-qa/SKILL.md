@@ -150,7 +150,7 @@ KEEP_SMOKE_HOST=127.0.0.1 KEEP_SMOKE_PORT=$port KEEP_SMOKE_KEY=$key \
 3. Tap **Review host key**, compare the fingerprint with `stack.sh fingerprint`, then tap **Trust and connect**.
 4. Run `device.sh finger` whenever the unlock prompt opens. It opens only while the key is locked, so it can come before step 3, after it, or not at all. **Settings → Machines** then shows the machine online.
 5. Tap **Allow notifications** on that page.
-6. Create a thread: **New thread**, Scratch, Shell, Start. `stack.sh run hc ls` shows its address, such as `t1`.
+6. Create a thread: **New thread**, **No project**, **Shell**. `stack.sh run hc ls` shows its address, such as `t1`.
 
 **Fake agent**, for the working, approval and done states. Save it as `$KEEP_QA_DIR/home/fake-agent.sh` and start it with `stack.sh run hc send t1 'sh ~/fake-agent.sh'`:
 

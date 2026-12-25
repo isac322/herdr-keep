@@ -1,6 +1,7 @@
 package io.github.isac322.keep.data
 
 import android.net.ConnectivityManager
+import android.os.SystemClock
 import android.util.Log
 import io.github.isac322.keep.core.CoreException
 import io.github.isac322.keep.core.CoreRoute
@@ -13,6 +14,9 @@ import io.github.isac322.keep.core.Project
 import io.github.isac322.keep.core.ProjectFavicon
 import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.core.SessionCommand
+import io.github.isac322.keep.core.StartedThread
+import io.github.isac322.keep.core.Starts
+import io.github.isac322.keep.core.canTakeBack
 import io.github.isac322.keep.core.defaultAgents
 import io.github.isac322.keep.core.deriveHub
 import io.github.isac322.keep.ui.BiometricGate
@@ -36,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 data class MachineView(
     val entry: MachineEntry,
@@ -63,6 +68,9 @@ internal data class KeySwitchState(
     val pending: Set<String> = emptySet(),
     val issues: Map<String, KeySwitchIssue> = emptyMap(),
 )
+
+/** Deleting a thread right after its start. */
+internal class StartCancel(val key: String, val done: Boolean, val error: Exception? = null)
 
 /** All machine connections, merged into one session list. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -254,12 +262,60 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
     suspend fun newThread(connId: String, thread: NewThread): String =
         (conn(connId) ?: throw HubMachineUnavailable()).use { it.newThread(thread) }
 
+    // The offer to take a start back, and taking it back, outlive the activity.
+    internal val started = MutableStateFlow<StartedThread?>(null)
+    internal val startCancel = MutableStateFlow<StartCancel?>(null)
+
+    /** What is remembered of the starts, and how one is taken back. */
+    private val starts by lazy { Starts(store.settings.value.coreLaunches) }
+
+    internal suspend fun startThread(connId: String, thread: NewThread, from: String?): StartedThread {
+        val tab = newThread(connId, thread)
+        val start = starts.started(thread, tab, from, now = System.currentTimeMillis(), clock = SystemClock.elapsedRealtime())
+        saveLaunches()
+        started.value = start
+        return start
+    }
+
+    internal fun canCancel(start: StartedThread) = canTakeBack(start, SystemClock.elapsedRealtime())
+
+    internal fun cancelStart(start: StartedThread) {
+        startCancel.value = StartCancel(start.key, done = false)
+        starts.takeBack(start)
+        saveLaunches()
+        scope.launch {
+            val error = try {
+                on(start.coreId) { it.deleteThread(start.coreId, start.tabId) }
+                null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                failure
+            }
+            starts.takenBack(start, deleted = error == null)
+            saveLaunches()
+            startCancel.value = StartCancel(start.key, done = true, error)
+        }
+    }
+
+    /** The thread itself does not depend on this, so a full disk must not look like a failed start. */
+    private fun saveLaunches() {
+        try {
+            store.updateSettings { it.withLaunches(starts.launches()) }
+        } catch (e: IOException) {
+            Log.w("KeepHub", "Cannot save what a thread was started with: ${e.message}")
+        }
+    }
+
+    /** What [probeAgents] last found on each core, to show while it asks again. */
+    internal val agents = ConcurrentHashMap<String, List<String>>()
+
     /** The agents a new thread can run on this core. */
     suspend fun probeAgents(connId: String, coreId: String): List<String> = try {
-        conn(connId)?.use { it.probeAgents(coreId) }
+        conn(connId)?.use { it.probeAgents(coreId) }?.also { agents[coreId] = it }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: IllegalStateException) {
         null // It went offline.
-    } ?: defaultAgents()
+    } ?: agents[coreId] ?: defaultAgents()
 }

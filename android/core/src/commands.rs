@@ -160,7 +160,7 @@ pub struct NewThread {
     pub folder: String,
     pub project_name: Option<String>,
     pub agent: String,
-    /// Blank lets the daemon name it.
+    /// Used by `Worktree` alone. Blank lets the daemon name it.
     pub branch: String,
 }
 
@@ -314,7 +314,7 @@ impl Machine {
             ThreadMode::Local => params["worktree_mode"] = json!("local"),
             ThreadMode::Scratch => {}
         }
-        if !new.branch.trim().is_empty() {
+        if new.mode == ThreadMode::Worktree && !new.branch.trim().is_empty() {
             params["branch_name"] = json!(new.branch.trim());
         }
         let prep = {
@@ -489,6 +489,16 @@ impl Machine {
     /// the daemon picks it up. Returns the new tab's id.
     pub async fn new_thread(self: Arc<Self>, new: NewThread) -> Result<String, CoreError> {
         on_rt_while_wanted(async move { self.create_thread(new).await }).await
+    }
+
+    /// Delete a thread by its id, also before the daemon has reported it.
+    pub async fn delete_thread(
+        self: Arc<Self>,
+        core_id: String,
+        tab_id: String,
+    ) -> Result<(), CoreError> {
+        let params = json!({"target_core": core_id, "tab_id": tab_id});
+        on_rt(async move { self.keep("session.delete", params).await.map(drop) }).await
     }
 
     /// Save a file next to a terminal's machine and return its path there.

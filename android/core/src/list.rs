@@ -58,8 +58,8 @@ pub struct ThreadBuckets {
 
 #[derive(uniffi::Object)]
 pub struct ThreadList {
-    view: Arc<HubView>,
-    catalog: Catalog,
+    pub(crate) view: Arc<HubView>,
+    pub(crate) catalog: Catalog,
     /// Parallel to `view.threads`.
     rows: Vec<ThreadRow>,
 }

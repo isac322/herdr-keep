@@ -78,7 +78,7 @@ internal fun InboxScreen(
     app: KeepApp, state: HubState, data: ThreadListData, buckets: SidebarBuckets, assets: SidebarAssets,
     settings: Settings, machineTags: MachineTags, presentation: SidebarPresentation, selected: String?, wide: Boolean,
     requestSearch: Int, onExpanded: (Boolean) -> Unit,
-    onOpen: (Session) -> Unit, onActions: (Session) -> Unit, onNewThread: (Project?) -> Unit,
+    onOpen: (Session) -> Unit, onActions: (Session) -> Unit, onNewThread: (NewThreadAt?) -> Unit,
     onMachines: () -> Unit, onSettings: () -> Unit, onArchived: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -96,7 +96,6 @@ internal fun InboxScreen(
     var handledSearch by rememberSaveable { mutableIntStateOf(0) }
     var projectHomeKey by rememberSaveable { mutableStateOf<String?>(null) }
     var projectMenuKey by remember { mutableStateOf<String?>(null) }
-    var choosingBinding by rememberSaveable { mutableStateOf(false) }
     var addingProject by rememberSaveable { mutableStateOf(false) }
     var renameProject by remember { mutableStateOf<Project?>(null) }
     var result by remember { mutableStateOf<SidebarResult?>(null) }
@@ -159,14 +158,12 @@ internal fun InboxScreen(
             s.copy(collapsedShelves = if (open) s.collapsedShelves - key else s.collapsedShelves + key)
         }
     }
-    fun showProject(project: UnifiedProject, choosing: Boolean = false) {
-        choosingBinding = choosing
+    fun showProject(project: UnifiedProject) {
         projectHomeKey = project.key
     }
     fun launchProject(project: UnifiedProject) {
-        val choices = project.bindings.filter { it.coreId in activeCores && (it.isScratch || it.folder.isNotBlank()) }
-        if (choices.size == 1 || project.isScratch && choices.isNotEmpty()) onNewThread(choices.first())
-        else showProject(project, choosing = true)
+        val startable = project.bindings.any { it.coreId in activeCores && (it.isScratch || it.folder.isNotBlank()) }
+        if (startable) onNewThread(NewThreadAt(project.key)) else showProject(project)
     }
     fun focusSearch() {
         requester.requestFocus()
@@ -474,9 +471,9 @@ internal fun InboxScreen(
         result = SidebarResult(resources.getString(R.string.sb_project_added, name))
     }
     projects.firstOrNull { it.key == projectHomeKey }?.let { project ->
-        ProjectHomeSheet(project, choosingBinding, wording, activeCores, onDismiss = { projectHomeKey = null }, onLaunch = { binding ->
+        ProjectHomeSheet(project, wording, activeCores, onDismiss = { projectHomeKey = null }, onLaunch = { binding ->
             projectHomeKey = null
-            onNewThread(binding)
+            onNewThread(NewThreadAt(project.key, binding.coreId, binding.folder))
         }, onFilter = { projectHomeKey = null; setFilter(project) }, onMachines = {
             projectHomeKey = null
             onMachines()
@@ -719,7 +716,6 @@ internal fun SidebarResultStrip(result: SidebarResult, onDismiss: () -> Unit, on
 @Composable
 private fun ProjectHomeSheet(
     project: UnifiedProject,
-    forLaunch: Boolean,
     wording: ListWording,
     activeCores: Set<String>,
     onDismiss: () -> Unit,
@@ -730,14 +726,12 @@ private fun ProjectHomeSheet(
     val name = wording.projectName(project)
     ThreadSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
-            Text(stringResource(if (forLaunch) R.string.sb_new_thread_in else R.string.sb_project_home_named, name),
+            Text(stringResource(R.string.sb_project_home_named, name),
                 color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
             project.remoteSlug?.let { SidebarText(it, K.muted, 13.sp, Modifier.padding(top = 4.dp)) }
             Spacer(Modifier.height(12.dp))
-            if (!forLaunch) {
-                KButton(stringResource(R.string.sb_filter), onFilter, icon = Icons.Default.FilterList)
-                Spacer(Modifier.height(12.dp))
-            }
+            KButton(stringResource(R.string.sb_filter), onFilter, icon = Icons.Default.FilterList)
+            Spacer(Modifier.height(12.dp))
             for (binding in project.bindings) {
                 val online = binding.coreId in activeCores
                 Divider()

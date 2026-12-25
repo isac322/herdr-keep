@@ -14,6 +14,7 @@ mod hc;
 mod hub;
 mod keepd;
 mod keys;
+mod launch;
 mod lines;
 mod list;
 mod machine;
@@ -21,6 +22,7 @@ mod model;
 mod projects;
 mod snooze;
 mod ssh;
+mod starts;
 mod state;
 mod term;
 mod titles;
@@ -31,6 +33,10 @@ pub use commands::{FolderEntry, FolderPage, NewThread, SessionCommand, ThreadMod
 pub use hub::{
     Alert, AlertKind, AlertTracker, CoreRoute, HubCounts, HubView, MachineInput, MachineName,
     derive_hub, machine_color_indices,
+};
+pub use launch::{
+    Launch, LaunchPlace, LaunchSpot, LaunchStart, LaunchTarget, LaunchTargets, launch_agent,
+    launch_match, launch_spot,
 };
 pub use list::{ListWording, ThreadBuckets, ThreadList, ThreadRow};
 pub use machine::{
@@ -45,6 +51,7 @@ pub use projects::{
     project_grouping, same_folder,
 };
 pub use snooze::{SnoozePreset, custom_snooze};
+pub use starts::{StartedThread, Starts, can_take_back};
 pub use state::{GridSize, MachineState, StateListener};
 pub use term::{
     TermFrame, TermKey, TermLine, TermRun, TermTheme, TerminalEnd, TerminalListener,

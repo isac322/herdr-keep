@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::launch::{Spot, spot};
 use crate::model::{GitInfo, Shelf, Thread, fold_case, utf16};
 
 pub(crate) const SCRATCH_PROJECT_KEY: &str = "__no_project__";
@@ -337,8 +338,18 @@ impl<'a> Bindings<'a> {
 pub(crate) struct Catalog {
     pub projects: Vec<UnifiedProject>,
     pub key_by_session: HashMap<String, String>,
+    /// The folder of the project that a thread belongs to, not that of its worktree.
+    pub spot_by_session: HashMap<String, Spot>,
     /// Keys a project had before it was grouped, for saved filters.
     pub aliases: HashMap<String, String>,
+}
+
+impl Catalog {
+    /// The key a project has now, given one it had before; None when it is gone.
+    pub(crate) fn current<'a>(&'a self, key: &'a String) -> Option<&'a String> {
+        let key = self.aliases.get(key).unwrap_or(key);
+        self.projects.iter().map(|p| &p.key).find(|k| *k == key)
+    }
 }
 
 #[derive(Default)]
@@ -405,6 +416,8 @@ pub(crate) fn build_catalog(
         catalog
             .key_by_session
             .insert(t.session.key.clone(), id.clone());
+        let at = spot(&c.binding.core_id, &c.binding.folder);
+        catalog.spot_by_session.insert(t.session.key.clone(), at);
         let last = match t.session.last_activity_at {
             0 => t.updated_at,
             at => at,

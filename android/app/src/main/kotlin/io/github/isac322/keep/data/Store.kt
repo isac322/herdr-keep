@@ -5,6 +5,8 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import io.github.isac322.keep.core.CoreException
+import io.github.isac322.keep.core.Launch
+import io.github.isac322.keep.core.ThreadMode
 import java.io.File
 import java.io.IOException
 import java.security.KeyStore
@@ -24,6 +26,10 @@ data class MachineEntry(
     val user: String,
     val pinnedHostKey: String? = null,
 )
+
+/** The core's `Launch`, as it is saved. */
+@Serializable
+data class SavedLaunch(val coreId: String, val folder: String, val agent: String, val mode: ThreadMode, val startedAt: Long = 0)
 
 enum class FitMode { Phone, Desktop }
 
@@ -73,7 +79,14 @@ data class Settings(
     val keyPadOpen: Boolean = false,
     /** Palette overrides keyed by herdr-core identity, independent of the SSH connection. */
     val machineColors: Map<String, Int> = emptyMap(),
+    /** What new threads were started with, for each project folder on each machine. The core keeps this list. */
+    val launches: List<SavedLaunch> = emptyList(),
 )
+
+internal val Settings.coreLaunches get() = launches.map { Launch(it.coreId, it.folder, it.agent, it.mode, it.startedAt) }
+
+internal fun Settings.withLaunches(launches: List<Launch>): Settings =
+    copy(launches = launches.map { SavedLaunch(it.coreId, it.folder, it.agent, it.mode, it.startedAt) })
 
 /** Whether a machine may still accept the pre-upgrade key, whichever key the last login used. */
 @Serializable

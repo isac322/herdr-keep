@@ -411,17 +411,17 @@ internal fun rememberThreadActions(
 /** Mutually exclusive controls which wrap rather than compress their labels. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun <T> Segmented(options: List<Pair<T, String>>, selected: T, enabled: Boolean = true, onSelect: (T) -> Unit) {
+internal fun <T> Segmented(options: List<Pair<T, String>>, selected: T, enabled: (T) -> Boolean, onSelect: (T) -> Unit) {
     FlowRow(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((v, label) in options) {
             val sel = v == selected
             Row(Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).clip(KShape.control).background(if (sel) K.selected else K.input)
                 .border(1.dp, if (sel) K.ring else K.border, KShape.control)
-                .selectable(sel, enabled = enabled, role = Role.RadioButton) { onSelect(v) }
+                .selectable(sel, enabled = enabled(v), role = Role.RadioButton) { onSelect(v) }
                 .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(label, color = if (sel) K.fg else K.muted, fontSize = 14.sp,
+                Text(label, color = if (sel) K.fg else if (enabled(v)) K.muted else K.dim, fontSize = 14.sp,
                     fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal)
                 if (sel) Icon(Icons.Default.Check, null, tint = K.ring, modifier = Modifier.size(18.dp))
             }

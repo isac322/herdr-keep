@@ -65,6 +65,16 @@ private val BackShift = 48.dp
 /** Moves the sheet away, then runs the action. */
 internal val LocalExitSheet = compositionLocalOf<(() -> Unit) -> Unit> { { it() } }
 
+/** The height that a sheet has, without the keyboard. */
+internal enum class SheetRoom {
+    /** Title and footer scroll with the content. */
+    Short,
+    Medium,
+    Tall,
+}
+
+internal val LocalSheetRoom = compositionLocalOf { SheetRoom.Tall }
+
 /** Where a sheet is: how much of it is still hidden, and how far a finger has pulled it down. Read it while drawing. */
 private class SheetPosition(hidden: Boolean, private val scope: CoroutineScope) {
     val hidden = Animatable(if (hidden) 1f else 0f)
@@ -98,12 +108,14 @@ private class SheetPosition(hidden: Boolean, private val scope: CoroutineScope) 
     }
 }
 
+/** [fill]: the sheet takes the whole height, and [content] scrolls by itself unless [LocalSheetRoom] is short. */
 @Composable
 internal fun ThreadSheet(
     onDismiss: () -> Unit,
     title: String? = null,
     dismissible: Boolean = true,
     form: Boolean = false,
+    fill: Boolean = false,
     footer: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -168,11 +180,20 @@ internal fun ThreadSheet(
                 val room = maxHeight
                 val covered = WindowInsets.safeDrawing
                 // On a short screen a pinned title and footer would leave no room for the text between them.
-                val pinned by remember(room, density, covered) {
-                    derivedStateOf { room - with(density) { covered.getBottom(density).toDp() } >= 360.dp }
+                val sheetRoom by remember(room, density, covered, fill) {
+                    derivedStateOf {
+                        val free = room - with(density) { covered.getBottom(density).toDp() }
+                        when {
+                            free < (if (fill) 420.dp else 360.dp) -> SheetRoom.Short
+                            free < 600.dp -> SheetRoom.Medium
+                            else -> SheetRoom.Tall
+                        }
+                    }
                 }
+                val pinned = sheetRoom != SheetRoom.Short
                 val header: @Composable () -> Unit = {
-                    if (title != null) Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 4.dp),
+                    // As tall as the close button, which leaves while a request runs.
+                    if (title != null) Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 4.dp).heightIn(min = 48.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Text(title, color = K.fg, fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold,
                             maxLines = 3, overflow = TextOverflow.Ellipsis,
@@ -226,9 +247,10 @@ internal fun ThreadSheet(
                         }
                         if (pinned) header()
                     }
-                    CompositionLocalProvider(LocalExitSheet provides exitThen) {
-                        Column(Modifier.weight(1f, fill = false).nestedScroll(pullFromContent).verticalScroll(scroll)
-                            .padding(bottom = 8.dp)) {
+                    CompositionLocalProvider(LocalExitSheet provides exitThen, LocalSheetRoom provides sheetRoom) {
+                        val ownScroll = fill && pinned
+                        Column(Modifier.weight(1f, fill = ownScroll).nestedScroll(pullFromContent)
+                            .then(if (ownScroll) Modifier else Modifier.verticalScroll(scroll).padding(bottom = 8.dp))) {
                             if (!pinned) header()
                             content()
                             if (footer != null && !pinned) {
@@ -238,7 +260,7 @@ internal fun ThreadSheet(
                         if (footer != null && pinned) {
                             val line = K.border
                             Box(Modifier.fillMaxWidth().drawBehind {
-                                if (scroll.canScrollForward) drawRect(line, size = size.copy(height = 1.dp.toPx()))
+                                if (ownScroll || scroll.canScrollForward) drawRect(line, size = size.copy(height = 1.dp.toPx()))
                             }.padding(horizontal = 16.dp, vertical = 8.dp)) { footer() }
                         }
                     }
