@@ -1,10 +1,11 @@
 name: Rerun unacquired jobs
 
 # GitHub cancels a job after about 15 minutes when it has no free runner, mostly for macOS.
-# That leaves CI red although no test ran. Run such jobs again; leave real failures alone.
+# That leaves CI red although no test ran, or a pushed tag without a release.
+# Run such jobs again; leave real failures alone.
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, "Release herdr-keepd & Client Bundle"]
     types: [completed]
 
 permissions: {}
