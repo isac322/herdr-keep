@@ -194,6 +194,24 @@ def check_android_version_line() -> None:
             fail(f"{workflow} must release tags {pattern} only, found {tags}")
 
 
+def check_rerun_workflow_names() -> None:
+    """GitHub ignores an unknown name here, so a renamed workflow would silently lose its reruns."""
+    workflows = ROOT / ".github/workflows"
+    listed = re.search(r"(?m)^    workflows: \[(.+)\]$", (workflows / "rerun-unacquired.yml").read_text())
+    names = [n.strip().strip('"') for n in listed.group(1).split(",")] if listed else []
+    for workflow in ("ci.yml", "release.yml"):
+        name = re.search(r"(?m)^name: (.+)$", (workflows / workflow).read_text()).group(1)
+        if name not in names:
+            fail(f"rerun-unacquired.yml must list {workflow} as {name!r}, found {names}")
+
+
+def check_readme_installer_flags() -> None:
+    readme = (ROOT / "README.md").read_text()
+    for flag in re.findall(r'add_argument\(\s*"(--[a-z-]+)"', (ROOT / "scripts/install.py").read_text()):
+        if not re.search(rf"(?m)^- `{flag}[ `]", readme):
+            fail(f"README.md: Installer Flags must list {flag}")
+
+
 IGNORED_CLASS = re.compile(r"(?m)^\s*@Ignore\b.*\n(?:\s*@.*\n)*\s*(?:\w+ )*class ")
 GUARD_TAG = re.compile(r"(?m)^[ \t]*(?://|#) Guards:(.*)\n((?:[ \t]*(?://|@|#).*\n)*)([^\n]*)")
 
@@ -289,6 +307,8 @@ def main() -> None:
     check_versions_and_mods()
     check_settings_parity()
     check_flake_fileset()
+    check_rerun_workflow_names()
+    check_readme_installer_flags()
     check_android_version_line()
     check_android_guards()
     check_android_shared_core()
