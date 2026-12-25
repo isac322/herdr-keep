@@ -554,7 +554,36 @@ function analyzeSpansJsonl(jsonlPath) {
   };
 }
 
+/** One tab as herdr-core stores it: the tab, its only pane and that pane's terminal. */
+function coreTab({ tabId, spaceId, folder, title, agent, termId, active }) {
+  const paneId = `pane-${tabId}`;
+  return {
+    tab: {
+      id: tabId,
+      name: "",
+      named: false,
+      active,
+      settled: false,
+      root: { id: paneId, type: "block", content: { terminal: termId } },
+    },
+    pane: {
+      id: paneId,
+      type: "pane",
+      tab: tabId,
+      space: spaceId,
+      terminal: termId,
+      cwd: folder,
+      program: agent,
+      title,
+      status: "idle",
+    },
+    terminal: { address: termId, status: "idle", turn: 1, title, program: agent, cwd: folder, agent, labels: {} },
+  };
+}
+
+/** Seeds the stopped daemon's database and the same tabs in the core: the daemon deletes sessions without a tab. */
 async function seedPreloadedState(
+  mockCore,
   dbPath,
   {
     numThreads = 60,
@@ -587,8 +616,8 @@ for i in range(cfg["numProjects"]):
 preview = json.dumps([f"output line {j}: running task step {j}" for j in range(14)])
 for i in range(cfg["numThreads"]):
     tid = f"tab-seed-{i:03d}"
-    sp = f"sp-{i % 10}"
-    folder = repos[i % len(repos)] if repos else f"/tmp/proj-{i % max(1, cfg['numProjects'])}"
+    sp = f"sp-{i % len(repos)}"
+    folder = repos[i % len(repos)]
     unloaded = 1 if (cfg["withSnapshots"] and i % 2 == 0) else 0
     unloaded_at = now if unloaded else None
     cur.execute("""INSERT OR REPLACE INTO sessions(
@@ -619,8 +648,8 @@ for i in range(cfg["numPr"]):
 for i in range(cfg["numEvents"]):
     idx = i % max(1, cfg["numThreads"])
     tid = f"tab-seed-{idx:03d}"
-    sp = f"sp-{idx % 10}"
-    folder = repos[idx % len(repos)] if repos else f"/tmp/proj-{idx % max(1, cfg['numProjects'])}"
+    sp = f"sp-{idx % len(repos)}"
+    folder = repos[idx % len(repos)]
     row = {
         "id": tid,
         "spaceId": sp,
@@ -675,6 +704,32 @@ con.close()
     dbPath,
     payload,
   ]);
+
+  const spaces = repoDirs.map((folder, i) => ({
+    id: `sp-${i}`,
+    name: path.basename(folder),
+    folder,
+    active: i === 0,
+    tabs: [],
+  }));
+  const panes = [];
+  for (let i = 0; i < numThreads; i++) {
+    const space = spaces[i % spaces.length];
+    const { tab, pane, terminal } = coreTab({
+      tabId: `tab-seed-${String(i).padStart(3, "0")}`,
+      spaceId: space.id,
+      folder: space.folder,
+      title: `Seeded Thread ${i}`,
+      agent: "claude",
+      termId: `term://seed-${i}`,
+      active: i === 0,
+    });
+    space.tabs.push(tab);
+    panes.push(pane);
+    // An unloaded thread keeps its tab but has no terminal.
+    if (!(withSnapshots && i % 2 === 0)) mockCore.state.terminals.set(terminal.address, terminal);
+  }
+  mockCore.pushDocValue(spaces, panes);
 }
 
 async function runWithIsolatedDaemon(name, fn) {
@@ -752,12 +807,18 @@ async function runWithIsolatedDaemon(name, fn) {
 async function scenarioS1() {
   return runWithIsolatedDaemon("s1", async (ctx) => {
     const repos = createGitRepos(ctx.reposDir, 12, { dirtyHalf: true });
-    await ctx.startCore({ coreId: "core-bench-s1", machines: [] });
+    const mockCore = await ctx.startCore({ coreId: "core-bench-s1", machines: [] });
 
     // First boot to create schema & seed DB, then restart with clean OTel log
     const boot1 = await ctx.startDaemon({ enableOtel: false });
     await ctx.stopDaemon();
-    await seedPreloadedState(boot1.dbPath, { numThreads: 40, numProjects: 12, numGit: 12, numPr: 12, repoDirs: repos });
+    await seedPreloadedState(mockCore, boot1.dbPath, {
+      numThreads: 40,
+      numProjects: 12,
+      numGit: 12,
+      numPr: 12,
+      repoDirs: repos,
+    });
 
     const { wsCfg, sockPath, dbPath } = await ctx.startDaemon({ enableOtel: true });
 
@@ -846,11 +907,11 @@ async function scenarioS2() {
   return runWithIsolatedDaemon("s2", async (ctx) => {
     const repos = createGitRepos(ctx.reposDir, 12, { dirtyHalf: true });
     createLargeFsFixture(ctx.largeDir, 1500, 120);
-    await ctx.startCore({ coreId: "core-bench-s2", machines: [] });
+    const mockCore = await ctx.startCore({ coreId: "core-bench-s2", machines: [] });
 
     const boot1 = await ctx.startDaemon({ enableOtel: false });
     await ctx.stopDaemon();
-    await seedPreloadedState(boot1.dbPath, {
+    await seedPreloadedState(mockCore, boot1.dbPath, {
       numThreads: 60,
       numProjects: 20,
       numGit: 12,
@@ -947,37 +1008,18 @@ async function scenarioS3() {
       const tabs = [];
       for (let t = 0; t < 5; t++) {
         const tabId = `tab-s3-${r}-${t}`;
-        const paneId = `pane-s3-${r}-${t}`;
-        const termId = `term://s3-${r}-${t}`;
-        tabs.push({
-          id: tabId,
-          name: "",
-          named: false,
-          active: r === 0 && t === 0,
-          settled: false,
-          root: { id: paneId, type: "block", content: { terminal: termId } },
-        });
-        panes.push({
-          id: paneId,
-          type: "pane",
-          tab: tabId,
-          space: spId,
-          terminal: termId,
-          cwd: repos[r],
-          program: t % 2 === 0 ? "claude" : "codex",
+        const { tab, pane, terminal } = coreTab({
+          tabId,
+          spaceId: spId,
+          folder: repos[r],
           title: `Work ${r}-${t}`,
-          status: "idle",
-        });
-        terminals.push({
-          address: termId,
-          status: "idle",
-          turn: 1,
-          title: `Work ${r}-${t}`,
-          program: t % 2 === 0 ? "claude" : "codex",
-          cwd: repos[r],
           agent: t % 2 === 0 ? "claude" : "codex",
-          labels: {},
+          termId: `term://s3-${r}-${t}`,
+          active: r === 0 && t === 0,
         });
+        tabs.push(tab);
+        panes.push(pane);
+        terminals.push(terminal);
       }
       spaces.push({ id: spId, name: `Repo ${r}`, folder: repos[r], active: r === 0, tabs });
     }
@@ -1097,11 +1139,11 @@ async function scenarioS3() {
 async function scenarioS4() {
   return runWithIsolatedDaemon("s4", async (ctx) => {
     const repos = createGitRepos(ctx.reposDir, 15, { dirtyHalf: true });
-    await ctx.startCore({ coreId: "core-bench-s4", machines: [] });
+    const mockCore = await ctx.startCore({ coreId: "core-bench-s4", machines: [] });
 
     const boot1 = await ctx.startDaemon({ enableOtel: false });
     await ctx.stopDaemon();
-    await seedPreloadedState(boot1.dbPath, {
+    await seedPreloadedState(mockCore, boot1.dbPath, {
       numThreads: 120,
       numProjects: 30,
       numGit: 30,
