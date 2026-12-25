@@ -131,10 +131,27 @@ impl Starts {
     pub fn taken_back(&self, start: &StartedThread, deleted: bool) {
         let mut log = self.log();
         if let Some(at) = log.taking_back.iter().position(|s| s.key == start.key) {
-            let start = log.taking_back.remove(at);
-            if !deleted {
-                put(&mut log.launches, start.launch);
+            let kept = log.taking_back.remove(at).launch;
+            if deleted {
+                return;
             }
+            let Log {
+                launches,
+                last,
+                taking_back,
+            } = &mut *log;
+            // Taking back a later start at this place leads here now.
+            for later in last.iter_mut().chain(taking_back) {
+                let l = &later.launch;
+                let before = later.before.as_ref().map(|b| b.started_at);
+                if spot(&l.core_id, &l.folder) == spot(&kept.core_id, &kept.folder)
+                    && l.started_at > kept.started_at
+                    && before.is_none_or(|b| b < kept.started_at)
+                {
+                    later.before = Some(kept.clone());
+                }
+            }
+            put(launches, kept);
         }
     }
 }
@@ -209,17 +226,28 @@ mod tests {
     // Guards: W9
     #[test]
     fn a_start_during_a_slow_deletion_never_restores_the_one_taken_back() {
-        for deleted in [true, false] {
+        // A thread that could not be deleted still runs, whenever that turns out.
+        for (deleted, early, left) in [
+            (true, true, "/a pi"),
+            (true, false, "/a pi"),
+            (false, true, "/a codex"),
+            (false, false, "/a codex"),
+        ] {
             let starts = Starts::new(vec![]);
             start(&starts, "/a", "pi", 1);
             let first = start(&starts, "/a", "codex", 2);
             starts.take_back(&first);
             let second = start(&starts, "/a", "claude", 3);
-            starts.taken_back(&first, deleted);
-            assert_eq!(shown(&starts), ["/a claude"], "the later start stays");
+            if early {
+                starts.taken_back(&first, deleted);
+                assert_eq!(shown(&starts), ["/a claude"], "the later start stays");
+            }
             starts.take_back(&second);
+            if !early {
+                starts.taken_back(&first, deleted);
+            }
             starts.taken_back(&second, true);
-            assert_eq!(shown(&starts), ["/a pi"]);
+            assert_eq!(shown(&starts), [left]);
         }
     }
 
