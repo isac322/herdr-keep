@@ -14,6 +14,7 @@ mod hc;
 mod hub;
 mod keepd;
 mod keys;
+mod launch;
 mod lines;
 mod list;
 mod machine;
@@ -31,6 +32,10 @@ pub use commands::{FolderEntry, FolderPage, NewThread, SessionCommand, ThreadMod
 pub use hub::{
     Alert, AlertKind, AlertTracker, CoreRoute, HubCounts, HubView, MachineInput, MachineName,
     derive_hub, machine_color_indices,
+};
+pub use launch::{
+    Launch, LaunchPlace, LaunchSpot, LaunchStart, LaunchTarget, LaunchTargets, launch_agent,
+    launch_match, launch_spot, remember_launch, undo_launch,
 };
 pub use list::{ListWording, ThreadBuckets, ThreadList, ThreadRow};
 pub use machine::{

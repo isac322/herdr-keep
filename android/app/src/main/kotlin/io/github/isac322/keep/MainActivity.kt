@@ -74,7 +74,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import io.github.isac322.keep.data.ConnStatus
-import io.github.isac322.keep.core.Project
 import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.ui.EmphasizedAccelerate
@@ -170,7 +169,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     var settingsCategory by rememberSaveable { mutableStateOf<SettingsCategory?>(null) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var newThread by remember { mutableStateOf(false) }
-    var newThreadProject by remember { mutableStateOf<Project?>(null) }
+    var newThreadAt by remember { mutableStateOf<NewThreadAt?>(null) }
     var listSearch by rememberSaveable { mutableIntStateOf(0) }
     var pendingDeletes by remember { mutableStateOf(emptySet<String>()) }
     var actionKey by rememberSaveable { mutableStateOf<String?>(null) }
@@ -184,6 +183,8 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val toast: (String) -> Unit = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
     val startingThread = stringResource(R.string.ss_starting_thread)
     val undoLabel = stringResource(R.string.sb_undo)
+    val cancelLabel = stringResource(R.string.sb_cancel)
+    val deletedLabel = stringResource(R.string.sb_deleted)
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val motion = LocalKeepMotion.current
@@ -191,8 +192,10 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val assets = rememberSidebarAssets()
     val data = rememberThreadListData(state, settings)
     val machineTags = rememberMachineTags(state, settings)
-    val buckets = remember(data, pendingDeletes, settings.sidebarThreadSortOrder) {
-        data.buckets(pendingDeletes, settings.sidebarThreadSortOrder == "created_at")
+    val startCancel by app.hub.startCancel.collectAsState()
+    val hidden = remember(pendingDeletes, startCancel) { pendingDeletes + setOfNotNull(startCancel?.key) }
+    val buckets = remember(data, hidden, settings.sidebarThreadSortOrder) {
+        data.buckets(hidden, settings.sidebarThreadSortOrder == "created_at")
     }
     val available = remember(state.cores) { state.cores.filter { it.available }.mapTo(hashSetOf()) { it.coreId } }
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -206,7 +209,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     fun leaving(s: Session) = putAway[s.key] == s.report
     val homeBuckets = remember(buckets, data, putAway) {
         val left = putAway.keys.filterTo(hashSetOf()) { key -> data.row(key)?.session?.let(::leaving) == true }
-        if (left.isEmpty()) buckets else data.buckets(pendingDeletes + left, settings.sidebarThreadSortOrder == "created_at")
+        if (left.isEmpty()) buckets else data.buckets(hidden + left, settings.sidebarThreadSortOrder == "created_at")
     }
     val waitingNow by rememberUpdatedState(buckets.waiting)
     // The thread that took the place of a handled one.
@@ -273,6 +276,31 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                 if (request.reopens && selected == from) openRequest.value = s.key
             }
         }
+    }
+    val started by app.hub.started.collectAsState()
+    LaunchedEffect(started) {
+        val start = started ?: return@LaunchedEffect
+        snackbar.currentSnackbarData?.dismiss()
+        val response = snackbar.showSnackbar(
+            startingThread, actionLabel = cancelLabel, withDismissAction = true, duration = SnackbarDuration.Long,
+        )
+        if (response == SnackbarResult.ActionPerformed) {
+            if (pendingOpen == start.key) pendingOpen = null
+            // Unless the user has gone elsewhere meanwhile.
+            if (selected == start.key) {
+                selected = null
+                openRequest.value = start.from
+            }
+            app.hub.cancelStart(start)
+        }
+        app.hub.started.compareAndSet(start, null)
+    }
+    LaunchedEffect(startCancel) {
+        val cancel = startCancel?.takeIf { it.done } ?: return@LaunchedEffect
+        if (cancel.error == null) pendingDeletes = pendingDeletes + cancel.key
+        app.hub.startCancel.compareAndSet(cancel, null)
+        toast(if (cancel.error == null) deletedLabel
+            else sidebarError(context, ThreadAction.DELETE.label, cancel.error).message)
     }
     LaunchedEffect(state.sessions) {
         if (pendingDeletes.isNotEmpty()) {
@@ -363,9 +391,9 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                     alpha = scene.shown.value
                     if (scene.slides) translationX = (1f - scene.shown.value) * slide
                 }
-                fun newThread(project: Project? = null) {
+                fun newThread(at: NewThreadAt? = null) {
                     if (machines.isEmpty()) openSettings(SettingsCategory.Machines)
-                    else { newThreadProject = project; newThread = true }
+                    else { newThreadAt = at; newThread = true }
                 }
                 fun openActions(s: Session, fromList: Boolean) {
                     focus.clearFocus(force = true)
@@ -519,16 +547,18 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     }
 
     if (newThread && !settingsOpen && machines.isNotEmpty()) {
-        NewThreadSheet(
-            app, initialProject = newThreadProject,
-            onMachines = { newThread = false; newThreadProject = null; openSettings(SettingsCategory.Machines) },
-            onDismiss = { newThread = false; newThreadProject = null },
-        ) { _, core, tab ->
+        val close = {
             newThread = false
-            newThreadProject = null
-            pendingOpen = "$core/$tab"
-            toast(startingThread)
+            newThreadAt = null
+        }
+        NewThreadSheet(
+            app, state, data, settings, machineTags, assets, at = newThreadAt, open = selected, hidden = hidden,
+            onMachines = { close(); openSettings(SettingsCategory.Machines) },
+            onOpen = { close(); openRequest.value = it },
+            onDismiss = close,
+        ) { key ->
+            close()
+            pendingOpen = key
         }
     }
 }
-

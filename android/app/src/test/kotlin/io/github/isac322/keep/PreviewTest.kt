@@ -56,8 +56,11 @@ class PreviewTest(private val variant: String?) {
         RuntimeEnvironment.setFontScale(fontScale.toFloat())
         keep = KeepAppHarness(rule)
         keep.app.store.updateSettings { it.copy(appearance = theme) }
-        keep.addMachine("mac", threads)
-        keep.addMachine("server", listOf(thread("deploy", "Watch the staging deploy", ""","lastActivityAt":${minutesAgo(40)}""")))
+        keep.addMachine("mac", threads, facts = projectFacts(
+            listOf("tool", "nix-config", "blog", "dotfiles", "homelab", "design-system", "sdk-python", "sdk-typescript", "client/a/site", "client/b/site").map { "/work/$it" }))
+        keep.machines.getValue("mac").agents = listOf("claude", "codex", "pi", "opencode", "shell")
+        keep.addMachine("server", listOf(thread("deploy", "Watch the staging deploy", ""","lastActivityAt":${minutesAgo(40)}""")),
+            facts = projectFacts(listOf("tool", "api-server", "web-dashboard").map { "/work/$it" }))
         keep.launch()
 
         val dir = File("build/preview/$variant").apply { mkdirs() }

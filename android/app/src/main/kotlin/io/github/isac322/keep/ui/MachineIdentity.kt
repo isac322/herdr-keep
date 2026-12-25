@@ -39,7 +39,8 @@ internal fun MachineLabel(tag: MachineTag, modifier: Modifier = Modifier) {
 
 @Stable
 class MachineTags(val enabled: Boolean, private val byCore: Map<String, MachineTag>) {
-    fun of(session: Session): MachineTag? = if (enabled) byCore[session.coreId] else null
+    fun of(session: Session): MachineTag? = of(session.coreId)
+    fun of(coreId: String): MachineTag? = if (enabled) byCore[coreId] else null
 }
 
 internal data class MachineSwatch(@StringRes val label: Int, val light: Color, val dark: Color) {

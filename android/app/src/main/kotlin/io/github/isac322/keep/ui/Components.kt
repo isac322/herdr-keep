@@ -282,7 +282,7 @@ fun SectionHeader(text: String, count: Int? = null, trailing: @Composable RowSco
     }
 }
 
-/** Input on the Keep input background with a label. */
+/** Input on the Keep input background with a label. Without [showLabel] only a screen reader names it. */
 @Composable
 fun KField(
     state: TextFieldState,
@@ -292,11 +292,13 @@ fun KField(
     keyboard: KeyboardType = KeyboardType.Text,
     mono: Boolean = false,
     invalid: Boolean = false,
+    showLabel: Boolean = true,
+    leading: ImageVector? = null,
     inputTransformation: InputTransformation? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     androidx.compose.foundation.layout.Column(modifier) {
-        Text(label, color = if (focused) K.accentText else K.muted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 4.dp))
+        if (showLabel) Text(label, color = if (focused) K.accentText else K.muted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 4.dp))
         BasicTextField(
             state = state,
             lineLimits = TextFieldLineLimits.SingleLine,
@@ -313,9 +315,12 @@ fun KField(
                 .padding(horizontal = 12.dp, vertical = 12.dp)
                 .semantics { contentDescription = label },
             decorator = { inner ->
-                Box {
-                    if (state.text.isEmpty()) Text(placeholder, color = K.dim, fontSize = 15.sp)
-                    inner()
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (leading != null) Icon(leading, null, tint = K.muted, modifier = Modifier.size(20.dp))
+                    Box(Modifier.weight(1f)) {
+                        if (state.text.isEmpty()) Text(placeholder, color = K.dim, fontSize = 15.sp)
+                        inner()
+                    }
                 }
             },
         )

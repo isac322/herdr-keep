@@ -2,6 +2,9 @@ package io.github.isac322.keep.ui.sidebar
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import io.github.isac322.keep.core.Launch
+import io.github.isac322.keep.core.LaunchStart
+import io.github.isac322.keep.core.LaunchTargets
 import io.github.isac322.keep.core.ListWording
 import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.core.Shelf
@@ -55,6 +58,13 @@ internal class ThreadListData(state: HubState, grouping: String, wording: ListWo
             b.focusCount,
         )
     }
+
+    /** Where a new thread can start; see the core's `launch_targets`. */
+    fun launchTargets(launches: List<Launch>, recent: List<String>): LaunchTargets = list.launchTargets(launches, recent)
+
+    fun launchStart(launches: List<Launch>, open: String?): LaunchStart = list.launchStart(launches, open)
+
+    fun searchProjects(query: String): List<String> = list.searchProjects(query)
 
     fun search(query: String, sortByCreated: Boolean): List<SidebarRow> = rows(list.search(query, sortByCreated))
 

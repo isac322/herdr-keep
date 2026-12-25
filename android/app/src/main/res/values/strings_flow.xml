@@ -24,9 +24,6 @@
     <string name="flow_machine_connect">Connect machine</string>
     <string name="flow_machine_retry_help">Check that your phone can reach the machine and that the public key is installed for this SSH user.</string>
     <string name="flow_machine_retry">Retry connection</string>
-    <string name="flow_thread_no_projects">Add a project folder on this machine, or choose Scratch to start without one.</string>
-    <string name="flow_thread_choose_project">Choose a project to continue.</string>
-    <string name="flow_thread_scratch_hint">Start a thread without a project.</string>
     <string name="flow_thread_offline">This machine went offline. Reconnect it and try again.</string>
     <string name="flow_thread_prepare">Couldn’t prepare the folder. Check the project and branch, then try again.</string>
     <string name="flow_thread_folder">The machine didn’t return a folder. Check the project path and try again.</string>

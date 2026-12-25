@@ -17,6 +17,7 @@ import io.github.isac322.keep.core.HubView
 import io.github.isac322.keep.core.KeepdInfo
 import io.github.isac322.keep.core.Machine
 import io.github.isac322.keep.core.MachineState
+import io.github.isac322.keep.core.NewThread
 import io.github.isac322.keep.core.NoHandle
 import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.core.SessionCommand
@@ -103,7 +104,12 @@ class FakeTerminal(first: GridSizeArgs, private val word: String = "word", priva
 class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
     val attached = mutableListOf<FakeTerminal>()
 
-val commands = mutableListOf<SessionCommand>()
+    val commands = mutableListOf<SessionCommand>()
+    val started = mutableListOf<NewThread>()
+
+    /** Holds the end of every start back until it completes. A failure it completes with is the answer. */
+    var startGate: CompletableDeferred<Unit>? = null
+    var agents = defaultAgents()
     /** Holds the end of every command back until it completes. */
     var commandGate: CompletableDeferred<Unit>? = null
 
@@ -134,20 +140,41 @@ val commands = mutableListOf<SessionCommand>()
     }
     override suspend fun preview(coreId: String, tabId: String) = emptyList<String>()
     override suspend fun readFavicon(coreId: String, path: String): ByteArray? = null
-    override suspend fun probeAgents(coreId: String) = defaultAgents()
+    override suspend fun probeAgents(coreId: String) = agents
+    val deleted = mutableListOf<String>()
+
+    /** Holds a deletion back until it completes. A failure it completes with is the answer. */
+    var deleteGate: CompletableDeferred<Unit>? = null
+    override suspend fun deleteThread(coreId: String, tabId: String) {
+        deleted += tabId
+        deleteGate?.await()
+    }
+    override suspend fun newThread(new: NewThread): String {
+        started += new
+        startGate?.await()
+        return "new"
+    }
     override suspend fun listFolders(coreId: String, path: String, query: String, offset: Int) =
-        FolderPage(path, emptyList(), false)
+        FolderPage("/work/fresh", emptyList(), false)
+    override suspend fun addProject(coreId: String, folder: String) = true
 }
 
+/** Facts of herdr-keepd about project folders that are repositories; those of one name are one repository. */
+fun projectFacts(folders: List<String>, now: Long = System.currentTimeMillis()) = """"projects":{${
+    folders.withIndex().joinToString(",") { (i, f) -> """"$f":{"key":"$f","folder":"$f","updatedAt":${now - i * 7_200_000L}}""" }
+}},"git_cache":{${
+    folders.joinToString(",") { """"$it":{"root":"$it","isGit":true,"repoIdentity":"test/${it.substringAfterLast('/')}"}""" }
+}},"""
+
 /** Reports the threads [sessions] of machine [core] to this state, each with the terminal `<id>-term`. */
-fun MachineState.playThreads(core: String, sessions: List<String>, project: String = "tool") {
+fun MachineState.playThreads(core: String, sessions: List<String>, project: String = "tool", facts: String = "") {
     val views = sessions.associateBy { json.parseToJsonElement(it)["id"].str()!! }
     fun <T> Iterable<T>.array(text: (T) -> String) = joinToString(",", "[", "]", transform = text)
     val tabs = views.keys.array { """{"id":"$it","name":"$it","root":{"id":"$it-pane","content":{"terminal":"$it-term"}}}""" }
     play(
         terminals = views.keys.array { """{"address":"$it-term","cols":80,"rows":24}""" },
         docs = mapOf(core to """{"spaces":[{"id":"space","name":"$project","folder":"/work/tool","tabs":$tabs}]}"""),
-        keep = """{"local_core_id":"$core","machines":[{"core_id":"$core","sessions":{${
+        keep = """{"local_core_id":"$core","machines":[{"core_id":"$core",$facts"sessions":{${
             views.entries.joinToString(",") { (id, view) -> "\"$id\":$view" }
         }}}]}""",
     )
@@ -172,7 +199,7 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
     }
 
     /** Adds an online machine whose daemon reports [sessions]; each thread gets the terminal `<id>-term`. */
-    fun addMachine(core: String, sessions: List<String>, project: String = "tool") {
+    fun addMachine(core: String, sessions: List<String>, project: String = "tool", facts: String = "") {
         val entry = MachineEntry(core, "Machine $core", "$core.test", user = "me", pinnedHostKey = "SHA256:$core")
         val conn = MachineConn(entry, app.store, scope, unlock = { false }, onPinned = {})
         val machine = FakeMachine().also { machines[core] = it }
@@ -180,7 +207,7 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         flow<ConnSnapshot>(conn, "_state").value = ConnSnapshot(
             status = ConnStatus.Online(ConnectInfo("SHA256:$core", false, core, core, "0", emptyList(), KeepdInfo(true, "0", null, false))),
         )
-        conn.reported.playThreads(core, sessions, project)
+        conn.reported.playThreads(core, sessions, project, facts)
         // The hub leaves a connection it already has alone, so nothing dials.
         val conns = flow<Map<String, MachineConn>>(app.hub, "conns")
         conns.value += entry.id to conn
@@ -206,8 +233,8 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
     }
 
     /** The daemon reports a new state of the threads on [core]. */
-    fun update(core: String, sessions: List<String>) {
-        checkNotNull(app.hub.conn(core)).reported.playThreads(core, sessions)
+    fun update(core: String, sessions: List<String>, facts: String = "") {
+        checkNotNull(app.hub.conn(core)).reported.playThreads(core, sessions, facts = facts)
     }
 
     fun launch() {

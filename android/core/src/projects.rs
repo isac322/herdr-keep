@@ -341,6 +341,14 @@ pub(crate) struct Catalog {
     pub aliases: HashMap<String, String>,
 }
 
+impl Catalog {
+    /// The key a project has now, given one it had before; None when it is gone.
+    pub(crate) fn current<'a>(&'a self, key: &'a String) -> Option<&'a String> {
+        let key = self.aliases.get(key).unwrap_or(key);
+        self.projects.iter().map(|p| &p.key).find(|k| *k == key)
+    }
+}
+
 #[derive(Default)]
 struct Groups<'a> {
     list: Vec<(String, Vec<Candidate<'a>>)>,

@@ -74,6 +74,7 @@ The daemon owns thread state. The app never keeps its own version of it.
 | L5 | Motion explains a change of place or state: sidebar, shelves, sheets, row moves. Every touch gives immediate feedback. Decorative motion is out. | Review |
 | L6 | The tone is dense and calm, like a code editor rather than a chat app. Color marks state, never decoration. | Review |
 | L7 | The app offers the client settings of desktop Keep that make sense on a phone. Settings of `herdr-keepd` itself stay on the desktop. | Review |
+| L8 | A new thread starts in one sheet: search or choose a project above, and tap an agent below, which starts it at once. Run location, machine and branch stay behind one button, and the open threads of the project are in reach. Every project remembers the machine used last, and every project folder on every machine remembers its own agent and run location. The branch is not remembered. | Test |
 
 ### Connection and alerts
 
@@ -97,6 +98,8 @@ The daemon owns thread state. The app never keeps its own version of it.
 | W6 | Settling or snoozing the open thread from its own header or menu opens the next thread that needs you, or the focus home when none is left. Undo puts the thread back on the shelf it came from and returns to it. A failed action, or the menu of a row in the list, leaves the open thread in place. | Moving threads between states is the main job of the app (section 1), and the next one should not need a search. |
 | W7 | While no thread is open, the session area is the focus home: the threads that need you in the order of S1, including working threads whose helper asks, then up to three recent unsettled threads. A thread whose helper asks opens at that helper. Without a live machine it shows the connection state and calls the rest the last known state. It is the empty state, not a screen or tab of its own. | What waits is visible as soon as the app opens (I2). A separate Inbox screen stays rejected (section 5). |
 | W8 | An open shelf is as tall as its threads. When space runs out, the list above keeps its rows or 35% of the space (at least 168dp), and the open shelves share the rest: a short one takes only what it needs. | No free space is wasted, and what needs you stays in view. The shelves follow the same sharing rule as on desktop. |
+| W9 | After a start, *Cancel* deletes the new thread without asking, restores what was remembered before, and returns to the thread that was open. What happens to its worktree follows the cleanup rules of the machine, as for every deleted thread. | One tap starts a thread (L8), so a wrong tap must be cheap. |
+| W10 | The sheet opens at the project and machine of the open thread, else at the last start, else at the project used last. A place without a remembered start takes the agent of its latest thread, else of the last start anywhere, else Claude Code; it runs in a worktree unless the folder is known not to be a repository. A machine that goes offline stays selected. Agent buttons never change their order; the suggested one stands out. | The usual start needs no choice, and nothing starts somewhere the user did not see. |
 
 ## 5. Rejected directions
 
@@ -110,6 +113,7 @@ Do not bring these back without new evidence and the owner's approval.
 | Hiding everything except the terminal | Too far the other way: title, state and actions became hard to find. |
 | A list docked beside the terminal | It resized the terminal, which redraws the agent on the desktop too. |
 | A second panel that pops out over a rail | It read as a different object. The rail itself must grow. |
+| One form that asks for machine, project, agent, location and branch every time | Nothing was preselected or remembered, long project lists had no search, and rare choices took the space. |
 | Agent icons first in the list | People look for the project, not the agent. |
 | Drag guides or ghost lines instead of live movement | The sidebar itself must move with the finger. |
 | Usage logs written without asking | The one that existed was a temporary debugging aid. Collection needs consent (I12). |

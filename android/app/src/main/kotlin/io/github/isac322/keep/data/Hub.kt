@@ -6,6 +6,7 @@ import io.github.isac322.keep.core.CoreException
 import io.github.isac322.keep.core.CoreRoute
 import io.github.isac322.keep.core.FolderPage
 import io.github.isac322.keep.core.HubView
+import io.github.isac322.keep.core.Launch
 import io.github.isac322.keep.core.Machine
 import io.github.isac322.keep.core.MachineInput
 import io.github.isac322.keep.core.NewThread
@@ -15,6 +16,8 @@ import io.github.isac322.keep.core.Session
 import io.github.isac322.keep.core.SessionCommand
 import io.github.isac322.keep.core.defaultAgents
 import io.github.isac322.keep.core.deriveHub
+import io.github.isac322.keep.core.rememberLaunch
+import io.github.isac322.keep.core.undoLaunch
 import io.github.isac322.keep.ui.BiometricGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +39,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 data class MachineView(
     val entry: MachineEntry,
@@ -63,6 +67,18 @@ internal data class KeySwitchState(
     val pending: Set<String> = emptySet(),
     val issues: Map<String, KeySwitchIssue> = emptyMap(),
 )
+
+/** A thread that was started here. [launch] was remembered for it, and [before] is what was remembered until then. */
+internal class StartedThread(
+    val coreId: String, val tabId: String, val launch: Launch, val before: List<Launch>,
+    /** The thread that was open. */
+    val from: String?,
+) {
+    val key get() = "$coreId/$tabId"
+}
+
+/** Deleting a thread right after its start. */
+internal class StartCancel(val key: String, val done: Boolean, val error: Exception? = null)
 
 /** All machine connections, merged into one session list. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -254,12 +270,53 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
     suspend fun newThread(connId: String, thread: NewThread): String =
         (conn(connId) ?: throw HubMachineUnavailable()).use { it.newThread(thread) }
 
+    // The offer to take a start back, and taking it back, outlive the activity.
+    internal val started = MutableStateFlow<StartedThread?>(null)
+    internal val startCancel = MutableStateFlow<StartCancel?>(null)
+
+    /** Starts a thread, remembers its settings for the next one, and offers to take it back. */
+    internal suspend fun startThread(connId: String, thread: NewThread, from: String?): StartedThread {
+        val tab = newThread(connId, thread)
+        val before = store.settings.value.coreLaunches
+        val launch = Launch(thread.coreId, thread.folder, thread.agent, thread.mode, System.currentTimeMillis())
+        saveLaunches { rememberLaunch(it, launch) }
+        return StartedThread(thread.coreId, tab, launch, before, from).also { started.value = it }
+    }
+
+    internal fun cancelStart(start: StartedThread) {
+        startCancel.value = StartCancel(start.key, done = false)
+        scope.launch {
+            val error = try {
+                on(start.coreId) { it.deleteThread(start.coreId, start.tabId) }
+                saveLaunches { undoLaunch(it, start.launch, start.before) }
+                null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                failure
+            }
+            startCancel.value = StartCancel(start.key, done = true, error)
+        }
+    }
+
+    /** The thread itself does not depend on this, so a full disk must not look like a failed start. */
+    private fun saveLaunches(change: (List<Launch>) -> List<Launch>) {
+        try {
+            store.updateSettings { it.withLaunches(change(it.coreLaunches)) }
+        } catch (e: IOException) {
+            Log.w("KeepHub", "Cannot save what a thread was started with: ${e.message}")
+        }
+    }
+
+    /** What [probeAgents] last found on each core, to show while it asks again. */
+    internal val agents = ConcurrentHashMap<String, List<String>>()
+
     /** The agents a new thread can run on this core. */
     suspend fun probeAgents(connId: String, coreId: String): List<String> = try {
-        conn(connId)?.use { it.probeAgents(coreId) }
+        conn(connId)?.use { it.probeAgents(coreId) }?.also { agents[coreId] = it }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: IllegalStateException) {
         null // It went offline.
-    } ?: defaultAgents()
+    } ?: agents[coreId] ?: defaultAgents()
 }
