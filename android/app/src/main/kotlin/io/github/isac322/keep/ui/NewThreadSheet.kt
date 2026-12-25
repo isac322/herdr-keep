@@ -543,9 +543,9 @@ private fun AgentButtons(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val columns = (maxWidth / (72.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))).toInt().coerceIn(1, agents.size.coerceAtLeast(1))
         val inView = remember { BringIntoViewRequester() }
-        val hiddenRow = LocalSheetRoom.current != SheetRoom.Short && agents.indexOf(preferred) >= columns
-        LaunchedEffect(preferred, hiddenRow, tight) {
-            if (!hiddenRow) return@LaunchedEffect
+        val scrolls = LocalSheetRoom.current != SheetRoom.Short && agents.size > columns
+        LaunchedEffect(preferred, scrolls, tight) {
+            if (!scrolls) return@LaunchedEffect
             withFrameNanos {} // The keyboard changes the height in this frame.
             inView.bringIntoView()
         }

@@ -8,7 +8,7 @@ use crate::list::ThreadList;
 use crate::model::{Thread, fold_case, utf16};
 use crate::projects::{Project, SCRATCH_PROJECT_KEY, UnifiedProject, comparison_path, git_at};
 
-/// One start of a thread. The app stores the list that `remember_launch` returns and hands it back.
+/// One start of a thread. The client saves the list that `Starts` keeps and hands it back.
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
     pub core_id: String,
@@ -70,35 +70,6 @@ pub struct LaunchStart {
 
 const RECENT_PROJECTS: usize = 5;
 
-/// `launches` with `launch` as the latest; each place is listed once.
-#[uniffi::export]
-pub fn remember_launch(launches: Vec<Launch>, launch: Launch) -> Vec<Launch> {
-    let at = spot(&launch.core_id, &launch.folder);
-    let others = launches.into_iter();
-    let others = others.filter(|l| spot(&l.core_id, &l.folder) != at);
-    std::iter::once(launch.clone()).chain(others).collect()
-}
-
-/// Forget `launch`, whose thread was taken back, and restore what `before` had for its place. A later start there stays.
-#[uniffi::export]
-pub fn undo_launch(launches: Vec<Launch>, launch: Launch, before: Vec<Launch>) -> Vec<Launch> {
-    let mut list = launches;
-    let Some(at) = list.iter().position(|l| *l == launch) else {
-        return list;
-    };
-    list.remove(at);
-    let place = spot(&launch.core_id, &launch.folder);
-    let earlier = before
-        .into_iter()
-        .find(|l| spot(&l.core_id, &l.folder) == place);
-    if let Some(earlier) = earlier {
-        let older = |l: &Launch| l.started_at < earlier.started_at;
-        let at = list.iter().position(older).unwrap_or(list.len());
-        list.insert(at, earlier);
-    }
-    list
-}
-
 /// One folder of a target.
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LaunchSpot {
@@ -148,9 +119,9 @@ pub fn launch_agent(wanted: Option<String>, agents: Vec<String>) -> Option<Strin
 }
 
 /// (core, folder), equal for paths that name the same folder.
-type Spot = (String, String);
+pub(crate) type Spot = (String, String);
 
-fn spot(core: &str, folder: &str) -> Spot {
+pub(crate) fn spot(core: &str, folder: &str) -> Spot {
     (core.to_owned(), comparison_path(folder.trim()))
 }
 
@@ -159,8 +130,8 @@ struct Known<'a> {
     launches: &'a [Launch],
     /// Where in `launches` a place is; the last start is first.
     ranks: HashMap<Spot, usize>,
-    /// (project key, core) -> the thread used last.
-    latest: HashMap<(&'a str, &'a str), &'a Thread>,
+    /// (project key, folder on a core) -> the thread used last there.
+    latest: HashMap<(&'a str, &'a Spot), &'a Thread>,
     /// Project key -> open threads.
     open: HashMap<&'a str, Vec<String>>,
 }
@@ -206,7 +177,7 @@ fn distinct_path(folder: &str, others: &[&str]) -> String {
 
 #[uniffi::export]
 impl ThreadList {
-    /// Every project a thread can start in. `launches` is what `remember_launch` returned. `recent`: the keys of
+    /// Every project a thread can start in. `launches` is what `Starts` keeps. `recent`: the keys of
     /// an earlier answer, which then stay the recent ones in that order, so that no row moves under the finger.
     pub fn launch_targets(&self, launches: Vec<Launch>, recent: Vec<String>) -> LaunchTargets {
         let known = self.known(&launches);
@@ -318,10 +289,10 @@ impl ThreadList {
         }
         let mut latest: HashMap<_, &Thread> = HashMap::new();
         for t in &self.view.threads {
-            if let Some(project) = self.catalog.key_by_session.get(&t.session.key) {
-                let used = latest
-                    .entry((project.as_str(), t.session.core_id.as_str()))
-                    .or_insert(t);
+            let key = &t.session.key;
+            let project = self.catalog.key_by_session.get(key);
+            if let Some((project, at)) = project.zip(self.catalog.spot_by_session.get(key)) {
+                let used = latest.entry((project.as_str(), at)).or_insert(t);
                 if t.session.last_activity_at > used.session.last_activity_at {
                     *used = t;
                 }
@@ -348,7 +319,8 @@ impl ThreadList {
     }
 
     fn place(&self, project: &str, b: &Project, known: &Known) -> (Rank, LaunchPlace) {
-        let rank = known.ranks.get(&spot(&b.core_id, &b.folder)).copied();
+        let at = spot(&b.core_id, &b.folder);
+        let rank = known.ranks.get(&at).copied();
         // A folder that git has not been asked about yet may be a repository.
         let can_worktree = git_at(self.view.git.get(&b.core_id), Some(&b.folder))
             .is_none_or(|g| g.is_git || g.common_dir.is_some());
@@ -357,7 +329,7 @@ impl ThreadList {
             Some(ThreadMode::Local) => ThreadMode::Local,
             _ => ThreadMode::Worktree,
         };
-        let latest = known.latest.get(&(project, b.core_id.as_str())).copied();
+        let latest = known.latest.get(&(project, &at)).copied();
         let place = LaunchPlace {
             core_id: b.core_id.clone(),
             machine_name: b.machine_name.clone(),
@@ -375,11 +347,9 @@ impl ThreadList {
         let mut seen = HashSet::new();
         let cores = self.view.cores.iter().filter(|c| seen.insert(&c.core_id));
         let places = cores.map(|c| {
-            let rank = known.ranks.get(&spot(&c.core_id, "")).copied();
-            let latest = known
-                .latest
-                .get(&(SCRATCH_PROJECT_KEY, c.core_id.as_str()))
-                .copied();
+            let at = spot(&c.core_id, "");
+            let rank = known.ranks.get(&at).copied();
+            let latest = known.latest.get(&(SCRATCH_PROJECT_KEY, &at)).copied();
             let place = LaunchPlace {
                 core_id: c.core_id.clone(),
                 machine_name: c.machine_name.clone(),
@@ -567,7 +537,11 @@ mod tests {
             // The last start of a place replaces the earlier one, however its path is written.
             launch("mac", "/src/app/", "claude", ThreadMode::Local),
         ];
-        let launches = launches.into_iter().fold(vec![], remember_launch);
+        let mut remembered = vec![];
+        launches
+            .into_iter()
+            .for_each(|l| crate::starts::put(&mut remembered, l));
+        let launches = remembered;
         assert_eq!(launches.len(), 3);
         let list = list(view(&["mac", "dev"]));
         let targets = list.launch_targets(launches, vec![]);
@@ -624,6 +598,36 @@ mod tests {
         let notes = &find(&targets, "notes").places[0];
         assert_eq!((notes.mode, notes.can_worktree), (ThreadMode::Local, false));
         assert_eq!(app.places[0].mode, ThreadMode::Worktree);
+    }
+
+    // Guards: W10
+    #[test]
+    fn two_checkouts_of_one_repository_keep_their_own_agents() {
+        let mut view = view(&["mac", "dev"]);
+        view.projects
+            .push(project("app", "dev", "/home/app-two", 2));
+        let known = view.git.entry("dev".into()).or_default();
+        let info = GitInfo {
+            is_git: true,
+            repo_identity: Some("github.com/me/app".into()),
+            ..GitInfo::parse(&json!({}), "/home/app-two")
+        };
+        known.insert("/home/app-two".into(), info);
+        for (id, agent, folder, at) in [
+            ("one", "pi", "/home/app", 1),
+            ("two", "codex", "/home/app-two", 2),
+        ] {
+            let mut t = on_dev(json!({"id": id, "liveAgent": agent, "lastActivityAt": at}));
+            t.space_folder = Some(folder.into());
+            view.threads.push(t);
+        }
+        let targets = list(view).launch_targets(vec![], vec![]);
+        let places = find(&targets, "app").places.iter();
+        let on_dev = places.filter(|p| p.core_id == "dev");
+        let agents: Vec<_> = on_dev
+            .map(|p| (p.folder.as_str(), p.agent.as_deref().unwrap()))
+            .collect();
+        assert_eq!(agents, [("/home/app-two", "codex"), ("/home/app", "pi")]);
     }
 
     #[test]
@@ -734,30 +738,6 @@ mod tests {
         );
         assert_eq!(distinct_path("/a/x/y/repo", &["/b/x/y/repo"]), "/a/…/repo");
         assert_eq!(distinct_path(r"C:\a\repo", &[r"C:\b\repo"]), r"…\a\repo");
-    }
-
-    // Guards: W9
-    #[test]
-    fn taking_a_start_back_restores_only_its_own_place() {
-        let at = |folder: &str, agent: &str, started_at| Launch {
-            started_at,
-            ..launch("mac", folder, agent, ThreadMode::Local)
-        };
-        let before = vec![at("/b", "pi", 3), at("/a", "pi", 2), at("/c", "pi", 1)];
-        let mistake = at("/a", "codex", 4);
-        let after = remember_launch(before.clone(), mistake.clone());
-        assert_eq!(
-            undo_launch(after.clone(), mistake.clone(), before.clone()),
-            before
-        );
-        // Another place was used meanwhile.
-        let other = remember_launch(after.clone(), at("/d", "pi", 5));
-        let mut expect = vec![at("/d", "pi", 5)];
-        expect.extend(before.clone());
-        assert_eq!(undo_launch(other, mistake.clone(), before.clone()), expect);
-        // The same place was used again, with the same choices.
-        let again = remember_launch(after, at("/a", "codex", 6));
-        assert_eq!(undo_launch(again.clone(), mistake, before), again);
     }
 
     #[test]

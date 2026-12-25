@@ -254,6 +254,15 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         launch()
     }
 
+    /** The activity is destroyed and opened again later; the process lives on. */
+    fun reopenAfter(minutes: Long) {
+        activity.pause().stop().destroy()
+        ShadowLooper.idleMainLooper(minutes, TimeUnit.MINUTES)
+        // Otherwise the new screen would live through these minutes too.
+        syncClock()
+        launch()
+    }
+
     fun screenshot(): Bitmap = activity.get().window.decorView.let { screen ->
         createBitmap(screen.width, screen.height).also { screen.draw(Canvas(it)) }
     }
@@ -267,8 +276,11 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
             screenshot()
         }
         // Touches carry the Compose clock; a lag behind the system clock would read as a long press.
-        rule.mainClock.advanceTimeBy((SystemClock.uptimeMillis() - rule.mainClock.currentTime).coerceAtLeast(0))
+        syncClock()
     }
+
+    private fun syncClock() =
+        rule.mainClock.advanceTimeBy((SystemClock.uptimeMillis() - rule.mainClock.currentTime).coerceAtLeast(0))
 
     fun back() {
         activity.get().onBackPressedDispatcher.onBackPressed()

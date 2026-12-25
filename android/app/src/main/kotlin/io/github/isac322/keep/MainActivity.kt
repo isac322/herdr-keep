@@ -280,6 +280,10 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val started by app.hub.started.collectAsState()
     LaunchedEffect(started) {
         val start = started ?: return@LaunchedEffect
+        if (!app.hub.canCancel(start)) {
+            app.hub.started.compareAndSet(start, null)
+            return@LaunchedEffect
+        }
         snackbar.currentSnackbarData?.dismiss()
         val response = snackbar.showSnackbar(
             startingThread, actionLabel = cancelLabel, withDismissAction = true, duration = SnackbarDuration.Long,

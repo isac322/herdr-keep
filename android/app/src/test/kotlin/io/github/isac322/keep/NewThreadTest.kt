@@ -19,6 +19,7 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
@@ -280,5 +281,37 @@ class NewThreadTest(qualifiers: String) : KeepAppTest(qualifiers) {
         agent("Codex").assertIsEnabled()
         agent("Codex").touch()
         assertEquals("fresh", started("mac").single().projectName)
+    }
+
+    // Guards: W9
+    @Test
+    fun aStartIsNotOfferedAgainAfterTheAppWasAway() {
+        machines()
+        keep.launch()
+        openSheet()
+        agent("Codex").touch()
+        rule.onNode(hasText(text(R.string.sb_cancel))).assertIsDisplayed()
+        keep.reopenAfter(minutes = 5)
+        rule.onAllNodes(hasText(text(R.string.sb_cancel))).assertCountEquals(0)
+    }
+
+    // Guards: W10
+    @Test
+    fun theSuggestedAgentIsInViewWhereverTheButtonsWereScrolled() {
+        machines()
+        keep.machines.getValue("mac").agents = listOf("claude") + List(20) { "extra$it" } + "shell"
+        keep.launch()
+        for ((project, name) in listOf("tool" to text(R.string.nt_shell), "blog" to "Claude Code")) {
+            openSheet()
+            project(project).click()
+            agent(name).performScrollTo().touch()
+        }
+        openSheet()
+        for ((project, name) in listOf("tool" to text(R.string.nt_shell), "blog" to "Claude Code")) {
+            project(project).click()
+            keep.settle()
+            val button = agent(name)
+            assertEquals("$name is not cut off", button.fetchSemanticsNode().size.height.toFloat(), button.bounds().height, 1f)
+        }
     }
 }
