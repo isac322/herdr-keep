@@ -25,6 +25,12 @@ import type {
 import type { MachineOption } from "../../src/keep_core.ts";
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
 import {
+  type HistoryEntry,
+  type HistoryMeta,
+  SettingsHistory,
+  changedSetting,
+} from "../../src/keep_settings_history.ts";
+import {
   C,
   I,
   UI,
@@ -33,6 +39,7 @@ import {
   reconcileMachineAgentPins,
   resolveMachineAgentCatalog,
   toggleMachineAgentPin,
+  syncCachedAgentPins,
   renderAgentIcon,
   renderProjectIcon,
   DEFAULT_SETTINGS,
@@ -55,12 +62,11 @@ import {
   countScopeOverrides,
   getKeyScopeOverrides,
   getKeyScopeOverridesMap,
-  updateSettings as _updateSettings,
-  changeScopeSettings,
+  updateSettings,
   widenedCleanup,
   isInputFocused,
   cleanupRuleActs,
-  resetSettingKey as _resetSettingKey,
+  resetSettingKey,
   projectCleanupFieldPatch,
   resetRememberedLocalPrefs,
   cleanupRemovedMachineLocalPrefs,
@@ -80,7 +86,6 @@ import {
   buildShortcutMap,
   getHerdrAppearance,
   readHerdrAppearance,
-  setHerdrAppearance,
   copyToClipboard,
   zedIconBtn,
   zedBtn,
@@ -138,24 +143,6 @@ import {
   safeCloseOverlay,
   overlayProps,
 } from "../../src/keep_core.ts";
-
-const updateSettings: typeof _updateSettings = (...args) => {
-  if (!isKeepLayoutActive()) return undefined as any;
-  return _updateSettings(...args);
-};
-/** Writes settings of a scope. False while the change waits for the user to confirm it. */
-const updateScopeSettings = (
-  scope: string | null,
-  patch: Record<string, any>,
-  how?: Parameters<typeof changeScopeSettings>[2]
-): boolean => isKeepLayoutActive() && changeScopeSettings(scope, { patch }, how);
-
-const resetSettingKey: typeof _resetSettingKey = (...args) => {
-  if (!isKeepLayoutActive()) return undefined as any;
-  return _resetSettingKey(...args);
-};
-const resetScopeSettings = (scope: string | null, key: string | null): boolean =>
-  isKeepLayoutActive() && changeScopeSettings(scope, { reset: key });
 
 interface TabDef {
   id: "display" | "automation" | "storage" | "system";
@@ -943,6 +930,62 @@ const SEARCH_SECTION_TITLE: Record<string, string> = {
   "set-host-utility-bar": "settings.cardHostTitle",
 };
 
+/** Setting → title key, to name a change in the undo and redo buttons and their toast. */
+const SETTING_TITLE: Record<string, string> = {
+  language: "settings.languageTitle",
+  showRepoFavicons: "settings.favTitle",
+  subtabsPlacement: "settings.subtabsPlacementTitle",
+  fileOpenMode: "settings.fileOpenModeTitle",
+  boringSidebarEnabled: "settings.boringTitle",
+  sidebarProjectGroupingMode: "settings.pgroupTitle",
+  boringSidebarMultilineRows: "settings.mlTitle",
+  sidebarWorkingShelfEnabled: "settings.wshelfTitle",
+  sidebarThreadSortOrder: "settings.tsortTitle",
+  timestampFormat: "settings.tsfmtTitle",
+  uxGroupAttention: "settings.attnTitle",
+  uxHighlightNeedsYou: "settings.hlTitle",
+  uxSelectionStyle: "settings.selTitle",
+  uxCompactRows: "settings.cmpTitle",
+  uxCompactShelfRows: "settings.cmpShelfTitle",
+  uxQuietChrome: "settings.quietTitle",
+  openFileLinksInPanel: "settings.fileLinksTitle",
+  confirmThreadUnpin: "settings.cunpinTitle",
+  confirmThreadArchive: "settings.carchTitle",
+  confirmThreadDelete: "settings.cdelTitle",
+  snoozePresets: "settings.lcQSnoozeTimes",
+  snoozeWakePolicy: "settings.lcWakeTitle",
+  sidebarAutoSettleAfterDays: "settings.lcSettleDaysTitle",
+  sidebarAutoSettleOnMerge: "settings.lcSettlePrTitle",
+  sidebarAutoSettleKeepPullRequests: "settings.lcKeepPrTitle",
+  childAwaitMode: "settings.lcChildTitle",
+  unloadSettledWhenIdle: "settings.lcSleepTitle",
+  unloadGraceSeconds: "settings.lcGraceTitle",
+  unloadSnoozedWhenIdle: "settings.lcSnzSleepTitle",
+  autoResumeOnUnsettle: "settings.lcResumeTitle",
+  settledThreadCleanupAction: "settings.lcActionTitle",
+  "worktreeCleanup.mode": "settings.lcCleanupTitle",
+  "worktreeCleanup.worktreeOnDelete": "settings.lcWtDeleteTitle",
+  "worktreeCleanup.worktreeOnClose": "settings.lcWtCloseTitle",
+  "worktreeCleanup.worktreeOnMerge": "settings.lcMergedTitle",
+  "worktreeCleanup.worktreeSettledAfterDays": "settings.lcSettledDaysTitle",
+  "worktreeCleanup.worktreeUnchanged": "settings.lcUnchangedTitle",
+  "worktreeCleanup.worktreeKeepWhen": "settings.lcProtectTitle",
+  projectsBaseDir: "settings.locProjectsTitle",
+  worktreeBaseDir: "settings.locWorktreesTitle",
+  scratchBaseDir: "settings.locScratchTitle",
+  gitAutoFetchMinutes: "settings.gitAutoFetchTitle",
+  projectCleanupOverrides: "settings.cardProjectRulesTitle",
+  projectGitAutoFetchOverrides: "settings.cardProjectRulesTitle",
+  projectHandoffOverrides: "settings.cardProjectRulesTitle",
+  sessionHandoff: "settings.cardHandoffTitle",
+};
+
+/** How the undo and redo buttons and their toast look and read. */
+const HISTORY_STEP = {
+  undo: { icon: "undo-2", label: "common.undo", done: "settings.historyUndone", mac: "⌘Z", key: "Ctrl+Z" },
+  redo: { icon: "redo-2", label: "common.redo", done: "settings.historyRedone", mac: "⇧⌘Z", key: "Ctrl+Shift+Z" },
+} as const;
+
 const AGENT_TILE_H = 58;
 const PROJECT_ICON = 22;
 const HO_ADV = "set-ho-adv";
@@ -1197,18 +1240,10 @@ export default class KeepSettings extends View {
   _lcHot!: LcEdgeId | null;
   /** Lifecycle tab: the preset card the pointer is over, previewed on the graph. */
   _lcPeek!: string | null;
-  /** Lifecycle tab: the ‘applied · undo’ toast after a preset click. */
-  _lcToast!: {
-    text: string;
-    presetId?: string;
-    changed?: number;
-    scope: string | null;
-    prev: Record<string, any>;
-    applied: Record<string, any>;
-    stamp: number;
-  } | null;
-  /** The toast of a preset that waits for an answer: shown once its values arrive. */
-  _lcToastWaits!: Omit<NonNullable<KeepSettings["_lcToast"]>, "stamp"> | null;
+  /** What was changed since the dialog opened. */
+  history!: SettingsHistory;
+  /** The toast after a preset, an undo or a redo. */
+  _toast!: { direction: "edit" | "undo" | "redo"; entry: HistoryEntry } | null;
   /** Counts scrolls that finish after a layout; a newer one drops the one still pending. */
   _scrollTurn!: number;
   /** Lifecycle tab measurements: `top` (presets + graph + legend), `body` (area below the chrome). */
@@ -1306,6 +1341,7 @@ export default class KeepSettings extends View {
 
     this._locResetScope = null;
     this._locAsked = null;
+    this.history = new SettingsHistory((direction, entry) => this.onHistory(direction, entry));
     const initMs = getScopeSettings(this._targetScope);
     const mkLocInput = (key: string, placeholder: string, val: string = initMs[key] || ""): InputState => {
       const inp = newTextInput(
@@ -1314,12 +1350,16 @@ export default class KeepSettings extends View {
           // Later than a click on this row's buttons, which drop or replace what was typed.
           onBlur: () => {
             const entry = this._pendingLocEdits.get(key);
-            if (!entry) return;
+            if (!entry) {
+              this.history.seal();
+              return;
+            }
             this._scope?.after(200, () => {
               if (this._pendingLocEdits.get(key) !== entry || isInputFocused(inp)) return;
               this._pendingLocEdits.delete(key);
               entry.cancel();
               this.commitLocation(entry.targetScope, key, entry.value);
+              this.history.seal();
               this._scope?.notify?.();
             });
           },
@@ -1335,6 +1375,7 @@ export default class KeepSettings extends View {
         }
         this.cancelPendingLocEdit(key);
         this.commitLocation(this._targetScope, key, inp.value().trim());
+        this.history.seal();
         notifyCx?.notify?.();
       };
       onInputChange(inp, (_e, c2) => {
@@ -1405,8 +1446,7 @@ export default class KeepSettings extends View {
     this._lcTW = {};
     this.lcGraphScroll = ScrollHandle.new();
     this.lcDetailScroll = ScrollHandle.new();
-    this._lcToast = null;
-    this._lcToastWaits = null;
+    this._toast = null;
     this._scrollTurn = 0;
     this._enter = {};
     this.searchInput = this.mkSearchInput();
@@ -1658,9 +1698,87 @@ export default class KeepSettings extends View {
     this.selectTargetScope(machineName || null, cx);
   }
 
+  updateSettings(patch: Partial<KeepSettingsData>, meta?: HistoryMeta): void {
+    if (isKeepLayoutActive()) this.history.prefs(() => updateSettings(patch), meta);
+  }
+
+  resetSettingKey(key: string): void {
+    if (isKeepLayoutActive()) this.history.prefs(() => resetSettingKey(key));
+  }
+
+  /** Writes settings of a scope. False while the change waits for the user to confirm it. */
+  updateScopeSettings(
+    scope: string | null,
+    patch: Record<string, any>,
+    how?: Parameters<SettingsHistory["edit"]>[2],
+    meta?: HistoryMeta
+  ): boolean {
+    return isKeepLayoutActive() && this.history.edit(scope, { patch }, how, meta);
+  }
+
+  resetScopeSettings(scope: string | null, key: string | null): boolean {
+    const meta = key === null ? { title: "settings.scopeClearAll" } : undefined;
+    return isKeepLayoutActive() && this.history.edit(scope, { reset: key }, undefined, meta);
+  }
+
+  /** Undoes or redoes the last change made since the dialog opened. */
+  stepHistory(direction: "undo" | "redo", cx: KeepCx | Context | null): void {
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      cx?.notify?.();
+      return;
+    }
+    this.scopeMenu = null;
+    const typed = this._pendingLocEdits.size > 0;
+    this.flushPendingLocEdits();
+    // A folder that was just typed may ask a question of its own.
+    if (!typed || !this.history.waiting) this.history[direction]();
+    this.history.updateMachines();
+    cx?.notify?.();
+  }
+
+  onHistory(direction: "edit" | "undo" | "redo", entry: HistoryEntry): void {
+    if (direction === "edit") {
+      if (entry.preset) this.showToast(direction, entry);
+      else if (this._toast?.direction !== "edit") this._toast = null;
+      return;
+    }
+    this.showToast(direction, entry);
+    this._locAsked = null;
+    this._scope?.spawn(async (c2, isClosed) => {
+      this.history.updateMachines();
+      if (isClosed()) return;
+      if (this._pendingLocEdits.size === 0) this.syncLocationInputsForScope();
+      const { change } = entry;
+      if (change.kind === "prefs" && change.after.pinnedAgentsByMachine) {
+        syncCachedAgentPins();
+        this._agentPinLimitHit = false;
+        this.agentEntries =
+          getCachedMachineAgents(this.agentMachine) ||
+          resolveMachineAgentCatalog(this.agentMachine, this.agentsInfo, Array.from(this.cliAgentSet), {
+            reconcile: false,
+          });
+      }
+      c2.notify();
+    });
+  }
+
+  /** What a change was made to: ‘Git auto-fetch · @gpu-box’. */
+  changeName(entry: HistoryEntry): string {
+    const { key, project } = changedSetting(entry);
+    const scope = entry.change.kind === "scope" ? entry.change.scope : null;
+    const parts = [t(entry.title ?? SETTING_TITLE[key] ?? "sidebar.settings")];
+    if (entry.detail) parts.push(entry.detail);
+    else if (project && !entry.title) parts.push(project.split(/[/\\]/).pop() || project);
+    if (scope && this.hasScopeSwitchUi()) parts.push(this.scopeLabel(scope));
+    return parts.join(" · ");
+  }
+
   /** Writes a folder, or asks first when Keep may then remove worktrees in it. */
   commitLocation(scope: string | null, key: string, value: string): void {
-    if (updateScopeSettings(scope, { [key]: value }) || !isKeepLayoutActive()) return;
+    // What is typed in one go is saved in pieces, but undone at once.
+    const merge = `${key}@${scope ?? ""}`;
+    if (this.updateScopeSettings(scope, { [key]: value }, undefined, { merge }) || !isKeepLayoutActive()) return;
     this._locAsked = { scope, key, value };
     if (scope === this._targetScope) this.syncLocationInputsForScope(key);
   }
@@ -1672,6 +1790,7 @@ export default class KeepSettings extends View {
     cx: KeepCx | null = null
   ): void {
     this.cancelPendingLocEdit(key);
+    this.history.seal();
     const clean = String(val || "").trim();
     this._syncingLocInputs = true;
     inputRef?.set_value(clean);
@@ -1744,6 +1863,8 @@ export default class KeepSettings extends View {
   close(): void | Promise<void> {
     if (isKeepLayoutActive()) {
       this.flushPendingLocEdits();
+      this.history?.settle();
+      this.history?.updateMachines();
     } else {
       this.cancelPendingLocEdit();
     }
@@ -2362,7 +2483,7 @@ export default class KeepSettings extends View {
                 onClick: (_e, c2) => {
                   // What was just typed belongs to the values that go.
                   this.cancelPendingLocEdit();
-                  if (!resetScopeSettings(this._targetScope, null)) this._locResetScope = this._targetScope;
+                  if (!this.resetScopeSettings(this._targetScope, null)) this._locResetScope = this._targetScope;
                   this.syncLocationInputsForScope();
                   c2?.notify?.();
                 },
@@ -2558,7 +2679,7 @@ export default class KeepSettings extends View {
               icon: "rotate-ccw",
               flush: true,
               onClick: (_e, c2) => {
-                updateSettings(SIDEBAR_DEFAULT_PATCH);
+                this.updateSettings(SIDEBAR_DEFAULT_PATCH, { title: "settings.presetSidebarDefaultTitle" });
                 c2.notify();
               },
             })
@@ -2608,7 +2729,7 @@ export default class KeepSettings extends View {
                 on,
                 label: t(p.titleKey),
                 onClick: (_e, c2) => {
-                  updateSettings(p.patch);
+                  this.updateSettings(p.patch, { title: p.titleKey });
                   c2.notify();
                 },
               }
@@ -2643,7 +2764,7 @@ export default class KeepSettings extends View {
               appearance,
               (v, c2) => {
                 c2.spawn(async (c3) => {
-                  await setHerdrAppearance(v);
+                  await this.history.appearance(v);
                   c3.notify();
                 });
               }
@@ -2654,7 +2775,7 @@ export default class KeepSettings extends View {
                 appearance !== "system"
                   ? (_e, c2) => {
                       c2.spawn(async (c3) => {
-                        await setHerdrAppearance("system");
+                        await this.history.appearance("system");
                         c3.notify();
                       });
                     }
@@ -2677,12 +2798,12 @@ export default class KeepSettings extends View {
                 { value: "ko", label: t("lang.ko") },
               ],
               getLanguageSetting(),
-              (v) => updateSettings({ language: v })
+              (v) => this.updateSettings({ language: v })
             ),
             {
               highlightNeeds: hl,
               resetAction:
-                getLanguageSetting() !== DEFAULT_SETTINGS.language ? () => resetSettingKey("language") : null,
+                getLanguageSetting() !== DEFAULT_SETTINGS.language ? () => this.resetSettingKey("language") : null,
             }
           )
         )
@@ -2696,14 +2817,14 @@ export default class KeepSettings extends View {
               c,
               "set-fav",
               s.showRepoFavicons !== false,
-              () => updateSettings({ showRepoFavicons: !(s.showRepoFavicons !== false) }),
+              () => this.updateSettings({ showRepoFavicons: !(s.showRepoFavicons !== false) }),
               { label: t("settings.favTitle") }
             ),
             {
               highlightNeeds: hl,
               resetAction:
                 (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons
-                  ? () => resetSettingKey("showRepoFavicons")
+                  ? () => this.resetSettingKey("showRepoFavicons")
                   : null,
             }
           )
@@ -2724,7 +2845,7 @@ export default class KeepSettings extends View {
               ],
               s.subtabsPlacement === "header" || s.subtabsPlacement === "overlay" ? s.subtabsPlacement : "auto",
               (v: string) =>
-                updateSettings({
+                this.updateSettings({
                   subtabsPlacement: v === "header" || v === "overlay" ? v : "auto",
                 })
             ),
@@ -2732,7 +2853,7 @@ export default class KeepSettings extends View {
               highlightNeeds: hl,
               resetAction:
                 (s.subtabsPlacement || "auto") !== DEFAULT_SETTINGS.subtabsPlacement
-                  ? () => resetSettingKey("subtabsPlacement")
+                  ? () => this.resetSettingKey("subtabsPlacement")
                   : null,
             }
           )
@@ -2752,7 +2873,7 @@ export default class KeepSettings extends View {
               ],
               s.fileOpenMode === "split" ? "split" : "full",
               (v: string) =>
-                updateSettings({
+                this.updateSettings({
                   fileOpenMode: v === "split" ? "split" : "full",
                 })
             ),
@@ -2760,7 +2881,7 @@ export default class KeepSettings extends View {
               highlightNeeds: hl,
               resetAction:
                 (s.fileOpenMode || "full") !== DEFAULT_SETTINGS.fileOpenMode
-                  ? () => resetSettingKey("fileOpenMode")
+                  ? () => this.resetSettingKey("fileOpenMode")
                   : null,
             }
           )
@@ -2792,14 +2913,14 @@ export default class KeepSettings extends View {
               c,
               "set-boring",
               Boolean(s.boringSidebarEnabled),
-              () => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled }),
+              () => this.updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled }),
               { label: t("settings.boringTitle") }
             ),
             {
               highlightNeeds: hl,
               resetAction:
                 Boolean(s.boringSidebarEnabled) !== DEFAULT_SETTINGS.boringSidebarEnabled
-                  ? () => resetSettingKey("boringSidebarEnabled")
+                  ? () => this.resetSettingKey("boringSidebarEnabled")
                   : null,
             }
           )
@@ -2819,7 +2940,7 @@ export default class KeepSettings extends View {
                 { value: "separate", label: t("settings.pgroupSep") },
               ],
               s.sidebarProjectGroupingMode || "repository",
-              (v) => updateSettings({ sidebarProjectGroupingMode: v }),
+              (v) => this.updateSettings({ sidebarProjectGroupingMode: v }),
               { enabled: projectGrouped }
             ),
             {
@@ -2829,7 +2950,7 @@ export default class KeepSettings extends View {
               highlightNeeds: true,
               resetAction:
                 (s.sidebarProjectGroupingMode || "repository") !== DEFAULT_SETTINGS.sidebarProjectGroupingMode
-                  ? () => resetSettingKey("sidebarProjectGroupingMode")
+                  ? () => this.resetSettingKey("sidebarProjectGroupingMode")
                   : null,
             }
           )
@@ -2844,7 +2965,7 @@ export default class KeepSettings extends View {
               c,
               "set-boring-ml",
               Boolean(s.boringSidebarMultilineRows),
-              () => updateSettings({ boringSidebarMultilineRows: !s.boringSidebarMultilineRows }),
+              () => this.updateSettings({ boringSidebarMultilineRows: !s.boringSidebarMultilineRows }),
               { label: t("settings.mlTitle"), disabled: !projectGrouped }
             ),
             {
@@ -2854,7 +2975,7 @@ export default class KeepSettings extends View {
               highlightNeeds: true,
               resetAction:
                 Boolean(s.boringSidebarMultilineRows) !== DEFAULT_SETTINGS.boringSidebarMultilineRows
-                  ? () => resetSettingKey("boringSidebarMultilineRows")
+                  ? () => this.resetSettingKey("boringSidebarMultilineRows")
                   : null,
             }
           )
@@ -2869,14 +2990,14 @@ export default class KeepSettings extends View {
               c,
               "set-wshelf",
               s.sidebarWorkingShelfEnabled !== false,
-              () => updateSettings({ sidebarWorkingShelfEnabled: !(s.sidebarWorkingShelfEnabled !== false) }),
+              () => this.updateSettings({ sidebarWorkingShelfEnabled: !(s.sidebarWorkingShelfEnabled !== false) }),
               { label: t("settings.wshelfTitle") }
             ),
             {
               highlightNeeds: hl,
               resetAction:
                 (s.sidebarWorkingShelfEnabled !== false) !== DEFAULT_SETTINGS.sidebarWorkingShelfEnabled
-                  ? () => resetSettingKey("sidebarWorkingShelfEnabled")
+                  ? () => this.resetSettingKey("sidebarWorkingShelfEnabled")
                   : null,
             }
           )
@@ -2895,13 +3016,13 @@ export default class KeepSettings extends View {
                 { value: "created_at", label: t("settings.tsortCreated") },
               ],
               s.sidebarThreadSortOrder || "updated_at",
-              (v) => updateSettings({ sidebarThreadSortOrder: v })
+              (v) => this.updateSettings({ sidebarThreadSortOrder: v })
             ),
             {
               highlightNeeds: hl,
               resetAction:
                 (s.sidebarThreadSortOrder || "updated_at") !== DEFAULT_SETTINGS.sidebarThreadSortOrder
-                  ? () => resetSettingKey("sidebarThreadSortOrder")
+                  ? () => this.resetSettingKey("sidebarThreadSortOrder")
                   : null,
             }
           )
@@ -2921,13 +3042,13 @@ export default class KeepSettings extends View {
                 { value: "24h", label: t("settings.tsfmt24h") },
               ],
               s.timestampFormat || "relative",
-              (v) => updateSettings({ timestampFormat: v })
+              (v) => this.updateSettings({ timestampFormat: v })
             ),
             {
               highlightNeeds: hl,
               resetAction:
                 (s.timestampFormat || "relative") !== DEFAULT_SETTINGS.timestampFormat
-                  ? () => resetSettingKey("timestampFormat")
+                  ? () => this.resetSettingKey("timestampFormat")
                   : null,
             }
           )
@@ -2973,14 +3094,14 @@ export default class KeepSettings extends View {
                 c,
                 "set-ux-attn",
                 Boolean(s.uxGroupAttention),
-                () => updateSettings({ uxGroupAttention: !s.uxGroupAttention }),
+                () => this.updateSettings({ uxGroupAttention: !s.uxGroupAttention }),
                 { label: t("settings.attnTitle") }
               ),
               {
                 highlightNeeds: hl,
                 resetAction:
                   Boolean(s.uxGroupAttention) !== DEFAULT_SETTINGS.uxGroupAttention
-                    ? () => resetSettingKey("uxGroupAttention")
+                    ? () => this.resetSettingKey("uxGroupAttention")
                     : null,
               }
             )
@@ -2995,14 +3116,14 @@ export default class KeepSettings extends View {
                 c,
                 "set-ux-hl",
                 Boolean(s.uxHighlightNeedsYou),
-                () => updateSettings({ uxHighlightNeedsYou: !s.uxHighlightNeedsYou }),
+                () => this.updateSettings({ uxHighlightNeedsYou: !s.uxHighlightNeedsYou }),
                 { label: t("settings.hlTitle") }
               ),
               {
                 highlightNeeds: hl,
                 resetAction:
                   Boolean(s.uxHighlightNeedsYou) !== DEFAULT_SETTINGS.uxHighlightNeedsYou
-                    ? () => resetSettingKey("uxHighlightNeedsYou")
+                    ? () => this.resetSettingKey("uxHighlightNeedsYou")
                     : null,
               }
             )
@@ -3022,13 +3143,13 @@ export default class KeepSettings extends View {
                   { value: "ring", label: t("settings.selRing") },
                 ],
                 s.uxSelectionStyle || "surface",
-                (v) => updateSettings({ uxSelectionStyle: v })
+                (v) => this.updateSettings({ uxSelectionStyle: v })
               ),
               {
                 highlightNeeds: hl,
                 resetAction:
                   (s.uxSelectionStyle || "surface") !== DEFAULT_SETTINGS.uxSelectionStyle
-                    ? () => resetSettingKey("uxSelectionStyle")
+                    ? () => this.resetSettingKey("uxSelectionStyle")
                     : null,
               }
             )
@@ -3048,8 +3169,8 @@ export default class KeepSettings extends View {
                 id,
                 label,
                 t(description),
-                rowSwitch(c, id, enabled, () => updateSettings({ [key]: !enabled }), { label }),
-                { highlightNeeds: hl, resetAction: modified ? () => resetSettingKey(key) : null }
+                rowSwitch(c, id, enabled, () => this.updateSettings({ [key]: !enabled }), { label }),
+                { highlightNeeds: hl, resetAction: modified ? () => this.resetSettingKey(key) : null }
               );
             })
           )
@@ -3063,14 +3184,14 @@ export default class KeepSettings extends View {
                 c,
                 "set-ux-quiet",
                 Boolean(s.uxQuietChrome),
-                () => updateSettings({ uxQuietChrome: !s.uxQuietChrome }),
+                () => this.updateSettings({ uxQuietChrome: !s.uxQuietChrome }),
                 { label: t("settings.quietTitle") }
               ),
               {
                 highlightNeeds: hl,
                 resetAction:
                   Boolean(s.uxQuietChrome) !== DEFAULT_SETTINGS.uxQuietChrome
-                    ? () => resetSettingKey("uxQuietChrome")
+                    ? () => this.resetSettingKey("uxQuietChrome")
                     : null,
               }
             )
@@ -3103,14 +3224,14 @@ export default class KeepSettings extends View {
                 c,
                 "set-filelinks",
                 s.openFileLinksInPanel !== false,
-                () => updateSettings({ openFileLinksInPanel: !(s.openFileLinksInPanel !== false) }),
+                () => this.updateSettings({ openFileLinksInPanel: !(s.openFileLinksInPanel !== false) }),
                 { label: t("settings.fileLinksTitle") }
               ),
               {
                 highlightNeeds: hl,
                 resetAction:
                   (s.openFileLinksInPanel !== false) !== DEFAULT_SETTINGS.openFileLinksInPanel
-                    ? () => resetSettingKey("openFileLinksInPanel")
+                    ? () => this.resetSettingKey("openFileLinksInPanel")
                     : null,
               }
             )
@@ -3126,14 +3247,14 @@ export default class KeepSettings extends View {
                 c,
                 "set-cunpin",
                 Boolean(s.confirmThreadUnpin),
-                () => updateSettings({ confirmThreadUnpin: !s.confirmThreadUnpin }),
+                () => this.updateSettings({ confirmThreadUnpin: !s.confirmThreadUnpin }),
                 { label: t("settings.cunpinTitle") }
               ),
               {
                 highlightNeeds: hl,
                 resetAction:
                   Boolean(s.confirmThreadUnpin) !== DEFAULT_SETTINGS.confirmThreadUnpin
-                    ? () => resetSettingKey("confirmThreadUnpin")
+                    ? () => this.resetSettingKey("confirmThreadUnpin")
                     : null,
               }
             )
@@ -3148,14 +3269,14 @@ export default class KeepSettings extends View {
                 c,
                 "set-carch",
                 Boolean(s.confirmThreadArchive),
-                () => updateSettings({ confirmThreadArchive: !s.confirmThreadArchive }),
+                () => this.updateSettings({ confirmThreadArchive: !s.confirmThreadArchive }),
                 { label: t("settings.carchTitle") }
               ),
               {
                 highlightNeeds: hl,
                 resetAction:
                   Boolean(s.confirmThreadArchive) !== DEFAULT_SETTINGS.confirmThreadArchive
-                    ? () => resetSettingKey("confirmThreadArchive")
+                    ? () => this.resetSettingKey("confirmThreadArchive")
                     : null,
               }
             )
@@ -3170,14 +3291,14 @@ export default class KeepSettings extends View {
                 c,
                 "set-cdel",
                 s.confirmThreadDelete !== false,
-                () => updateSettings({ confirmThreadDelete: !(s.confirmThreadDelete !== false) }),
+                () => this.updateSettings({ confirmThreadDelete: !(s.confirmThreadDelete !== false) }),
                 { label: t("settings.cdelTitle") }
               ),
               {
                 highlightNeeds: hl,
                 resetAction:
                   (s.confirmThreadDelete !== false) !== DEFAULT_SETTINGS.confirmThreadDelete
-                    ? () => resetSettingKey("confirmThreadDelete")
+                    ? () => this.resetSettingKey("confirmThreadDelete")
                     : null,
               }
             )
@@ -3194,7 +3315,7 @@ export default class KeepSettings extends View {
                 icon: "rotate-ccw",
                 flush: true,
                 onClick: (_e, c2) => {
-                  resetRememberedLocalPrefs();
+                  this.history.prefs(resetRememberedLocalPrefs, { title: "settings.resetRemembered" });
                   c2?.notify?.();
                 },
               }),
@@ -3339,29 +3460,20 @@ export default class KeepSettings extends View {
   applyLcPreset(id: string, ms: Record<string, any>, cx: Context | null): void {
     const preset = POLICY_PRESETS.find((p) => p.id === id);
     if (!preset) return;
-    const changed = lcPatchDiff(ms, preset.patch).length;
-    if (!changed) return;
-    const prev: Record<string, any> = {};
-    for (const k of Object.keys(preset.patch)) {
-      prev[k] = k === "worktreeCleanup" ? { ...(ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP) } : (ms[k] ?? null);
-    }
-    const scope = this._targetScope;
+    if (lcPatchDiff(ms, preset.patch).length === 0) return;
     this._lcPeek = null;
-    const toast = { text: "", presetId: preset.id, changed, scope, prev, applied: preset.patch };
-    if (updateScopeSettings(scope, preset.patch)) this.showLcToast(toast);
-    else this._lcToastWaits = toast;
+    this.updateScopeSettings(this._targetScope, preset.patch, undefined, { title: preset.titleKey, preset: true });
     cx?.notify?.();
   }
 
-  showLcToast(toast: NonNullable<KeepSettings["_lcToastWaits"]>): void {
-    const stamp = Date.now();
-    this._lcToastWaits = null;
-    this._lcToast = { ...toast, stamp };
+  showToast(direction: "edit" | "undo" | "redo", entry: HistoryEntry): void {
+    const toast = { direction, entry };
+    this._toast = toast;
     this.kickEnter("toast");
     this._scope?.spawn(async (c3, isClosed) => {
       await c3?.sleep?.(7000);
-      if (isClosed() || this._lcToast?.stamp !== stamp) return;
-      this._lcToast = null;
+      if (isClosed() || this._toast !== toast) return;
+      this._toast = null;
       c3.notify();
     });
   }
@@ -3383,25 +3495,26 @@ export default class KeepSettings extends View {
   }
 
   /**
-   * Undo a preset: restore only the values that still hold what the preset wrote, so an edit made
-   * after applying it (within the toast's 7 s) is kept. The cleanup rule and its action work together:
-   * once either was edited both stay, or an old condition would come back under the user's new rule.
+   * Undo a preset from its toast. After later edits it restores only the values that still hold what the
+   * preset wrote. The cleanup rule and its action work together: once either was edited both stay, or an
+   * old condition would come back under the user's new rule.
    */
-  undoLcPreset(toast: { scope: string | null; prev: Record<string, any>; applied: Record<string, any> }): void {
-    const now = getScopeSettings(toast.scope) as Record<string, any>;
-    const cleanupKept = Object.entries(toast.applied.worktreeCleanup).every(
-      ([sub, v]) => (now.worktreeCleanup?.[sub] ?? null) === v
-    );
-    const actionKept = now.settledThreadCleanupAction === toast.applied.settledThreadCleanupAction;
-    const patch: Record<string, any> = {};
-    for (const [k, applied] of Object.entries(toast.applied)) {
-      const kept =
-        k === "worktreeCleanup" || k === "settledThreadCleanupAction"
-          ? cleanupKept && actionKept
-          : (now[k] ?? null) === applied;
-      if (kept) patch[k] = toast.prev[k];
+  undoLcPreset(entry: HistoryEntry, cx: Context | null): void {
+    if (this.history.undoEntry === entry) {
+      this.stepHistory("undo", cx);
+      return;
     }
-    if (Object.keys(patch).length > 0) updateScopeSettings(toast.scope, patch);
+    const { change } = entry;
+    if (change.kind !== "scope" || !("patch" in change.edit)) return;
+    const applied = change.edit.patch;
+    const now = getScopeSettings(change.scope) as Record<string, any>;
+    const edited = lcPatchDiff(now, applied);
+    const cleanupEdited = edited.some(
+      (key) => key.startsWith("worktreeCleanup.") || key === "settledThreadCleanupAction"
+    );
+    this.history.undoPart(entry, (key) =>
+      key === "worktreeCleanup" || key === "settledThreadCleanupAction" ? !cleanupEdited : !edited.includes(key)
+    );
   }
 
   toneColors(c: ThemePalette, tone: ToneKind): { bg: Color; fg: Color } {
@@ -4098,9 +4211,8 @@ export default class KeepSettings extends View {
       inMachineScope ? hasScopeOverride(this._targetScope, k) || ms[k] !== baseRef[k] : ms[k] !== DEFAULT_SETTINGS[k];
     const showKey = (...keys: string[]): boolean =>
       !(this._targetScope && this.scopeOnlyOverrides) || keys.some((key) => hasScopeOverride(this._targetScope, key));
-    const set = (patch: Record<string, any>, how?: Parameters<typeof updateScopeSettings>[2]) => {
-      this._lcToastWaits = null;
-      updateScopeSettings(this._targetScope, patch, how);
+    const set = (patch: Record<string, any>, how?: Parameters<SettingsHistory["edit"]>[2]) => {
+      this.updateScopeSettings(this._targetScope, patch, how);
     };
     const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
     const baseWc = baseRef.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
@@ -4128,7 +4240,7 @@ export default class KeepSettings extends View {
     const opts = (key: string, cur: any, extra: Record<string, any> = {}): Record<string, any> => {
       const wcKey = key.startsWith("worktreeCleanup.") ? key.slice(16) : null;
       const modified = wcKey ? wcMod(wcKey) : isScopedMod(key);
-      const resetAction = modified ? () => resetScopeSettings(this._targetScope, key) : null;
+      const resetAction = modified ? () => this.resetScopeSettings(this._targetScope, key) : null;
       const pv = base ? lcPresetValue(base.patch as Record<string, any>, key) : undefined;
       if (base && pv !== undefined && (cur ?? null) !== pv) {
         const name = t(base.titleKey);
@@ -4505,12 +4617,12 @@ export default class KeepSettings extends View {
     const presets: SnoozePreset[] = (inMachineScope ? ms.snoozePresets : fleet.snoozePresets) || [];
     const removePreset = (idx: number) => {
       const next = presets.filter((_: SnoozePreset, i: number) => i !== idx);
-      if (next.length > 0) updateScopeSettings(snzTargetScope, { snoozePresets: next });
+      if (next.length > 0) this.updateScopeSettings(snzTargetScope, { snoozePresets: next });
     };
     const addQuickPreset = (p: SnoozePreset) => {
       if (presets.length >= 8) return;
       if (presets.some((x: SnoozePreset) => sameSnoozePreset(x, p))) return;
-      updateScopeSettings(snzTargetScope, { snoozePresets: [...presets, p] });
+      this.updateScopeSettings(snzTargetScope, { snoozePresets: [...presets, p] });
     };
     const quick = (
       [
@@ -4602,7 +4714,7 @@ export default class KeepSettings extends View {
                         icon: "rotate-ccw",
                         size: "xs",
                         flush: true,
-                        onClick: () => resetScopeSettings(snzTargetScope, "snoozePresets"),
+                        onClick: () => this.resetScopeSettings(snzTargetScope, "snoozePresets"),
                       }),
                     ]
                   : []),
@@ -4854,10 +4966,17 @@ export default class KeepSettings extends View {
       );
   }
 
-  /** The ‘applied · undo’ toast that follows a preset click. */
-  renderLcToast(c: ThemePalette): Element | null {
-    const toast = this._lcToast;
+  /** Says what a preset, an undo or a redo changed, and offers the way back. */
+  renderToast(c: ThemePalette): Element | null {
+    const toast = this._toast;
     if (!toast) return null;
+    const { direction, entry } = toast;
+    const name = this.changeName(entry);
+    const text =
+      direction === "edit"
+        ? t("settings.lcApplied", { name, n: entry.change.kind === "scope" ? entry.change.before.length : 0 })
+        : t(HISTORY_STEP[direction].done, { name });
+    const back = direction === "undo" ? "redo" : "undo";
     return div()
       .absolute()
       .left(0)
@@ -4867,8 +4986,9 @@ export default class KeepSettings extends View {
       .justify_center()
       .child(
         h_flex()
-          .id("set-lc-toast")
+          .id("set-toast")
           .relative()
+          .max_w(settingsDialogW() - 2 * UI.inset)
           .top(this._enter.toast ? 8 : 0)
           .opacity(this._enter.toast ? 0 : 1)
           .transition("opacity", { duration: 240, easing: "ease-out" })
@@ -4883,29 +5003,23 @@ export default class KeepSettings extends View {
           .text_color(c.fg)
           .text_size(UI.fsSub)
           .shadow_lg()
-          .child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.muted))
           .child(
-            div()
-              .whitespace_nowrap()
-              .child(
-                toast.presetId
-                  ? t("settings.lcApplied", {
-                      name: t(POLICY_PRESETS.find((p) => p.id === toast.presetId)?.titleKey || ""),
-                      n: toast.changed,
-                    })
-                  : toast.text
-              )
+            svg(I(direction === "edit" ? "check" : HISTORY_STEP[direction].icon))
+              .size(UI.iconSm)
+              .flex_none()
+              .text_color(c.muted)
           )
+          .child(flexTruncateText(text, { size: UI.fsSub, color: c.fg, flex: false }))
           .child(
             zedBtn(c, {
-              id: "set-lc-toast-undo",
-              label: t("common.undo"),
+              id: `set-toast-${back}`,
+              label: t(HISTORY_STEP[back].label),
               variant: "default",
               flush: true,
               onClick: (_e, c2) => {
-                const cur = this._lcToast;
-                this._lcToast = null;
-                if (cur) this.undoLcPreset(cur);
+                this._toast = null;
+                if (direction === "edit") this.undoLcPreset(entry, c2);
+                else this.stepHistory(back, c2);
                 c2?.notify?.();
               },
             })
@@ -4953,10 +5067,6 @@ export default class KeepSettings extends View {
    */
   renderLifecycleTab(c: ThemePalette): Element {
     const ms: Record<string, any> = this.getScopeSettingsCached(this._targetScope);
-    const waits = this._lcToastWaits;
-    if (waits && waits.scope === this._targetScope && this.getActivePolicyPreset(ms) === waits.presetId) {
-      this.showLcToast(waits);
-    }
     const { banners, empty } = this.renderLcBanners(c);
     const main = empty
       ? v_flex().w_full().child(this.renderLcGraphHead(c, "")).child(empty)
@@ -5135,7 +5245,7 @@ export default class KeepSettings extends View {
           resetAction: isMod
             ? (_e, c2) => {
                 this.cancelPendingLocEdit(key);
-                if (!resetScopeSettings(this._targetScope, key)) {
+                if (!this.resetScopeSettings(this._targetScope, key)) {
                   const base: Record<string, any> = inMachineScope ? getFleetSettings() : DEFAULT_SETTINGS;
                   this._locAsked = { scope: this._targetScope, key, value: String(base[key] || "") };
                 }
@@ -5180,13 +5290,13 @@ export default class KeepSettings extends View {
           t("settings.gitAutoFetchTitle"),
           t("settings.gitAutoFetchDesc"),
           zedSeg(c, "git-auto-fetch", fetchIntervalOptions(fetchMinutes, true), String(fetchMinutes), (v) =>
-            updateScopeSettings(this._targetScope, { gitAutoFetchMinutes: Number(v) })
+            this.updateScopeSettings(this._targetScope, { gitAutoFetchMinutes: Number(v) })
           ),
           {
             scopeKey: "gitAutoFetchMinutes",
             dimOff: fetchMinutes === 0,
             highlightNeeds: hl,
-            resetAction: fetchModified ? () => resetScopeSettings(this._targetScope, "gitAutoFetchMinutes") : null,
+            resetAction: fetchModified ? () => this.resetScopeSettings(this._targetScope, "gitAutoFetchMinutes") : null,
           }
         )
       );
@@ -5361,7 +5471,7 @@ export default class KeepSettings extends View {
                   const isNever = cMode === "custom" && effC.worktreeKeepWhen === "never";
 
                   const setPcRule = (nextRule: Record<string, any> | null, direct = false) =>
-                    updateScopeSettings(
+                    this.updateScopeSettings(
                       proj.scope,
                       { projectCleanupOverrides: { [proj.ovKey]: nextRule } },
                       { direct }
@@ -5371,9 +5481,9 @@ export default class KeepSettings extends View {
                   const setPcCondition = (patch: Record<string, any>) =>
                     setPcRule(projectCleanupFieldPatch(patch), true);
                   const setPfRule = (nextRule: { mode: "off" } | { mode: "custom"; minutes: number } | null) =>
-                    updateScopeSettings(proj.scope, { projectGitAutoFetchOverrides: { [proj.ovKey]: nextRule } });
+                    this.updateScopeSettings(proj.scope, { projectGitAutoFetchOverrides: { [proj.ovKey]: nextRule } });
                   const setPhoRule = (nextRule: Record<string, any> | null) =>
-                    updateScopeSettings(proj.scope, { projectHandoffOverrides: { [proj.ovKey]: nextRule } });
+                    this.updateScopeSettings(proj.scope, { projectHandoffOverrides: { [proj.ovKey]: nextRule } });
                   const patchPho = (patch: Record<string, any>) =>
                     setPhoRule({ ...(rawHo && typeof rawHo === "object" ? rawHo : {}), ...patch });
 
@@ -5465,7 +5575,7 @@ export default class KeepSettings extends View {
                                       flush: true,
                                       onClick: () => {
                                         const own = { [proj.ovKey]: null };
-                                        updateScopeSettings(proj.scope, {
+                                        this.updateScopeSettings(proj.scope, {
                                           projectCleanupOverrides: own,
                                           projectGitAutoFetchOverrides: own,
                                           projectHandoffOverrides: own,
@@ -5894,7 +6004,7 @@ export default class KeepSettings extends View {
                       label: t("settings.scopeClearAll"),
                       icon: "rotate-ccw",
                       flush: true,
-                      onClick: () => resetScopeSettings(LOCAL_SCOPE_ID, null),
+                      onClick: () => this.resetScopeSettings(LOCAL_SCOPE_ID, null),
                     })
                       .border_l(1)
                       .border_color(c.popover)
@@ -5998,7 +6108,7 @@ export default class KeepSettings extends View {
                           label: t("settings.scopeClearAll"),
                           icon: "rotate-ccw",
                           flush: true,
-                          onClick: () => resetScopeSettings(m.name, null),
+                          onClick: () => this.resetScopeSettings(m.name, null),
                         })
                       )
                     )
@@ -6174,6 +6284,7 @@ export default class KeepSettings extends View {
                               this._scope?.spawn(async (c2, isClosed) => {
                                 await hc(["machine", "rm", m.name]).catch(() => {});
                                 cleanupRemovedMachineLocalPrefs(m.name);
+                                this.history.forget(m.name);
                                 if (this._targetScope === m.name) {
                                   this.cancelPendingLocEdit();
                                   this._targetScope = null;
@@ -6394,11 +6505,11 @@ export default class KeepSettings extends View {
                     cursorPointer: isReady,
                     onClick: (_e, c2) => {
                       if (!isReady) return;
-                      const res = toggleMachineAgentPin(
-                        inspectMachine,
-                        entry.id,
-                        rawEntries.filter((x) => x.installed).map((x) => x.id)
-                      );
+                      const installed = rawEntries.filter((x) => x.installed).map((x) => x.id);
+                      const res = this.history.prefs(() => toggleMachineAgentPin(inspectMachine, entry.id, installed), {
+                        title: "settings.cardAgentsTitle",
+                        detail: entry.name,
+                      });
                       this._agentPinLimitHit = res.limitReached;
                       this.agentEntries = reconcileMachineAgentPins(inspectMachine, rawEntries);
                       c2.notify();
@@ -6505,7 +6616,7 @@ export default class KeepSettings extends View {
     const hoCfg = scoped ? { ...DEFAULT_SESSION_HANDOFF, ...(scoped.sessionHandoff || {}) } : fleetCfg;
     const hasOv = Boolean(hoScope && hasScopeOverride(hoScope, "sessionHandoff"));
     const updateHo = (patch: Record<string, any>) =>
-      updateScopeSettings(hoScope, { sessionHandoff: { ...hoCfg, ...patch } });
+      this.updateScopeSettings(hoScope, { sessionHandoff: { ...hoCfg, ...patch } });
     const fields = Object.keys(DEFAULT_SESSION_HANDOFF) as Array<keyof typeof DEFAULT_SESSION_HANDOFF>;
     const sameField = (a: Record<string, any>, b: Record<string, any>, f: string) =>
       JSON.stringify(a[f] ?? null) === JSON.stringify(b[f] ?? null);
@@ -6517,7 +6628,7 @@ export default class KeepSettings extends View {
       const reset = () => {
         if (!hoScope) return updateHo({ [field]: base[field] });
         const next = { ...hoCfg, [field]: base[field] };
-        if (fields.every((f) => sameField(next, fleetCfg, f))) resetScopeSettings(hoScope, "sessionHandoff");
+        if (fields.every((f) => sameField(next, fleetCfg, f))) this.resetScopeSettings(hoScope, "sessionHandoff");
         else updateHo({ [field]: base[field] });
       };
       return {
@@ -6574,7 +6685,7 @@ export default class KeepSettings extends View {
                 icon: "rotate-ccw",
                 size: "xs",
                 flush: true,
-                onClick: () => resetScopeSettings(ov.scope, "sessionHandoff"),
+                onClick: () => this.resetScopeSettings(ov.scope, "sessionHandoff"),
               })
             )
           )
@@ -6612,7 +6723,7 @@ export default class KeepSettings extends View {
                 icon: "rotate-ccw",
                 size: "xs",
                 flush: true,
-                onClick: () => resetScopeSettings(hoScope, "sessionHandoff"),
+                onClick: () => this.resetScopeSettings(hoScope, "sessionHandoff"),
               })
             )
           )
@@ -6765,6 +6876,32 @@ export default class KeepSettings extends View {
   }
 
   /** The search field in the dialog head: ↑/↓ move through results, Enter opens, Esc clears. */
+  renderHistoryButton(c: ThemePalette, direction: "undo" | "redo"): Element {
+    const entry = direction === "undo" ? this.history.undoEntry : this.history.redoEntry;
+    const step = HISTORY_STEP[direction];
+    const key = isMacPlatform() ? step.mac : step.key;
+    const label = t(step.label);
+    return zedIconBtn(c, {
+      id: `set-${direction}`,
+      icon: step.icon,
+      tip: `${entry ? `${label}: ${this.changeName(entry)}` : label} (${key})`,
+      size: UI.modalBarH,
+      flush: true,
+      disabled: !entry,
+      onClick: (_e, c2) => this.stepHistory(direction, c2),
+    });
+  }
+
+  /** Cmd+Z and Shift+Cmd+Z (Ctrl, and Ctrl+Y, elsewhere). In a text field they belong to its text. */
+  historyKey(nk: ReturnType<typeof normalizeKey>): "undo" | "redo" | null {
+    const mac = isMacPlatform();
+    if (nk.alt || (mac ? !nk.platform || nk.control : !nk.control || nk.platform)) return null;
+    const step = nk.key === "z" ? (nk.shift ? "redo" : "undo") : nk.key === "y" && !mac && !nk.shift ? "redo" : null;
+    if (!step) return null;
+    const inputs = [this.searchInput, this.projectsDirInput, this.worktreeDirInput, this.scratchDirInput];
+    return inputs.some((input) => isInputFocused(input)) ? null : step;
+  }
+
   renderSearchField(c: ThemePalette, results: SearchEntry[], compact: boolean, cx: Context): Element {
     const label = t("settings.searchPlaceholder");
     const key = isMacPlatform() ? "⌘F" : "Ctrl+F";
@@ -6960,6 +7097,7 @@ export default class KeepSettings extends View {
         });
       }
 
+      this.history.settle();
       const s = getSettings();
       const cachedMachines = this.computeMachinesForScopeUi();
       const cachedHasScopeUi = cachedMachines.length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
@@ -7045,7 +7183,7 @@ export default class KeepSettings extends View {
             );
           }
         }
-        const toastEl = this._tab === "automation" ? this.renderLcToast(c) : null;
+        const toastEl = this.renderToast(c);
 
         const anyMachineBusy = Object.values(this.machineBusy || {}).some(Boolean);
         setQaScopeMeta(this._scope, {
@@ -7075,6 +7213,12 @@ export default class KeepSettings extends View {
               this.scopeMenu = null;
               this.searchInput.focus();
               (c2 || cx).notify();
+              return;
+            }
+            const step = this.historyKey(nk);
+            if (step) {
+              c2?.stop_propagation?.();
+              this.stepHistory(step, c2 || cx);
               return;
             }
             if (nk.key === "escape" && nk.unmodified) {
@@ -7133,7 +7277,11 @@ export default class KeepSettings extends View {
                     zedDlgHead(c, {
                       icon: "settings",
                       title: t("sidebar.settings"),
-                      rightEl: this.renderSearchField(c, results, compact, cx),
+                      rightEl: [
+                        this.renderHistoryButton(c, "undo"),
+                        this.renderHistoryButton(c, "redo"),
+                        this.renderSearchField(c, results, compact, cx),
+                      ],
                       onClose: () => safeCloseOverlay(this.liveProps().overlay),
                       closeId: "set-close-btn",
                     })

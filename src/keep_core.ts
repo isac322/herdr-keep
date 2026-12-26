@@ -1345,6 +1345,15 @@ export function reconcileMachineAgentPins(
   return resolved;
 }
 
+/** Marks the cached agents of every machine by the pins in force, after pins changed elsewhere. */
+export function syncCachedAgentPins(): void {
+  const pins = getSettings().pinnedAgentsByMachine;
+  for (const [mk, entries] of Object.entries(readMachineAgentsCache())) {
+    if (!Array.isArray(entries)) continue;
+    writeMachineAgentsCache(mk, applyPinState(entries, cleanStringIdList(pins?.[mk], MAX_PINNED_AGENTS)));
+  }
+}
+
 export function resolveMachineAgentCatalog(
   machine: string | null | undefined,
   knownAgentsList: Array<Record<string, any>> = [],
@@ -3806,17 +3815,23 @@ export async function detectSystemLocale(): Promise<string> {
   return detected;
 }
 
+let _appearanceSaveChain: Promise<void> = Promise.resolve();
+
 export async function setHerdrAppearance(mode: string): Promise<"dark" | "light" | "system"> {
   const normalized = mode === "dark" || mode === "light" ? mode : "system";
   setShared("keep.appearance", normalized);
-  const path = herdrSettingsPath();
-  try {
-    const cur = await readTextFile(path);
-    const parsed = cur ? JSON.parse(cur) : {};
-    if (normalized === "system") delete parsed.appearance;
-    else parsed.appearance = normalized;
-    await writeTextFile(path, `${JSON.stringify(parsed, null, 2)}\n`, cur ?? null);
-  } catch {}
+  // One write at a time, or quick changes (undo, redo) could leave an older one on disk.
+  _appearanceSaveChain = _appearanceSaveChain.then(async () => {
+    const path = herdrSettingsPath();
+    try {
+      const cur = await readTextFile(path);
+      const parsed = cur ? JSON.parse(cur) : {};
+      if (normalized === "system") delete parsed.appearance;
+      else parsed.appearance = normalized;
+      await writeTextFile(path, `${JSON.stringify(parsed, null, 2)}\n`, cur ?? null);
+    } catch {}
+  });
+  await _appearanceSaveChain;
   return normalized;
 }
 

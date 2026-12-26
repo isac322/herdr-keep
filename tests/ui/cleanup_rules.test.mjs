@@ -190,7 +190,7 @@ describe("Automatic cleanup settings", () => {
       m.click("set-preset-policy-safe");
       m.click("set-wcmode");
       m.click("set-wc-close");
-      m.click("set-lc-toast-undo");
+      m.click("set-toast-undo");
       assert.deepEqual(plain(m.wc()), { ...ON, worktreeOnClose: true }, "the rule edited since stays as it is");
       assert.equal(m.fleet().settledThreadCleanupAction, "archive_thread");
       assert.equal(m.question(), null);
@@ -198,7 +198,7 @@ describe("Automatic cleanup settings", () => {
       const before = { ...ON, worktreeSettledAfterDays: 0 };
       seed(m.core, m.host, { rule: before });
       m.click("set-preset-policy-safe");
-      m.click("set-lc-toast-undo");
+      m.click("set-toast-undo");
       assert.ok(m.question(), "Archive back to an active Delete");
       assert.equal(m.wc().mode, "off");
       await m.confirm();
@@ -259,7 +259,7 @@ describe("Automatic cleanup settings", () => {
     try {
       m.click("set-preset-policy-balanced");
       assert.ok(m.question());
-      assert.ok(!collectIds(m.tree()).includes("set-lc-toast"), "nothing was applied yet");
+      assert.ok(!collectIds(m.tree()).includes("set-toast"), "nothing was applied yet");
       await m.confirm();
       assert.equal(m.fleet().settledThreadCleanupAction, "delete_thread");
       assert.equal(m.fleet().sidebarAutoSettleAfterDays, 7);
@@ -448,13 +448,13 @@ describe("Automatic cleanup settings", () => {
 
   test("a preset that asked still offers Undo, and a cancelled one never does", async () => {
     const m = mount({ rule: OFF, action: "archive_thread" });
-    const undo = () => collectIds(m.tree()).includes("set-lc-toast-undo");
+    const undo = () => collectIds(m.tree()).includes("set-toast-undo");
     try {
       m.click("set-preset-policy-lean");
       assert.equal(undo(), false);
       await m.confirm();
       assert.equal(undo(), true);
-      m.click("set-lc-toast-undo");
+      m.click("set-toast-undo");
       assert.deepEqual(plain(m.wc()), OFF);
       assert.equal(undo(), false);
     } finally {

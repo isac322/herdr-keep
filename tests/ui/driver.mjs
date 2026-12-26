@@ -1148,12 +1148,16 @@ export function createUiDriver(opts = {}) {
     "./keep_core.js": core,
     "./keep_ui.js": uiMod,
   });
+  const settingsHistoryMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_settings_history.js"), {
+    "./keep_core.js": core,
+  });
   const linksMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_links.js"));
   const modClasses = {};
   for (const entry of manifest.mods) {
     const loaded = loadModuleFile(path.join(JS_ROOT, "mods", entry.name, "main.js"), {
       "./keep_core.js": core,
       "./keep_folder_browser.js": browserMod,
+      "./keep_settings_history.js": settingsHistoryMod,
       "./keep_links.js": linksMod,
       "./keep_file_stage.js": fileStageMod,
       "./keep_i18n.js": i18nMod,
