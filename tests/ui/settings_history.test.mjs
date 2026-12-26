@@ -183,7 +183,7 @@ describe("Settings undo and redo", () => {
     assert.deepEqual(own(), before);
   });
 
-  test("undoing a shared value gives back the machine value it had replaced", async () => {
+  test("undoing a shared value gives back the machine value it had replaced", () => {
     const m = mount({ tab: "storage", fleet: { gitAutoFetchMinutes: 5 }, local: { gitAutoFetchMinutes: 0 } });
     const { core, host } = m;
     m.click("git-auto-fetch-0");
@@ -192,7 +192,7 @@ describe("Settings undo and redo", () => {
     host.shared.set("keep.fleetSettings", { gitAutoFetchMinutes: 0 });
     host.shared.set("keep.localSettingsOverrides", {});
     m.click("set-undo");
-    await drv.flushMicrotasks();
+    // At once, so that closing the dialog now loses nothing.
     assert.equal(core.getFleetSettings().gitAutoFetchMinutes, 5);
     assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).gitAutoFetchMinutes, 0);
   });
@@ -251,10 +251,28 @@ describe("Settings undo and redo", () => {
     host.shared.set("keep.localSettingsOverrides", {});
     type("/a");
     assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).projectsBaseDir, "/a");
+    const values = () =>
+      [core.getFleetSettings(), core.getScopeSettings(core.LOCAL_SCOPE_ID)].map((s) => s.projectsBaseDir);
     m.click("set-undo");
-    await drv.flushMicrotasks();
-    assert.equal(core.getFleetSettings().projectsBaseDir, "/a");
-    assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).projectsBaseDir, "/b");
+    assert.deepEqual(values(), ["/a", "/b"]);
+    m.click("set-redo");
+    assert.deepEqual(values(), ["/a", "/a"], "the machine follows the shared folder again");
+    m.click("set-undo");
+    assert.deepEqual(values(), ["/a", "/b"]);
+  });
+
+  test("redo leaves alone what the change had not changed", () => {
+    const m = mount();
+    const { core } = m;
+    view.tab = "automation";
+    const fleet = () => core.getFleetSettings();
+    m.click("set-preset-policy-safe");
+    m.click("set-undo");
+    const same = fleet().worktreeCleanup.worktreeOnMerge;
+    core.updateFleetSettings({ worktreeCleanup: { worktreeOnMerge: !same } });
+    m.click("set-redo");
+    assert.equal(fleet().worktreeCleanup.mode, "off");
+    assert.equal(fleet().worktreeCleanup.worktreeOnMerge, !same, "changed on another device since");
   });
 
   test("a folder typed in pieces is one step, and its field follows undo", async () => {

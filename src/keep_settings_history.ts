@@ -121,6 +121,13 @@ function restoringEdit(before: LeafState[]): ScopeEdit {
   };
 }
 
+/** The edit again, without the values it did not change: those may have changed elsewhere since. */
+function repeatingEdit(edit: ScopeEdit, before: LeafState[]): ScopeEdit {
+  if (!("patch" in edit)) return edit;
+  const { patch } = edit;
+  return { patch: patchOf(before.map((leaf) => ({ ...leaf, value: valueIn(patch, leaf) }))) };
+}
+
 /** ‘Always remove’ is never written without a question, even where no rule uses it yet. */
 function removesAlways(edit: ScopeEdit): boolean {
   if (!("patch" in edit)) return false;
@@ -158,6 +165,8 @@ export class SettingsHistory {
   private past: HistoryEntry[] = [];
   private future: HistoryEntry[] = [];
   private sealed = false;
+  /** Machine values that the last undo has to give back, or the last redo to drop again. */
+  private followUp: { direction: Direction; dropped: DroppedOverride[] } | null = null;
   private waits: {
     direction: Direction;
     entry: HistoryEntry & { change: Change & { kind: "scope" } };
@@ -249,12 +258,25 @@ export class SettingsHistory {
     if (now.some((leaf, i) => !same(leaf.value, waits.from[i].value))) this.finish();
   }
 
-  /** Gives machines back their own values that the undone edit of the shared ones had replaced. */
-  restoreDropped({ change }: HistoryEntry): void {
-    if (change.kind !== "scope") return;
-    for (const scope of new Set(change.dropped.map((d) => d.scope))) {
+  /**
+   * After an undo of shared values, gives machines back their own values that the edit had replaced; after
+   * a redo they follow the shared ones again. Apart from `undo` and `redo`, because a step that asked first
+   * is completed by `settle` in a render, which must not write.
+   */
+  updateMachines(): void {
+    if (!this.followUp) return;
+    const { direction, dropped } = this.followUp;
+    this.followUp = null;
+    if (direction === "redo") {
+      for (const d of dropped) {
+        // The daemon drops a value that equals the shared one by itself.
+        if (!same(valueIn(getFleetSettings(), d), d.value)) changeScopeSettings(d.scope, { reset: leafName(d) });
+      }
+      return;
+    }
+    for (const scope of new Set(dropped.map((d) => d.scope))) {
       // Not asked about: these machines keep the value they have now.
-      updateScopeSettings(scope, patchOf(change.dropped.filter((d) => d.scope === scope)));
+      updateScopeSettings(scope, patchOf(dropped.filter((d) => d.scope === scope)));
     }
   }
 
@@ -275,7 +297,7 @@ export class SettingsHistory {
     if (!entry) return;
     const { change } = entry;
     if (change.kind === "scope") {
-      const edit = direction === "undo" ? restoringEdit(change.before) : change.edit;
+      const edit = direction === "undo" ? restoringEdit(change.before) : repeatingEdit(change.edit, change.before);
       this.write(direction, { ...entry, change }, edit, { always: removesAlways(edit) });
       return;
     }
@@ -293,7 +315,7 @@ export class SettingsHistory {
   ): boolean {
     const { scope, before } = entry.change;
     const overrides: DroppedOverride[] = [];
-    if (scope === null && direction !== "undo") {
+    if (scope === null && direction === "edit") {
       const own = getKeyScopeOverridesMap(before.map(leafName));
       for (const { key, sub } of before) {
         for (const o of own[leafName({ key, sub })]) overrides.push({ key, sub, scope: o.scope, value: o.value });
@@ -313,17 +335,17 @@ export class SettingsHistory {
     const { direction, entry, from, overrides } = this.waits!;
     this.waits = null;
     const { change } = entry;
-    if (direction !== "undo") {
+    if (direction === "edit") {
       const now = readLeaves(change.scope, change.before);
       change.dropped = overrides.filter(
         (o) => o.scope !== change.scope && now.some((l) => l.key === o.key && l.sub === o.sub && same(l.value, o.value))
       );
-      if (direction === "edit") {
-        change.before = from.filter((leaf, i) => !same(leaf.value, now[i].value));
-      }
+      change.before = from.filter((leaf, i) => !same(leaf.value, now[i].value));
+      this.record(entry);
+    } else {
+      this.followUp = { direction, dropped: change.dropped };
+      this.move(direction, entry);
     }
-    if (direction === "edit") this.record(entry);
-    else this.move(direction, entry);
   }
 
   private move(direction: "undo" | "redo", entry: HistoryEntry): void {

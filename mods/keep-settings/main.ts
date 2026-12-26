@@ -1733,6 +1733,7 @@ export default class KeepSettings extends View {
     this.flushPendingLocEdits();
     // A folder that was just typed may ask a question of its own.
     if (!typed || !this.history.waiting) this.history[direction]();
+    this.history.updateMachines();
     cx?.notify?.();
   }
 
@@ -1745,7 +1746,7 @@ export default class KeepSettings extends View {
     this.showToast(direction, entry);
     this._locAsked = null;
     this._scope?.spawn(async (c2, isClosed) => {
-      if (direction === "undo") this.history.restoreDropped(entry);
+      this.history.updateMachines();
       if (isClosed()) return;
       if (this._pendingLocEdits.size === 0) this.syncLocationInputsForScope();
       const { change } = entry;
@@ -1862,6 +1863,8 @@ export default class KeepSettings extends View {
   close(): void | Promise<void> {
     if (isKeepLayoutActive()) {
       this.flushPendingLocEdits();
+      this.history?.settle();
+      this.history?.updateMachines();
     } else {
       this.cancelPendingLocEdit();
     }
