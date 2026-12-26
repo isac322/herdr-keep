@@ -236,7 +236,9 @@ export class SettingsHistory {
     const { change, title } = entry;
     if (change.kind !== "scope") return;
     const before = change.before.filter(({ key }) => include(key));
-    if (before.length > 0) this.edit(change.scope, restoringEdit(before), {}, { title });
+    if (before.length === 0) return;
+    const edit = restoringEdit(before);
+    this.edit(change.scope, edit, { always: removesAlways(edit) }, { title });
   }
 
   /** Records the change that waited for an answer, once its values are in force. */
@@ -345,7 +347,10 @@ export class SettingsHistory {
       last.change.dropped.push(...entry.change.dropped);
       const { scope, before } = last.change;
       const now = readLeaves(scope, before);
-      if (now.every((leaf, i) => same(leaf.value, before[i].value))) this.past.pop();
+      // Back at the start there is nothing to undo, unless a machine lost its own value on the way.
+      if (last.change.dropped.length === 0 && now.every((leaf, i) => same(leaf.value, before[i].value))) {
+        this.past.pop();
+      }
     } else {
       this.past.push(entry);
     }

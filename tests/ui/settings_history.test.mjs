@@ -220,6 +220,43 @@ describe("Settings undo and redo", () => {
     assert.ok(m.toast().includes(m.core.t("settings.lcProtectTitle")));
   });
 
+  test("undoing part of a preset asks before it brings ‘always remove’ back", async () => {
+    const off = { mode: "off", worktreeOnDelete: false, worktreeOnClose: false, worktreeOnMerge: false };
+    const rule = { ...off, worktreeSettledAfterDays: null, worktreeUnchanged: false, worktreeKeepWhen: "never" };
+    const m = mount({ tab: "automation", fleet: { worktreeCleanup: rule } });
+    const keep = () => m.core.getFleetSettings().worktreeCleanup.worktreeKeepWhen;
+    m.click("set-preset-policy-safe");
+    assert.equal(keep(), "uncommitted-changes");
+    view.tab = "display";
+    m.click("set-fav");
+    m.click("set-toast-undo");
+    assert.ok(m.question());
+    assert.equal(keep(), "uncommitted-changes");
+    await m.confirm();
+    assert.equal(keep(), "never");
+  });
+
+  test("typing past a machine's folder and back can still give that machine its folder", async () => {
+    const m = mount({ tab: "storage", fleet: { projectsBaseDir: "/a" }, local: { projectsBaseDir: "/b" } });
+    const { core, host } = m;
+    const type = (text) => {
+      view.projectsDirInput.set_value(text);
+      view.flushPendingLocEdits();
+    };
+    m.tree();
+    view.projectsDirInput.focus();
+    type("/b");
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", { projectsBaseDir: "/b" });
+    host.shared.set("keep.localSettingsOverrides", {});
+    type("/a");
+    assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).projectsBaseDir, "/a");
+    m.click("set-undo");
+    await drv.flushMicrotasks();
+    assert.equal(core.getFleetSettings().projectsBaseDir, "/a");
+    assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).projectsBaseDir, "/b");
+  });
+
   test("a folder typed in pieces is one step, and its field follows undo", async () => {
     const m = mount({ tab: "storage" });
     const input = view.projectsDirInput;
