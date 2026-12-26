@@ -635,7 +635,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         core.applyScopeEdit(null, host.overlays.pop().spec.props.action.edit);
         assert.equal(core.getFleetSettings().unloadGraceSeconds, 3);
         clickElement(lcFixView.render(lcFixCx), "set-mem-grace-plus");
-        clickElement(lcFixView.render(lcFixCx), "set-lc-toast-undo");
+        clickElement(lcFixView.render(lcFixCx), "set-toast-undo");
         assert.equal(core.getFleetSettings().unloadGraceSeconds, 5, "undo keeps the grace edited after the preset");
         assert.equal(
           core.getFleetSettings().sidebarAutoSettleAfterDays,

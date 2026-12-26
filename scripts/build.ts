@@ -22,6 +22,7 @@ const RUNTIME_SRC_MODULES = [
   "keep_file_stage",
   "keep_core",
   "keep_folder_browser",
+  "keep_settings_history",
   "keep_links",
   "keep_ui_bridge",
 ];
