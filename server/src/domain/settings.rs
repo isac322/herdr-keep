@@ -59,11 +59,20 @@ pub const FLEET_SYNCED_KEYS: &[&str] = &[
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FleetSettingEntry {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Null is a value here ('never'); only a tombstone has none.
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub value: Option<Value>,
     pub hlc: String,
     #[serde(default)]
     pub tombstone: bool,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(raw: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(raw).map(Some)
 }
 
 pub fn parse_hlc_timestamp(raw: &str) -> Option<uhlc::Timestamp> {
