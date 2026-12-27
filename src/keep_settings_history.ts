@@ -1,5 +1,6 @@
 import type { KeepSettings } from "./keep_types.ts";
 import {
+  DEFAULT_SETTINGS,
   DEFAULT_WORKTREE_CLEANUP,
   MACHINE_OVERRIDE_KEYS,
   PROJECT_OVERRIDE_MAP_KEYS,
@@ -11,6 +12,7 @@ import {
   getScopeSettings,
   getSettings,
   hasScopeOverride,
+  isEditConfirmed,
   setHerdrAppearance,
   updateScopeSettings,
   updateSettings,
@@ -122,10 +124,21 @@ function restoringEdit(before: LeafState[]): ScopeEdit {
 }
 
 /** The edit again, without the values it did not change: those may have changed elsewhere since. */
-function repeatingEdit(edit: ScopeEdit, before: LeafState[]): ScopeEdit {
-  if (!("patch" in edit)) return edit;
-  const { patch } = edit;
-  return { patch: patchOf(before.map((leaf) => ({ ...leaf, value: valueIn(patch, leaf) }))) };
+function repeatingEdit(scope: string | null, edit: ScopeEdit, before: LeafState[]): ScopeEdit {
+  if (!("patch" in edit) && before.length === 1 && !isProjectMap(before[0].key)) {
+    return { reset: leafName(before[0]) };
+  }
+  const values: Values = "patch" in edit ? edit.patch : scope === null ? DEFAULT_SETTINGS : getFleetSettings();
+  const leaves = before.map((leaf) => {
+    const removed = !("patch" in edit) && isProjectMap(leaf.key);
+    return { ...leaf, value: removed ? null : valueIn(values, leaf) };
+  });
+  return { patch: patchOf(leaves) };
+}
+
+/** The machine was given another value of its own since, which stays. */
+function hasNewerValue(d: DroppedOverride): boolean {
+  return hasScopeOverride(d.scope, leafName(d)) && !same(valueIn(getScopeSettings(d.scope), d), d.value);
 }
 
 /** ‘Always remove’ is never written without a question, even where no rule uses it yet. */
@@ -159,7 +172,7 @@ function restorePrefs(from: Values, to: Values): void {
 
 /**
  * Undo and redo of what one Settings dialog changed. Every write of the dialog goes through `edit`,
- * `prefs` or `appearance`. An edit that asks first is recorded by `settle` once its values arrive.
+ * `prefs` or `appearance`. An edit that asks first is recorded by `settle` once the user confirmed it.
  */
 export class SettingsHistory {
   private past: HistoryEntry[] = [];
@@ -172,6 +185,8 @@ export class SettingsHistory {
     entry: HistoryEntry & { change: Change & { kind: "scope" } };
     from: LeafState[];
     overrides: DroppedOverride[];
+    /** Names the question about this change. */
+    ask: string;
   } | null = null;
 
   /** `onDone` runs after each recorded change, undo and redo. */
@@ -250,12 +265,9 @@ export class SettingsHistory {
     this.edit(change.scope, edit, { always: removesAlways(edit) }, { title });
   }
 
-  /** Records the change that waited for an answer, once its values are in force. */
+  /** Records the change that waited for an answer, once the user confirmed it. */
   settle(): void {
-    const waits = this.waits;
-    if (!waits) return;
-    const now = readLeaves(waits.entry.change.scope, waits.from);
-    if (now.some((leaf, i) => !same(leaf.value, waits.from[i].value))) this.finish();
+    if (this.waits && isEditConfirmed(this.waits.ask)) this.finish();
   }
 
   /**
@@ -265,7 +277,8 @@ export class SettingsHistory {
    */
   updateMachines(): void {
     if (!this.followUp) return;
-    const { direction, dropped } = this.followUp;
+    const { direction } = this.followUp;
+    const dropped = this.followUp.dropped.filter((d) => !hasNewerValue(d));
     this.followUp = null;
     if (direction === "redo") {
       for (const d of dropped) {
@@ -297,7 +310,8 @@ export class SettingsHistory {
     if (!entry) return;
     const { change } = entry;
     if (change.kind === "scope") {
-      const edit = direction === "undo" ? restoringEdit(change.before) : repeatingEdit(change.edit, change.before);
+      const edit =
+        direction === "undo" ? restoringEdit(change.before) : repeatingEdit(change.scope, change.edit, change.before);
       this.write(direction, { ...entry, change }, edit, { always: removesAlways(edit) });
       return;
     }
@@ -314,20 +328,18 @@ export class SettingsHistory {
     how?: Parameters<typeof changeScopeSettings>[2]
   ): boolean {
     const { scope, before } = entry.change;
-    const overrides: DroppedOverride[] = [];
+    // Read before the write: after it, the daemon drops a newer value that equals the shared one.
+    const overrides = entry.change.dropped.filter((d) => !hasNewerValue(d));
     if (scope === null && direction === "edit") {
       const own = getKeyScopeOverridesMap(before.map(leafName));
       for (const { key, sub } of before) {
         for (const o of own[leafName({ key, sub })]) overrides.push({ key, sub, scope: o.scope, value: o.value });
       }
     }
-    this.waits = { direction, entry, from: readLeaves(scope, before), overrides };
-    const written = changeScopeSettings(scope, edit, how);
-    if (written) {
-      if (direction === "edit") this.settle();
-      else this.finish();
-      this.waits = null;
-    }
+    const ask = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    this.waits = { direction, entry, from: readLeaves(scope, before), overrides, ask };
+    const written = changeScopeSettings(scope, edit, { ...how, ask });
+    if (written) this.finish();
     return written;
   }
 
@@ -341,9 +353,9 @@ export class SettingsHistory {
         (o) => o.scope !== change.scope && now.some((l) => l.key === o.key && l.sub === o.sub && same(l.value, o.value))
       );
       change.before = from.filter((leaf, i) => !same(leaf.value, now[i].value));
-      this.record(entry);
+      if (change.before.length > 0) this.record(entry);
     } else {
-      this.followUp = { direction, dropped: change.dropped };
+      this.followUp = { direction, dropped: overrides };
       this.move(direction, entry);
     }
   }

@@ -120,6 +120,15 @@ describe("Project icon refresh", () => {
     assert.ok(m.text("set-fav-refresh-row").includes(m.core.t("icons.notChecked")));
   });
 
+  test("Settings says how many projects could not be checked", async () => {
+    const m = mount("keep-settings", { tab: "display" }, () => ({ checked: 1, found: 1, changed: 0, skipped: 1 }));
+    m.click("set-fav-refresh-now");
+    await m.settle();
+    const row = m.text("set-fav-refresh-row");
+    assert.ok(row.includes(m.core.t("icons.upToDate", { n: 2 })), row);
+    assert.ok(row.includes(m.core.t("icons.skipped", { n: 2 })), row);
+  });
+
   test("Settings turns the button off while repository icons are not shown", () => {
     const m = mount("keep-settings", { tab: "display" }, () => ({}));
     assert.ok(m.enabled("set-fav-refresh-now"));

@@ -3544,20 +3544,20 @@ export default class KeepSettings extends View {
   }
 
   /**
-   * Undo a preset from its toast. After later edits it restores only the values that still hold what the
-   * preset wrote. The cleanup rule and its action work together: once either was edited both stay, or an
-   * old condition would come back under the user's new rule.
+   * Undo a preset from its toast. After later edits, here or on another device, it restores only the values
+   * that still hold what the preset wrote. The cleanup rule and its action work together: once either was
+   * edited both stay, or an old condition would come back under the user's new rule.
    */
   undoLcPreset(entry: HistoryEntry, cx: Context | null): void {
-    if (this.history.undoEntry === entry) {
-      this.stepHistory("undo", cx);
-      return;
-    }
     const { change } = entry;
     if (change.kind !== "scope" || !("patch" in change.edit)) return;
     const applied = change.edit.patch;
     const now = getScopeSettings(change.scope) as Record<string, any>;
     const edited = lcPatchDiff(now, applied);
+    if (edited.length === 0 && this.history.undoEntry === entry) {
+      this.stepHistory("undo", cx);
+      return;
+    }
     const cleanupEdited = edited.some(
       (key) => key.startsWith("worktreeCleanup.") || key === "settledThreadCleanupAction"
     );

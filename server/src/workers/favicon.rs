@@ -31,6 +31,8 @@ pub struct FaviconRefresh {
     pub found: usize,
     /// Of those, the ones whose icon is not the one from before.
     pub changed: usize,
+    /// Projects that could not be searched, or whose icon could not be saved.
+    pub skipped: usize,
 }
 
 /// Searches the folders of `projects` again. A project whose folder cannot be searched keeps its icon.
@@ -44,6 +46,7 @@ pub fn refresh_favicons_blocking(
     let mut out = FaviconRefresh::default();
     for project in projects {
         if !Path::new(&project.folder).is_dir() {
+            out.skipped += 1;
             continue;
         }
         let started_at = now_ms();
@@ -52,6 +55,7 @@ pub fn refresh_favicons_blocking(
             Err(error) => {
                 // The project stays due, so the next tick tries again.
                 tracing::debug!(%error, key = %project.key, "project icon check failed");
+                out.skipped += 1;
                 continue;
             }
         };
@@ -83,6 +87,7 @@ pub fn refresh_favicons_blocking(
             Err(error) => {
                 // Removed while its folder was being searched, or the database is unavailable.
                 tracing::debug!(?error, key = %project.key, "project icon not saved");
+                out.skipped += 1;
                 continue;
             }
         };
@@ -236,6 +241,14 @@ mod tests {
         assert_eq!(sweep(now_ms(), false).found, 1);
         assert!(tmp.path().join(icon()).is_file());
 
+        // So is a damaged one, even at the same size.
+        let cached = tmp.path().join(icon());
+        let whole = std::fs::read(&cached).unwrap();
+        std::fs::write(&cached, vec![b' '; whole.len()]).unwrap();
+        let checked = store.get_project(&key).unwrap().unwrap().favicon_checked_at;
+        assert_eq!(sweep(checked + FAVICON_RECHECK_MS, false).found, 1);
+        assert_eq!(std::fs::read(&cached).unwrap(), whole);
+
         let saved = store.get_project(&key).unwrap().unwrap();
         assert_eq!(
             (saved.name.as_str(), saved.icon.as_deref()),
@@ -262,7 +275,13 @@ mod tests {
         std::fs::write(repo.join("favicon.svg"), svg(32)).unwrap();
         let not_a_folder = tmp.path().join("file");
         std::fs::write(&not_a_folder, "").unwrap();
-        assert_eq!(refresh(&not_a_folder), FaviconRefresh::default());
+        assert_eq!(
+            refresh(&not_a_folder),
+            FaviconRefresh {
+                skipped: 1,
+                ..FaviconRefresh::default()
+            }
+        );
         assert_eq!(store.get_project(&key).unwrap(), saved);
     }
 
@@ -289,7 +308,13 @@ mod tests {
         if std::fs::File::open(&icon).is_ok() {
             return; // Root reads every file.
         }
-        assert_eq!(refresh(), FaviconRefresh::default());
+        assert_eq!(
+            refresh(),
+            FaviconRefresh {
+                skipped: 1,
+                ..FaviconRefresh::default()
+            }
+        );
         assert_eq!(store.get_project(&key).unwrap(), saved);
 
         // Another icon that can be read is still used.
@@ -337,13 +362,20 @@ mod tests {
             FaviconRefresh {
                 checked: 1,
                 found: 1,
-                changed: 0
+                changed: 0,
+                skipped: 0
             }
         );
 
         let away = tmp.path().join("away");
         std::fs::rename(&repo, &away).unwrap();
-        assert_eq!(refresh(), FaviconRefresh::default());
+        assert_eq!(
+            refresh(),
+            FaviconRefresh {
+                skipped: 1,
+                ..FaviconRefresh::default()
+            }
+        );
         assert!(!store
             .get_project(&key)
             .unwrap()
@@ -358,7 +390,8 @@ mod tests {
             FaviconRefresh {
                 checked: 1,
                 found: 0,
-                changed: 1
+                changed: 1,
+                skipped: 0
             }
         );
     }

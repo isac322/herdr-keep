@@ -13,7 +13,7 @@ import {
   killChild,
   removeProject,
   removeUnifiedProject,
-  applyScopeEdit,
+  applyConfirmedEdit,
   zedConfirm,
   zedDialogFrame,
   safeCloseOverlay,
@@ -98,7 +98,7 @@ export default class KeepConfirm extends View {
       return;
     }
     if (action.type === "scopeEdit") {
-      applyScopeEdit(action.scope, action.edit);
+      applyConfirmedEdit({ scope: action.scope, edit: action.edit, ask: action.ask });
       return;
     }
     if (action.type === "unpin" && action.tabId) unpinThread(action.tabId, true);

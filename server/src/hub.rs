@@ -3187,6 +3187,7 @@ impl Hub {
                     "checked": done.checked,
                     "found": done.found,
                     "changed": done.changed,
+                    "skipped": done.skipped,
                 }))
             }
             DomainRequest::ProjectReorder { order, .. } => {

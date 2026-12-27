@@ -1323,8 +1323,8 @@ try {
       const remATarget = { machine: "remote-a" };
       const refreshOne = await hubClient1.refreshProjectFavicons([remAProjEntry.key], remATarget);
       assert.deepEqual(
-        [refreshOne.checked, refreshOne.found, refreshOne.changed],
-        [1, 1, 1],
+        [refreshOne.checked, refreshOne.found, refreshOne.changed, refreshOne.skipped],
+        [1, 1, 1, 0],
         "a changed remote icon is picked up on request"
       );
       const refreshAll = await hubClient1.refreshProjectFavicons(null, remATarget);

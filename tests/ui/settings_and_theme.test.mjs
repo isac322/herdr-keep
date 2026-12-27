@@ -524,7 +524,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(auto1HostIds.includes("set-scope-dd-btn"), false, "24: single host hides scope dropdown");
         clickElement(b1View.render(b1Cx), "set-preset-policy-lean");
         // Lean cleans up settled threads, so it asks first.
-        core.applyScopeEdit(null, host.overlays.pop().spec.props.action.edit);
+        core.applyConfirmedEdit(host.overlays.pop().spec.props.action);
         assert.equal(
           core.getFleetSettings().unloadGraceSeconds,
           3,
@@ -632,7 +632,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         // Undo keeps an edit made after applying the preset and restores the rest.
         const settleDaysBefore = core.getFleetSettings().sidebarAutoSettleAfterDays;
         clickElement(lcFixView.render(lcFixCx), "set-preset-policy-lean");
-        core.applyScopeEdit(null, host.overlays.pop().spec.props.action.edit);
+        core.applyConfirmedEdit(host.overlays.pop().spec.props.action);
         assert.equal(core.getFleetSettings().unloadGraceSeconds, 3);
         clickElement(lcFixView.render(lcFixCx), "set-mem-grace-plus");
         clickElement(lcFixView.render(lcFixCx), "set-toast-undo");
@@ -905,7 +905,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, false);
         clickElement(perfView.render(perfCx), "set-preset-policy-balanced");
         // The project rule above is active, so the preset's Delete asks first.
-        core.applyScopeEdit(null, host.overlays.at(-1).spec.props.action.edit);
+        core.applyConfirmedEdit(host.overlays.at(-1).spec.props.action);
         assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, true);
         perfView._tab = "storage";
 
