@@ -295,14 +295,17 @@ pub fn apply_project_upsert(
         .clone()
         .or_else(|| prev.and_then(|p| p.color.clone()))
         .unwrap_or_else(|| pick_distinct_color(other_colors, &norm));
-    let resolved_favicon = if spec.refresh_favicon {
+    // A search that began after this one has already saved what it found.
+    let refresh_favicon =
+        spec.refresh_favicon && prev.is_none_or(|p| p.favicon_checked_at <= spec.now_ms);
+    let resolved_favicon = if refresh_favicon {
         spec.favicon_path.clone()
     } else {
         prev.map(|p| p.favicon_path.clone())
-            .filter(|s| !s.is_empty())
+            .filter(|s| spec.refresh_favicon || !s.is_empty())
             .unwrap_or_else(|| spec.favicon_path.clone())
     };
-    let resolved_favicon_checked_at = if spec.refresh_favicon {
+    let resolved_favicon_checked_at = if refresh_favicon {
         spec.now_ms
     } else {
         prev.map(|p| p.favicon_checked_at).unwrap_or(spec.now_ms)
@@ -378,6 +381,22 @@ pub fn apply_project_set_color(
         next.custom_color = false;
     }
     next.updated_at = now_ms;
+    Ok(next)
+}
+
+/// Records an icon search by when it began. `updated_at` stays, because the sidebar sorts projects by it.
+pub fn apply_project_favicon(
+    key: &str,
+    existing: Option<&ProjectRecord>,
+    favicon_path: &str,
+    started_at: i64,
+) -> Result<ProjectRecord, DomainError> {
+    let Some(prev) = existing else {
+        return Err(DomainError::ProjectNotFound(key.to_string()));
+    };
+    let mut next = prev.clone();
+    next.favicon_checked_at = started_at;
+    next.favicon_path = favicon_path.to_string();
     Ok(next)
 }
 
@@ -469,6 +488,42 @@ mod tests {
             let res = apply_project_upsert(None, false, &spec, &settings, &[]).unwrap();
             assert!(res.is_none(), "managed worktree path must be skipped");
         }
+    }
+
+    #[test]
+    fn upsert_keeps_what_a_later_icon_search_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = |favicon: &str, now_ms| ProjectUpsertSpec {
+            folder: tmp.path().to_string_lossy().into_owned(),
+            name: None,
+            custom_name: None,
+            color: None,
+            custom_color: None,
+            allow_home_git: false,
+            is_home_git: false,
+            favicon_path: favicon.into(),
+            refresh_favicon: true,
+            default_sort_order: 0,
+            is_auto_reconcile: false,
+            now_ms,
+        };
+        let upsert = |prev: Option<&ProjectRecord>, spec| {
+            apply_project_upsert(prev, false, &spec, &Map::new(), &[])
+                .unwrap()
+                .unwrap()
+        };
+        let created = upsert(None, spec("a.svg", 1_000));
+        let gone = apply_project_favicon(&created.key, Some(&created), "", 3_000).unwrap();
+        let late = upsert(Some(&gone), spec("a.svg", 2_000));
+        assert_eq!(
+            (late.favicon_path.as_str(), late.favicon_checked_at),
+            ("", 3_000)
+        );
+        let newer = upsert(Some(&gone), spec("b.svg", 4_000));
+        assert_eq!(
+            (newer.favicon_path.as_str(), newer.favicon_checked_at),
+            ("b.svg", 4_000)
+        );
     }
 
     #[test]

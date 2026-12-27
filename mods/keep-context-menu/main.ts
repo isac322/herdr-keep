@@ -39,6 +39,9 @@ import {
   setUnifiedProjectColor,
   setProjectIcon,
   setUnifiedProjectIcon,
+  refreshProjectIcons,
+  projectIconRefreshText,
+  type ProjectIconRefresh,
   removeProject,
   removeUnifiedProject,
   findUnifiedProjectByKey,
@@ -115,6 +118,9 @@ export default class KeepContextMenu extends View {
   _settingRename!: boolean;
   _renameCancelled!: boolean;
   _threadRenameActive!: boolean;
+  _iconRefreshing!: boolean;
+  /** What the last look for the repository icon came to. */
+  _iconResult!: ProjectIconRefresh | null;
   private opening = false;
   selectedBindingKey!: string | null;
   _props!: Record<string, any>;
@@ -146,6 +152,8 @@ export default class KeepContextMenu extends View {
     this._settingRename = false;
     this._renameCancelled = false;
     this._threadRenameActive = false;
+    this._iconRefreshing = false;
+    this._iconResult = null;
     this.handle = cx.focus_handle();
     this.selectedBindingKey = p.bindingKey || null;
     if (p?.mode === "project") {
@@ -159,6 +167,20 @@ export default class KeepContextMenu extends View {
     }
     this.handle.focus();
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
+  }
+
+  /** Looks for the repository icon again. The menu stays, and its head shows the icon found. */
+  refreshIcon(key: string, cx: KeepCx | null): void {
+    if (this._iconRefreshing) return;
+    this._iconRefreshing = true;
+    this._scope?.spawn(async (c2, isClosed) => {
+      const result = await refreshProjectIcons(key);
+      if (isClosed()) return;
+      this._iconRefreshing = false;
+      this._iconResult = result;
+      c2.notify();
+    });
+    cx?.notify?.();
   }
 
   commitProjectRename(cx: KeepCx | null = null, closeAfter = false): boolean {
@@ -461,7 +483,8 @@ export default class KeepContextMenu extends View {
     const curName = uProj?.name || persisted?.name || p.projectName || t("common.project");
     const curColor = uProj?.color || persisted?.color || p.color || null;
     const isCustomColor = Boolean(uProj?.customColor || persisted?.customColor);
-    const curFav = uProj?.faviconPath || persisted?.faviconPath || p.faviconPath || "";
+    // Empty in the live project means that it has no icon now, whatever the menu was opened with.
+    const curFav = uProj?.faviconPath ?? persisted?.faviconPath ?? p.faviconPath ?? "";
     const curFavMachine = uProj?.faviconMachine ?? (curFav ? targetMachine : null);
     const curIcon = uProj?.icon ?? persisted?.icon ?? p.icon ?? null;
     const curSeed = uProj?.repoIdentity || uProj?.projectId || targetProjectKey || curName;
@@ -745,19 +768,50 @@ export default class KeepContextMenu extends View {
                 .justify_between()
                 .child(groupLabel(c, t("ctx.projectIcon")))
                 .child(
-                  zedBtn(c, {
-                    id: "cm-proj-icon-auto",
-                    label: t("ctx.projectIconAuto"),
-                    size: "xs",
-                    flush: true,
-                    variant: !curIcon ? "primary" : "default",
-                    onClick: (_e, c2) => {
-                      if (uProj) setUnifiedProjectIcon(uProj.projectId, null);
-                      else setProjectIcon(targetProjectKey, null);
-                      c2.notify();
-                    },
-                  })
+                  h_flex()
+                    .h_full()
+                    .items_stretch()
+                    // A chosen symbol hides the repository icon, so there is nothing to look for.
+                    .when(!curIcon && getSettings().showRepoFavicons !== false, (el) =>
+                      el.child(
+                        zedBtn(c, {
+                          id: "cm-proj-icon-refresh",
+                          icon: "refresh-cw",
+                          tooltip: t("icons.refreshTip"),
+                          size: "xs",
+                          flush: true,
+                          variant: "ghost",
+                          busy: this._iconRefreshing,
+                          onClick: (_e, c2) => this.refreshIcon(uProj?.projectId || targetProjectKey, c2),
+                        })
+                      )
+                    )
+                    .child(
+                      zedBtn(c, {
+                        id: "cm-proj-icon-auto",
+                        label: t("ctx.projectIconAuto"),
+                        size: "xs",
+                        flush: true,
+                        variant: !curIcon ? "primary" : "default",
+                        onClick: (_e, c2) => {
+                          if (uProj) setUnifiedProjectIcon(uProj.projectId, null);
+                          else setProjectIcon(targetProjectKey, null);
+                          c2.notify();
+                        },
+                      })
+                    )
                 )
+            )
+            .when(Boolean(this._iconResult) && !curIcon, (el) =>
+              el.child(
+                div()
+                  .id("cm-proj-icon-result")
+                  .px(UI.inset)
+                  .pb(4)
+                  .text_size(UI.fsSub)
+                  .text_color(c.muted)
+                  .child(projectIconRefreshText(this._iconResult!))
+              )
             )
             .children(
               [PROJECT_CUSTOM_ICONS.slice(0, 5), PROJECT_CUSTOM_ICONS.slice(5, 10)].map((rowSlugs) =>

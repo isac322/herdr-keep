@@ -266,6 +266,13 @@ impl WireCodec for V3Codec {
                 machine: req_str(&params, &["machine"])?,
                 rel_path: req_str(&params, &["rel_path", "relPath", "path"])?,
             }),
+            "project.refresh_favicons" => Ok(DomainRequest::ProjectRefreshFavicons {
+                target,
+                keys: params
+                    .get("keys")
+                    .filter(|keys| !keys.is_null())
+                    .map(|_| opt_str_vec(&params, &["keys"])),
+            }),
             "project.reorder" => Ok(DomainRequest::ProjectReorder {
                 target,
                 order: opt_str_vec(&params, &["order"]),
@@ -622,6 +629,7 @@ impl WireCodec for V3Codec {
                 "project.set_icon",
                 "project.read_favicon",
                 "project.sync_favicon",
+                "project.refresh_favicons",
                 "project.reorder",
                 "project.remove",
                 "settings.update",
@@ -866,6 +874,9 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
             "project.sync_favicon".into(),
             json!({ "machine": machine, "rel_path": rel_path }),
         ),
+        DomainRequest::ProjectRefreshFavicons { keys, .. } => {
+            ("project.refresh_favicons".into(), json!({ "keys": keys }))
+        }
         DomainRequest::ProjectReorder { order, .. } => {
             ("project.reorder".into(), json!({ "order": order }))
         }

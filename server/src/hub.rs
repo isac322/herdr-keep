@@ -31,6 +31,7 @@ use crate::store::{
     now_ms, CachedSyncOutcome, MutationPolicy, SessionEventLogPayload, Store, StoreMutationError,
 };
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
+use crate::workers::favicon::{refresh_favicons_blocking, FAVICON_RECHECK_MS};
 use crate::workers::fs_api::{
     clone_repo, detect_project_favicon, discover_repos_with_settings, git_diff_for_dir_async,
     git_fetch_prune, list_branches, list_dirs_with_options, list_files, prepare_thread_workspace,
@@ -2860,7 +2861,7 @@ impl Hub {
                         let valid_file = !p.favicon_path.is_empty()
                             && p.favicon_path.contains("-v2-")
                             && self.paths.app_home.join(&p.favicon_path).is_file();
-                        let fresh = now.saturating_sub(p.favicon_checked_at) < 86_400_000;
+                        let fresh = now.saturating_sub(p.favicon_checked_at) < FAVICON_RECHECK_MS;
                         (valid_file && fresh).then_some(p.favicon_path)
                     });
                 let (resolved_favicon, refresh_favicon) = match existing_favicon_fresh {
@@ -2871,9 +2872,12 @@ impl Hub {
                         let detected = tokio::task::spawn_blocking(move || {
                             detect_project_favicon(&norm_fav, &app_home_fav)
                         })
-                        .await
-                        .unwrap_or_default();
-                        (detected, true)
+                        .await;
+                        match detected {
+                            Ok(Ok(favicon)) => (favicon, true),
+                            // A search that failed says nothing about the icon.
+                            _ => (String::new(), false),
+                        }
                     }
                 };
                 let clean_color = color
@@ -3155,6 +3159,35 @@ impl Hub {
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 Ok(json!({ "ok": true, "localPath": local_rel }))
+            }
+            DomainRequest::ProjectRefreshFavicons { keys, .. } => {
+                let store = Arc::clone(&self.store);
+                let events = self.events.clone();
+                let app_home = self.paths.app_home.clone();
+                let cid = core_id.clone();
+                let done = tokio::task::spawn_blocking(move || {
+                    let mut projects = store.list_projects()?;
+                    projects.retain(|key, project| {
+                        project.machine.is_none()
+                            && keys.as_ref().is_none_or(|keys| keys.contains(key))
+                    });
+                    Ok::<_, crate::store::StoreError>(refresh_favicons_blocking(
+                        &store,
+                        Some(&events),
+                        &cid,
+                        &app_home,
+                        projects.into_values().collect(),
+                    ))
+                })
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(json!({
+                    "seq": self.store.head_seq().unwrap_or(0),
+                    "checked": done.checked,
+                    "found": done.found,
+                    "changed": done.changed,
+                }))
             }
             DomainRequest::ProjectReorder { order, .. } => {
                 let emitted = self

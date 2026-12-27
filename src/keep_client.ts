@@ -1986,6 +1986,15 @@ export class KeepClient {
     return this.request("project.sync_favicon", { machine, rel_path: relPath }, { timeoutMs: DEFAULT_RPC_TIMEOUT_MS });
   }
 
+  /** Looks for the icons of `keys`, or of every project, in their folders again. */
+  refreshProjectFavicons(keys: string[] | null = null, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "project.refresh_favicons",
+      { ...toTargetParams(target), keys },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
   reorderProjects(order: string[], target: KeepTarget = null): Promise<any> {
     return this.request(
       "project.reorder",

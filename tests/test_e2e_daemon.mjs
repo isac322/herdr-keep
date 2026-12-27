@@ -1313,6 +1313,24 @@ try {
         fs.readFileSync(syncedDiskPath, "utf8").includes('viewBox="0 0 32 32"'),
         "synced remote favicon preserves exact square SVG payload"
       );
+
+      // project.refresh_favicons reaches the peer, for named projects and for all of them
+      const remAIcon = path.join(remAProjEntry.folder, "favicon.svg");
+      fs.writeFileSync(
+        remAIcon,
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" fill="#22c55e"/></svg>'
+      );
+      const remATarget = { machine: "remote-a" };
+      const refreshOne = await hubClient1.refreshProjectFavicons([remAProjEntry.key], remATarget);
+      assert.deepEqual(
+        [refreshOne.checked, refreshOne.found, refreshOne.changed],
+        [1, 1, 1],
+        "a changed remote icon is picked up on request"
+      );
+      const refreshAll = await hubClient1.refreshProjectFavicons(null, remATarget);
+      assert.ok(refreshAll.checked >= 1 && refreshAll.changed === 0, "an unchanged icon is not reported as changed");
+      const refreshNone = await hubClient1.refreshProjectFavicons(["local::/nowhere"], remATarget);
+      assert.equal(refreshNone.checked, 0, "an unknown project is not checked");
       assert.ok(remASnap.sessions["tb-ra-1"]?.pinnedAt != null, "remote-a cached snapshot reflects tb-ra-1 pin patch");
       assert.ok(
         Object.values(remBSnap.projects).some((p) => p.name === "Remote B Proj"),

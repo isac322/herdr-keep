@@ -75,7 +75,6 @@ pub struct ReconcileState {
     pub did_startup_reclaim: bool,
     pub last_live_views: BTreeMap<String, SessionView>,
     pub pending_auto_title_by_tab: HashMap<String, (String, i64)>,
-    pub did_reconcile_legacy_favicons: bool,
 }
 
 impl Default for ReconcileState {
@@ -98,7 +97,6 @@ impl Default for ReconcileState {
             did_startup_reclaim: false,
             last_live_views: BTreeMap::new(),
             pending_auto_title_by_tab: HashMap::new(),
-            did_reconcile_legacy_favicons: false,
         }
     }
 }
@@ -1842,82 +1840,6 @@ pub async fn reconcile_local_with_coordinator(
         let mut live_claim_due_at: Option<i64> = None;
         let mut title_settle_due_at: Option<i64> = None;
 
-        if !state.did_reconcile_legacy_favicons {
-            state.did_reconcile_legacy_favicons = true;
-            let candidates: Vec<(String, String, String, String)> = cur_projects
-                .iter()
-                .map(|(pkey, proj)| {
-                    (
-                        pkey.clone(),
-                        proj.folder.clone(),
-                        proj.name.clone(),
-                        proj.favicon_path.clone(),
-                    )
-                })
-                .collect();
-            if !candidates.is_empty() {
-                let app_home_batch = app_home.to_path_buf();
-                let probed = tokio::task::spawn_blocking(move || {
-                    candidates
-                        .into_iter()
-                        .filter_map(|(pkey, folder, name, prev_fav)| {
-                            let needs_refresh = prev_fav.is_empty()
-                                || !prev_fav.contains("-v2-")
-                                || !app_home_batch.join(&prev_fav).is_file();
-                            if !needs_refresh || !Path::new(&folder).is_dir() {
-                                return None;
-                            }
-                            let next_fav = detect_project_favicon(&folder, &app_home_batch);
-                            (next_fav != prev_fav).then_some((pkey, folder, name, next_fav))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default();
-                for (pkey, folder, name, next_fav) in probed {
-                    let spec = ProjectUpsertSpec {
-                        folder,
-                        name: Some(name),
-                        custom_name: None,
-                        color: None,
-                        custom_color: None,
-                        allow_home_git: true,
-                        is_home_git: false,
-                        favicon_path: next_fav,
-                        refresh_favicon: true,
-                        default_sort_order: 0,
-                        is_auto_reconcile: true,
-                        now_ms: now,
-                    };
-                    if let Ok((Some(rec), Some(_))) = store.transition_project(
-                        core_id,
-                        &pkey,
-                        MutationPolicy::UpsertIfNotDeleted,
-                        Some(events),
-                        |pctx| {
-                            let mut spec_tx = spec.clone();
-                            spec_tx.default_sort_order = pctx.next_sort_order;
-                            let Some(rec) = apply_project_upsert(
-                                pctx.existing.as_ref(),
-                                pctx.is_deleted,
-                                &spec_tx,
-                                &settings,
-                                &pctx.other_colors,
-                            )?
-                            else {
-                                return Ok(None);
-                            };
-                            let changed = pctx.existing.as_ref() != Some(&rec);
-                            Ok(Some((rec, changed)))
-                        },
-                    ) {
-                        cur_projects.insert(pkey, rec);
-                        did_local_mutate = true;
-                    }
-                }
-            }
-        }
-
         // Only reconcile local spaces on this daemon (remote machines own their own SQLite)
         for (sp_idx, sp) in snap.spaces.iter().enumerate() {
             if sp.machine.is_some() {
@@ -1987,6 +1909,7 @@ pub async fn reconcile_local_with_coordinator(
                             let app_home_clone = app_home.to_path_buf();
                             let favicon_path = tokio::task::spawn_blocking(move || {
                                 detect_project_favicon(&norm_clone, &app_home_clone)
+                                    .unwrap_or_default()
                             })
                             .await
                             .unwrap_or_default();

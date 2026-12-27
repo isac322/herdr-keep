@@ -893,6 +893,11 @@ pub enum DomainRequest {
         machine: String,
         rel_path: String,
     },
+    /// Searches the folders of the projects in `keys`, or of every project, for their icon.
+    ProjectRefreshFavicons {
+        target: TargetSpec,
+        keys: Option<Vec<String>>,
+    },
     ProjectReorder {
         target: TargetSpec,
         order: Vec<String>,
@@ -1166,6 +1171,7 @@ impl DomainRequest {
             | Self::ProjectSetColor { target, .. }
             | Self::ProjectSetIcon { target, .. }
             | Self::ProjectReadFavicon { target, .. }
+            | Self::ProjectRefreshFavicons { target, .. }
             | Self::ProjectReorder { target, .. }
             | Self::ProjectRemove { target, .. }
             | Self::SettingsUpdate { target, .. }
@@ -1217,6 +1223,7 @@ impl DomainRequest {
             Self::ProjectSetIcon { .. } => "project.set_icon",
             Self::ProjectReadFavicon { .. } => "project.read_favicon",
             Self::ProjectSyncFavicon { .. } => "project.sync_favicon",
+            Self::ProjectRefreshFavicons { .. } => "project.refresh_favicons",
             Self::ProjectReorder { .. } => "project.reorder",
             Self::ProjectRemove { .. } => "project.remove",
             Self::SettingsUpdate { .. } => "settings.update",
@@ -1351,6 +1358,7 @@ impl DomainRequest {
             | Self::SessionPreview { .. }
             | Self::ProjectReadFavicon { .. }
             | Self::ProjectSyncFavicon { .. }
+            | Self::ProjectRefreshFavicons { .. }
             | Self::SessionHandoffPreflight { .. }
             | Self::SessionHandoffStart { .. }
             | Self::SessionHandoffCancel { .. }
@@ -1460,6 +1468,12 @@ impl DomainRequest {
             | Self::ProjectRemove { target, key } => {
                 *target = TargetSpec::default();
                 rewrite_proj(key);
+            }
+            Self::ProjectRefreshFavicons { target, keys } => {
+                *target = TargetSpec::default();
+                for key in keys.iter_mut().flatten() {
+                    rewrite_proj(key);
+                }
             }
             Self::ProjectReorder { target, order } => {
                 *target = TargetSpec::default();

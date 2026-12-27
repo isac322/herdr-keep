@@ -2159,41 +2159,73 @@ const MAX_CONFIG_READ_BYTES: usize = 256 * 1024;
 const MAX_SUBAPP_ENTRIES: usize = 20;
 const MAX_HTML_SCAN_BYTES: usize = 32 * 1024;
 
-fn open_confined_file(canon_root: &Path, rel: &Path) -> Option<fs::File> {
+/// Remembers that something in a repository was there but could not be read, so that a search that
+/// finds nothing is not taken for a repository without an icon.
+#[derive(Default)]
+struct ReadErrors(std::cell::Cell<Option<std::io::Error>>);
+
+impl ReadErrors {
+    fn ok<T>(&self, res: std::io::Result<T>) -> Option<T> {
+        use std::io::ErrorKind;
+        match res {
+            Ok(value) => Some(value),
+            Err(error) => {
+                if !matches!(
+                    error.kind(),
+                    ErrorKind::NotFound
+                        | ErrorKind::NotADirectory
+                        | ErrorKind::InvalidFilename
+                        | ErrorKind::InvalidInput
+                ) {
+                    self.0.set(Some(error));
+                }
+                None
+            }
+        }
+    }
+}
+
+fn open_confined_file(canon_root: &Path, rel: &Path, errors: &ReadErrors) -> Option<fs::File> {
     if rel
         .components()
         .any(|c| !matches!(c, std::path::Component::Normal(_)))
     {
         return None;
     }
-    let canon_src = fs::canonicalize(canon_root.join(rel)).ok()?;
+    let canon_src = errors.ok(fs::canonicalize(canon_root.join(rel)))?;
     if !canon_src.starts_with(canon_root) || !canon_src.is_file() {
         return None;
     }
-    fs::File::open(&canon_src).ok()
+    errors.ok(fs::File::open(&canon_src))
 }
 
-fn read_confined_bytes_bounded(canon_root: &Path, rel: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    let file = open_confined_file(canon_root, rel)?;
-    if file.metadata().ok()?.len() > max_bytes as u64 {
+fn read_confined_bytes_bounded(
+    canon_root: &Path,
+    rel: &Path,
+    max_bytes: usize,
+    errors: &ReadErrors,
+) -> Option<Vec<u8>> {
+    let file = open_confined_file(canon_root, rel, errors)?;
+    if errors.ok(file.metadata())?.len() > max_bytes as u64 {
         return None;
     }
     let mut buf = Vec::new();
-    std::io::Read::take(file, (max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
+    errors.ok(std::io::Read::take(file, (max_bytes + 1) as u64).read_to_end(&mut buf))?;
     if buf.len() > max_bytes {
         return None;
     }
     Some(buf)
 }
 
-fn read_confined_prefix(canon_root: &Path, rel: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    let file = open_confined_file(canon_root, rel)?;
+fn read_confined_prefix(
+    canon_root: &Path,
+    rel: &Path,
+    max_bytes: usize,
+    errors: &ReadErrors,
+) -> Option<Vec<u8>> {
+    let file = open_confined_file(canon_root, rel, errors)?;
     let mut buf = Vec::new();
-    std::io::Read::take(file, max_bytes as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
+    errors.ok(std::io::Read::take(file, max_bytes as u64).read_to_end(&mut buf))?;
     Some(buf)
 }
 
@@ -2495,7 +2527,7 @@ fn decode_svg_data_uri(uri: &str) -> Option<Vec<u8>> {
     is_square_like_favicon(&rest, "svg").then_some(rest)
 }
 
-fn subapp_prefixes(root: &Path) -> Vec<String> {
+fn subapp_prefixes(root: &Path, errors: &ReadErrors) -> Vec<String> {
     let mut out: Vec<String> = [
         "", "app", "src/app", "web", "desktop", "site", "website", "docs",
     ]
@@ -2504,12 +2536,12 @@ fn subapp_prefixes(root: &Path) -> Vec<String> {
     .collect();
     for container in ["apps", "packages"] {
         let dir = root.join(container);
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Some(rd) = errors.ok(fs::read_dir(&dir)) else {
             continue;
         };
         let mut names: Vec<String> = rd
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| errors.ok(e))
+            .filter(|e| errors.ok(e.file_type()).is_some_and(|t| t.is_dir()))
             .filter_map(|e| e.file_name().to_str().map(str::to_string))
             .filter(|n| !is_excluded_icon_dir(n) && !n.starts_with('.'))
             .collect();
@@ -2531,7 +2563,7 @@ fn subapp_prefixes(root: &Path) -> Vec<String> {
     out
 }
 
-fn tauri_icon_candidates(root: &Path) -> Vec<String> {
+fn tauri_icon_candidates(root: &Path, errors: &ReadErrors) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return out;
@@ -2541,9 +2573,12 @@ fn tauri_icon_candidates(root: &Path) -> Vec<String> {
         "src-tauri/tauri.conf.json",
         "desktop/src-tauri/tauri.conf.json",
     ] {
-        let Some(bytes) =
-            read_confined_bytes_bounded(&canon_root, Path::new(rel_conf), MAX_CONFIG_READ_BYTES)
-        else {
+        let Some(bytes) = read_confined_bytes_bounded(
+            &canon_root,
+            Path::new(rel_conf),
+            MAX_CONFIG_READ_BYTES,
+            errors,
+        ) else {
             continue;
         };
         let Ok(raw) = String::from_utf8(bytes) else {
@@ -2615,7 +2650,11 @@ enum HtmlIconCandidate {
     InlineSvg(Vec<u8>),
 }
 
-fn html_link_icon_candidates(root: &Path, prefixes: &[String]) -> Vec<HtmlIconCandidate> {
+fn html_link_icon_candidates(
+    root: &Path,
+    prefixes: &[String],
+    errors: &ReadErrors,
+) -> Vec<HtmlIconCandidate> {
     let mut out = Vec::new();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return out;
@@ -2626,9 +2665,12 @@ fn html_link_icon_candidates(root: &Path, prefixes: &[String]) -> Vec<HtmlIconCa
         } else {
             format!("{}/index.html", prefix)
         };
-        let Some(buf) =
-            read_confined_prefix(&canon_root, Path::new(&rel_html), MAX_HTML_SCAN_BYTES)
-        else {
+        let Some(buf) = read_confined_prefix(
+            &canon_root,
+            Path::new(&rel_html),
+            MAX_HTML_SCAN_BYTES,
+            errors,
+        ) else {
             continue;
         };
         let head = String::from_utf8_lossy(&buf);
@@ -2720,7 +2762,7 @@ fn html_link_icon_candidates(root: &Path, prefixes: &[String]) -> Vec<HtmlIconCa
     out
 }
 
-fn brand_dir_candidates(root: &Path) -> Vec<String> {
+fn brand_dir_candidates(root: &Path, errors: &ReadErrors) -> Vec<String> {
     let repo_name = root
         .file_name()
         .and_then(|s| s.to_str())
@@ -2734,13 +2776,13 @@ fn brand_dir_candidates(root: &Path) -> Vec<String> {
         }
         let mut stack = vec![(start, 0usize)];
         while let Some((cur, depth)) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&cur) else {
+            let Some(rd) = errors.ok(fs::read_dir(&cur)) else {
                 continue;
             };
-            let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+            let mut entries: Vec<_> = rd.filter_map(|e| errors.ok(e)).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
-                let Ok(ft) = entry.file_type() else {
+                let Some(ft) = errors.ok(entry.file_type()) else {
                     continue;
                 };
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -2799,7 +2841,11 @@ fn brand_dir_candidates(root: &Path) -> Vec<String> {
     matches.into_iter().map(|(_, p)| p).collect()
 }
 
-fn manifest_favicon_candidates(root: &Path) -> Vec<String> {
+fn manifest_favicon_candidates(
+    root: &Path,
+    prefixes: &[String],
+    errors: &ReadErrors,
+) -> Vec<String> {
     let mut manifests = vec![
         "manifest.json".to_string(),
         "manifest.webmanifest".to_string(),
@@ -2814,7 +2860,7 @@ fn manifest_favicon_candidates(root: &Path) -> Vec<String> {
         "web/public/manifest.json".to_string(),
         "website/site.webmanifest".to_string(),
     ];
-    for prefix in subapp_prefixes(root) {
+    for prefix in prefixes {
         if prefix.starts_with("apps/") || prefix.starts_with("packages/") {
             manifests.push(format!("{}/public/manifest.json", prefix));
             manifests.push(format!("{}/public/site.webmanifest", prefix));
@@ -2831,6 +2877,7 @@ fn manifest_favicon_candidates(root: &Path) -> Vec<String> {
             &canon_root,
             Path::new(&manifest_rel),
             MAX_CONFIG_READ_BYTES,
+            errors,
         ) else {
             continue;
         };
@@ -2942,21 +2989,21 @@ pub fn read_cached_favicon_hex(
     Ok((fname, hex::encode(&bytes)))
 }
 
-pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
+/// Finds the icon of the repository in `folder` and caches it. `Ok("")` means that it has none; an
+/// error means that the folder could not be fully searched or the icon not cached.
+pub fn detect_project_favicon(folder: &str, app_home: &Path) -> std::io::Result<String> {
     let span = tracing::info_span!("worker.fs.detect_favicon", found = tracing::field::Empty);
     let _g = span.enter();
     let norm = folder.trim_end_matches('/');
     if norm.is_empty() || norm == "/" {
         span.record("found", false);
-        return String::new();
+        return Ok(String::new());
     }
     let root = Path::new(norm);
-    let Ok(canon_root) = fs::canonicalize(root) else {
-        span.record("found", false);
-        return String::new();
-    };
+    let canon_root = fs::canonicalize(root)?;
+    let errors = ReadErrors::default();
 
-    let try_cache_bytes = |bytes: Vec<u8>, ext: &str| -> Option<String> {
+    let try_cache_bytes = |bytes: Vec<u8>, ext: &str| -> Option<std::io::Result<String>> {
         let (final_bytes, final_ext) = if ext == "ico" {
             let png = extract_largest_png_from_ico(&bytes)?;
             (png, "png")
@@ -2968,14 +3015,18 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         let content_hash = fnv1a_32_bytes(&final_bytes);
         let fname = format!("{:x}-v2-{:08x}.{}", fnv1a_32(norm), content_hash, final_ext);
         let dir = app_home.join("keep-favicons");
-        if fs::create_dir_all(&dir).is_ok() && fs::write(dir.join(&fname), &final_bytes).is_ok() {
-            Some(format!("keep-favicons/{}", fname))
+        let path = dir.join(&fname);
+        // The name holds the hash of the content, so a whole file is the same file.
+        let cached = fs::metadata(&path).is_ok_and(|m| m.len() == final_bytes.len() as u64);
+        let written = if cached {
+            Ok(())
         } else {
-            None
-        }
+            fs::create_dir_all(&dir).and_then(|()| fs::write(&path, &final_bytes))
+        };
+        Some(written.map(|()| format!("keep-favicons/{}", fname)))
     };
 
-    let try_rel_path = |rel: &str| -> Option<String> {
+    let try_rel_path = |rel: &str| -> Option<std::io::Result<String>> {
         if has_excluded_icon_segment(rel) {
             return None;
         }
@@ -2988,7 +3039,7 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         if is_excluded_icon_filename(&fname_low) {
             return None;
         }
-        let bytes = read_confined_bytes_bounded(&canon_root, rel_path, MAX_FAVICON_BYTES)?;
+        let bytes = read_confined_bytes_bounded(&canon_root, rel_path, MAX_FAVICON_BYTES, &errors)?;
         let ext = if fname_low.ends_with(".svg") {
             "svg"
         } else if fname_low.ends_with(".png") {
@@ -3001,7 +3052,7 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         try_cache_bytes(bytes, ext)
     };
 
-    let prefixes = subapp_prefixes(root);
+    let prefixes = subapp_prefixes(root, &errors);
     let mut candidates: Vec<String> = Vec::new();
     let mut push_cand = |c: String| {
         if !candidates.contains(&c) {
@@ -3014,15 +3065,15 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         push_cand((*s).to_string());
     }
     // Tier 1A: Desktop app bundles (e.g. tauri.conf.json)
-    for t in tauri_icon_candidates(root) {
+    for t in tauri_icon_candidates(root, &errors) {
         push_cand(t);
     }
     // Tier 1C: Web app manifests
-    for m in manifest_favicon_candidates(root) {
+    for m in manifest_favicon_candidates(root, &prefixes, &errors) {
         push_cand(m);
     }
     // Tier 1B: HTML <head> <link rel="icon"> declarations (including inline SVG data URIs)
-    let html_cands = html_link_icon_candidates(root, &prefixes);
+    let html_cands = html_link_icon_candidates(root, &prefixes, &errors);
     for hc in &html_cands {
         if let HtmlIconCandidate::RelPath(rel) = hc {
             push_cand(rel.clone());
@@ -3083,7 +3134,7 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         }
     }
     // Tier 3: Brand directories (branding/, brand/, design/, assets/brand/)
-    for b in brand_dir_candidates(root) {
+    for b in brand_dir_candidates(root, &errors) {
         push_cand(b);
     }
 
@@ -3104,7 +3155,7 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         }
     }
     span.record("found", false);
-    String::new()
+    errors.0.into_inner().map_or(Ok(String::new()), Err)
 }
 
 pub fn format_dirs_tsv(res: &DirsResult) -> String {
@@ -3161,6 +3212,10 @@ pub fn format_files_tsv(res: &FilesResult) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
+        super::detect_project_favicon(folder, app_home).unwrap()
+    }
 
     #[test]
     fn fs_dirs_files_and_repos_work() {
@@ -4067,12 +4122,16 @@ mod tests {
                 ""
             );
         }
-        assert!(manifest_favicon_candidates(&sym_repo)
-            .iter()
-            .all(|c| !c.starts_with('/') && !c.contains("etc/evil.png") || c == "etc/evil.png"));
-        assert!(!manifest_favicon_candidates(&sym_repo)
-            .iter()
-            .any(|c| Path::new(c).is_absolute()));
+        assert!(
+            manifest_favicon_candidates(&sym_repo, &[], &ReadErrors::default())
+                .iter()
+                .all(|c| !c.starts_with('/') && !c.contains("etc/evil.png") || c == "etc/evil.png")
+        );
+        assert!(
+            !manifest_favicon_candidates(&sym_repo, &[], &ReadErrors::default())
+                .iter()
+                .any(|c| Path::new(c).is_absolute())
+        );
     }
 
     #[test]
