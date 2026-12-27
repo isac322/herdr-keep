@@ -974,12 +974,21 @@ impl Hub {
             };
             if !is_connected {
                 retry_notify.notify_one();
-            } else if matches!(
+            }
+            if matches!(
                 req,
                 DomainRequest::SettingsUpdate { .. } | DomainRequest::SettingsResetMachine { .. }
             ) {
                 // The peer drops a value that equals its Fleet Common one, so that has to be current first.
-                self.sync_fleet_with_peer(remote_cid).await;
+                // Clients wait 20 s for a settings write, which leaves time for the write itself.
+                self.sync_fleet_with_peer(remote_cid, Duration::from_secs(8))
+                    .await
+                    .map_err(|err| {
+                        RpcErr::peer_not_sent(format!(
+                            "Remote peer '{alias}' did not take the shared settings: {}",
+                            err.message
+                        ))
+                    })?;
             }
 
             let mut fwd = req.clone();
@@ -1032,7 +1041,13 @@ impl Hub {
         .await
     }
 
-    async fn sync_fleet_with_peer(self: &Arc<Self>, peer_core_id: &str) {
+    /// Exchanges Fleet Common with a peer. Fails only when the peer gave no answer: one that refuses keeps
+    /// its own settings, and nothing sent to it later depends on ours.
+    async fn sync_fleet_with_peer(
+        self: &Arc<Self>,
+        peer_core_id: &str,
+        wait_timeout: Duration,
+    ) -> Result<(), RpcErr> {
         let conn_info = {
             let conns = self.peer_conns.lock().await;
             conns
@@ -1041,18 +1056,19 @@ impl Hub {
                 .map(|c| c.req_tx.clone())
         };
         let Some(req_tx) = conn_info else {
-            return;
+            return Err(RpcErr::peer_not_sent("Remote peer is not connected"));
         };
-        let Ok(local_entries) = self.store.list_fleet_setting_entries() else {
-            return;
-        };
+        let local_entries = self
+            .store
+            .list_fleet_setting_entries()
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?;
         let id_seq = self.next_fwd_id.fetch_add(1, Ordering::Relaxed);
         let req_id = format!("fleet-sync-{}", id_seq);
         let req = DomainRequest::SettingsSyncFleet {
             target: TargetSpec::default(),
             entries: local_entries,
         };
-        match exchange_peer_request(&req_tx, req_id, req, Duration::from_secs(15)).await {
+        match exchange_peer_request(&req_tx, req_id, req, wait_timeout).await {
             Ok(val) => {
                 if let Some(entries_val) = val.get("entries") {
                     if let Ok(remote_entries) = serde_json::from_value::<
@@ -1066,11 +1082,18 @@ impl Hub {
                             Some(&self.events),
                         ) {
                             self.scheduler_notify.notify_one();
-                            self.broadcast_fleet_settings_to_peers(Some(peer_core_id))
-                                .await;
+                            self.spawn_fleet_sync_broadcast(Some(peer_core_id.to_string()));
                         }
                     }
                 }
+            }
+            Err(err)
+                if matches!(
+                    err.code.as_str(),
+                    "timeout" | "disconnected" | "target_offline"
+                ) =>
+            {
+                return Err(err);
             }
             Err(err) if err.code == "unknown_method" => {
                 tracing::debug!(peer = %peer_core_id, "peer does not support settings.sync_fleet (legacy daemon); keeping isolated");
@@ -1078,6 +1101,16 @@ impl Hub {
             Err(err) => {
                 tracing::debug!(peer = %peer_core_id, code = %err.code, msg = %err.message, "fleet settings sync skipped");
             }
+        }
+        Ok(())
+    }
+
+    async fn sync_fleet_on_connect(self: &Arc<Self>, peer_core_id: &str) {
+        let synced = self
+            .sync_fleet_with_peer(peer_core_id, Duration::from_secs(15))
+            .await;
+        if let Err(err) = synced {
+            tracing::debug!(peer = %peer_core_id, code = %err.code, msg = %err.message, "fleet settings sync got no answer");
         }
     }
 
@@ -5560,7 +5593,7 @@ async fn run_ssh_peer_loop(
                                     let h = Arc::clone(&hub);
                                     let cid = core_id.clone();
                                     tokio::spawn(async move {
-                                        h.sync_fleet_with_peer(&cid).await;
+                                        h.sync_fleet_on_connect(&cid).await;
                                     });
                                 }
                             } else {
@@ -5646,7 +5679,7 @@ async fn run_ssh_peer_loop(
                                         let h = Arc::clone(&hub);
                                         let cid = core_id.clone();
                                         tokio::spawn(async move {
-                                            h.sync_fleet_with_peer(&cid).await;
+                                            h.sync_fleet_on_connect(&cid).await;
                                         });
                                     }
                                 }
@@ -8065,7 +8098,10 @@ mod tests {
         store_a
             .update_fleet_settings_patch_with_bus("core-a", &fleet(30), None)
             .unwrap();
-        hub_a.sync_fleet_with_peer("core-b").await;
+        hub_a
+            .sync_fleet_with_peer("core-b", Duration::from_secs(1))
+            .await
+            .unwrap();
         // A newer Fleet Common value has not reached the peer yet, and the machine keeps the old one.
         store_a
             .update_fleet_settings_patch_with_bus("core-a", &fleet(45), None)
@@ -8088,6 +8124,71 @@ mod tests {
             Some(&json!(45))
         );
         assert_eq!(settings.settings["unloadGraceSeconds"], json!(30));
+    }
+
+    #[tokio::test]
+    async fn machine_setting_is_not_sent_to_a_peer_whose_fleet_sync_fails() {
+        // How the sync fails, and whether the setting is sent then. A peer that refuses has answered.
+        for (code, sent) in [
+            ("timeout", false),
+            ("disconnected", false),
+            ("invalid_params", true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let hub = make_test_hub(
+                Arc::new(Store::open_in_memory().unwrap()),
+                CoreClient::new(tmp.path().join("no.sock")),
+                EventBus::new(32),
+                tmp.path(),
+            );
+            let (req_tx, mut rx) = mpsc::channel::<PeerRpcRequest>(16);
+            hub.peer_conns.lock().await.insert(
+                "core-b".into(),
+                PeerConnection {
+                    core_id: "core-b".into(),
+                    local_alias: "peer-b".into(),
+                    target: "qa@peer-b".into(),
+                    via: false,
+                    session: None,
+                    generation: 1,
+                    req_tx,
+                    stop_tx: watch::channel(false).0,
+                    retry_notify: Arc::new(Notify::new()),
+                },
+            );
+            let update = DomainRequest::SettingsUpdate {
+                target: TargetSpec::default(),
+                patch: Map::new(),
+                scope: None,
+            };
+            let peer = async {
+                let mut methods = Vec::new();
+                while let Some(req) = rx.recv().await {
+                    methods.push(req.req.method_name());
+                    if methods.len() == 1 {
+                        let _ = req.reply.send(Err(RpcErr::new(code, "no")));
+                    } else {
+                        let _ = req.reply.send(Ok(json!({})));
+                    }
+                }
+                methods
+            };
+            let forward = async {
+                let result = hub.forward_to_peer("core-b", &update).await;
+                hub.peer_conns.lock().await.clear();
+                result
+            };
+            let (result, methods) = tokio::join!(forward, peer);
+            if sent {
+                assert_eq!(methods, ["settings.sync_fleet", "settings.update"]);
+            } else {
+                assert_eq!(methods, ["settings.sync_fleet"]);
+                assert_eq!(
+                    result.unwrap_err().details,
+                    Some(json!({ "not_sent": true }))
+                );
+            }
+        }
     }
 
     #[tokio::test]
