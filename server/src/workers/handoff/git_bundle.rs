@@ -1,7 +1,7 @@
 use crate::platform::{configure_isolated_subprocess, hide_window_async};
 use crate::protocol::domain::HandoffGitignoredCandidate;
-use crate::workers::git_cmd::{run_git_blocking, GIT_SAFE_PREFIX};
-use crate::workers::handoff::stream::{pack_tar_gz, unpack_tar_gz_safe, ArchiveEntrySpec};
+use crate::workers::git_cmd::{GIT_SAFE_PREFIX, run_git_blocking};
+use crate::workers::handoff::stream::{ArchiveEntrySpec, pack_tar_gz, unpack_tar_gz_safe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -164,10 +164,10 @@ pub fn check_in_progress_git_state(repo_dir: &Path) -> Option<String> {
             return Some(format!("git operation in progress ({})", marker));
         }
     }
-    if let Ok(out) = run_git_blocking(Some(repo_dir), &["ls-files", "-u"], Duration::from_secs(5)) {
-        if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-            return Some("unresolved merge conflicts in index".into());
-        }
+    if let Ok(out) = run_git_blocking(Some(repo_dir), &["ls-files", "-u"], Duration::from_secs(5))
+        && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+    {
+        return Some("unresolved merge conflicts in index".into());
     }
     None
 }
@@ -192,10 +192,10 @@ pub fn collect_candidate_shas(repo_dir: &Path) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for spec in specs {
-        if let Some(sha) = git_stdout(repo_dir, &["rev-parse", "--verify", "--quiet", spec]) {
-            if seen.insert(sha.clone()) {
-                out.push(sha);
-            }
+        if let Some(sha) = git_stdout(repo_dir, &["rev-parse", "--verify", "--quiet", spec])
+            && seen.insert(sha.clone())
+        {
+            out.push(sha);
         }
     }
     out
@@ -396,10 +396,9 @@ fn collect_untracked_empty_dirs(repo_dir: &Path) -> Vec<String> {
                 Some(repo_dir),
                 &["check-ignore", "-q", "--no-index", "--", &rel_str],
                 Duration::from_secs(2),
-            ) {
-                if out.status.success() {
-                    continue;
-                }
+            ) && out.status.success()
+            {
+                continue;
             }
             dirs.push(rel_str);
             if dirs.len() >= 128 {
@@ -1139,10 +1138,10 @@ pub fn restore_git_bundle_on_target(
         }
     }
 
-    if let Some(tgz) = gitignored_tgz {
-        if tgz.is_file() {
-            let _ = unpack_tar_gz_safe(tgz, &wt_dir, Some(0o600))?;
-        }
+    if let Some(tgz) = gitignored_tgz
+        && tgz.is_file()
+    {
+        let _ = unpack_tar_gz_safe(tgz, &wt_dir, Some(0o600))?;
     }
     wt_cleanup.wt_dir = None;
     wt_cleanup.created_branch = None;

@@ -1,7 +1,7 @@
+use crate::domain::DomainError;
 use crate::domain::path::{
     canonical_folder_key, is_home_folder, is_managed_worktree_folder, is_scratch_folder,
 };
-use crate::domain::DomainError;
 use crate::protocol::domain::ProjectRecord;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -431,13 +431,13 @@ pub fn apply_project_set_icon(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if let Some(ref slug) = clean_icon {
-        if !is_valid_icon_slug(slug) {
-            return Err(DomainError::InvalidInput(format!(
-                "invalid project icon slug: {}",
-                slug
-            )));
-        }
+    if let Some(ref slug) = clean_icon
+        && !is_valid_icon_slug(slug)
+    {
+        return Err(DomainError::InvalidInput(format!(
+            "invalid project icon slug: {}",
+            slug
+        )));
     }
     let mut next = prev.clone();
     next.icon = clean_icon;
@@ -572,20 +572,24 @@ mod tests {
         assert_eq!(refreshed.favicon_checked_at, 4_000);
         assert_eq!(refreshed.icon.as_deref(), Some("server"));
 
-        assert!(apply_project_set_icon(
-            &created.key,
-            Some(&refreshed),
-            Some("bad slug!".into()),
-            5_000
-        )
-        .is_err());
-        assert!(apply_project_set_icon(
-            &created.key,
-            Some(&refreshed),
-            Some("unknown-icon".into()),
-            5_000
-        )
-        .is_err());
+        assert!(
+            apply_project_set_icon(
+                &created.key,
+                Some(&refreshed),
+                Some("bad slug!".into()),
+                5_000
+            )
+            .is_err()
+        );
+        assert!(
+            apply_project_set_icon(
+                &created.key,
+                Some(&refreshed),
+                Some("unknown-icon".into()),
+                5_000
+            )
+            .is_err()
+        );
         let reset =
             apply_project_set_icon(&created.key, Some(&refreshed), Some("   ".into()), 5_000)
                 .unwrap();

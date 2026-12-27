@@ -62,7 +62,7 @@ jobs:
         uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
 
       - name: Setup toolchain
         run: KEEP_ANDROID_SDK="$ANDROID_HOME" .agents/skills/herdr-keep-android-qa/scripts/setup.sh

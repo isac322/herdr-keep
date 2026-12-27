@@ -1449,12 +1449,12 @@ impl DomainRequest {
             } => {
                 *target = TargetSpec::default();
                 strip_tab(tab_id);
-                if let Some(Value::Object(ref mut obj)) = fallback_snapshot {
+                if let Some(Value::Object(obj)) = fallback_snapshot {
                     for k in ["tabId", "tab_id"] {
-                        if let Some(s) = obj.get(k).and_then(|v| v.as_str()).map(str::to_string) {
-                            if let Some(rest) = s.strip_prefix(&tab_prefix) {
-                                obj.insert(k.to_string(), Value::String(rest.to_string()));
-                            }
+                        if let Some(s) = obj.get(k).and_then(|v| v.as_str()).map(str::to_string)
+                            && let Some(rest) = s.strip_prefix(&tab_prefix)
+                        {
+                            obj.insert(k.to_string(), Value::String(rest.to_string()));
                         }
                     }
                     if obj.get("machine").and_then(|v| v.as_str()) == Some(alias) {
@@ -1483,12 +1483,12 @@ impl DomainRequest {
             }
             Self::SettingsUpdate { target, patch, .. } => {
                 *target = TargetSpec::default();
-                if let Some(Value::Array(ref mut arr)) = patch.get_mut("projectOrder") {
+                if let Some(Value::Array(arr)) = patch.get_mut("projectOrder") {
                     for item in arr.iter_mut() {
-                        if let Some(s) = item.as_str().map(str::to_string) {
-                            if let Some(rest) = s.strip_prefix(&proj_prefix) {
-                                *item = Value::String(format!("local::{}", rest));
-                            }
+                        if let Some(s) = item.as_str().map(str::to_string)
+                            && let Some(rest) = s.strip_prefix(&proj_prefix)
+                        {
+                            *item = Value::String(format!("local::{}", rest));
                         }
                     }
                 }

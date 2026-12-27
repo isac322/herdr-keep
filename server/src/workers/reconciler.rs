@@ -1,51 +1,51 @@
 use crate::config::home_dir;
 use crate::coordinator::{AppliedSession, SessionCoordinator};
 use crate::core_client::{
-    is_shell_program, terminal_program_is_shell, CoreClient, CorePane, CoreScopedRpcError,
-    CoreSnapshot, CoreSpace, CoreTab, CoreTerminal, TerminalRunOpts,
+    CoreClient, CorePane, CoreScopedRpcError, CoreSnapshot, CoreSpace, CoreTab, CoreTerminal,
+    TerminalRunOpts, is_shell_program, terminal_program_is_shell,
 };
+use crate::domain::DomainError;
 use crate::domain::path::{canonical_folder_key, expand_tilde_nonempty};
 pub use crate::domain::path::{
     is_home_folder, is_managed_worktree_folder, is_scratch_folder, normalize_folder,
 };
 pub use crate::domain::project::{
-    apply_project_upsert, canonical_project_identity, ProjectUpsertSpec,
+    ProjectUpsertSpec, apply_project_upsert, canonical_project_identity,
 };
 use crate::domain::session::{
-    apply_event, merge_resume_snapshot, pick_lead_pane_index, sanitize_preview_lines,
-    validate_compound_resume_flags, ActivityState, BlockedKind, RuntimeTickInput, SessionAggregate,
-    SessionEffect, SessionEvent, DORMANT_PREVIEW_LINE_CAP,
+    ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, RuntimeTickInput, SessionAggregate,
+    SessionEffect, SessionEvent, apply_event, merge_resume_snapshot, pick_lead_pane_index,
+    sanitize_preview_lines, validate_compound_resume_flags,
 };
 #[cfg(test)]
 use crate::domain::terminal_tree::LiveTerminalForest;
 use crate::domain::terminal_tree::{
-    descendant_terminals_in_snapshot, has_live_descendants_in_snapshot, ChildTickSignals,
+    ChildTickSignals, descendant_terminals_in_snapshot, has_live_descendants_in_snapshot,
 };
-use crate::domain::DomainError;
+use crate::protocol::EventBus;
 use crate::protocol::domain::{
     DomainEvent, PaneLayoutNode, SecondaryPaneSnapshot, SessionSnapshot, SessionView,
 };
-use crate::protocol::EventBus;
-use crate::store::{now_ms, DeferredOrphanCleanup, MutationPolicy, Store, StoreMutationError};
+use crate::store::{DeferredOrphanCleanup, MutationPolicy, Store, StoreMutationError, now_ms};
 use crate::tab_locks::TabLockGuard;
 #[cfg(test)]
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::fs_api::detect_project_favicon;
-use crate::workers::git_cmd::{run_git_async, GitError};
+use crate::workers::git_cmd::{GitError, run_git_async};
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::scheduler::{
-    resolve_session_workspace_root, ClosedWorktreeCandidate, DeadlineEvalCtx,
+    ClosedWorktreeCandidate, DeadlineEvalCtx, resolve_session_workspace_root,
 };
 use crate::workers::sessions::{
-    can_scan_fallback_sessions, canonical_path, clean_display_path, clean_harness_title,
-    detect_agent_from_argv, detect_agent_kind, discover_session_filtered,
-    extract_first_message_title, is_auto_placeholder_title, probe_agy_conversation,
-    read_agy_conversation_meta_filtered, read_session_jsonl_title,
-    resolve_agy_conversation_default, AgyConversationResolution, SessionDiscoveryFilter,
+    AgyConversationResolution, SessionDiscoveryFilter, can_scan_fallback_sessions, canonical_path,
+    clean_display_path, clean_harness_title, detect_agent_from_argv, detect_agent_kind,
+    discover_session_filtered, extract_first_message_title, is_auto_placeholder_title,
+    probe_agy_conversation, read_agy_conversation_meta_filtered, read_session_jsonl_title,
+    resolve_agy_conversation_default,
 };
 use futures_util::future::join_all;
 use rand::Rng;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -364,10 +364,10 @@ pub fn evaluate_tab_live(
     } = activity
     {
         *exit_code = best_term.and_then(|t| t.exit_code);
-    } else if let ActivityState::Blocked { ref mut kind, .. } = activity {
-        if let Some(sk) = status_kind {
-            *kind = BlockedKind::from_status_kind(Some(sk), &best);
-        }
+    } else if let ActivityState::Blocked { ref mut kind, .. } = activity
+        && let Some(sk) = status_kind
+    {
+        *kind = BlockedKind::from_status_kind(Some(sk), &best);
     }
 
     TabLiveSummary {
@@ -567,11 +567,11 @@ fn insert_claimed_file(set: &mut BTreeSet<String>, raw: &str) {
     let p = Path::new(tr);
     set.insert(clean_display_path(p));
     set.insert(clean_display_path(&canonical_path(p)));
-    if let Some(exp) = expand_tilde_nonempty(tr) {
-        if exp != p {
-            set.insert(clean_display_path(&exp));
-            set.insert(clean_display_path(&canonical_path(&exp)));
-        }
+    if let Some(exp) = expand_tilde_nonempty(tr)
+        && exp != p
+    {
+        set.insert(clean_display_path(&exp));
+        set.insert(clean_display_path(&canonical_path(&exp)));
     }
 }
 
@@ -596,15 +596,14 @@ fn collect_claimed_sessions(
             if !sid.is_empty() {
                 entry.0.insert(sid.to_string());
             }
-            if sess.is_dormant() {
-                if let Some(psid) = th_snap
+            if sess.is_dormant()
+                && let Some(psid) = th_snap
                     .pending_transcript_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    entry.0.insert(psid.to_string());
-                }
+            {
+                entry.0.insert(psid.to_string());
             }
             insert_claimed_file(&mut entry.1, &th_snap.transcript_file);
         }
@@ -633,42 +632,40 @@ fn collect_claimed_sessions(
         if matches!(
             p.mod_name.as_deref(),
             Some("keep-dormant") | Some("t3-dormant")
-        ) {
-            if let Some(snap_obj) = p
-                .props
-                .as_ref()
-                .and_then(|pr| pr.get("snapshot"))
-                .and_then(|v| v.as_object())
+        ) && let Some(snap_obj) = p
+            .props
+            .as_ref()
+            .and_then(|pr| pr.get("snapshot"))
+            .and_then(|v| v.as_object())
+        {
+            let entry = claimed.entry(p.tab.clone()).or_default();
+            if let Some(sid) = snap_obj
+                .get("transcriptId")
+                .or_else(|| snap_obj.get("sessionId"))
+                .and_then(|v| v.as_str())
             {
-                let entry = claimed.entry(p.tab.clone()).or_default();
-                if let Some(sid) = snap_obj
-                    .get("transcriptId")
-                    .or_else(|| snap_obj.get("sessionId"))
-                    .and_then(|v| v.as_str())
-                {
-                    let tr = sid.trim();
-                    if !tr.is_empty() {
-                        entry.0.insert(tr.to_string());
-                    }
+                let tr = sid.trim();
+                if !tr.is_empty() {
+                    entry.0.insert(tr.to_string());
                 }
-                if let Some(psid) = snap_obj
-                    .get("pendingTranscriptId")
-                    .or_else(|| snap_obj.get("pendingSessionId"))
-                    .or_else(|| snap_obj.get("pending_session_id"))
-                    .and_then(|v| v.as_str())
-                {
-                    let tr = psid.trim();
-                    if !tr.is_empty() {
-                        entry.0.insert(tr.to_string());
-                    }
+            }
+            if let Some(psid) = snap_obj
+                .get("pendingTranscriptId")
+                .or_else(|| snap_obj.get("pendingSessionId"))
+                .or_else(|| snap_obj.get("pending_session_id"))
+                .and_then(|v| v.as_str())
+            {
+                let tr = psid.trim();
+                if !tr.is_empty() {
+                    entry.0.insert(tr.to_string());
                 }
-                if let Some(sf) = snap_obj
-                    .get("transcriptFile")
-                    .or_else(|| snap_obj.get("sessionFile"))
-                    .and_then(|v| v.as_str())
-                {
-                    insert_claimed_file(&mut entry.1, sf);
-                }
+            }
+            if let Some(sf) = snap_obj
+                .get("transcriptFile")
+                .or_else(|| snap_obj.get("sessionFile"))
+                .and_then(|v| v.as_str())
+            {
+                insert_claimed_file(&mut entry.1, sf);
             }
         }
     }
@@ -1247,11 +1244,7 @@ fn parse_dormant_pane_snapshot(
     };
     let get_either = |primary: &str, alias: &str| {
         let p = get_s(primary);
-        if !p.is_empty() {
-            p
-        } else {
-            get_s(alias)
-        }
+        if !p.is_empty() { p } else { get_s(alias) }
     };
     let raw_preview = snap_obj
         .get("previewLines")
@@ -1276,11 +1269,7 @@ fn parse_dormant_pane_snapshot(
         .and_then(|v| serde_json::from_value(v.clone()).ok());
     let agent = {
         let a = get_s("agent");
-        if a.is_empty() {
-            "shell".into()
-        } else {
-            a
-        }
+        if a.is_empty() { "shell".into() } else { a }
     };
     let cwd = {
         let c = get_s("cwd");
@@ -1510,38 +1499,36 @@ fn sanitize_keep_dormant_tab_in_doc(
                 collect_doc_terminal_ids(root, &mut doc_tids);
                 let mut doc_dormant_snap: Option<SessionSnapshot> = None;
                 let mut only_clean_keep_dormant = false;
-                if doc_tids.is_empty() {
-                    if let Some(kd_obj) = find_single_keep_dormant_block_mut(root) {
-                        only_clean_keep_dormant = true;
-                        let props_val =
-                            if kd_obj.get("content").and_then(|c| c.get("props")).is_some() {
-                                kd_obj.get_mut("content").and_then(|c| c.get_mut("props"))
-                            } else {
-                                kd_obj.get_mut("props")
-                            };
-                        if let Some(props_obj) = props_val.and_then(|v| v.as_object_mut()) {
-                            if props_obj.get("tabId").and_then(|v| v.as_str())
-                                != Some(bare.as_str())
-                            {
-                                props_obj.insert("tabId".into(), json!(bare));
+                if doc_tids.is_empty()
+                    && let Some(kd_obj) = find_single_keep_dormant_block_mut(root)
+                {
+                    only_clean_keep_dormant = true;
+                    let props_val = if kd_obj.get("content").and_then(|c| c.get("props")).is_some()
+                    {
+                        kd_obj.get_mut("content").and_then(|c| c.get_mut("props"))
+                    } else {
+                        kd_obj.get_mut("props")
+                    };
+                    if let Some(props_obj) = props_val.and_then(|v| v.as_object_mut()) {
+                        if props_obj.get("tabId").and_then(|v| v.as_str()) != Some(bare.as_str()) {
+                            props_obj.insert("tabId".into(), json!(bare));
+                            changed = true;
+                        }
+                        if let Some(snap_obj) = props_obj
+                            .get_mut("snapshot")
+                            .and_then(|v| v.as_object_mut())
+                        {
+                            if snap_obj.get("machine").is_some_and(|v| !v.is_null()) {
+                                snap_obj.remove("machine");
                                 changed = true;
                             }
-                            if let Some(snap_obj) = props_obj
-                                .get_mut("snapshot")
-                                .and_then(|v| v.as_object_mut())
+                            if snap_obj
+                                .get("tabId")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s != bare)
                             {
-                                if snap_obj.get("machine").is_some_and(|v| !v.is_null()) {
-                                    snap_obj.remove("machine");
-                                    changed = true;
-                                }
-                                if snap_obj
-                                    .get("tabId")
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|s| s != bare)
-                                {
-                                    snap_obj.insert("tabId".into(), json!(bare));
-                                    changed = true;
-                                }
+                                snap_obj.insert("tabId".into(), json!(bare));
+                                changed = true;
                             }
                         }
                     }
@@ -1855,8 +1842,8 @@ pub async fn reconcile_local_with_coordinator(
             push_refresh_folder(&sp.folder);
 
             // Auto-register project when folder is a real local workspace directory (excluding linked worktrees on Tick 1)
-            if sp.name != "No project" {
-                if let Some((pkey, norm_sp_folder)) = canonical_project_identity(&sp.folder) {
+            if sp.name != "No project"
+                && let Some((pkey, norm_sp_folder)) = canonical_project_identity(&sp.folder) {
                     if norm_sp_folder != sp.folder {
                         // The sidebar also looks up Git metadata by the registered
                         // folder, which may be a subdirectory of the Git root.
@@ -1963,7 +1950,6 @@ pub async fn reconcile_local_with_coordinator(
                         }
                     }
                 }
-            }
 
             for (tb_idx, tab) in sp.tabs.iter().enumerate() {
                 // Record live presence BEFORE try_lock so in-flight ops never trigger missing-tab/cache pruning.
@@ -2508,11 +2494,10 @@ pub async fn reconcile_local_with_coordinator(
                         }
                     };
                     let pre_ev = build_runtime_tick_event(pre_base, false, Some(&debounced));
-                    if let Ok(pre_out) = apply_event(pre_base, pre_ev, &tctx) {
-                        if !pre_out.changed {
+                    if let Ok(pre_out) = apply_event(pre_base, pre_ev, &tctx)
+                        && !pre_out.changed {
                             skip_transition_sess = Some(existing_sess.clone());
                         }
-                    }
                     pre_debounced_override = Some(debounced);
                 } else {
                     state.pending_auto_title_by_tab.remove(&tab.id);
@@ -2720,8 +2705,8 @@ pub async fn reconcile_local_with_coordinator(
         }
 
         // Level-triggered conservative self-heal & placement label drift reconciliation
-        if snap.connected && snap.doc_loaded {
-            if let Some(pr) = &doc_proj {
+        if snap.connected && snap.doc_loaded
+            && let Some(pr) = &doc_proj {
                 // 1. Relabel drifted herdr.space / herdr.tab / herdr.seen BEFORE deleting any stubs
                 //    (never overwrite human-readable `where` presentation labels).
                 for (term_addr, binding) in &pr.terminal_bindings {
@@ -2795,7 +2780,6 @@ pub async fn reconcile_local_with_coordinator(
                     }
                 }
             }
-        }
 
         // Prune in-memory reconciler maps
         state
@@ -2836,9 +2820,8 @@ pub async fn reconcile_local_with_coordinator(
                     space_folder,
                     filter: None,
                 } = &task.key
-                {
-                    if !sid.is_empty() {
-                        if let Some((ts, title)) = state.agy_meta_cache.get(&(
+                    && !sid.is_empty()
+                        && let Some((ts, title)) = state.agy_meta_cache.get(&(
                             cwd.clone(),
                             sid.clone(),
                             space_folder.clone(),
@@ -2860,8 +2843,6 @@ pub async fn reconcile_local_with_coordinator(
                                 continue;
                             }
                         }
-                    }
-                }
                 uniq_probes.insert(task.key.clone());
             }
 
@@ -2976,20 +2957,16 @@ pub async fn reconcile_local_with_coordinator(
                         ref space_folder,
                         ..
                     } = key
-                    {
-                        if outcome
+                        && outcome
                             .agy_resolution
                             .as_ref()
                             .is_some_and(|r| r.resolved_root().is_some())
-                        {
-                            if let Some(ref root_id) = outcome.agy_sid {
+                            && let Some(ref root_id) = outcome.agy_sid {
                                 state.agy_meta_cache.insert(
                                     (cwd.clone(), root_id.clone(), space_folder.clone()),
                                     (now, outcome.title.clone()),
                                 );
                             }
-                        }
-                    }
                     if let Some((ref tid, ref ag, ref dcwd, _, ref sfile)) = outcome.discovered {
                         state
                             .session_probe_cache
@@ -3270,8 +3247,8 @@ pub async fn reconcile_local_with_coordinator(
                                     let want_replace_title = (live_now.is_empty()
                                         || task.ag_kind == "agy")
                                         && cur_sess.title() != *clean;
-                                    if want_replace_title || cur_sess.jsonl_title() != *clean {
-                                        if let Ok(applied) = coordinator
+                                    if (want_replace_title || cur_sess.jsonl_title() != *clean)
+                                        && let Ok(applied) = coordinator
                                             .apply_locked(
                                                 &tab_guard,
                                                 &task.tab_id,
@@ -3306,7 +3283,6 @@ pub async fn reconcile_local_with_coordinator(
                                                 cur_sess.clone(),
                                             );
                                         }
-                                    }
                                 }
                             }
 
@@ -3335,8 +3311,8 @@ pub async fn reconcile_local_with_coordinator(
                                         || cur_sess.transcript_id() != next_sid.as_deref()
                                         || cur_sess.transcript_file() != next_file.as_deref()
                                         || cur_sess.agent_started_at_ms() != next_started;
-                                    if claim_diff {
-                                        if let Ok(applied) = coordinator
+                                    if claim_diff
+                                        && let Ok(applied) = coordinator
                                             .apply_locked(
                                                 &tab_guard,
                                                 &task.tab_id,
@@ -3373,7 +3349,6 @@ pub async fn reconcile_local_with_coordinator(
                                                 cur_sess.clone(),
                                             );
                                         }
-                                    }
                                 }
                             }
 
@@ -3435,21 +3410,20 @@ pub async fn reconcile_local_with_coordinator(
                         }
                     }
 
-                    if need_heal_agy_labels {
-                        if let Some(term_addr) = task.lead_term_addr.as_ref() {
+                    if need_heal_agy_labels
+                        && let Some(term_addr) = task.lead_term_addr.as_ref() {
                             let resolved_root_id = outcome
                                 .agy_resolution
                                 .as_ref()
                                 .and_then(|r| r.resolved_root().map(|(cid, _)| cid));
                             let mut patch = BTreeMap::new();
-                            if let Some(root_id) = resolved_root_id {
-                                if (!task.raw_label_sid.is_empty()
+                            if let Some(root_id) = resolved_root_id
+                                && (!task.raw_label_sid.is_empty()
                                     || !task.pending_label_sid.is_empty())
                                     && task.raw_label_sid != root_id
                                 {
                                     patch.insert("keep.session_id".to_string(), root_id.to_string());
                                 }
-                            }
                             if !task.pending_label_sid.is_empty()
                                 && (resolved_root_id.is_some()
                                     || matches!(
@@ -3479,8 +3453,8 @@ pub async fn reconcile_local_with_coordinator(
                                     patch.insert("t3.session_file".to_string(), String::new());
                                 }
                             }
-                            if !patch.is_empty() {
-                                if let Ok(true) = core_client
+                            if !patch.is_empty()
+                                && let Ok(true) = core_client
                                     .update_terminal_labels_if_current(
                                         term_addr,
                                         patch,
@@ -3507,9 +3481,7 @@ pub async fn reconcile_local_with_coordinator(
                                         state.last_probed_raw_sid_by_tab.remove(&task.tab_id);
                                     }
                                 }
-                            }
                         }
-                    }
                 }
             }
         }
@@ -3599,13 +3571,11 @@ pub async fn reconcile_local_with_coordinator(
                     if changed {
                         total_gc += 1;
                     }
-                    if gi.is_git {
-                        if let Some(ref br) = gi.branch {
-                            if !br.is_empty() && br != "main" && br != "master" {
+                    if gi.is_git
+                        && let Some(ref br) = gi.branch
+                            && !br.is_empty() && br != "main" && br != "master" {
                                 pr_pairs.insert((gi.root, br.clone()), gi.common_dir);
                             }
-                        }
-                    }
                 }
                 if !pr_pairs.is_empty() {
                     let pr_results = join_all(pr_pairs.iter().map(|((root, br), common_dir)| {
@@ -3904,10 +3874,10 @@ pub(crate) fn collect_doc_terminal_ids(node: &Value, out: &mut Vec<String>) {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(tid) = tid_opt {
-        if !out.iter().any(|existing| existing == tid) {
-            out.push(tid.to_string());
-        }
+    if let Some(tid) = tid_opt
+        && !out.iter().any(|existing| existing == tid)
+    {
+        out.push(tid.to_string());
     }
 }
 
@@ -3937,15 +3907,13 @@ fn build_pane_layout_node(
         }
         if mapped.len() == 1 {
             let mut single = mapped.into_iter().next().unwrap();
-            if size.is_some() {
-                if let PaneLayoutNode::Leaf {
+            if size.is_some()
+                && let PaneLayoutNode::Leaf {
                     size: ref mut s, ..
                 } = single
-                {
-                    if s.is_none() {
-                        *s = size;
-                    }
-                }
+                && s.is_none()
+            {
+                *s = size;
             }
             return Some(single);
         }
@@ -4029,10 +3997,10 @@ fn apply_layout_node_inner(
             }
             if rendered.len() == 1 {
                 let mut single = rendered.into_iter().next().unwrap();
-                if let Some(sz) = size {
-                    if let Some(so) = single.as_object_mut() {
-                        so.entry("size".to_string()).or_insert_with(|| sz.clone());
-                    }
+                if let Some(sz) = size
+                    && let Some(so) = single.as_object_mut()
+                {
+                    so.entry("size".to_string()).or_insert_with(|| sz.clone());
                 }
                 return Some(single);
             }
@@ -4229,10 +4197,10 @@ pub(crate) fn scrub_doc_after_tab_removed(
             }
             if let Some(obj) = item.as_object() {
                 for tk in ["tab", "tab_id", "tabId", "id"] {
-                    if let Some(s) = obj.get(tk).and_then(|v| v.as_str()) {
-                        if s == removed_tab_id || normalize_tab_id(s) == bare_tab {
-                            return false;
-                        }
+                    if let Some(s) = obj.get(tk).and_then(|v| v.as_str())
+                        && (s == removed_tab_id || normalize_tab_id(s) == bare_tab)
+                    {
+                        return false;
                     }
                 }
                 if let Some(rem_sp) = removed_space_id {
@@ -4350,19 +4318,18 @@ async fn kill_and_rm_terminal_confirmed(
     let already_finished = snap
         .and_then(|s| s.terminals.get(tid))
         .is_some_and(|t| t.term_state == "finished");
-    if !already_finished {
-        if let Err(CoreScopedRpcError::CoreMismatch { expected, actual }) = core_client
+    if !already_finished
+        && let Err(CoreScopedRpcError::CoreMismatch { expected, actual }) = core_client
             .kill_terminal_for_core(tid, expected_core_id)
             .await
-        {
-            tracing::warn!(
-                tid,
-                expected,
-                ?actual,
-                "herdr-core identity changed before orphan terminal.kill; retaining for matching Core"
-            );
-            return OrphanRmOutcome::CoreMismatch;
-        }
+    {
+        tracing::warn!(
+            tid,
+            expected,
+            ?actual,
+            "herdr-core identity changed before orphan terminal.kill; retaining for matching Core"
+        );
+        return OrphanRmOutcome::CoreMismatch;
     }
     match core_client
         .rm_terminal_for_core(tid, expected_core_id)
@@ -4743,7 +4710,7 @@ pub(crate) fn attach_tab_into_doc_or_recreate_space(
 ) -> crate::domain::doc_canonical::AttachOutcome {
     let mut owned_terminals = Vec::new();
     collect_doc_terminal_ids(&root_val, &mut owned_terminals);
-    let mut gen = || random_hex_id("sp");
+    let mut next_id = || random_hex_id("sp");
     crate::domain::doc_canonical::attach_tab_transaction(
         val,
         tab_id,
@@ -4755,7 +4722,7 @@ pub(crate) fn attach_tab_into_doc_or_recreate_space(
         tab_name,
         root_val,
         &owned_terminals,
-        &mut gen,
+        &mut next_id,
     )
 }
 
@@ -4986,18 +4953,18 @@ pub async fn unload_local_session_locked(
                 .unwrap_or_default();
 
             // F-12: Consume persisted live claim when labels weren't stamped (e.g. codex/omp/omo/agy).
-            if let Some(ref ex_rec) = existing {
-                if ex_rec.live_agent() == Some(agent_kind.as_str()) {
-                    if session_id.trim().is_empty() {
-                        if let Some(lsid) = ex_rec.transcript_id() {
-                            session_id = lsid.to_string();
-                        }
-                    }
-                    if session_file.trim().is_empty() {
-                        if let Some(lsfile) = ex_rec.transcript_file() {
-                            session_file = lsfile.to_string();
-                        }
-                    }
+            if let Some(ref ex_rec) = existing
+                && ex_rec.live_agent() == Some(agent_kind.as_str())
+            {
+                if session_id.trim().is_empty()
+                    && let Some(lsid) = ex_rec.transcript_id()
+                {
+                    session_id = lsid.to_string();
+                }
+                if session_file.trim().is_empty()
+                    && let Some(lsfile) = ex_rec.transcript_file()
+                {
+                    session_file = lsfile.to_string();
                 }
             }
 
@@ -5304,24 +5271,25 @@ pub async fn unload_local_session_locked(
                 .or_else(|| (!p.cwd.trim().is_empty()).then_some(p.cwd.as_str()))
                 .unwrap_or(&cwd)
                 .to_string();
-            if sec_agent != "shell" && sec_sid.is_empty() {
-                if let Some(prev_sec) = existing.as_ref().and_then(|e| e.snapshot()).and_then(|s| {
+            if sec_agent != "shell"
+                && sec_sid.is_empty()
+                && let Some(prev_sec) = existing.as_ref().and_then(|e| e.snapshot()).and_then(|s| {
                     s.secondary_panes.iter().find(|p_old| {
                         p_old.agent == sec_agent
                             && canonical_folder_key(&p_old.cwd) == canonical_folder_key(&sec_cwd)
                             && (!p_old.transcript_id.trim().is_empty()
                                 || !p_old.transcript_file.trim().is_empty())
                     })
-                }) {
-                    if sec_sid.is_empty() {
-                        sec_sid = prev_sec.transcript_id.clone();
-                    }
-                    if sec_pending_sid_out.is_none() {
-                        sec_pending_sid_out = prev_sec.pending_transcript_id.clone();
-                    }
-                    if sec_agent != "agy" && sec_sfile.is_empty() {
-                        sec_sfile = prev_sec.transcript_file.clone();
-                    }
+                })
+            {
+                if sec_sid.is_empty() {
+                    sec_sid = prev_sec.transcript_id.clone();
+                }
+                if sec_pending_sid_out.is_none() {
+                    sec_pending_sid_out = prev_sec.pending_transcript_id.clone();
+                }
+                if sec_agent != "agy" && sec_sfile.is_empty() {
+                    sec_sfile = prev_sec.transcript_file.clone();
                 }
             }
             let sec_title = t
@@ -5674,36 +5642,36 @@ pub async fn resume_local_session_locked(
     let mut has_dormant_pane_in_doc = false;
     let mut doc_dormant_snap: Option<SessionSnapshot> = None;
 
-    if let Some(val) = doc_val {
-        if let Some((sp_val, tb_val)) = find_tab_in_doc(val, tab_id) {
-            tab_exists_in_doc = true;
-            doc_space_id = sp_val
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            doc_space_folder = sp_val
-                .get("folder")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            doc_space_name = sp_val
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let (live_t, dorm_p, dsnap, _) = inspect_doc_tab_panes(
-                tb_val,
-                &snap.terminals,
-                tab_id,
-                &doc_space_folder,
-                ex.title(),
-                now,
-            );
-            has_live_terminal_in_doc = live_t;
-            has_dormant_pane_in_doc = dorm_p;
-            doc_dormant_snap = dsnap;
-        }
+    if let Some(val) = doc_val
+        && let Some((sp_val, tb_val)) = find_tab_in_doc(val, tab_id)
+    {
+        tab_exists_in_doc = true;
+        doc_space_id = sp_val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        doc_space_folder = sp_val
+            .get("folder")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        doc_space_name = sp_val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (live_t, dorm_p, dsnap, _) = inspect_doc_tab_panes(
+            tb_val,
+            &snap.terminals,
+            tab_id,
+            &doc_space_folder,
+            ex.title(),
+            now,
+        );
+        has_live_terminal_in_doc = live_t;
+        has_dormant_pane_in_doc = dorm_p;
+        doc_dormant_snap = dsnap;
     }
 
     let settings = store.get_settings_map().unwrap_or_default();
@@ -5798,35 +5766,34 @@ pub async fn resume_local_session_locked(
     let cand_sp_c = candidate_sp_folder.clone();
     let home_c = home_str.clone();
     merged = tokio::task::spawn_blocking(move || {
-        if merged_for_io.agent == "agy" {
-            if let Some(psid) = merged_for_io
+        if merged_for_io.agent == "agy"
+            && let Some(psid) = merged_for_io
                 .pending_transcript_id
                 .clone()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-            {
-                if psid == merged_for_io.transcript_id.trim() {
-                    merged_for_io.pending_transcript_id = None;
-                } else {
-                    match resolve_agy_conversation_default(&psid) {
-                        AgyConversationResolution::Root {
-                            conversation_id, ..
-                        }
-                        | AgyConversationResolution::SubagentOfRoot {
-                            root_id: conversation_id,
-                            ..
-                        } => {
-                            merged_for_io.transcript_id = conversation_id;
-                            merged_for_io.transcript_file.clear();
-                            merged_for_io.transcript_file_exists = false;
-                            merged_for_io.pending_transcript_id = None;
-                        }
-                        AgyConversationResolution::UnresolvedSubagent => {
-                            merged_for_io.pending_transcript_id = None;
-                        }
-                        AgyConversationResolution::NotFound => {
-                            merged_for_io.pending_transcript_id = Some(psid);
-                        }
+        {
+            if psid == merged_for_io.transcript_id.trim() {
+                merged_for_io.pending_transcript_id = None;
+            } else {
+                match resolve_agy_conversation_default(&psid) {
+                    AgyConversationResolution::Root {
+                        conversation_id, ..
+                    }
+                    | AgyConversationResolution::SubagentOfRoot {
+                        root_id: conversation_id,
+                        ..
+                    } => {
+                        merged_for_io.transcript_id = conversation_id;
+                        merged_for_io.transcript_file.clear();
+                        merged_for_io.transcript_file_exists = false;
+                        merged_for_io.pending_transcript_id = None;
+                    }
+                    AgyConversationResolution::UnresolvedSubagent => {
+                        merged_for_io.pending_transcript_id = None;
+                    }
+                    AgyConversationResolution::NotFound => {
+                        merged_for_io.pending_transcript_id = Some(psid);
                     }
                 }
             }
@@ -5845,35 +5812,34 @@ pub async fn resume_local_session_locked(
             }
         }
         for sec in &mut merged_for_io.secondary_panes {
-            if sec.agent == "agy" {
-                if let Some(psid) = sec
+            if sec.agent == "agy"
+                && let Some(psid) = sec
                     .pending_transcript_id
                     .clone()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
-                {
-                    if psid == sec.transcript_id.trim() {
-                        sec.pending_transcript_id = None;
-                    } else {
-                        match resolve_agy_conversation_default(&psid) {
-                            AgyConversationResolution::Root {
-                                conversation_id, ..
-                            }
-                            | AgyConversationResolution::SubagentOfRoot {
-                                root_id: conversation_id,
-                                ..
-                            } => {
-                                sec.transcript_id = conversation_id;
-                                sec.transcript_file.clear();
-                                sec.transcript_file_exists = false;
-                                sec.pending_transcript_id = None;
-                            }
-                            AgyConversationResolution::UnresolvedSubagent => {
-                                sec.pending_transcript_id = None;
-                            }
-                            AgyConversationResolution::NotFound => {
-                                sec.pending_transcript_id = Some(psid);
-                            }
+            {
+                if psid == sec.transcript_id.trim() {
+                    sec.pending_transcript_id = None;
+                } else {
+                    match resolve_agy_conversation_default(&psid) {
+                        AgyConversationResolution::Root {
+                            conversation_id, ..
+                        }
+                        | AgyConversationResolution::SubagentOfRoot {
+                            root_id: conversation_id,
+                            ..
+                        } => {
+                            sec.transcript_id = conversation_id;
+                            sec.transcript_file.clear();
+                            sec.transcript_file_exists = false;
+                            sec.pending_transcript_id = None;
+                        }
+                        AgyConversationResolution::UnresolvedSubagent => {
+                            sec.pending_transcript_id = None;
+                        }
+                        AgyConversationResolution::NotFound => {
+                            sec.pending_transcript_id = Some(psid);
                         }
                     }
                 }
@@ -6090,35 +6056,30 @@ pub async fn resume_local_session_locked(
                             if spawned_tids.len() == 1
                                 && root_has_keep_dormant(&old_root)
                                 && old_root.get("type").and_then(|v| v.as_str()) == Some("row")
-                            {
-                                if let Some(ch) = old_root
+                                && let Some(ch) = old_root
                                     .get("children")
                                     .and_then(|v| v.as_array())
                                     .filter(|a| a.len() == 1)
+                            {
+                                if let Some(old_row_id) = old_root
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    && let Some(obj) = root_to_set.as_object_mut()
                                 {
-                                    if let Some(old_row_id) = old_root
-                                        .get("id")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        if let Some(obj) = root_to_set.as_object_mut() {
-                                            obj.insert("id".into(), json!(old_row_id));
-                                        }
-                                    }
-                                    if let Some(old_block_id) = ch[0]
-                                        .get("id")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        if let Some(new_ch0) = root_to_set
-                                            .get_mut("children")
-                                            .and_then(|v| v.as_array_mut())
-                                            .and_then(|a| a.first_mut())
-                                            .and_then(|c| c.as_object_mut())
-                                        {
-                                            new_ch0.insert("id".into(), json!(old_block_id));
-                                        }
-                                    }
+                                    obj.insert("id".into(), json!(old_row_id));
+                                }
+                                if let Some(old_block_id) = ch[0]
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    && let Some(new_ch0) = root_to_set
+                                        .get_mut("children")
+                                        .and_then(|v| v.as_array_mut())
+                                        .and_then(|a| a.first_mut())
+                                        .and_then(|c| c.as_object_mut())
+                                {
+                                    new_ch0.insert("id".into(), json!(old_block_id));
                                 }
                             }
                             prev_doc_root = Some(old_root);
@@ -6184,15 +6145,14 @@ pub async fn resume_local_session_locked(
     for (idx, tid) in spawned_tids.iter().enumerate() {
         let mut lbls = reconciled_labels.clone();
         let mut stamped_pending = false;
-        if let Some(slot_snap) = slot_snaps.get(idx) {
-            if slot_snap.agent == "agy" {
-                if let Some(ref psid) = slot_snap.pending_transcript_id {
-                    let trimmed = psid.trim();
-                    if !trimmed.is_empty() && trimmed != slot_snap.transcript_id.trim() {
-                        lbls.insert("keep.pending_session_id".to_string(), trimmed.to_string());
-                        stamped_pending = true;
-                    }
-                }
+        if let Some(slot_snap) = slot_snaps.get(idx)
+            && slot_snap.agent == "agy"
+            && let Some(ref psid) = slot_snap.pending_transcript_id
+        {
+            let trimmed = psid.trim();
+            if !trimmed.is_empty() && trimmed != slot_snap.transcript_id.trim() {
+                lbls.insert("keep.pending_session_id".to_string(), trimmed.to_string());
+                stamped_pending = true;
             }
         }
         if core_client.label_terminal(tid, lbls).await.is_ok() && stamped_pending {
@@ -6284,20 +6244,19 @@ pub async fn resume_local_session_locked(
                         });
                         return Ok(((), changed));
                     }
-                    if let Some(ref restore_root) = prev_root_c {
-                        if let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) {
-                            for sp in spaces.iter_mut() {
-                                if let Some(tabs) =
-                                    sp.get_mut("tabs").and_then(|v| v.as_array_mut())
-                                {
-                                    for tb in tabs.iter_mut() {
-                                        let m = tb.get("id").and_then(|v| v.as_str()).is_some_and(
-                                            |s| s == tab_id || normalize_tab_id(s) == tid_c,
-                                        );
-                                        if m {
-                                            tb["root"] = restore_root.clone();
-                                            return Ok(((), true));
-                                        }
+                    if let Some(ref restore_root) = prev_root_c
+                        && let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut())
+                    {
+                        for sp in spaces.iter_mut() {
+                            if let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut()) {
+                                for tb in tabs.iter_mut() {
+                                    let m =
+                                        tb.get("id").and_then(|v| v.as_str()).is_some_and(|s| {
+                                            s == tab_id || normalize_tab_id(s) == tid_c
+                                        });
+                                    if m {
+                                        tb["root"] = restore_root.clone();
+                                        return Ok(((), true));
                                     }
                                 }
                             }
@@ -6831,12 +6790,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().canonicalize().unwrap().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "-q", "-b", "main"])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
         let old = repo.join("old");
         let new = repo.join("new");
         std::fs::create_dir(&old).unwrap();
@@ -7474,9 +7435,11 @@ mod tests {
         let res_block = &res_root["children"][0];
         assert_eq!(res_block["content"]["mod"], "keep-dormant");
         assert_eq!(res_block["content"]["props"]["tabId"], "tb-residual");
-        assert!(res_block["content"]["props"]["snapshot"]
-            .get("machine")
-            .is_none());
+        assert!(
+            res_block["content"]["props"]["snapshot"]
+                .get("machine")
+                .is_none()
+        );
         assert!(
             st.calls.iter().any(|(m, p)| m == "terminal.rm"
                 && p.get("terminal").and_then(|v| v.as_str()) == Some("t-fin")),
@@ -7752,8 +7715,8 @@ mod tests {
         assert_eq!(snap.agent, "agy");
         assert_eq!(snap.transcript_id, "");
         assert_eq!(
-            mock.state.lock().unwrap().doc["spaces"][0]["tabs"][1]["root"]["children"][0]
-                ["content"]["mod"],
+            mock.state.lock().unwrap().doc["spaces"][0]["tabs"][1]["root"]["children"][0]["content"]
+                ["mod"],
             "keep-dormant"
         );
     }
@@ -8719,10 +8682,10 @@ mod tests {
             let mut st = mock.state.lock().unwrap();
             st.terminals.get_mut("term-unload-ok").unwrap()["labels"]["keep.pending_session_id"] =
                 json!("cid-late-dormant");
-            st.terminals.get_mut("term-unload-resume").unwrap()["labels"]
-                ["keep.pending_session_id"] = json!("cid-late-resume");
-            st.terminals.get_mut("term-unload-drop").unwrap()["labels"]
-                ["keep.pending_session_id"] = json!("cid-orphan-late");
+            st.terminals.get_mut("term-unload-resume").unwrap()["labels"]["keep.pending_session_id"] =
+                json!("cid-late-resume");
+            st.terminals.get_mut("term-unload-drop").unwrap()["labels"]["keep.pending_session_id"] =
+                json!("cid-orphan-late");
         }
         core_client.refresh_all().await.unwrap();
 
@@ -9304,10 +9267,12 @@ mod tests {
         .await;
 
         let coord = make_coord(&store, &events, &tab_locks);
-        assert!(unload_local_session(&coord, &core_client, "tb1", false)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            unload_local_session(&coord, &core_client, "tb1", false)
+                .await
+                .unwrap()
+                .is_some()
+        );
         let (unloaded, _) = store.get_session("tb1").unwrap().unwrap();
         assert!(unloaded.is_dormant());
         let snap = unloaded.snapshot().unwrap();
@@ -9642,14 +9607,15 @@ mod tests {
         // F-24: Tick-1 worktree was NOT auto-registered as a project!
         assert!(store.list_projects().unwrap().is_empty());
         // F-11: sticky labels cleared via terminal.label and unload stores agent=="shell"
-        assert!(mock
-            .state
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .any(|(m, p)| m == "terminal.label"
-                && p.get("terminal").and_then(|v| v.as_str()) == Some("t-sh")));
+        assert!(
+            mock.state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .any(|(m, p)| m == "terminal.label"
+                    && p.get("terminal").and_then(|v| v.as_str()) == Some("t-sh"))
+        );
         {
             let st = mock.state.lock().unwrap();
             let mock_labels = st.terminals["t-sh"]
@@ -9660,12 +9626,16 @@ mod tests {
             assert!(!mock_labels.contains_key("keep.session_id"));
         }
         let snap_after_f11 = core_client.snapshot().await;
-        assert!(!snap_after_f11.terminals["t-sh"]
-            .labels
-            .contains_key("keep.agent"));
-        assert!(!snap_after_f11.terminals["t-sh"]
-            .labels
-            .contains_key("keep.session_id"));
+        assert!(
+            !snap_after_f11.terminals["t-sh"]
+                .labels
+                .contains_key("keep.agent")
+        );
+        assert!(
+            !snap_after_f11.terminals["t-sh"]
+                .labels
+                .contains_key("keep.session_id")
+        );
         // F-09: not yet pruned at t=0, missing_prune_due_at is set
         assert!(store.get_session("tb-orphan-live").unwrap().is_some());
         assert!(out1.missing_prune_due_at.is_some());
@@ -9702,10 +9672,12 @@ mod tests {
 
         // F-11 unload: stays "shell" even if pane.app was "codex"
         let coord = make_coord(&store, &events, &tab_locks);
-        assert!(unload_local_session(&coord, &core_client, "tb-sh", false)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            unload_local_session(&coord, &core_client, "tb-sh", false)
+                .await
+                .unwrap()
+                .is_some()
+        );
         let (sh_unloaded, _) = store.get_session("tb-sh").unwrap().unwrap();
         assert_eq!(sh_unloaded.snapshot().unwrap().agent, "shell");
     }
@@ -9914,10 +9886,12 @@ mod tests {
         .await;
 
         let coord = make_coord(&store, &events, &tab_locks);
-        assert!(unload_local_session(&coord, &core_client, "tb1", false)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            unload_local_session(&coord, &core_client, "tb1", false)
+                .await
+                .unwrap()
+                .is_some()
+        );
         {
             let st = mock.state.lock().unwrap();
             let root = &st.doc["spaces"][0]["tabs"][0]["root"];
@@ -10019,10 +9993,12 @@ mod tests {
         )
         .await;
 
-        assert!(unload_local_session(&coord, &core_client, "tb1", true)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            unload_local_session(&coord, &core_client, "tb1", true)
+                .await
+                .unwrap()
+                .is_some()
+        );
         let (reunloaded, _) = store.get_session("tb1").unwrap().unwrap();
         let snap2 = reunloaded.snapshot().expect("re-unloaded snapshot");
         assert_eq!(snap2.agent, "codex");
@@ -10400,12 +10376,13 @@ mod tests {
             OrphanFlushOutcome::PendingWait
         );
         assert!(store.has_deferred_orphan_cleanups());
-        assert!(mock
-            .state
-            .lock()
-            .unwrap()
-            .terminals
-            .contains_key("t-spawn-unc"));
+        assert!(
+            mock.state
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key("t-spawn-unc")
+        );
 
         // Once Core advances to version == 2 without referencing t-spawn-unc, deferred flush cleans it up.
         mock.state.lock().unwrap().doc_version = 2;
@@ -10416,7 +10393,12 @@ mod tests {
         );
         assert!(!store.has_deferred_orphan_cleanups());
         assert!(
-            !mock.state.lock().unwrap().terminals.contains_key("t-spawn-unc"),
+            !mock
+                .state
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key("t-spawn-unc"),
             "orphan spawned terminal should be cleaned up once version advances past pre_write_version"
         );
 
@@ -10784,8 +10766,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_spawned_after_doc_update_err_preserves_spawning_core_owner_when_snapshot_switches(
-    ) {
+    async fn cleanup_spawned_after_doc_update_err_preserves_spawning_core_owner_when_snapshot_switches()
+     {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("state.db")).unwrap();
         let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
@@ -11885,9 +11867,11 @@ mod tests {
         );
         let snap_ok = core_client.snapshot().await;
         assert!(!snap_ok.terminals["t-err"].labels.contains_key("keep.agent"));
-        assert!(!snap_ok.terminals["t-err"]
-            .labels
-            .contains_key("keep.session_id"));
+        assert!(
+            !snap_ok.terminals["t-err"]
+                .labels
+                .contains_key("keep.session_id")
+        );
         assert_eq!(
             snap_ok.terminals["t-err"]
                 .labels

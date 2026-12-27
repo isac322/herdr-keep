@@ -185,7 +185,7 @@ impl TabLockRegistry {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::time::{sleep, Duration};
+    use tokio::time::{Duration, sleep};
 
     #[tokio::test]
     async fn lock_serializes_same_tab_and_allows_parallel_distinct_tabs() {

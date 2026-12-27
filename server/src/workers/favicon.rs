@@ -9,9 +9,9 @@ use tokio::time::{self, MissedTickBehavior};
 
 use crate::coordinator::SessionCoordinator;
 use crate::domain::project::apply_project_favicon;
-use crate::protocol::domain::ProjectRecord;
 use crate::protocol::EventBus;
-use crate::store::{now_ms, MutationPolicy, Store};
+use crate::protocol::domain::ProjectRecord;
+use crate::store::{MutationPolicy, Store, now_ms};
 
 use super::fs_api::detect_project_favicon;
 
@@ -376,12 +376,14 @@ mod tests {
                 ..FaviconRefresh::default()
             }
         );
-        assert!(!store
-            .get_project(&key)
-            .unwrap()
-            .unwrap()
-            .favicon_path
-            .is_empty());
+        assert!(
+            !store
+                .get_project(&key)
+                .unwrap()
+                .unwrap()
+                .favicon_path
+                .is_empty()
+        );
 
         std::fs::rename(&away, &repo).unwrap();
         std::fs::remove_file(repo.join("favicon.svg")).unwrap();

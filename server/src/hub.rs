@@ -1,65 +1,65 @@
 use crate::config::DaemonPaths;
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
+use crate::domain::DomainError;
 use crate::domain::path::canonical_worktree_key;
 use crate::domain::project::{
-    apply_project_rename, apply_project_set_color, apply_project_set_icon, apply_project_upsert,
-    canonical_project_identity, ProjectUpsertSpec,
+    ProjectUpsertSpec, apply_project_rename, apply_project_set_color, apply_project_set_icon,
+    apply_project_upsert, canonical_project_identity,
 };
 use crate::domain::session::{
-    preview_tail, sanitize_preview_lines, validate_compound_resume_flags, SessionAggregate,
-    SessionEffect, SessionEvent, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
+    DORMANT_PREVIEW_LINE_CAP, SessionAggregate, SessionEffect, SessionEvent, TransitionCtx,
+    preview_tail, sanitize_preview_lines, validate_compound_resume_flags,
 };
 use crate::domain::settings::{
-    fleet_entries_for_wire, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
-    resolve_project_cleanup_rule, validate_fleet_setting_entry, validate_fleet_settings_patch,
-    validate_settings_patch, FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS,
+    FLEET_SYNCED_KEYS, FleetSettingEntry, PROJECT_OVERRIDE_MAP_KEYS, fleet_entries_for_wire,
+    main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
+    validate_fleet_setting_entry, validate_fleet_settings_patch, validate_settings_patch,
 };
 use crate::domain::terminal_tree::{
-    detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot, LiveTerminalForest,
+    LiveTerminalForest, detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot,
 };
-use crate::domain::DomainError;
 use crate::protocol::domain::{
     AgentRuntimeInfo, DomainEvent, DomainRequest, EventLogEntry, GitInfoRecord,
     HandoffTransferView, MachineStateSnapshot, PeerStatusInfo, PrInfoRecord, ProjectRecord,
     ResolvedTarget, SchemaRange, SecondaryPaneSnapshot, SessionSnapshot, SessionView, TargetSpec,
 };
 use crate::protocol::{
-    codec_for, negotiate_peer, server_schema_range, EventBus, RpcResult, WireCodec,
+    EventBus, RpcResult, WireCodec, codec_for, negotiate_peer, server_schema_range,
 };
 use crate::store::{
-    now_ms, CachedSyncOutcome, MutationPolicy, SessionEventLogPayload, Store, StoreMutationError,
+    CachedSyncOutcome, MutationPolicy, SessionEventLogPayload, Store, StoreMutationError, now_ms,
 };
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
-use crate::workers::favicon::{refresh_favicons_blocking, FAVICON_RECHECK_MS};
+use crate::workers::favicon::{FAVICON_RECHECK_MS, refresh_favicons_blocking};
 use crate::workers::fs_api::{
-    clone_repo, detect_project_favicon, discover_repos_with_settings, git_diff_for_dir_async,
-    git_fetch_prune, list_branches, list_dirs_with_options, list_files, prepare_thread_workspace,
-    probe_agents, read_cached_favicon_hex, read_file_text, stat_path,
-    validate_cached_favicon_rel_path, ListDirsOptions,
+    ListDirsOptions, clone_repo, detect_project_favicon, discover_repos_with_settings,
+    git_diff_for_dir_async, git_fetch_prune, list_branches, list_dirs_with_options, list_files,
+    prepare_thread_workspace, probe_agents, read_cached_favicon_hex, read_file_text, stat_path,
+    validate_cached_favicon_rel_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::handoff::{HandoffManager, StartParamsInput};
 use crate::workers::reconciler::{
+    CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
     delete_local_session_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
     is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
-    resume_local_session_locked, unload_local_session_locked, CompoundResumeSpec,
-    DeleteSessionError, ResumeError, TabLiveSummary,
+    resume_local_session_locked, unload_local_session_locked,
 };
 use crate::workers::scheduler::{
     remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
     worktree_lock_key_for_folder,
 };
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::time::Duration;
 use tracing::Instrument;
 
@@ -572,8 +572,8 @@ impl Hub {
                             Ok(CoreUpdate::Synced)
                             | Err(broadcast::error::RecvError::Lagged(_)) => {
                                 let cs = hub_peer_mgr.core_client.snapshot().await;
-                                if let Some(ref cid) = cs.core_id {
-                                    if let Ok(resolved) = hub_peer_mgr.store.ensure_local_core_id(Some(cid)) {
+                                if let Some(ref cid) = cs.core_id
+                                    && let Ok(resolved) = hub_peer_mgr.store.ensure_local_core_id(Some(cid)) {
                                         *hub_peer_mgr.cid_holder.write().unwrap() = resolved.clone();
                                         *hub_peer_mgr.local_core_id.write().await = resolved.clone();
                                         hub_peer_mgr.local_core_id_tx.send_if_modified(|cur| {
@@ -585,7 +585,6 @@ impl Hub {
                                             }
                                         });
                                     }
-                                }
                                 hub_peer_mgr.reconcile_peers().await;
                                 let cid = hub_peer_mgr.local_core_id().await;
                                 let _ = hub_peer_mgr.events.send(DomainEvent::MachinesUpdated {
@@ -889,14 +888,14 @@ impl Hub {
             rpc.routed_remote = tracing::field::Empty
         );
         async move {
-            if let Some(target) = req.target() {
-                if let Some(remote_cid) = self.resolve_target_core(target).await? {
-                    tracing::Span::current().record("rpc.routed_remote", true);
-                    return self
-                        .forward_to_peer(&remote_cid, &req)
-                        .await
-                        .map(RpcResult::Json);
-                }
+            if let Some(target) = req.target()
+                && let Some(remote_cid) = self.resolve_target_core(target).await?
+            {
+                tracing::Span::current().record("rpc.routed_remote", true);
+                return self
+                    .forward_to_peer(&remote_cid, &req)
+                    .await
+                    .map(RpcResult::Json);
             }
             tracing::Span::current().record("rpc.routed_remote", false);
             self.execute_local(codec, req).await
@@ -2041,8 +2040,8 @@ impl Hub {
                 let mut seq = applied
                     .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if should_unload {
-                    if let Ok(Some(unload_applied)) = unload_local_session_locked(
+                if should_unload
+                    && let Ok(Some(unload_applied)) = unload_local_session_locked(
                         &_tab_guard,
                         &self.coordinator,
                         &self.core_client,
@@ -2050,12 +2049,11 @@ impl Hub {
                         false,
                     )
                     .await
-                    {
-                        if let Some(useq) = unload_applied.seq {
-                            seq = seq.max(useq);
-                        }
-                        latest_view = unload_applied.view;
+                {
+                    if let Some(useq) = unload_applied.seq {
+                        seq = seq.max(useq);
                     }
+                    latest_view = unload_applied.view;
                 }
                 self.scheduler_notify.notify_one();
                 Ok(json!({ "seq": seq, "session": latest_view }))
@@ -2508,8 +2506,8 @@ impl Hub {
                 let mut seq = applied
                     .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if should_unload {
-                    if let Ok(Some(unload_applied)) = unload_local_session_locked(
+                if should_unload
+                    && let Ok(Some(unload_applied)) = unload_local_session_locked(
                         &_tab_guard,
                         &self.coordinator,
                         &self.core_client,
@@ -2517,12 +2515,11 @@ impl Hub {
                         true,
                     )
                     .await
-                    {
-                        if let Some(useq) = unload_applied.seq {
-                            seq = seq.max(useq);
-                        }
-                        latest_view = unload_applied.view;
+                {
+                    if let Some(useq) = unload_applied.seq {
+                        seq = seq.max(useq);
                     }
+                    latest_view = unload_applied.view;
                 }
                 let auto_resume = !archived
                     && was_unloaded
@@ -2779,16 +2776,14 @@ impl Hub {
                 };
                 if let (Some(folder), Some(canon)) =
                     (resume_folder.as_deref(), resume_canon.as_ref())
-                {
-                    if self.tab_locks.find_removing_worktree_root(canon).is_some()
+                    && (self.tab_locks.find_removing_worktree_root(canon).is_some()
                         || ((resume_removing_before || resume_existed_before)
-                            && !std::path::Path::new(folder).exists())
-                    {
-                        return Err(RpcErr::new(
-                            "worktree_unavailable",
-                            "Worktree is being removed or no longer exists",
-                        ));
-                    }
+                            && !std::path::Path::new(folder).exists()))
+                {
+                    return Err(RpcErr::new(
+                        "worktree_unavailable",
+                        "Worktree is being removed or no longer exists",
+                    ));
                 }
                 let out = resume_local_session_locked(
                     &_tab_guard,
@@ -3999,11 +3994,7 @@ fn parse_fallback_snapshot(tab_id: &str, val: Value) -> Option<SessionSnapshot> 
     Some(SessionSnapshot {
         tab_id: {
             let t = get_s("tabId", "tab_id");
-            if t.is_empty() {
-                tab_id.to_string()
-            } else {
-                t
-            }
+            if t.is_empty() { tab_id.to_string() } else { t }
         },
         agent: get_s("agent", "agent"),
         machine: None,
@@ -4058,10 +4049,10 @@ fn alias_project_keys_in_settings_obj(obj: &mut Map<String, Value>, alias: &str)
     let prefix = format!("{}::", alias);
     if let Some(Value::Array(arr)) = obj.get_mut("projectOrder") {
         for item in arr.iter_mut() {
-            if let Some(s) = item.as_str().map(str::to_string) {
-                if let Some(rest) = s.strip_prefix("local::") {
-                    *item = Value::String(format!("{}{}", prefix, rest));
-                }
+            if let Some(s) = item.as_str().map(str::to_string)
+                && let Some(rest) = s.strip_prefix("local::")
+            {
+                *item = Value::String(format!("{}{}", prefix, rest));
             }
         }
     }
@@ -4360,21 +4351,21 @@ async fn emit_remote_session_upserted(
     stamp_session_view_machine(&mut view, local_alias);
     {
         let mut pstate = hub.peers_state.write().await;
-        if let Some(entry) = pstate.get_mut(core_id) {
-            if entry.generation <= generation {
-                if let Some(snap_arc) = entry.snapshot.as_mut() {
-                    let snap = Arc::make_mut(snap_arc);
-                    if let Some(s) = seq {
-                        if s > snap.head_seq {
-                            snap.head_seq = s;
-                        }
-                    }
-                    snap.deleted_tabs.retain(|id| id != &view.id);
-                    snap.sessions.insert(view.id.clone(), view.clone());
+        if let Some(entry) = pstate.get_mut(core_id)
+            && entry.generation <= generation
+        {
+            if let Some(snap_arc) = entry.snapshot.as_mut() {
+                let snap = Arc::make_mut(snap_arc);
+                if let Some(s) = seq
+                    && s > snap.head_seq
+                {
+                    snap.head_seq = s;
                 }
-                if let (Some(s), Some(ref mut st)) = (seq, entry.status.as_mut()) {
-                    st.head_seq = st.head_seq.max(s);
-                }
+                snap.deleted_tabs.retain(|id| id != &view.id);
+                snap.sessions.insert(view.id.clone(), view.clone());
+            }
+            if let (Some(s), Some(ref mut st)) = (seq, entry.status.as_mut()) {
+                st.head_seq = st.head_seq.max(s);
             }
         }
     }
@@ -4396,23 +4387,23 @@ async fn emit_remote_session_removed(
 ) {
     {
         let mut pstate = hub.peers_state.write().await;
-        if let Some(entry) = pstate.get_mut(core_id) {
-            if entry.generation <= generation {
-                if let Some(snap_arc) = entry.snapshot.as_mut() {
-                    let snap = Arc::make_mut(snap_arc);
-                    if let Some(s) = seq {
-                        if s > snap.head_seq {
-                            snap.head_seq = s;
-                        }
-                    }
-                    snap.sessions.remove(&tab_id);
-                    if !tab_id.is_empty() && !snap.deleted_tabs.iter().any(|id| id == &tab_id) {
-                        snap.deleted_tabs.push(tab_id.clone());
-                    }
+        if let Some(entry) = pstate.get_mut(core_id)
+            && entry.generation <= generation
+        {
+            if let Some(snap_arc) = entry.snapshot.as_mut() {
+                let snap = Arc::make_mut(snap_arc);
+                if let Some(s) = seq
+                    && s > snap.head_seq
+                {
+                    snap.head_seq = s;
                 }
-                if let (Some(s), Some(ref mut st)) = (seq, entry.status.as_mut()) {
-                    st.head_seq = st.head_seq.max(s);
+                snap.sessions.remove(&tab_id);
+                if !tab_id.is_empty() && !snap.deleted_tabs.iter().any(|id| id == &tab_id) {
+                    snap.deleted_tabs.push(tab_id.clone());
                 }
+            }
+            if let (Some(s), Some(ref mut st)) = (seq, entry.status.as_mut()) {
+                st.head_seq = st.head_seq.max(s);
             }
         }
     }
@@ -4450,22 +4441,15 @@ async fn emit_remote_patch(
     stamp_patch_payload_machine(&kind, &mut payload, local_alias);
     {
         let mut pstate = hub.peers_state.write().await;
-        if let Some(entry) = pstate.get_mut(core_id) {
-            if entry.generation <= generation {
-                if let Some(snap_arc) = entry.snapshot.as_mut() {
-                    let snap = Arc::make_mut(snap_arc);
-                    apply_remote_patch_to_snapshot(
-                        snap,
-                        seq,
-                        &kind,
-                        &entity_id,
-                        &payload,
-                        local_alias,
-                    );
-                }
-                if let Some(ref mut st) = entry.status {
-                    st.head_seq = st.head_seq.max(seq);
-                }
+        if let Some(entry) = pstate.get_mut(core_id)
+            && entry.generation <= generation
+        {
+            if let Some(snap_arc) = entry.snapshot.as_mut() {
+                let snap = Arc::make_mut(snap_arc);
+                apply_remote_patch_to_snapshot(snap, seq, &kind, &entity_id, &payload, local_alias);
+            }
+            if let Some(ref mut st) = entry.status {
+                st.head_seq = st.head_seq.max(seq);
             }
         }
     }
@@ -5266,12 +5250,11 @@ async fn run_ssh_peer_loop(
         let peer_gh_auth = welcome.get("gh_authenticated").and_then(|v| v.as_bool());
         {
             let mut pstate = hub.peers_state.write().await;
-            if let Some(entry) = pstate.get_mut(&core_id) {
-                if entry.generation <= generation {
-                    if let Some(ref mut st) = entry.status {
-                        st.protocol_version = Some(negotiated);
-                    }
-                }
+            if let Some(entry) = pstate.get_mut(&core_id)
+                && entry.generation <= generation
+                && let Some(ref mut st) = entry.status
+            {
+                st.protocol_version = Some(negotiated);
             }
         }
 
@@ -5476,8 +5459,8 @@ async fn run_ssh_peer_loop(
                                             }
                                         }
                                     }
-                                    if let Some(sess_val) = res.get("sessions") {
-                                        if let Ok(mut parsed_sessions) =
+                                    if let Some(sess_val) = res.get("sessions")
+                                        && let Ok(mut parsed_sessions) =
                                             serde_json::from_value::<BTreeMap<String, SessionView>>(
                                                 sess_val.clone(),
                                             )
@@ -5486,15 +5469,12 @@ async fn run_ssh_peer_loop(
                                                 stamp_session_view_machine(view, &local_alias);
                                             }
                                             let mut pstate = hub.peers_state.write().await;
-                                            if let Some(entry) = pstate.get_mut(&core_id) {
-                                                if entry.generation <= generation {
-                                                    if let Some(snap_arc) = entry.snapshot.as_mut() {
+                                            if let Some(entry) = pstate.get_mut(&core_id)
+                                                && entry.generation <= generation
+                                                    && let Some(snap_arc) = entry.snapshot.as_mut() {
                                                         Arc::make_mut(snap_arc).sessions = parsed_sessions;
                                                     }
-                                                }
-                                            }
                                         }
-                                    }
                                 } else if snap_opt.is_none() {
                                     tracing::warn!(peer = %core_id, "peer sync returned neither snapshot nor delta; reconnecting");
                                     history.note_cursor(last_seq);
@@ -5600,11 +5580,9 @@ async fn run_ssh_peer_loop(
                             .or_else(|| v.get("coreId"))
                             .or_else(|| v.pointer("/data/core_id"))
                             .and_then(|x| x.as_str())
-                        {
-                            if !ev_cid.is_empty() && ev_cid != core_id {
+                            && !ev_cid.is_empty() && ev_cid != core_id {
                                 continue;
                             }
-                        }
                         let ev_name = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
                         if ev_name == "state.patch" {
                             if let Some(data) = v.get("data") {
@@ -5668,8 +5646,8 @@ async fn run_ssh_peer_loop(
                                 }
                             }
                         } else if ev_name == "session.upserted" {
-                            if let Some(sess_val) = v.pointer("/data/session") {
-                                if let Ok(view) = serde_json::from_value::<SessionView>(sess_val.clone()) {
+                            if let Some(sess_val) = v.pointer("/data/session")
+                                && let Ok(view) = serde_json::from_value::<SessionView>(sess_val.clone()) {
                                     let seq_opt = v
                                         .get("seq")
                                         .and_then(|x| x.as_i64())
@@ -5719,7 +5697,6 @@ async fn run_ssh_peer_loop(
                                         emit_remote_session_upserted(&hub, generation, &core_id, &local_alias, None, view).await;
                                     }
                                 }
-                            }
                         } else if ev_name == "session.removed" {
                             let tab_id = v
                                 .pointer("/data/tab_id")
@@ -6395,9 +6372,10 @@ mod tests {
             "devbox",
         );
         assert!(snap.projects.is_empty());
-        assert!(snap
-            .deleted_projects
-            .contains(&"local::/srv/repo".to_string()));
+        assert!(
+            snap.deleted_projects
+                .contains(&"local::/srv/repo".to_string())
+        );
         assert_eq!(snap.head_seq, 7);
 
         apply_remote_patch_to_snapshot(
@@ -7066,13 +7044,15 @@ mod tests {
             )
             .await
             .expect("completed session archives");
-        assert!(store
-            .get_session("tb-arch")
-            .unwrap()
-            .unwrap()
-            .0
-            .archived_at()
-            .is_some());
+        assert!(
+            store
+                .get_session("tb-arch")
+                .unwrap()
+                .unwrap()
+                .0
+                .archived_at()
+                .is_some()
+        );
 
         let resumed = hub
             .execute_local_json(
@@ -7592,10 +7572,12 @@ mod tests {
             .await
             .expect("archived delete offline succeeds");
         assert_eq!(ok["deleted"], json!(true));
-        assert!(store
-            .list_deleted_tabs()
-            .unwrap()
-            .contains("tb-arch-offline"));
+        assert!(
+            store
+                .list_deleted_tabs()
+                .unwrap()
+                .contains("tb-arch-offline")
+        );
     }
 
     #[tokio::test]
@@ -7726,9 +7708,10 @@ mod tests {
             }
         });
         stamp_forwarded_response(&mut forwarded, "mbp");
-        assert!(forwarded["snapshot"]["settings"]["projectCleanupOverrides"]
-            ["mbp::/Users/me/repo"]
-            .is_object());
+        assert!(
+            forwarded["snapshot"]["settings"]["projectCleanupOverrides"]["mbp::/Users/me/repo"]
+                .is_object()
+        );
         assert!(
             forwarded["snapshot"]["settingsOverrides"]["projectCleanupOverrides"]
                 ["mbp::/Users/me/repo"]
@@ -7862,9 +7845,11 @@ mod tests {
             .await
             .expect("fleet reset succeeds");
         assert_eq!(reset_res["settings"]["unloadGraceSeconds"], json!(10));
-        assert!(reset_res["fleet_settings"]
-            .get("unloadGraceSeconds")
-            .is_none());
+        assert!(
+            reset_res["fleet_settings"]
+                .get("unloadGraceSeconds")
+                .is_none()
+        );
 
         // Local wire snapshot serializes empty fleet_settings as "{}" rather than omitting it
         let local_wire_rpc = hub_a
@@ -7918,15 +7903,21 @@ mod tests {
             )
             .await
             .expect("machine clear-all succeeds");
-        assert!(after_shadow_reset["settings_overrides"]
-            .get("prPollSeconds")
-            .is_none());
-        assert!(after_shadow_reset["settings_overrides"]
-            .get("workingHysteresisMs")
-            .is_none());
-        assert!(after_shadow_reset["settings_overrides"]
-            .get("snoozePresets")
-            .is_none());
+        assert!(
+            after_shadow_reset["settings_overrides"]
+                .get("prPollSeconds")
+                .is_none()
+        );
+        assert!(
+            after_shadow_reset["settings_overrides"]
+                .get("workingHysteresisMs")
+                .is_none()
+        );
+        assert!(
+            after_shadow_reset["settings_overrides"]
+                .get("snoozePresets")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8300,12 +8291,12 @@ mod tests {
 
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if let Ok(env) = rx.recv().await {
-                    if let DomainEvent::MachinesUpdated { ref machines, .. } = env.event {
-                        if machines.len() == 1 && machines[0]["name"] == json!("mbp") {
-                            return true;
-                        }
-                    }
+                if let Ok(env) = rx.recv().await
+                    && let DomainEvent::MachinesUpdated { ref machines, .. } = env.event
+                    && machines.len() == 1
+                    && machines[0]["name"] == json!("mbp")
+                {
+                    return true;
                 }
             }
         })
@@ -8483,14 +8474,16 @@ mod tests {
         assert_eq!(settle_res["session"]["shelf"], json!("settled"));
         let st = mock.state.lock().unwrap();
         assert!(st.terminals.contains_key("t-idle-child"));
-        assert!(!st
-            .calls
-            .iter()
-            .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-idle-child")));
-        assert!(st
-            .calls
-            .iter()
-            .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-child")));
+        assert!(
+            !st.calls
+                .iter()
+                .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-idle-child"))
+        );
+        assert!(
+            st.calls
+                .iter()
+                .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-child"))
+        );
     }
 
     #[tokio::test]
@@ -8863,9 +8856,11 @@ mod tests {
             )
             .await
             .expect("await_children on ok");
-        assert!(res_on["session"]["awaitingChildrenSince"]
-            .as_i64()
-            .is_some());
+        assert!(
+            res_on["session"]["awaitingChildrenSince"]
+                .as_i64()
+                .is_some()
+        );
         assert_eq!(res_on["session"]["isWorkingEffective"], json!(true));
         assert_eq!(res_on["session"]["ownActivity"], json!("completed"));
         assert_eq!(res_on["session"]["effectiveActivity"], json!("working"));
@@ -8990,12 +8985,14 @@ mod tests {
         );
 
         let pstate = hub.peers_state.read().await;
-        assert!(pstate["peer-v3"]
-            .snapshot
-            .as_ref()
-            .unwrap()
-            .sessions
-            .contains_key("tb-woke"));
+        assert!(
+            pstate["peer-v3"]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .sessions
+                .contains_key("tb-woke")
+        );
         drop(pstate);
 
         emit_remote_patch(

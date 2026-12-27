@@ -85,7 +85,7 @@ The agent catalog (`../protocol/agents.json`, compiled into the core) and icons 
 
 ## Build
 
-You need a JDK 21, on macOS or x86-64 Linux. Everything else is installed at pinned versions by one script, into `~/.cache/keep-android`, shared by all your worktrees:
+You need a JDK 25, on macOS or x86-64 Linux. Everything else is installed at pinned versions by one script, into `~/.cache/keep-android`, shared by all your worktrees:
 
 ```sh
 . "$(.agents/skills/herdr-keep-android-qa/scripts/setup.sh)"   # prints the environment file to source

@@ -18,14 +18,14 @@ required-features = ["bindgen"]
 bindgen = ["uniffi/cli"]
 
 [dependencies]
-russh = { version = "0.66.1", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "hash-sha1"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "hash-sha1"] }
 alacritty_terminal = "0.26.0"
 regex = "1"
 uniffi = "0.33.0"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
 # preserve_order: a saved document keeps the order of its keys, and threads the daemon's order.
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-jiff = "0.2"
+jiff = "1.1"
 data-encoding = "2.11"
 getrandom = "0.4"
 rustix = { version = "1.1", default-features = false, features = ["time"] }
@@ -44,4 +44,4 @@ strip = "debuginfo"
 panic = "unwind"
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time"] }

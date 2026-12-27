@@ -1,7 +1,7 @@
-use crate::config::{write_atomic_private, DaemonPaths};
+use crate::config::{DaemonPaths, write_atomic_private};
+use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -203,10 +203,10 @@ pub fn unpack_tar_gz_safe(
                 return Err(format!("zip-slip target escaped destination: {:?}", rel));
             }
         }
-        if let Ok(existing_meta) = fs::symlink_metadata(&out_path) {
-            if existing_meta.file_type().is_symlink() {
-                return Err(format!("refusing to extract over symlink: {:?}", rel));
-            }
+        if let Ok(existing_meta) = fs::symlink_metadata(&out_path)
+            && existing_meta.file_type().is_symlink()
+        {
+            return Err(format!("refusing to extract over symlink: {:?}", rel));
         }
         let mut out_file = OpenOptions::new()
             .create(true)

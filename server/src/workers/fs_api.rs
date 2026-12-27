@@ -5,11 +5,11 @@ use crate::domain::path::{
 };
 use crate::domain::settings::main_repo_root_from_common_dir;
 use crate::workers::git_cmd::{
-    generate_safe_worktree_leaf, run_git_async, run_git_blocking, validate_git_branch_name,
-    GitError,
+    GitError, generate_safe_worktree_leaf, run_git_async, run_git_blocking,
+    validate_git_branch_name,
 };
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
@@ -183,43 +183,42 @@ pub fn list_dirs_with_options(
         && query.trim().is_empty()
         && res.error.is_none()
         && !res.dirs.is_empty()
+        && let Some(real) = real_opt
     {
-        if let Some(real) = real_opt {
-            let prefetch_start = Instant::now();
-            let prefetch_budget = Duration::from_millis(PREFETCH_BUDGET_MS);
-            let child_limit = eff_lim.min(PREFETCH_CHILD_LIMIT);
-            let mut prefetched = BTreeMap::new();
-            for d in res.dirs.iter().take(PREFETCH_MAX_CHILDREN) {
-                let elapsed = prefetch_start.elapsed();
-                if elapsed >= prefetch_budget {
-                    break;
-                }
-                if should_skip_probe_dir(&real, &d.name) {
-                    continue;
-                }
-                let rem = prefetch_budget.saturating_sub(elapsed);
-                if rem < Duration::from_millis(2) {
-                    break;
-                }
-                let child_git_budget = rem.min(Duration::from_millis(PREFETCH_CHILD_GIT_BUDGET_MS));
-                let (child_res, _, _) = list_dirs_internal(
-                    &d.path,
-                    show_hidden,
-                    0,
-                    child_limit,
-                    "",
-                    ListDirsOptions::default(),
-                    rem,
-                    child_git_budget,
-                );
-                if child_res.error.is_none() {
-                    prefetched.insert(d.path.clone(), child_res);
-                }
+        let prefetch_start = Instant::now();
+        let prefetch_budget = Duration::from_millis(PREFETCH_BUDGET_MS);
+        let child_limit = eff_lim.min(PREFETCH_CHILD_LIMIT);
+        let mut prefetched = BTreeMap::new();
+        for d in res.dirs.iter().take(PREFETCH_MAX_CHILDREN) {
+            let elapsed = prefetch_start.elapsed();
+            if elapsed >= prefetch_budget {
+                break;
             }
-            prefetched_count = prefetched.len();
-            if !prefetched.is_empty() {
-                res.prefetched = Some(prefetched);
+            if should_skip_probe_dir(&real, &d.name) {
+                continue;
             }
+            let rem = prefetch_budget.saturating_sub(elapsed);
+            if rem < Duration::from_millis(2) {
+                break;
+            }
+            let child_git_budget = rem.min(Duration::from_millis(PREFETCH_CHILD_GIT_BUDGET_MS));
+            let (child_res, _, _) = list_dirs_internal(
+                &d.path,
+                show_hidden,
+                0,
+                child_limit,
+                "",
+                ListDirsOptions::default(),
+                rem,
+                child_git_budget,
+            );
+            if child_res.error.is_none() {
+                prefetched.insert(d.path.clone(), child_res);
+            }
+        }
+        prefetched_count = prefetched.len();
+        if !prefetched.is_empty() {
+            res.prefetched = Some(prefetched);
         }
     }
     span.record("total", res.total as i64);
@@ -834,10 +833,10 @@ pub fn clone_repo(url: &str, dest_folder: &str) -> Value {
             "error": format!("Destination already exists: {}", expanded.display())
         });
     }
-    if let Some(par) = expanded.parent() {
-        if let Err(e) = fs::create_dir_all(par) {
-            return json!({ "ok": false, "error": e.to_string() });
-        }
+    if let Some(par) = expanded.parent()
+        && let Err(e) = fs::create_dir_all(par)
+    {
+        return json!({ "ok": false, "error": e.to_string() });
     }
     let dest_str = expanded.to_string_lossy().into_owned();
     match run_git_blocking(
@@ -1339,22 +1338,23 @@ fn strip_default_port(scheme: Option<&str>, h_port: &str) -> String {
         _ => None,
     };
     if h_port.starts_with('[') {
-        if let Some((bracket_host, rest)) = h_port.split_once(']') {
-            if let Some(port) = rest.strip_prefix(':') {
-                if !port.is_empty() && default_port == Some(port) {
-                    return format!("{}]", bracket_host);
-                }
-            }
+        if let Some((bracket_host, rest)) = h_port.split_once(']')
+            && let Some(port) = rest.strip_prefix(':')
+            && !port.is_empty()
+            && default_port == Some(port)
+        {
+            return format!("{}]", bracket_host);
         }
         return h_port.to_string();
     }
-    if let Some((host, port)) = h_port.rsplit_once(':') {
-        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-            if default_port == Some(port) {
-                return host.to_string();
-            }
-            return h_port.to_string();
+    if let Some((host, port)) = h_port.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        if default_port == Some(port) {
+            return host.to_string();
         }
+        return h_port.to_string();
     }
     h_port.to_string()
 }
@@ -1421,14 +1421,14 @@ fn read_git_repo_identity_from_dot_git(dot_git: &Path) -> Option<(String, String
             section = line[1..line.len() - 1].trim().to_ascii_lowercase();
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("url") {
-                let url = v.trim().trim_matches('"').to_string();
-                if section == "remote \"upstream\"" && upstream_url.is_none() {
-                    upstream_url = Some(url);
-                } else if section == "remote \"origin\"" && origin_url.is_none() {
-                    origin_url = Some(url);
-                }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            let url = v.trim().trim_matches('"').to_string();
+            if section == "remote \"upstream\"" && upstream_url.is_none() {
+                upstream_url = Some(url);
+            } else if section == "remote \"origin\"" && origin_url.is_none() {
+                origin_url = Some(url);
             }
         }
     }
@@ -1824,10 +1824,10 @@ pub fn prepare_thread_workspace(
                         let r = line.trim();
                         if let Some(l) = r.strip_prefix("refs/heads/") {
                             local_refs.insert(l.to_string());
-                        } else if let Some(rem) = r.strip_prefix("refs/remotes/") {
-                            if !rem.ends_with("/HEAD") {
-                                remote_refs.insert(rem.to_string());
-                            }
+                        } else if let Some(rem) = r.strip_prefix("refs/remotes/")
+                            && !rem.ends_with("/HEAD")
+                        {
+                            remote_refs.insert(rem.to_string());
                         }
                     }
                 }
@@ -2332,10 +2332,9 @@ pub fn is_square_like_favicon(bytes: &[u8], ext: &str) -> bool {
         if let (Some(w_raw), Some(h_raw)) = (
             extract_svg_attr(tag, "width"),
             extract_svg_attr(tag, "height"),
-        ) {
-            if let (Some(w), Some(h)) = (parse_svg_len(&w_raw), parse_svg_len(&h_raw)) {
-                return is_square_like_ratio(w, h);
-            }
+        ) && let (Some(w), Some(h)) = (parse_svg_len(&w_raw), parse_svg_len(&h_raw))
+        {
+            return is_square_like_ratio(w, h);
         }
         return true;
     }
@@ -2463,14 +2462,12 @@ fn decode_percent_uri_bytes(raw: &str) -> Vec<u8> {
             && i + 2 < bytes.len()
             && bytes[i + 1].is_ascii_hexdigit()
             && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
         {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -2811,20 +2808,12 @@ fn brand_dir_candidates(root: &Path, errors: &ReadErrors) -> Vec<String> {
                         || stem == format!("{}-mark", repo_name)
                         || stem == format!("{}-logo", repo_name))
                 {
-                    if low.ends_with(".svg") {
-                        0
-                    } else {
-                        1
-                    }
+                    if low.ends_with(".svg") { 0 } else { 1 }
                 } else if matches!(
                     stem,
                     "icon-app" | "icon-small" | "mark-color" | "favicon" | "icon" | "logo"
                 ) {
-                    if low.ends_with(".svg") {
-                        2
-                    } else {
-                        3
-                    }
+                    if low.ends_with(".svg") { 2 } else { 3 }
                 } else {
                     continue;
                 };
@@ -3145,11 +3134,11 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> std::io::Result<
         }
     }
     for hc in html_cands {
-        if let HtmlIconCandidate::InlineSvg(svg_bytes) = hc {
-            if let Some(cached) = try_cache_bytes(svg_bytes, "svg") {
-                span.record("found", true);
-                return cached;
-            }
+        if let HtmlIconCandidate::InlineSvg(svg_bytes) = hc
+            && let Some(cached) = try_cache_bytes(svg_bytes, "svg")
+        {
+            span.record("found", true);
+            return cached;
         }
     }
     span.record("found", false);
@@ -3398,12 +3387,14 @@ mod tests {
             ("status.relativePaths", "false"),
             ("diff.relative", "true"),
         ] {
-            assert!(std::process::Command::new("git")
-                .args(["config", key, value])
-                .current_dir(&repo)
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                std::process::Command::new("git")
+                    .args(["config", key, value])
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let nested = repo.join("nested");
         let diff = git_diff_for_dir_async(&nested.to_string_lossy()).await;
@@ -3497,11 +3488,13 @@ mod tests {
         // Nonexistent folder for list_dirs returns explicit Not a directory error
         let missing_dir = dir.path().join("does-not-exist");
         let missing_res = list_dirs(&missing_dir.to_string_lossy(), false, 0, 50, "");
-        assert!(missing_res
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .starts_with("Not a directory:"));
+        assert!(
+            missing_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Not a directory:")
+        );
     }
 
     fn git_sync(dir: &Path, args: &[&str]) {
@@ -3591,10 +3584,12 @@ mod tests {
             tmp.path(),
         );
         assert_eq!(clash["ok"], json!(false));
-        assert!(clash["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("already checked out"));
+        assert!(
+            clash["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("already checked out")
+        );
 
         // 3. Existing local branch attaches without `-b`
         let attached = prepare_thread_workspace(
@@ -3958,10 +3953,12 @@ mod tests {
             tmp.path(),
         );
         assert_eq!(missing_remote["ok"], json!(false));
-        assert!(missing_remote["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("does not exist"));
+        assert!(
+            missing_remote["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not exist")
+        );
         let local_refs_out = run_git_blocking(
             Some(&repo),
             &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
@@ -4078,9 +4075,11 @@ mod tests {
 
         let (fname, hex_data) = read_cached_favicon_hex(&app_home, &fav_rel).unwrap();
         assert!(fname.ends_with(".svg"));
-        assert!(String::from_utf8(hex::decode(&hex_data).unwrap())
-            .unwrap()
-            .contains("viewBox=\"0 0 32 32\""));
+        assert!(
+            String::from_utf8(hex::decode(&hex_data).unwrap())
+                .unwrap()
+                .contains("viewBox=\"0 0 32 32\"")
+        );
 
         // Wide PNG (320x80) rejected, square PNG (32x32) accepted
         let make_png = |w: u32, h: u32| -> Vec<u8> {

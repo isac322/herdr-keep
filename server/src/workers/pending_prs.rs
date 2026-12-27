@@ -19,7 +19,7 @@
 
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot};
-use crate::store::{now_ms, PendingPrRow, PrLookup, Store};
+use crate::store::{PendingPrRow, PrLookup, Store, now_ms};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::sessions::{parse_iso_timestamp_ms, write_own_terminal_labels};
 use futures_util::stream::{self, StreamExt};
@@ -1031,8 +1031,7 @@ mod tests {
         );
         assert_eq!(split_push_reflog_path("/r/.git/logs/refs/heads/feat"), None);
 
-        let push =
-            "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 \
+        let push = "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 \
                     A U Thor <a@b.c> 1796213409 +0900\tupdate by push";
         assert_eq!(
             parse_push_reflog_line(push),
@@ -1043,16 +1042,14 @@ mod tests {
         );
         let fetch = push.replace("update by push", "fetch: fast-forward");
         assert_eq!(parse_push_reflog_line(&fetch), None);
-        let delete =
-            "2222222222222222222222222222222222222222 0000000000000000000000000000000000000000 \
+        let delete = "2222222222222222222222222222222222222222 0000000000000000000000000000000000000000 \
                       A <a@b.c> 1796213409 +0900\tupdate by push";
         assert_eq!(parse_push_reflog_line(delete), None);
     }
 
     #[test]
     fn worktree_heads_skip_bare_entries() {
-        let porcelain =
-            "worktree /r\nbare\n\nworktree /r/main\nHEAD aaa\nbranch refs/heads/main\n\n\
+        let porcelain = "worktree /r\nbare\n\nworktree /r/main\nHEAD aaa\nbranch refs/heads/main\n\n\
                          worktree /r/wt\nHEAD bbb\ndetached\n";
         assert_eq!(
             parse_worktree_heads(porcelain),

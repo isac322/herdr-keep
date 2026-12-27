@@ -13,27 +13,27 @@ pub(crate) use crate::domain::settings::{
 };
 use crate::domain::terminal_tree::{descendant_tabs_in_snapshot, has_live_descendants_in_snapshot};
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, SessionView};
-use crate::store::{now_ms, MutationPolicy, Store, WorktreeQuarantineRow};
+use crate::store::{MutationPolicy, Store, WorktreeQuarantineRow, now_ms};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::git_pr::PUSH_REFLOG_MAX_AGE_MS;
 use crate::workers::pending_prs::{
-    parse_worktree_heads, pick_push_tab, summarize_pending, ObservedPush, PushRecord,
-    PushTabCandidate, TabPendingSummary, PUSH_LABEL_PREFIX,
+    ObservedPush, PUSH_LABEL_PREFIX, PushRecord, PushTabCandidate, TabPendingSummary,
+    parse_worktree_heads, pick_push_tab, summarize_pending,
 };
 use crate::workers::reconciler::{
+    CompoundResumeSpec, ORPHAN_CLEANUP_BATCH_LIMIT, OrphanFlushOutcome, ReconcileState,
     delete_local_session_locked, flush_deferred_orphan_cleanups_batch, normalize_pane_status,
     reconcile_local_with_coordinator, resume_local_session_locked,
-    session_views_equal_ignoring_epoch, unload_local_session_locked, CompoundResumeSpec,
-    OrphanFlushOutcome, ReconcileState, ORPHAN_CLEANUP_BATCH_LIMIT,
+    session_views_equal_ignoring_epoch, unload_local_session_locked,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{watch, Notify};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{Notify, watch};
 use tokio::time::Duration;
 use tracing::Instrument;
 
@@ -98,10 +98,11 @@ pub(crate) fn resolve_session_workspace_root(
     thread_cwd: &str,
     gi: Option<&GitInfoRecord>,
 ) -> String {
-    if let Some(g) = gi {
-        if g.is_git && !g.root.trim().is_empty() {
-            return g.root.clone();
-        }
+    if let Some(g) = gi
+        && g.is_git
+        && !g.root.trim().is_empty()
+    {
+        return g.root.clone();
     }
     thread_cwd.to_string()
 }
@@ -541,10 +542,10 @@ pub(crate) fn is_worktree_in_use_by_other(
         if path_in_worktree_root(sess.workspace_folder(), &wt_root_cmp) {
             return true;
         }
-        if let Some(s) = sess.snapshot() {
-            if path_in_worktree_root(&s.cwd, &wt_root_cmp) {
-                return true;
-            }
+        if let Some(s) = sess.snapshot()
+            && path_in_worktree_root(&s.cwd, &wt_root_cmp)
+        {
+            return true;
         }
     }
 
@@ -1250,11 +1251,9 @@ pub async fn run_storage_cleanup(
             if let Some(d) = eff_rule
                 .get("worktreeSettledAfterDays")
                 .and_then(|v| v.as_f64())
-            {
-                if settled_days >= d {
+                && settled_days >= d {
                     reason = Some("settled-days");
                 }
-            }
             if reason.is_none()
                 && eff_rule
                     .get("worktreeOnMerge")
@@ -1663,10 +1662,10 @@ async fn evaluate_deadlines_inner(
                         )
                         .await
                         {
-                            if out.seq.is_some() {
-                                if let Some(ref mut lv) = last_live_views {
-                                    lv.insert(tab.id.clone(), out.view);
-                                }
+                            if out.seq.is_some()
+                                && let Some(ref mut lv) = last_live_views
+                            {
+                                lv.insert(tab.id.clone(), out.view);
                             }
                             woken_count += 1;
                             continue;
@@ -1687,14 +1686,13 @@ async fn evaluate_deadlines_inner(
                             },
                         )
                         .await
+                        && applied.seq.is_some()
                     {
-                        if applied.seq.is_some() {
-                            if let Some(ref mut lv) = last_live_views {
-                                lv.insert(tab.id.clone(), applied.view);
-                            }
-                            woken_count += 1;
-                            continue;
+                        if let Some(ref mut lv) = last_live_views {
+                            lv.insert(tab.id.clone(), applied.view);
                         }
+                        woken_count += 1;
+                        continue;
                     }
                 }
 
@@ -1742,14 +1740,14 @@ async fn evaluate_deadlines_inner(
                 // Finished PRs are consumed once: whether they settled the session (consumed above) or the user
                 // had already pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume
                 // is never undone. They stay listed so the session still shows what it shipped.
-                if pr_settle_reason.is_some() && !settled_by_prs {
-                    if let Ok((_, Some((agg, prs, _ev, ticket)))) =
+                if pr_settle_reason.is_some()
+                    && !settled_by_prs
+                    && let Ok((_, Some((agg, prs, _ev, ticket)))) =
                         store.consume_finished_pending_prs(&tab.id, stale_before)
-                    {
-                        let view = coordinator.publish_session_refresh(&agg, prs, ticket).await;
-                        if let Some(ref mut lv) = last_live_views {
-                            lv.insert(tab.id.clone(), view);
-                        }
+                {
+                    let view = coordinator.publish_session_refresh(&agg, prs, ticket).await;
+                    if let Some(ref mut lv) = last_live_views {
+                        lv.insert(tab.id.clone(), view);
                     }
                 }
 
@@ -2303,8 +2301,8 @@ mod tests {
     use super::*;
     use crate::domain::session::StoredSessionRow;
     use crate::domain::terminal_tree::LiveTerminalForest;
-    use crate::protocol::domain::SessionSnapshot;
     use crate::protocol::EventBus;
+    use crate::protocol::domain::SessionSnapshot;
     use crate::tab_locks::TabLockRegistry;
     use std::fs;
     use std::sync::Arc;
@@ -2508,8 +2506,8 @@ mod tests {
             "idle settled thread with finished terminal pane unloads past grace"
         );
         assert_eq!(
-            mock.state.lock().unwrap().doc["spaces"][0]["tabs"][2]["root"]["children"][0]
-                ["content"]["mod"],
+            mock.state.lock().unwrap().doc["spaces"][0]["tabs"][2]["root"]["children"][0]["content"]
+                ["mod"],
             "keep-dormant"
         );
         assert!(
@@ -3236,34 +3234,38 @@ mod tests {
                 .into_iter()
                 .find(|r| r.tab_id == tab && r.branch == branch)
                 .unwrap();
-            assert!(store
+            assert!(
+                store
+                    .update_pending_pr_lookup(
+                        &row,
+                        &crate::store::PrLookup {
+                            number,
+                            state: state.into(),
+                            ..Default::default()
+                        },
+                        now,
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+        };
+        let own = store.list_pending_prs().unwrap();
+        assert_eq!(own.len(), 1);
+        assert!(
+            store
                 .update_pending_pr_lookup(
-                    &row,
+                    &own[0],
                     &crate::store::PrLookup {
-                        number,
-                        state: state.into(),
+                        number: 7,
+                        state: "MERGED".into(),
+                        title: "own work".into(),
                         ..Default::default()
                     },
                     now,
                 )
                 .unwrap()
-                .is_some());
-        };
-        let own = store.list_pending_prs().unwrap();
-        assert_eq!(own.len(), 1);
-        assert!(store
-            .update_pending_pr_lookup(
-                &own[0],
-                &crate::store::PrLookup {
-                    number: 7,
-                    state: "MERGED".into(),
-                    title: "own work".into(),
-                    ..Default::default()
-                },
-                now,
-            )
-            .unwrap()
-            .is_some());
+                .is_some()
+        );
         resolve("tb-busy", "feat-busy", 8, "MERGED");
         resolve("tb-mixed", "feat-a", 9, "MERGED");
         resolve("tb-mixed", "feat-b", 10, "OPEN");
@@ -3303,12 +3305,14 @@ mod tests {
         assert!(forest.write().await.clear_recent_failed("tb-own"));
         eval().await;
 
-        assert!(!store
-            .get_session("tb-guess")
-            .unwrap()
-            .unwrap()
-            .0
-            .is_settled());
+        assert!(
+            !store
+                .get_session("tb-guess")
+                .unwrap()
+                .unwrap()
+                .0
+                .is_settled()
+        );
         let (own_t, own_prs) = store.get_session("tb-own").unwrap().unwrap();
         assert!(own_t.is_settled());
         assert_eq!(
@@ -3330,19 +3334,23 @@ mod tests {
             ),
             (Some(7), Some("MERGED"), "own work")
         );
-        assert!(!store
-            .get_session("tb-busy")
-            .unwrap()
-            .unwrap()
-            .0
-            .is_settled());
+        assert!(
+            !store
+                .get_session("tb-busy")
+                .unwrap()
+                .unwrap()
+                .0
+                .is_settled()
+        );
         assert_eq!(pending_of("tb-busy"), 1, "busy thread keeps its list");
-        assert!(!store
-            .get_session("tb-mixed")
-            .unwrap()
-            .unwrap()
-            .0
-            .is_settled());
+        assert!(
+            !store
+                .get_session("tb-mixed")
+                .unwrap()
+                .unwrap()
+                .0
+                .is_settled()
+        );
         assert_eq!(pending_of("tb-mixed"), 2);
 
         // User unsettles: nothing re-settles it on later ticks.
@@ -3458,10 +3466,12 @@ mod tests {
     #[test]
     fn pending_push_rows_require_thread_reset_after_finish_and_cascade() {
         let store = Store::open_in_memory().unwrap();
-        assert!(store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
+                .unwrap()
+                .is_none()
+        );
         let mut r = seed_row("tb-x", 10);
         r.space_id.clear();
         r.title = "x".into();
@@ -3469,14 +3479,18 @@ mod tests {
         store
             .upsert_session(&SessionAggregate::from_persisted_row(r))
             .unwrap();
-        assert!(store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
-            .unwrap()
-            .is_some());
-        assert!(store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s2", 20)
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .record_pending_push("tb-x", "github.com/o/r", "b", "s2", 20)
+                .unwrap()
+                .is_some()
+        );
         let rows = store.list_pending_prs().unwrap();
         assert_eq!(rows[0].shas, vec!["s1", "s2"]);
         assert_eq!((rows[0].first_pushed_at, rows[0].last_pushed_at), (10, 20));
@@ -3489,14 +3503,18 @@ mod tests {
         // Lookup that raced with a newer push is discarded.
         let mut stale = rows[0].clone();
         stale.last_pushed_at = 10;
-        assert!(store
-            .update_pending_pr_lookup(&stale, &merged_1, 30)
-            .unwrap()
-            .is_none());
-        assert!(store
-            .update_pending_pr_lookup(&rows[0], &merged_1, 30)
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .update_pending_pr_lookup(&stale, &merged_1, 30)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .update_pending_pr_lookup(&rows[0], &merged_1, 30)
+                .unwrap()
+                .is_some()
+        );
 
         // Pushing again after the PR finished starts a new tracking cycle.
         store
@@ -3843,13 +3861,15 @@ mod tests {
             .unwrap();
         let res_arch = run_storage_cleanup(&coordinator, &core_client, false).await;
         assert!(res_arch["lastRun"]["counts"]["removed"].as_i64().unwrap() >= 1);
-        assert!(store
-            .get_session("tb-arch")
-            .unwrap()
-            .unwrap()
-            .0
-            .archived_at()
-            .is_some());
+        assert!(
+            store
+                .get_session("tb-arch")
+                .unwrap()
+                .unwrap()
+                .0
+                .archived_at()
+                .is_some()
+        );
 
         // 3. delete_thread deletes tb-del even though its worktree directory was already gone.
         store
@@ -5181,8 +5201,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_worktree_guarded_restores_on_cancellation_and_startup_recovery_handles_both_phases(
-    ) {
+    async fn remove_worktree_guarded_restores_on_cancellation_and_startup_recovery_handles_both_phases()
+     {
         let dir = TempDir::new().unwrap();
         let wt_base = dir.path().join("managed-wts");
         let main_repo = dir.path().join("repo");

@@ -1,21 +1,21 @@
 use crate::domain::path::{clean_display_path, verified_folder_key};
-use crate::protocol::domain::{DomainEvent, GitInfoRecord, PrInfoRecord};
 use crate::protocol::EventBus;
-use crate::store::{now_ms, Store};
-use crate::workers::git_cmd::{is_gh_transient_or_auth_error, run_git_async, GitError};
+use crate::protocol::domain::{DomainEvent, GitInfoRecord, PrInfoRecord};
+use crate::store::{Store, now_ms};
+use crate::workers::git_cmd::{GitError, is_gh_transient_or_auth_error, run_git_async};
 use crate::workers::pending_prs::{
-    is_default_branch, parse_fetch_specs, parse_push_reflog_line, reflog_line_identity,
-    repo_spec_from_remote_url, resolve_tracking_ref, split_push_reflog_path, ObservedPush,
+    ObservedPush, is_default_branch, parse_fetch_specs, parse_push_reflog_line,
+    reflog_line_identity, repo_spec_from_remote_url, resolve_tracking_ref, split_push_reflog_path,
 };
 use futures_util::future::join_all;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 use tokio::time::{Duration, Instant};
 use tracing::Instrument;
 
@@ -29,10 +29,10 @@ impl<K: Eq + std::hash::Hash + Clone> Drop for InflightGuard<K> {
     fn drop(&mut self) {
         let _ = self.tx.send(true);
         let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = guard.get(&self.key) {
-            if Arc::ptr_eq(cur, &self.tx) {
-                guard.remove(&self.key);
-            }
+        if let Some(cur) = guard.get(&self.key)
+            && Arc::ptr_eq(cur, &self.tx)
+        {
+            guard.remove(&self.key);
         }
     }
 }
@@ -945,15 +945,13 @@ impl GitPrWorker {
                         Duration::from_secs(6),
                     )
                     .await
-                    {
-                        if let Ok(cnt) = String::from_utf8_lossy(&ah_out.stdout)
+                        && let Ok(cnt) = String::from_utf8_lossy(&ah_out.stdout)
                             .trim()
                             .parse::<i64>()
-                        {
-                            ahead_count = cnt;
-                            ahead_known = true;
-                            break;
-                        }
+                    {
+                        ahead_count = cnt;
+                        ahead_known = true;
+                        break;
                     }
                 }
             }
@@ -1249,12 +1247,13 @@ impl GitPrWorker {
                 if changed {
                     res.git_changed += 1;
                 }
-                if gi.is_git {
-                    if let Some(ref br) = gi.branch {
-                        if !br.is_empty() && br != "main" && br != "master" {
-                            pr_pairs.insert((gi.root.clone(), br.clone()), gi.common_dir.clone());
-                        }
-                    }
+                if gi.is_git
+                    && let Some(ref br) = gi.branch
+                    && !br.is_empty()
+                    && br != "main"
+                    && br != "master"
+                {
+                    pr_pairs.insert((gi.root.clone(), br.clone()), gi.common_dir.clone());
                 }
                 res.git_records.push(gi);
             }

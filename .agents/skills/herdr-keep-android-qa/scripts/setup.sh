@@ -33,8 +33,8 @@ for tool in curl unzip python3 shasum perl java; do
 done
 java_home=$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java\.home = //p')
 [ -z "${JAVA_HOME:-}" ] || java_home=$JAVA_HOME
-"$java_home/bin/java" -version 2>&1 | grep -q 'version "21' ||
-  die "JDK 21 is required, but $java_home is another version; set JAVA_HOME to a JDK 21"
+"$java_home/bin/java" -version 2>&1 | grep -q 'version "25' ||
+  die "JDK 25 is required, but $java_home is another version; set JAVA_HOME to a JDK 25"
 
 read_pins
 eval "tools_sha1=\$CMDLINE_TOOLS_SHA1_$(echo "$tools" | tr '[:lower:]' '[:upper:]')"

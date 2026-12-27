@@ -68,7 +68,7 @@ mod imp {
     pub fn kill_subprocess_tree(child: &mut std::process::Child) {
         let pid = child.id();
         if pid > 0 && pid <= i32::MAX as u32 {
-            extern "C" {
+            unsafe extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
             }
             const SIGKILL: i32 = 9;
@@ -89,7 +89,7 @@ mod imp {
         if pid == 0 || pid > i32::MAX as u32 {
             return false;
         }
-        extern "C" {
+        unsafe extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
         const EPERM: i32 = 1;
@@ -133,17 +133,17 @@ mod imp {
             }
         }
 
-        if !stopped_via_ipc || connect_local(sock_path).await.is_ok() {
-            if let Some(pid) = pid_opt {
-                let _ = Command::new("kill")
-                    .arg("-TERM")
-                    .arg(pid.to_string())
-                    .status();
-                for _ in 0..40 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if !sock_path.exists() {
-                        break;
-                    }
+        if (!stopped_via_ipc || connect_local(sock_path).await.is_ok())
+            && let Some(pid) = pid_opt
+        {
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .status();
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !sock_path.exists() {
+                    break;
                 }
             }
         }
@@ -251,7 +251,7 @@ mod imp {
         use std::os::windows::io::AsRawHandle;
 
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn SetHandleInformation(hObject: *mut c_void, dwMask: u32, dwFlags: u32) -> i32;
         }
         const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
@@ -295,7 +295,7 @@ mod imp {
         }
         use std::ffi::c_void;
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn OpenProcess(
                 dwDesiredAccess: u32,
                 bInheritHandle: i32,

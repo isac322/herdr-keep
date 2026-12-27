@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
@@ -16,7 +16,7 @@ use crate::platform::{configure_isolated_subprocess, kill_subprocess_tree};
 use crate::store::Store;
 
 use super::fs_api::{resolve_main_repo_root, resolve_upstream_default_ref};
-use super::git_cmd::{run_git_blocking, GIT_SAFE_PREFIX};
+use super::git_cmd::{GIT_SAFE_PREFIX, run_git_blocking};
 
 const TICK: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -487,12 +487,14 @@ mod tests {
 
         sweep(&store, &mut state, 0).await;
         assert_eq!(repo.origin_main(), updated);
-        assert!(run_git_blocking(
-            Some(&repo.primary),
-            &["rev-parse", "--verify", "refs/remotes/extra/main"],
-            GIT_QUERY_TIMEOUT,
-        )
-        .is_err());
+        assert!(
+            run_git_blocking(
+                Some(&repo.primary),
+                &["rev-parse", "--verify", "refs/remotes/extra/main"],
+                GIT_QUERY_TIMEOUT,
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -517,12 +519,14 @@ mod tests {
         let second = repo.push();
         sweep(&store, &mut state, 15 * MINUTE_MS).await;
         assert_eq!(git(&repo.primary, &["rev-parse", "upstream/main"]), second);
-        assert!(run_git_blocking(
-            Some(&repo.primary),
-            &["rev-parse", "--verify", "refs/remotes/origin/main"],
-            GIT_QUERY_TIMEOUT,
-        )
-        .is_err());
+        assert!(
+            run_git_blocking(
+                Some(&repo.primary),
+                &["rev-parse", "--verify", "refs/remotes/origin/main"],
+                GIT_QUERY_TIMEOUT,
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
