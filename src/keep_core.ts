@@ -5692,14 +5692,19 @@ export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | nu
     while (token === _outboxFlushToken && client.isConnected()) {
       const blocked = new Set(inFlight);
       const earlierMeta = new Set<string>();
+      let earlierFleet = false;
       for (const entry of readRpcOutbox()) {
         const core = outboxScopeCore(entry);
+        const isSettings = entry.method.startsWith("settings.");
+        // A machine drops a value that equals the shared one, so the shared one goes first.
+        const waitsForFleet = isSettings && earlierFleet;
+        if (isSettings && entry.params.scope === "fleet") earlierFleet = true;
         const rawTab = entry.params.tab_id || entry.params.tabId || null;
         const lane = JSON.stringify([core, rawTab]);
         if (!rawTab) earlierMeta.add(core);
         if (blocked.has(lane)) continue;
         blocked.add(lane);
-        if (entry.phase || (entry.method === "session.snooze" && earlierMeta.has(core))) continue;
+        if (entry.phase || waitsForFleet || (entry.method === "session.snooze" && earlierMeta.has(core))) continue;
         inFlight.add(lane);
         void dispatchOutboxEntry(client, entry, token, cx)
           .then((ok) => {
@@ -11974,6 +11979,8 @@ export type ProjectIconRefresh = {
   checked: number;
   found: number;
   changed: number;
+  /** Projects that a machine could not check, such as one whose folder is gone. */
+  skipped: number;
   failed: string[];
 };
 
@@ -12001,6 +12008,7 @@ export async function refreshProjectIcons(keyOrId: string | null = null): Promis
   let checked = 0;
   let found = 0;
   let changed = 0;
+  let skipped = 0;
   const failed: string[] = [];
   await Promise.all(
     [...keysByMachine].map(async ([machine, keys]) => {
@@ -12011,6 +12019,7 @@ export async function refreshProjectIcons(keyOrId: string | null = null): Promis
         checked += Number(res.checked) || 0;
         found += Number(res.found) || 0;
         changed += Number(res.changed) || 0;
+        skipped += Number(res.skipped) || 0;
       } catch {
         failed.push(formatHostLabel(machine));
       }
@@ -12019,7 +12028,7 @@ export async function refreshProjectIcons(keyOrId: string | null = null): Promis
 
   // Without a machine to ask, the project is not registered and `checked` stays 0.
   const answered = failed.length < keysByMachine.size || keysByMachine.size === 0;
-  return { single: Boolean(keyOrId), answered, checked, found, changed, failed: failed.sort() };
+  return { single: Boolean(keyOrId), answered, checked, found, changed, skipped, failed: failed.sort() };
 }
 
 export function projectIconRefreshText(res: ProjectIconRefresh): string {
@@ -12030,6 +12039,7 @@ export function projectIconRefreshText(res: ProjectIconRefresh): string {
     else if (res.single && res.found === 0) parts.push(t("icons.notFound"));
     else if (res.changed > 0) parts.push(t("icons.updated", { n: res.changed }));
     else parts.push(t("icons.upToDate", { n: res.checked }));
+    if (res.checked > 0 && res.skipped > 0) parts.push(t("icons.skipped", { n: res.skipped }));
   }
   if (res.failed.length > 0) parts.push(t("icons.failed", { hosts: res.failed.join(", ") }));
   return parts.join(" · ");
@@ -14475,10 +14485,28 @@ export function widenedCleanup(scope: string | null, edit: ScopeEdit): WidenedSc
   return out;
 }
 
-/** Writes an edit without asking. Only `changeScopeSettings` and the dialog it opens call this. */
-export function applyScopeEdit(scope: string | null, edit: ScopeEdit): void {
+function applyScopeEdit(scope: string | null, edit: ScopeEdit): void {
   if ("patch" in edit) updateScopeSettings(scope, edit.patch);
   else resetScopeSettings(scope, edit.reset);
+}
+
+/** Writes the edit that `changeScopeSettings` asked about, after a yes. */
+export function applyConfirmedEdit({
+  scope,
+  edit,
+  ask,
+}: {
+  scope: string | null;
+  edit: ScopeEdit;
+  ask?: string;
+}): void {
+  applyScopeEdit(scope, edit);
+  if (ask) setShared("keep.confirmedEdit", ask);
+}
+
+/** Whether the last edit confirmed in a dialog is the one that was asked about as `ask`. */
+export function isEditConfirmed(ask: string): boolean {
+  return shared("keep.confirmedEdit") === ask;
 }
 
 /**
@@ -14486,12 +14514,13 @@ export function applyScopeEdit(scope: string | null, edit: ScopeEdit): void {
  * worktree that it keeps today asks first, and is written whole or not at all. False while it waits.
  *
  * `direct`: a switch or a condition with its outcome and protection shown beside it. It asks only when it
- * reaches a rule other than its own. `always`: asks in any case.
+ * reaches a rule other than its own. `always`: asks in any case. `ask`: names the question for
+ * `isEditConfirmed`.
  */
 export function changeScopeSettings(
   scope: string | null,
   edit: ScopeEdit,
-  { direct = false, always = false }: { direct?: boolean; always?: boolean } = {}
+  { direct = false, always = false, ask }: { direct?: boolean; always?: boolean; ask?: string } = {}
 ): boolean {
   const widened = widenedCleanup(scope, edit);
   if (!always && (widened.length === 0 || (direct && widened.every((w) => w.edited)))) {
@@ -14522,7 +14551,7 @@ export function changeScopeSettings(
     confirmLabel: t(confirmLabel),
     cancelLabel: unprotected && !threads ? t("settings.lcNeverConfirmNo") : null,
     destructive: true,
-    action: { type: "scopeEdit", scope, edit },
+    action: { type: "scopeEdit", scope, edit, ask },
   });
   return false;
 }

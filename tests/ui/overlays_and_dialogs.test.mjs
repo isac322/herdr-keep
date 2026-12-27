@@ -1102,7 +1102,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       const confirmFolder = () => {
         const { action } = host.overlays.pop().spec.props;
         assert.equal(action.type, "scopeEdit");
-        core.applyScopeEdit(action.scope, action.edit);
+        core.applyConfirmedEdit(action);
       };
       setView.worktreeDirInput.set_value("/Volumes/FastSSD/wt");
       setView.worktreeDirInput.emit("change", {}, setCx);

@@ -764,6 +764,8 @@ const EN = {
   "icons.upToDate.one": "Icon is up to date",
   "icons.notFound": "No icon found in the repository",
   "icons.notChecked": "Icon check failed",
+  "icons.skipped": "{n} projects couldn't be checked",
+  "icons.skipped.one": "{n} project couldn't be checked",
   "icons.failed": "Couldn't check {hosts}",
   "settings.fileLinksTitle": "Open file links in the Files panel",
   "settings.fileLinksDesc":
@@ -2024,6 +2026,8 @@ const KO = {
   "icons.upToDate.one": "아이콘이 최신 상태입니다",
   "icons.notFound": "저장소에서 아이콘을 찾지 못했습니다",
   "icons.notChecked": "아이콘을 확인하지 못했습니다",
+  "icons.skipped": "프로젝트 {n}개는 확인하지 못했습니다",
+  "icons.skipped.one": "프로젝트 {n}개는 확인하지 못했습니다",
   "icons.failed": "{hosts} 확인 실패",
   "settings.fileLinksTitle": "파일 링크를 파일 패널에서 열기",
   "settings.fileLinksDesc":

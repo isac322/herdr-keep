@@ -11,9 +11,9 @@ use crate::domain::session::{
     SessionEffect, SessionEvent, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
 };
 use crate::domain::settings::{
-    main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
-    validate_fleet_setting_entry, validate_fleet_settings_patch, validate_settings_patch,
-    FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS,
+    fleet_entries_for_wire, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
+    resolve_project_cleanup_rule, validate_fleet_setting_entry, validate_fleet_settings_patch,
+    validate_settings_patch, FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS,
 };
 use crate::domain::terminal_tree::{
     detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot, LiveTerminalForest,
@@ -906,7 +906,7 @@ impl Hub {
     }
 
     async fn forward_to_peer(
-        &self,
+        self: &Arc<Self>,
         remote_cid: &str,
         req: &DomainRequest,
     ) -> Result<Value, RpcErr> {
@@ -975,6 +975,21 @@ impl Hub {
             if !is_connected {
                 retry_notify.notify_one();
             }
+            if matches!(
+                req,
+                DomainRequest::SettingsUpdate { .. } | DomainRequest::SettingsResetMachine { .. }
+            ) {
+                // The peer drops a value that equals its Fleet Common one, so that has to be current first.
+                // Clients wait 20 s for a settings write, which leaves time for the write itself.
+                self.sync_fleet_with_peer(remote_cid, Duration::from_secs(8))
+                    .await
+                    .map_err(|err| {
+                        RpcErr::peer_not_sent(format!(
+                            "Remote peer '{alias}' did not take the shared settings: {}",
+                            err.message
+                        ))
+                    })?;
+            }
 
             let mut fwd = req.clone();
             fwd.strip_peer_alias(&alias);
@@ -1026,7 +1041,12 @@ impl Hub {
         .await
     }
 
-    async fn sync_fleet_with_peer(self: &Arc<Self>, peer_core_id: &str) {
+    /// Exchanges Fleet Common with a peer.
+    async fn sync_fleet_with_peer(
+        self: &Arc<Self>,
+        peer_core_id: &str,
+        wait_timeout: Duration,
+    ) -> Result<(), RpcErr> {
         let conn_info = {
             let conns = self.peer_conns.lock().await;
             conns
@@ -1035,43 +1055,57 @@ impl Hub {
                 .map(|c| c.req_tx.clone())
         };
         let Some(req_tx) = conn_info else {
-            return;
+            return Err(RpcErr::peer_not_sent("Remote peer is not connected"));
         };
-        let Ok(local_entries) = self.store.list_fleet_setting_entries() else {
-            return;
-        };
+        let local_entries = self
+            .store
+            .list_fleet_setting_entries()
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?;
+        let remote_entries = self
+            .exchange_fleet_entries(&req_tx, &local_entries, wait_timeout)
+            .await?;
+        let local_cid = self.local_core_id().await;
+        if let Ok((true, _)) = self.store.merge_fleet_settings_with_bus(
+            &local_cid,
+            &remote_entries,
+            Some(&self.events),
+        ) {
+            self.scheduler_notify.notify_one();
+            self.spawn_fleet_sync_broadcast(Some(peer_core_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Sends our Fleet Common entries and returns the peer's. A legacy daemon without the method keeps its
+    /// own for good, which is not an error.
+    async fn exchange_fleet_entries(
+        &self,
+        req_tx: &mpsc::Sender<PeerRpcRequest>,
+        entries: &BTreeMap<String, FleetSettingEntry>,
+        wait_timeout: Duration,
+    ) -> Result<BTreeMap<String, FleetSettingEntry>, RpcErr> {
         let id_seq = self.next_fwd_id.fetch_add(1, Ordering::Relaxed);
-        let req_id = format!("fleet-sync-{}", id_seq);
         let req = DomainRequest::SettingsSyncFleet {
             target: TargetSpec::default(),
-            entries: local_entries,
+            entries: fleet_entries_for_wire(entries.clone()),
         };
-        match exchange_peer_request(&req_tx, req_id, req, Duration::from_secs(15)).await {
-            Ok(val) => {
-                if let Some(entries_val) = val.get("entries") {
-                    if let Ok(remote_entries) = serde_json::from_value::<
-                        BTreeMap<String, FleetSettingEntry>,
-                    >(entries_val.clone())
-                    {
-                        let local_cid = self.local_core_id().await;
-                        if let Ok((true, _)) = self.store.merge_fleet_settings_with_bus(
-                            &local_cid,
-                            &remote_entries,
-                            Some(&self.events),
-                        ) {
-                            self.scheduler_notify.notify_one();
-                            self.broadcast_fleet_settings_to_peers(Some(peer_core_id))
-                                .await;
-                        }
-                    }
-                }
-            }
-            Err(err) if err.code == "unknown_method" => {
-                tracing::debug!(peer = %peer_core_id, "peer does not support settings.sync_fleet (legacy daemon); keeping isolated");
-            }
-            Err(err) => {
-                tracing::debug!(peer = %peer_core_id, code = %err.code, msg = %err.message, "fleet settings sync skipped");
-            }
+        match exchange_peer_request(req_tx, format!("fleet-sync-{id_seq}"), req, wait_timeout).await
+        {
+            Ok(val) => Ok(val
+                .get("entries")
+                .and_then(|entries| serde_json::from_value(entries.clone()).ok())
+                .unwrap_or_default()),
+            Err(err) if err.code == "unknown_method" => Ok(BTreeMap::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn sync_fleet_on_connect(self: &Arc<Self>, peer_core_id: &str) {
+        let synced = self
+            .sync_fleet_with_peer(peer_core_id, Duration::from_secs(15))
+            .await;
+        if let Err(err) = synced {
+            tracing::debug!(peer = %peer_core_id, code = %err.code, msg = %err.message, "fleet settings sync failed");
         }
     }
 
@@ -1100,37 +1134,23 @@ impl Hub {
                 if round_skip.as_deref().is_some_and(|s| s == peer_cid) {
                     continue;
                 }
-                let id_seq = self.next_fwd_id.fetch_add(1, Ordering::Relaxed);
-                let req_id = format!("fleet-bcast-{}", id_seq);
-                let req = DomainRequest::SettingsSyncFleet {
-                    target: TargetSpec::default(),
-                    entries: entries.clone(),
-                };
-                match exchange_peer_request(req_tx, req_id, req, Duration::from_secs(15)).await {
-                    Ok(val) => {
-                        if let Some(entries_val) = val.get("entries") {
-                            if let Ok(remote_entries) =
-                                serde_json::from_value::<BTreeMap<String, FleetSettingEntry>>(
-                                    entries_val.clone(),
-                                )
-                            {
-                                if let Ok((true, _)) = self.store.merge_fleet_settings_with_bus(
-                                    &local_cid,
-                                    &remote_entries,
-                                    Some(&self.events),
-                                ) {
-                                    any_merged = true;
-                                    dirty_source = Some(peer_cid.clone());
-                                    dirty_count += 1;
-                                }
-                            }
+                match self
+                    .exchange_fleet_entries(req_tx, &entries, Duration::from_secs(15))
+                    .await
+                {
+                    Ok(remote_entries) => {
+                        if let Ok((true, _)) = self.store.merge_fleet_settings_with_bus(
+                            &local_cid,
+                            &remote_entries,
+                            Some(&self.events),
+                        ) {
+                            any_merged = true;
+                            dirty_source = Some(peer_cid.clone());
+                            dirty_count += 1;
                         }
                     }
-                    Err(err) if err.code == "unknown_method" => {
-                        tracing::debug!(peer = %peer_cid, "legacy peer ignores settings.sync_fleet");
-                    }
                     Err(err) => {
-                        tracing::debug!(peer = %peer_cid, code = %err.code, "fleet broadcast to peer failed");
+                        tracing::debug!(peer = %peer_cid, code = %err.code, msg = %err.message, "fleet broadcast to peer failed");
                     }
                 }
             }
@@ -3187,6 +3207,7 @@ impl Hub {
                     "checked": done.checked,
                     "found": done.found,
                     "changed": done.changed,
+                    "skipped": done.skipped,
                 }))
             }
             DomainRequest::ProjectReorder { order, .. } => {
@@ -3338,7 +3359,9 @@ impl Hub {
                     .store
                     .list_fleet_setting_entries()
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                Ok(json!({ "changed": changed, "entries": current_entries }))
+                Ok(
+                    json!({ "changed": changed, "entries": fleet_entries_for_wire(current_entries) }),
+                )
             }
             DomainRequest::FsDirs {
                 path,
@@ -5553,7 +5576,7 @@ async fn run_ssh_peer_loop(
                                     let h = Arc::clone(&hub);
                                     let cid = core_id.clone();
                                     tokio::spawn(async move {
-                                        h.sync_fleet_with_peer(&cid).await;
+                                        h.sync_fleet_on_connect(&cid).await;
                                     });
                                 }
                             } else {
@@ -5639,7 +5662,7 @@ async fn run_ssh_peer_loop(
                                         let h = Arc::clone(&hub);
                                         let cid = core_id.clone();
                                         tokio::spawn(async move {
-                                            h.sync_fleet_with_peer(&cid).await;
+                                            h.sync_fleet_on_connect(&cid).await;
                                         });
                                     }
                                 }
@@ -7998,6 +8021,167 @@ mod tests {
             store_c.get_fleet_settings_map().unwrap()["unloadGraceSeconds"],
             json!(88)
         );
+    }
+
+    #[tokio::test]
+    async fn forwarded_machine_setting_meets_the_current_fleet_value() {
+        let fleet = |value: i64| Map::from_iter([("unloadGraceSeconds".to_string(), json!(value))]);
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = |store: &Arc<Store>| {
+            make_test_hub(
+                Arc::clone(store),
+                CoreClient::new(tmp.path().join("no.sock")),
+                EventBus::new(32),
+                tmp.path(),
+            )
+        };
+        let store_a = Arc::new(Store::open_in_memory().unwrap());
+        let store_b = Arc::new(Store::open_in_memory().unwrap());
+        let (hub_a, hub_b) = (hub(&store_a), hub(&store_b));
+
+        let (req_tx, mut rx) = mpsc::channel::<PeerRpcRequest>(16);
+        tokio::spawn(async move {
+            let codec = codec_for(3).unwrap();
+            while let Some(req) = rx.recv().await {
+                let out = hub_b
+                    .execute_local_json(codec.as_ref(), "core-b".into(), req.req)
+                    .await;
+                let _ = req.reply.send(out);
+            }
+        });
+        hub_a.peer_conns.lock().await.insert(
+            "core-b".into(),
+            PeerConnection {
+                core_id: "core-b".into(),
+                local_alias: "peer-b".into(),
+                target: "qa@peer-b".into(),
+                via: false,
+                session: None,
+                generation: 1,
+                req_tx,
+                stop_tx: watch::channel(false).0,
+                retry_notify: Arc::new(Notify::new()),
+            },
+        );
+        hub_a.peers_state.write().await.insert(
+            "core-b".into(),
+            PeerStateEntry {
+                status: Some(PeerStatusInfo {
+                    core_id: "core-b".into(),
+                    name: "peer-b".into(),
+                    state: "connected".into(),
+                    ..Default::default()
+                }),
+                snapshot: None,
+                generation: 1,
+                acked_seq: 0,
+            },
+        );
+
+        store_a
+            .update_fleet_settings_patch_with_bus("core-a", &fleet(30), None)
+            .unwrap();
+        // 'Never' is null, and it must not keep the rest from the peer.
+        let never = Map::from_iter([("sidebarAutoSettleAfterDays".to_string(), Value::Null)]);
+        store_a
+            .update_fleet_settings_patch_with_bus("core-a", &never, None)
+            .unwrap();
+        hub_a
+            .sync_fleet_with_peer("core-b", Duration::from_secs(1))
+            .await
+            .unwrap();
+        // A newer Fleet Common value has not reached the peer yet, and the machine keeps the old one.
+        store_a
+            .update_fleet_settings_patch_with_bus("core-a", &fleet(45), None)
+            .unwrap();
+        let _ = hub_a
+            .forward_to_peer(
+                "core-b",
+                &DomainRequest::SettingsUpdate {
+                    target: TargetSpec::default(),
+                    patch: fleet(30),
+                    scope: None,
+                },
+            )
+            .await;
+        hub_a.broadcast_fleet_settings_to_peers(None).await;
+
+        let settings = store_b.snapshot("core-b", vec![], json!({})).unwrap();
+        assert_eq!(
+            settings.fleet_settings.get("unloadGraceSeconds"),
+            Some(&json!(45))
+        );
+        assert_eq!(settings.settings["unloadGraceSeconds"], json!(30));
+        assert_eq!(
+            settings.fleet_settings.get("sidebarAutoSettleAfterDays"),
+            Some(&Value::Null)
+        );
+    }
+
+    #[tokio::test]
+    async fn machine_setting_is_not_sent_to_a_peer_whose_fleet_sync_fails() {
+        // How the sync fails, and whether the setting is sent then.
+        for (code, sent) in [
+            ("timeout", false),
+            ("internal_error", false),
+            ("invalid_params", false),
+            ("unknown_method", true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let hub = make_test_hub(
+                Arc::new(Store::open_in_memory().unwrap()),
+                CoreClient::new(tmp.path().join("no.sock")),
+                EventBus::new(32),
+                tmp.path(),
+            );
+            let (req_tx, mut rx) = mpsc::channel::<PeerRpcRequest>(16);
+            hub.peer_conns.lock().await.insert(
+                "core-b".into(),
+                PeerConnection {
+                    core_id: "core-b".into(),
+                    local_alias: "peer-b".into(),
+                    target: "qa@peer-b".into(),
+                    via: false,
+                    session: None,
+                    generation: 1,
+                    req_tx,
+                    stop_tx: watch::channel(false).0,
+                    retry_notify: Arc::new(Notify::new()),
+                },
+            );
+            let update = DomainRequest::SettingsUpdate {
+                target: TargetSpec::default(),
+                patch: Map::new(),
+                scope: None,
+            };
+            let peer = async {
+                let mut methods = Vec::new();
+                while let Some(req) = rx.recv().await {
+                    methods.push(req.req.method_name());
+                    if methods.len() == 1 {
+                        let _ = req.reply.send(Err(RpcErr::new(code, "no")));
+                    } else {
+                        let _ = req.reply.send(Ok(json!({})));
+                    }
+                }
+                methods
+            };
+            let forward = async {
+                let result = hub.forward_to_peer("core-b", &update).await;
+                hub.peer_conns.lock().await.clear();
+                result
+            };
+            let (result, methods) = tokio::join!(forward, peer);
+            if sent {
+                assert_eq!(methods, ["settings.sync_fleet", "settings.update"]);
+            } else {
+                assert_eq!(methods, ["settings.sync_fleet"]);
+                assert_eq!(
+                    result.unwrap_err().details,
+                    Some(json!({ "not_sent": true }))
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -570,7 +570,7 @@ describe("Automatic cleanup settings", () => {
       const { action, title, message } = host.overlays.pop().spec.props;
       assert.equal(title, core.t("settings.locConfirmTitle"));
       assert.ok(message.includes("/data/wt"), "the question names the folder");
-      core.applyScopeEdit(action.scope, action.edit);
+      core.applyConfirmedEdit(action);
       view.render(cx);
       await drv.clock.advance(10);
       assert.equal(input().value(), "/data/wt");
@@ -599,7 +599,7 @@ describe("Automatic cleanup settings", () => {
       await type("/fleet");
       view.selectTargetScope(core.LOCAL_SCOPE_ID, cx);
       const fleet = host.overlays.pop().spec.props.action;
-      core.applyScopeEdit(fleet.scope, fleet.edit);
+      core.applyConfirmedEdit(fleet);
       view.render(cx);
       await drv.clock.advance(10);
       assert.equal(input().value(), "/fleet", "a machine that follows shows the confirmed folder");

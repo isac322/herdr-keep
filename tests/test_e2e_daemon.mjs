@@ -1323,8 +1323,8 @@ try {
       const remATarget = { machine: "remote-a" };
       const refreshOne = await hubClient1.refreshProjectFavicons([remAProjEntry.key], remATarget);
       assert.deepEqual(
-        [refreshOne.checked, refreshOne.found, refreshOne.changed],
-        [1, 1, 1],
+        [refreshOne.checked, refreshOne.found, refreshOne.changed, refreshOne.skipped],
+        [1, 1, 1, 0],
         "a changed remote icon is picked up on request"
       );
       const refreshAll = await hubClient1.refreshProjectFavicons(null, remATarget);
@@ -2854,6 +2854,7 @@ try {
       const fRes = await clientA.updateFleetSettings({
         unloadGraceSeconds: 45,
         worktreeBaseDir: "/fleet/wt",
+        sidebarAutoSettleAfterDays: null, // 'never' must not keep the rest from the peer
       });
       assert.equal(fRes.fleet_settings?.unloadGraceSeconds, 45);
       assert.equal(fRes.fleet_settings?.worktreeBaseDir, "/fleet/wt");
@@ -2873,6 +2874,7 @@ try {
       }
       assert.equal(snapB?.settings?.unloadGraceSeconds, 45, "E2E-23: Peer B inherits Fleet grace=45");
       assert.equal(snapB?.settings?.worktreeBaseDir, "/fleet/wt", "E2E-23 (1A): Peer B inherits Fleet path");
+      assert.equal(snapB?.settings?.sidebarAutoSettleAfterDays, null, "E2E-23: Peer B inherits Fleet 'never'");
       assert.equal(
         snapB?.settings?.unloadSnoozedWhenIdle,
         true,

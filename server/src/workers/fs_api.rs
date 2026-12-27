@@ -3016,9 +3016,7 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> std::io::Result<
         let fname = format!("{:x}-v2-{:08x}.{}", fnv1a_32(norm), content_hash, final_ext);
         let dir = app_home.join("keep-favicons");
         let path = dir.join(&fname);
-        // The name holds the hash of the content, so a whole file is the same file.
-        let cached = fs::metadata(&path).is_ok_and(|m| m.len() == final_bytes.len() as u64);
-        let written = if cached {
+        let written = if fs::read(&path).is_ok_and(|cached| cached == final_bytes) {
             Ok(())
         } else {
             fs::create_dir_all(&dir).and_then(|()| fs::write(&path, &final_bytes))

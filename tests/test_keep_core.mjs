@@ -5633,6 +5633,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     let settingsAckSeq = 0;
     let settingsReplyHistory = null;
     let releaseHeldSettle;
+    let releaseHeldFleet = null;
     const releaseSaturated = [];
     const targetedSnapshots = new Map();
     let fullSnapshotOverride = null;
@@ -5685,6 +5686,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
       if (method === "session.delete" && failMode === "delete_lost") {
         throw Object.assign(new Error("socket closed"), { code: "disconnected" });
+      }
+      if (method === "settings.update" && params.scope === "fleet" && failMode === "hold_fleet") {
+        return new Promise((resolve) => {
+          releaseHeldFleet = () => resolve({ ok: true });
+        });
       }
       if (method === "settings.update" && failMode === "settings_timeout") {
         throw Object.assign(new Error("Lost settings reply"), { code: "timeout" });
@@ -6182,6 +6188,21 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.equal(coreOutbox.getState().sessions[laneA]?.snoozedUntil ?? null, null);
       assert.equal(coreOutbox.getState().ui.toast?.message, "Snooze not sent: settings unconfirmed");
     };
+    failMode = "hold_fleet";
+    seenMethods.length = 0;
+    coreOutbox.updateFleetSettings({ projectsBaseDir: "/fleet" });
+    coreOutbox.updateMachineSettings("gpu-remote", { projectsBaseDir: "/gpu" });
+    await nextTurn();
+    const folderWrites = () =>
+      seenMethods
+        .filter(({ method }) => method === "settings.update")
+        .map(({ params }) => params.patch.projectsBaseDir);
+    assert.deepEqual(folderWrites(), ["/fleet"], "a machine value waits for the shared one it may equal until then");
+    failMode = "ok";
+    releaseHeldFleet();
+    await nextTurn();
+    assert.deepEqual(folderWrites(), ["/fleet", "/gpu"]);
+
     for (const failure of ["settings_unsent", "settings_rejected"]) {
       failMode = failure;
       seenMethods.length = 0;

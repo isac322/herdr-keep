@@ -406,7 +406,7 @@ interface LcVals {
 function lcVals(ms: Record<string, any>, snoozeCount: number): LcVals {
   const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
   return {
-    settleDays: ms.sidebarAutoSettleAfterDays ?? null,
+    settleDays: ms.sidebarAutoSettleAfterDays || null,
     settleOnMerge: Boolean(ms.sidebarAutoSettleOnMerge),
     keepPr: Boolean(ms.sidebarAutoSettleKeepPullRequests),
     unloadSettled: Boolean(ms.unloadSettledWhenIdle),
@@ -1743,12 +1743,12 @@ export default class KeepSettings extends View {
     this.flushPendingLocEdits();
     // A folder that was just typed may ask a question of its own.
     if (!typed || !this.history.waiting) this.history[direction]();
-    this.history.updateMachines();
     cx?.notify?.();
   }
 
   onHistory(direction: "edit" | "undo" | "redo", entry: HistoryEntry): void {
     if (direction === "edit") {
+      this._scope?.spawn(async () => this.history.updateMachines());
       if (entry.preset) this.showToast(direction, entry);
       else if (this._toast?.direction !== "edit") this._toast = null;
       return;
@@ -3544,20 +3544,20 @@ export default class KeepSettings extends View {
   }
 
   /**
-   * Undo a preset from its toast. After later edits it restores only the values that still hold what the
-   * preset wrote. The cleanup rule and its action work together: once either was edited both stay, or an
-   * old condition would come back under the user's new rule.
+   * Undo a preset from its toast. After later edits, here or on another device, it restores only the values
+   * that still hold what the preset wrote. The cleanup rule and its action work together: once either was
+   * edited both stay, or an old condition would come back under the user's new rule.
    */
   undoLcPreset(entry: HistoryEntry, cx: Context | null): void {
-    if (this.history.undoEntry === entry) {
-      this.stepHistory("undo", cx);
-      return;
-    }
     const { change } = entry;
     if (change.kind !== "scope" || !("patch" in change.edit)) return;
     const applied = change.edit.patch;
     const now = getScopeSettings(change.scope) as Record<string, any>;
     const edited = lcPatchDiff(now, applied);
+    if (edited.length === 0 && this.history.undoEntry === entry) {
+      this.stepHistory("undo", cx);
+      return;
+    }
     const cleanupEdited = edited.some(
       (key) => key.startsWith("worktreeCleanup.") || key === "settledThreadCleanupAction"
     );

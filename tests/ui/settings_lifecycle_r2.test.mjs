@@ -300,7 +300,7 @@ describe("Settings thread lifecycle (round 2)", () => {
         if (choice === "custom") core.updateFleetSettings({ unloadGraceSeconds: 3600 });
         else drv.clickElement(view.render(cx), `set-preset-policy-${choice}`);
         const asked = drv.host.overlays.pop();
-        if (asked) core.applyScopeEdit(null, asked.spec.props.action.edit);
+        if (asked) core.applyConfirmedEdit(asked.spec.props.action);
         const tree = view.render(cx);
         const ids = collectIds(tree);
         for (const id of ["safe", "balanced", "lean", "custom"]) {

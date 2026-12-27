@@ -236,7 +236,7 @@ describe("Settings undo and redo", () => {
     assert.equal(keep(), "never");
   });
 
-  test("typing past a machine's folder and back can still give that machine its folder", async () => {
+  test("typing past a machine's folder leaves that machine its folder", async () => {
     const m = mount({ tab: "storage", fleet: { projectsBaseDir: "/a" }, local: { projectsBaseDir: "/b" } });
     const { core, host } = m;
     const type = (text) => {
@@ -249,16 +249,13 @@ describe("Settings undo and redo", () => {
     host.shared.set("keep.rpcOutbox", []);
     host.shared.set("keep.fleetSettings", { projectsBaseDir: "/b" });
     host.shared.set("keep.localSettingsOverrides", {});
-    type("/a");
-    assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).projectsBaseDir, "/a");
     const values = () =>
       [core.getFleetSettings(), core.getScopeSettings(core.LOCAL_SCOPE_ID)].map((s) => s.projectsBaseDir);
-    m.click("set-undo");
+    type("/bc");
+    assert.deepEqual(values(), ["/bc", "/b"]);
+    type("/a");
     assert.deepEqual(values(), ["/a", "/b"]);
-    m.click("set-redo");
-    assert.deepEqual(values(), ["/a", "/a"], "the machine follows the shared folder again");
-    m.click("set-undo");
-    assert.deepEqual(values(), ["/a", "/b"]);
+    assert.equal(m.enabled("set-undo"), false, "back at the start there is nothing to undo");
   });
 
   test("redo leaves alone what the change had not changed", () => {
@@ -351,5 +348,112 @@ describe("Settings undo and redo", () => {
     assert.ok(m.toast().includes(m.core.t("settings.cardProjectRulesTitle")));
     assert.ok(m.toast().includes("alpha"));
     assert.deepEqual(rules(), before);
+  });
+
+  test("undoing a shared value leaves alone what a machine was given since", async () => {
+    const rule = (worktreeKeepWhen) => ({ worktreeCleanup: { worktreeKeepWhen } });
+    const m = mount({ tab: "automation", fleet: rule("uncommitted-changes"), gpu: rule("never") });
+    const { core, host } = m;
+    const keep = (scope) => core.getScopeSettings(scope).worktreeCleanup.worktreeKeepWhen;
+    view._lcSel = "worktree";
+    m.click("set-wc-keep-never");
+    await m.confirm();
+    m.tree();
+    /** The daemon answers: every write is in force, and a machine value equal to the shared one is gone. */
+    const publish = (fleet) => {
+      host.shared.set("keep.rpcOutbox", []);
+      host.shared.set("keep.fleetSettings", rule(fleet));
+      host.shared.set("keep.settings", { ...core.DEFAULT_SETTINGS, ...rule(fleet), machineSettings: { [GPU]: {} } });
+      assert.deepEqual([keep(null), keep(GPU)], [fleet, fleet]);
+    };
+    publish("never");
+    core.updateScopeSettings(GPU, rule("uncommitted-changes"));
+    for (let round = 0; round < 2; round++) {
+      m.click("set-undo");
+      await drv.flushMicrotasks();
+      assert.deepEqual([keep(null), keep(GPU)], ["uncommitted-changes", "uncommitted-changes"]);
+      publish("uncommitted-changes");
+      m.click("set-redo");
+      await m.confirm();
+      m.tree();
+      await drv.flushMicrotasks();
+      assert.deepEqual([keep(null), keep(GPU)], ["never", "uncommitted-changes"]);
+    }
+  });
+
+  test("clearing a machine's values again leaves alone what it was given since", async () => {
+    const m = mount({
+      tab: "automation",
+      gpu: { unloadGraceSeconds: 30, worktreeCleanup: { worktreeOnClose: false }, projectsBaseDir: "/data/p" },
+    });
+    const { core } = m;
+    const own = () => {
+      const s = core.getScopeSettings(GPU);
+      return [s.unloadGraceSeconds, s.worktreeCleanup.worktreeOnClose, s.projectsBaseDir];
+    };
+    view.selectTargetScope(GPU, m.cx);
+    m.click("set-scope-reset");
+    await m.confirm();
+    m.tree();
+    const cleared = own();
+    m.click("set-undo");
+    core.updateScopeSettings(GPU, { gitAutoFetchMinutes: 9 });
+    m.click("set-redo");
+    await m.confirm();
+    m.tree();
+    assert.deepEqual(own(), cleared);
+    assert.equal(core.getScopeSettings(GPU).gitAutoFetchMinutes, 9);
+  });
+
+  test("Undo in a preset's toast keeps a value changed on another device since", async () => {
+    const m = mount({ tab: "automation" });
+    const fleet = () => m.core.getFleetSettings();
+    const { unloadGraceSeconds, sidebarAutoSettleAfterDays } = fleet();
+    m.click("set-preset-policy-safe");
+    assert.notEqual(fleet().unloadGraceSeconds, unloadGraceSeconds);
+    m.core.updateFleetSettings({ unloadGraceSeconds: 99 });
+    m.click("set-toast-undo");
+    if (m.question()) await m.confirm();
+    assert.equal(fleet().unloadGraceSeconds, 99);
+    assert.equal(fleet().sidebarAutoSettleAfterDays, sidebarAutoSettleAfterDays);
+  });
+
+  test("Undo in a preset's toast gives a machine its own value back, whatever else changed", async () => {
+    const rule = (worktreeOnClose) => ({ worktreeCleanup: { mode: "custom", worktreeOnClose } });
+    const m = mount({ tab: "automation", fleet: rule(true), gpu: rule(false) });
+    const { core, host } = m;
+    const onClose = (scope) => core.getScopeSettings(scope).worktreeCleanup.worktreeOnClose;
+    m.click("set-preset-policy-safe");
+    // The daemon drops the machine's value, and another device changes something else.
+    host.shared.set("keep.settings", { ...host.shared.get("keep.settings"), machineSettings: { [GPU]: {} } });
+    core.updateFleetSettings({ unloadGraceSeconds: 99 });
+    assert.deepEqual([onClose(null), onClose(GPU)], [false, false]);
+    m.click("set-toast-undo");
+    await m.confirm();
+    m.tree();
+    await drv.flushMicrotasks();
+    assert.deepEqual([onClose(null), onClose(GPU)], [true, false]);
+    assert.equal(core.getFleetSettings().unloadGraceSeconds, 99);
+  });
+
+  test("undo goes back to what another device wrote while the question was open", async () => {
+    const m = mount({ tab: "automation" });
+    const grace = () => m.core.getFleetSettings().unloadGraceSeconds;
+    m.click("set-preset-policy-lean");
+    m.core.updateFleetSettings({ unloadGraceSeconds: 77 });
+    m.tree();
+    await m.confirm();
+    assert.notEqual(grace(), 77);
+    m.click("set-undo");
+    assert.equal(grace(), 77);
+  });
+
+  test("a cancelled preset is not taken for applied when another device changes one of its values", () => {
+    const m = mount({ tab: "automation" });
+    m.click("set-preset-policy-lean");
+    assert.ok(m.question());
+    m.host.overlays.pop();
+    m.core.updateFleetSettings({ unloadGraceSeconds: 77 });
+    assert.deepEqual([m.toast(), m.enabled("set-undo")], [null, false]);
   });
 });

@@ -3,6 +3,7 @@ use crate::domain::DomainError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
@@ -59,11 +60,33 @@ pub const FLEET_SYNCED_KEYS: &[&str] = &[
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FleetSettingEntry {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Null is a value ('never'), which a v0.20 hub sends; only a tombstone has none.
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub value: Option<Value>,
     pub hlc: String,
     #[serde(default)]
     pub tombstone: bool,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(raw: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(raw).map(Some)
+}
+
+/// The entries as every peer takes them: up to v0.20 a daemon refuses all of them when one is null. The one
+/// setting that can be null means the same as 0, and is stored as null again.
+pub fn fleet_entries_for_wire(
+    mut entries: BTreeMap<String, FleetSettingEntry>,
+) -> BTreeMap<String, FleetSettingEntry> {
+    if let Some(days) = entries.get_mut("sidebarAutoSettleAfterDays") {
+        if days.value == Some(Value::Null) {
+            days.value = Some(json!(0));
+        }
+    }
+    entries
 }
 
 pub fn parse_hlc_timestamp(raw: &str) -> Option<uhlc::Timestamp> {
@@ -580,7 +603,10 @@ pub fn normalize_stored_setting_entry(key: &str, val: Value) -> Option<Value> {
         | "autoResumeOnUnsettle" => val.as_bool().map(Value::Bool),
         "sidebarAutoSettleAfterDays" => match val {
             Value::Null => Some(Value::Null),
-            Value::Number(ref n) => n.as_i64().map(|v| json!(v.clamp(0, 3650))),
+            Value::Number(ref n) => n.as_i64().map(|days| match days {
+                ..=0 => Value::Null,
+                _ => json!(days.min(3650)),
+            }),
             _ => Some(json!(7)),
         },
         "unloadGraceSeconds" => Some(json!(val.as_i64().unwrap_or(10).clamp(0, 86_400))),
@@ -1426,6 +1452,18 @@ mod tests {
             tombstone: false,
         };
         assert!(validate_fleet_setting_entry("worktreeBaseDir", &bad_entry).is_err());
+
+        // 'Never' is null here, 0 on the wire, and both from a peer.
+        let never: FleetSettingEntry =
+            serde_json::from_value(json!({ "value": null, "hlc": "1/a" })).unwrap();
+        assert_eq!(never.value, Some(Value::Null));
+        let key = "sidebarAutoSettleAfterDays".to_string();
+        let sent = fleet_entries_for_wire(BTreeMap::from([(key.clone(), never)]));
+        assert_eq!(sent[&key].value, Some(json!(0)));
+        assert_eq!(
+            normalize_stored_setting_entry(&key, json!(0)),
+            Some(Value::Null)
+        );
 
         let mut defaults = Map::new();
         defaults.insert("unloadGraceSeconds".into(), json!(10));
