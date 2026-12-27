@@ -1041,8 +1041,8 @@ impl Hub {
         .await
     }
 
-    /// Exchanges Fleet Common with a peer. Fails only when the peer gave no answer: one that refuses keeps
-    /// its own settings, and nothing sent to it later depends on ours.
+    /// Exchanges Fleet Common with a peer. One that cannot take ours, such as a legacy daemon, keeps its own
+    /// for good, so nothing sent to it later depends on this: that is not an error.
     async fn sync_fleet_with_peer(
         self: &Arc<Self>,
         peer_core_id: &str,
@@ -1087,20 +1087,10 @@ impl Hub {
                     }
                 }
             }
-            Err(err)
-                if matches!(
-                    err.code.as_str(),
-                    "timeout" | "disconnected" | "target_offline"
-                ) =>
-            {
-                return Err(err);
+            Err(err) if matches!(err.code.as_str(), "unknown_method" | "invalid_params") => {
+                tracing::debug!(peer = %peer_core_id, code = %err.code, msg = %err.message, "peer does not take our fleet settings; keeping isolated");
             }
-            Err(err) if err.code == "unknown_method" => {
-                tracing::debug!(peer = %peer_core_id, "peer does not support settings.sync_fleet (legacy daemon); keeping isolated");
-            }
-            Err(err) => {
-                tracing::debug!(peer = %peer_core_id, code = %err.code, msg = %err.message, "fleet settings sync skipped");
-            }
+            Err(err) => return Err(err),
         }
         Ok(())
     }
@@ -1110,7 +1100,7 @@ impl Hub {
             .sync_fleet_with_peer(peer_core_id, Duration::from_secs(15))
             .await;
         if let Err(err) = synced {
-            tracing::debug!(peer = %peer_core_id, code = %err.code, msg = %err.message, "fleet settings sync got no answer");
+            tracing::debug!(peer = %peer_core_id, code = %err.code, msg = %err.message, "fleet settings sync failed");
         }
     }
 
@@ -8128,10 +8118,10 @@ mod tests {
 
     #[tokio::test]
     async fn machine_setting_is_not_sent_to_a_peer_whose_fleet_sync_fails() {
-        // How the sync fails, and whether the setting is sent then. A peer that refuses has answered.
+        // How the sync fails, and whether the setting is sent then.
         for (code, sent) in [
             ("timeout", false),
-            ("disconnected", false),
+            ("internal_error", false),
             ("invalid_params", true),
         ] {
             let tmp = tempfile::tempdir().unwrap();
