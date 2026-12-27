@@ -98,10 +98,11 @@ pub(crate) fn resolve_session_workspace_root(
     thread_cwd: &str,
     gi: Option<&GitInfoRecord>,
 ) -> String {
-    if let Some(g) = gi {
-        if g.is_git && !g.root.trim().is_empty() {
-            return g.root.clone();
-        }
+    if let Some(g) = gi
+        && g.is_git
+        && !g.root.trim().is_empty()
+    {
+        return g.root.clone();
     }
     thread_cwd.to_string()
 }
@@ -541,10 +542,10 @@ pub(crate) fn is_worktree_in_use_by_other(
         if path_in_worktree_root(sess.workspace_folder(), &wt_root_cmp) {
             return true;
         }
-        if let Some(s) = sess.snapshot() {
-            if path_in_worktree_root(&s.cwd, &wt_root_cmp) {
-                return true;
-            }
+        if let Some(s) = sess.snapshot()
+            && path_in_worktree_root(&s.cwd, &wt_root_cmp)
+        {
+            return true;
         }
     }
 
@@ -1250,11 +1251,9 @@ pub async fn run_storage_cleanup(
             if let Some(d) = eff_rule
                 .get("worktreeSettledAfterDays")
                 .and_then(|v| v.as_f64())
-            {
-                if settled_days >= d {
+                && settled_days >= d {
                     reason = Some("settled-days");
                 }
-            }
             if reason.is_none()
                 && eff_rule
                     .get("worktreeOnMerge")
@@ -1663,10 +1662,10 @@ async fn evaluate_deadlines_inner(
                         )
                         .await
                         {
-                            if out.seq.is_some() {
-                                if let Some(ref mut lv) = last_live_views {
-                                    lv.insert(tab.id.clone(), out.view);
-                                }
+                            if out.seq.is_some()
+                                && let Some(ref mut lv) = last_live_views
+                            {
+                                lv.insert(tab.id.clone(), out.view);
                             }
                             woken_count += 1;
                             continue;
@@ -1687,14 +1686,13 @@ async fn evaluate_deadlines_inner(
                             },
                         )
                         .await
+                        && applied.seq.is_some()
                     {
-                        if applied.seq.is_some() {
-                            if let Some(ref mut lv) = last_live_views {
-                                lv.insert(tab.id.clone(), applied.view);
-                            }
-                            woken_count += 1;
-                            continue;
+                        if let Some(ref mut lv) = last_live_views {
+                            lv.insert(tab.id.clone(), applied.view);
                         }
+                        woken_count += 1;
+                        continue;
                     }
                 }
 
@@ -1742,14 +1740,14 @@ async fn evaluate_deadlines_inner(
                 // Finished PRs are consumed once: whether they settled the session (consumed above) or the user
                 // had already pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume
                 // is never undone. They stay listed so the session still shows what it shipped.
-                if pr_settle_reason.is_some() && !settled_by_prs {
-                    if let Ok((_, Some((agg, prs, _ev, ticket)))) =
+                if pr_settle_reason.is_some()
+                    && !settled_by_prs
+                    && let Ok((_, Some((agg, prs, _ev, ticket)))) =
                         store.consume_finished_pending_prs(&tab.id, stale_before)
-                    {
-                        let view = coordinator.publish_session_refresh(&agg, prs, ticket).await;
-                        if let Some(ref mut lv) = last_live_views {
-                            lv.insert(tab.id.clone(), view);
-                        }
+                {
+                    let view = coordinator.publish_session_refresh(&agg, prs, ticket).await;
+                    if let Some(ref mut lv) = last_live_views {
+                        lv.insert(tab.id.clone(), view);
                     }
                 }
 

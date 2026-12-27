@@ -76,10 +76,10 @@ fn pane_observation_from_core(
     } = activity
     {
         *exit_code = term.and_then(|t| t.exit_code);
-    } else if let ActivityState::Blocked { ref mut kind, .. } = activity {
-        if let Some(sk) = status_kind {
-            *kind = BlockedKind::from_status_kind(Some(sk), &norm);
-        }
+    } else if let ActivityState::Blocked { ref mut kind, .. } = activity
+        && let Some(sk) = status_kind
+    {
+        *kind = BlockedKind::from_status_kind(Some(sk), &norm);
     }
 
     let agent_kind = term
@@ -121,10 +121,10 @@ pub fn resolve_root_tab_static(
             cur_addr = next_parent.as_str();
             continue;
         }
-        if let Some(tab_lbl) = term.labels.get("herdr.tab") {
-            if live_tab_space.contains_key(tab_lbl) {
-                return Some((tab_lbl.clone(), depth));
-            }
+        if let Some(tab_lbl) = term.labels.get("herdr.tab")
+            && live_tab_space.contains_key(tab_lbl)
+        {
+            return Some((tab_lbl.clone(), depth));
         }
         return None;
     }
@@ -178,10 +178,9 @@ pub fn descendant_terminals_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> Ve
         };
         if let Some((root_tab, _)) =
             resolve_root_tab_static(parent_addr, snap, &pane_by_term, &live_tab_space)
+            && root_tab == tab_id
         {
-            if root_tab == tab_id {
-                out.push(term.address.clone());
-            }
+            out.push(term.address.clone());
         }
     }
     out
@@ -450,15 +449,13 @@ impl LiveTerminalForest {
             let Some(term) = snap.terminals.get(tid) else {
                 continue;
             };
-            if let Some(ref parent_addr) = term.parent {
-                if let Some((root_tab, _)) =
+            if let Some(ref parent_addr) = term.parent
+                && let Some((root_tab, _)) =
                     resolve_root_tab_static(parent_addr, snap, &pane_by_term, &live_tab_space)
-                {
-                    if root_tab != p.tab {
-                        self.detached_from_tab
-                            .insert(p.tab.clone(), (root_tab, tid.clone()));
-                    }
-                }
+                && root_tab != p.tab
+            {
+                self.detached_from_tab
+                    .insert(p.tab.clone(), (root_tab, tid.clone()));
             }
         }
 
@@ -756,10 +753,10 @@ impl LiveTerminalForest {
                 if c.status == "working" {
                     sig.has_working_children = true;
                 }
-                if let Some(snap_map) = baseline {
-                    if !snap_map.contains_key(&c.address) {
-                        sig.has_new_unsettled_child = true;
-                    }
+                if let Some(snap_map) = baseline
+                    && !snap_map.contains_key(&c.address)
+                {
+                    sig.has_new_unsettled_child = true;
                 }
             }
             if matches!(c.status.as_str(), "pending_approval" | "awaiting_input") {
@@ -771,25 +768,23 @@ impl LiveTerminalForest {
                 }
             }
         }
-        if snap_ready {
-            if let Some(orig) = baseline {
-                let mut ratcheted = orig.clone();
-                ratcheted.retain(|addr, prev_status| {
-                    let Some(cur) = items.iter().find(|c| c.address == *addr) else {
-                        return false;
-                    };
-                    match cur.status.as_str() {
-                        "working" => {
-                            *prev_status = "working".to_string();
-                            true
-                        }
-                        "pending_approval" | "awaiting_input" => true,
-                        _ => false,
+        if snap_ready && let Some(orig) = baseline {
+            let mut ratcheted = orig.clone();
+            ratcheted.retain(|addr, prev_status| {
+                let Some(cur) = items.iter().find(|c| c.address == *addr) else {
+                    return false;
+                };
+                match cur.status.as_str() {
+                    "working" => {
+                        *prev_status = "working".to_string();
+                        true
                     }
-                });
-                if &ratcheted != orig {
-                    sig.ratcheted_baseline = Some(ratcheted);
+                    "pending_approval" | "awaiting_input" => true,
+                    _ => false,
                 }
+            });
+            if &ratcheted != orig {
+                sig.ratcheted_baseline = Some(ratcheted);
             }
         }
         sig

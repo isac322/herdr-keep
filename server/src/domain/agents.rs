@@ -220,14 +220,14 @@ fn extra_agent_probe_dirs(home: &Path) -> Vec<PathBuf> {
             home.join(".kimi-code/bin"),
             home.join(".nix-profile/bin"),
         ];
-        if let Ok(user) = std::env::var("USER") {
-            if !user.is_empty() {
-                dirs.push(
-                    PathBuf::from("/etc/profiles/per-user")
-                        .join(user)
-                        .join("bin"),
-                );
-            }
+        if let Ok(user) = std::env::var("USER")
+            && !user.is_empty()
+        {
+            dirs.push(
+                PathBuf::from("/etc/profiles/per-user")
+                    .join(user)
+                    .join("bin"),
+            );
         }
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
@@ -337,10 +337,10 @@ pub fn is_agent_bin_installed(entry: &AgentCatalogEntry) -> bool {
 }
 
 fn apply_resolved_executable(args: &mut [String], entry: &AgentCatalogEntry) {
-    if args.first().map(String::as_str) == Some(entry.bin.as_str()) {
-        if let Some(resolved) = resolve_agent_executable(entry) {
-            args[0] = resolved;
-        }
+    if args.first().map(String::as_str) == Some(entry.bin.as_str())
+        && let Some(resolved) = resolve_agent_executable(entry)
+    {
+        args[0] = resolved;
     }
 }
 
@@ -380,24 +380,23 @@ fn strip_leading_mark<'a>(
         if configurable_spinner {
             return Some(strip_optional_configurable_spinner(trimmed));
         }
-        if let Some(ch) = trimmed.chars().next() {
-            if matches!(ch, '>' | ':' | '|' | '·' | '-')
-                && trimmed[ch.len_utf8()..].starts_with(char::is_whitespace)
-            {
-                return Some((trimmed[ch.len_utf8()..].trim(), false));
-            }
+        if let Some(ch) = trimmed.chars().next()
+            && matches!(ch, '>' | ':' | '|' | '·' | '-')
+            && trimmed[ch.len_utf8()..].starts_with(char::is_whitespace)
+        {
+            return Some((trimmed[ch.len_utf8()..].trim(), false));
         }
         return Some((trimmed, false));
     }
-    if let Some(ch) = rest.chars().next() {
-        if matches!(ch, '>' | ':' | '|' | '·' | '-') {
-            let after_sep = rest[ch.len_utf8()..].trim();
-            return Some(if configurable_spinner {
-                strip_optional_configurable_spinner(after_sep)
-            } else {
-                (after_sep, false)
-            });
-        }
+    if let Some(ch) = rest.chars().next()
+        && matches!(ch, '>' | ':' | '|' | '·' | '-')
+    {
+        let after_sep = rest[ch.len_utf8()..].trim();
+        return Some(if configurable_spinner {
+            strip_optional_configurable_spinner(after_sep)
+        } else {
+            (after_sep, false)
+        });
     }
     None
 }
@@ -415,17 +414,17 @@ pub fn strip_agent_title_prefix_with_meta(s: &str) -> (&str, bool) {
     let mut best: Option<(usize, &str)> = None;
     for entry in all_agents() {
         for prefix in &entry.title.prefixes {
-            if let Some(head) = s.get(..prefix.len()) {
-                if head.eq_ignore_ascii_case(prefix) {
-                    let after_kw = &s[prefix.len()..];
-                    let trimmed_kw = after_kw.trim_start();
-                    if let Some(ch) = trimmed_kw.chars().next() {
-                        if matches!(ch, '>' | ':' | '|' | '·' | '-') {
-                            let candidate = trimmed_kw[ch.len_utf8()..].trim();
-                            if best.is_none_or(|(len, _)| prefix.len() > len) {
-                                best = Some((prefix.len(), candidate));
-                            }
-                        }
+            if let Some(head) = s.get(..prefix.len())
+                && head.eq_ignore_ascii_case(prefix)
+            {
+                let after_kw = &s[prefix.len()..];
+                let trimmed_kw = after_kw.trim_start();
+                if let Some(ch) = trimmed_kw.chars().next()
+                    && matches!(ch, '>' | ':' | '|' | '·' | '-')
+                {
+                    let candidate = trimmed_kw[ch.len_utf8()..].trim();
+                    if best.is_none_or(|(len, _)| prefix.len() > len) {
+                        best = Some((prefix.len(), candidate));
                     }
                 }
             }

@@ -183,43 +183,42 @@ pub fn list_dirs_with_options(
         && query.trim().is_empty()
         && res.error.is_none()
         && !res.dirs.is_empty()
+        && let Some(real) = real_opt
     {
-        if let Some(real) = real_opt {
-            let prefetch_start = Instant::now();
-            let prefetch_budget = Duration::from_millis(PREFETCH_BUDGET_MS);
-            let child_limit = eff_lim.min(PREFETCH_CHILD_LIMIT);
-            let mut prefetched = BTreeMap::new();
-            for d in res.dirs.iter().take(PREFETCH_MAX_CHILDREN) {
-                let elapsed = prefetch_start.elapsed();
-                if elapsed >= prefetch_budget {
-                    break;
-                }
-                if should_skip_probe_dir(&real, &d.name) {
-                    continue;
-                }
-                let rem = prefetch_budget.saturating_sub(elapsed);
-                if rem < Duration::from_millis(2) {
-                    break;
-                }
-                let child_git_budget = rem.min(Duration::from_millis(PREFETCH_CHILD_GIT_BUDGET_MS));
-                let (child_res, _, _) = list_dirs_internal(
-                    &d.path,
-                    show_hidden,
-                    0,
-                    child_limit,
-                    "",
-                    ListDirsOptions::default(),
-                    rem,
-                    child_git_budget,
-                );
-                if child_res.error.is_none() {
-                    prefetched.insert(d.path.clone(), child_res);
-                }
+        let prefetch_start = Instant::now();
+        let prefetch_budget = Duration::from_millis(PREFETCH_BUDGET_MS);
+        let child_limit = eff_lim.min(PREFETCH_CHILD_LIMIT);
+        let mut prefetched = BTreeMap::new();
+        for d in res.dirs.iter().take(PREFETCH_MAX_CHILDREN) {
+            let elapsed = prefetch_start.elapsed();
+            if elapsed >= prefetch_budget {
+                break;
             }
-            prefetched_count = prefetched.len();
-            if !prefetched.is_empty() {
-                res.prefetched = Some(prefetched);
+            if should_skip_probe_dir(&real, &d.name) {
+                continue;
             }
+            let rem = prefetch_budget.saturating_sub(elapsed);
+            if rem < Duration::from_millis(2) {
+                break;
+            }
+            let child_git_budget = rem.min(Duration::from_millis(PREFETCH_CHILD_GIT_BUDGET_MS));
+            let (child_res, _, _) = list_dirs_internal(
+                &d.path,
+                show_hidden,
+                0,
+                child_limit,
+                "",
+                ListDirsOptions::default(),
+                rem,
+                child_git_budget,
+            );
+            if child_res.error.is_none() {
+                prefetched.insert(d.path.clone(), child_res);
+            }
+        }
+        prefetched_count = prefetched.len();
+        if !prefetched.is_empty() {
+            res.prefetched = Some(prefetched);
         }
     }
     span.record("total", res.total as i64);
@@ -834,10 +833,10 @@ pub fn clone_repo(url: &str, dest_folder: &str) -> Value {
             "error": format!("Destination already exists: {}", expanded.display())
         });
     }
-    if let Some(par) = expanded.parent() {
-        if let Err(e) = fs::create_dir_all(par) {
-            return json!({ "ok": false, "error": e.to_string() });
-        }
+    if let Some(par) = expanded.parent()
+        && let Err(e) = fs::create_dir_all(par)
+    {
+        return json!({ "ok": false, "error": e.to_string() });
     }
     let dest_str = expanded.to_string_lossy().into_owned();
     match run_git_blocking(
@@ -1339,22 +1338,23 @@ fn strip_default_port(scheme: Option<&str>, h_port: &str) -> String {
         _ => None,
     };
     if h_port.starts_with('[') {
-        if let Some((bracket_host, rest)) = h_port.split_once(']') {
-            if let Some(port) = rest.strip_prefix(':') {
-                if !port.is_empty() && default_port == Some(port) {
-                    return format!("{}]", bracket_host);
-                }
-            }
+        if let Some((bracket_host, rest)) = h_port.split_once(']')
+            && let Some(port) = rest.strip_prefix(':')
+            && !port.is_empty()
+            && default_port == Some(port)
+        {
+            return format!("{}]", bracket_host);
         }
         return h_port.to_string();
     }
-    if let Some((host, port)) = h_port.rsplit_once(':') {
-        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-            if default_port == Some(port) {
-                return host.to_string();
-            }
-            return h_port.to_string();
+    if let Some((host, port)) = h_port.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        if default_port == Some(port) {
+            return host.to_string();
         }
+        return h_port.to_string();
     }
     h_port.to_string()
 }
@@ -1421,14 +1421,14 @@ fn read_git_repo_identity_from_dot_git(dot_git: &Path) -> Option<(String, String
             section = line[1..line.len() - 1].trim().to_ascii_lowercase();
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("url") {
-                let url = v.trim().trim_matches('"').to_string();
-                if section == "remote \"upstream\"" && upstream_url.is_none() {
-                    upstream_url = Some(url);
-                } else if section == "remote \"origin\"" && origin_url.is_none() {
-                    origin_url = Some(url);
-                }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            let url = v.trim().trim_matches('"').to_string();
+            if section == "remote \"upstream\"" && upstream_url.is_none() {
+                upstream_url = Some(url);
+            } else if section == "remote \"origin\"" && origin_url.is_none() {
+                origin_url = Some(url);
             }
         }
     }
@@ -1824,10 +1824,10 @@ pub fn prepare_thread_workspace(
                         let r = line.trim();
                         if let Some(l) = r.strip_prefix("refs/heads/") {
                             local_refs.insert(l.to_string());
-                        } else if let Some(rem) = r.strip_prefix("refs/remotes/") {
-                            if !rem.ends_with("/HEAD") {
-                                remote_refs.insert(rem.to_string());
-                            }
+                        } else if let Some(rem) = r.strip_prefix("refs/remotes/")
+                            && !rem.ends_with("/HEAD")
+                        {
+                            remote_refs.insert(rem.to_string());
                         }
                     }
                 }
@@ -2332,10 +2332,9 @@ pub fn is_square_like_favicon(bytes: &[u8], ext: &str) -> bool {
         if let (Some(w_raw), Some(h_raw)) = (
             extract_svg_attr(tag, "width"),
             extract_svg_attr(tag, "height"),
-        ) {
-            if let (Some(w), Some(h)) = (parse_svg_len(&w_raw), parse_svg_len(&h_raw)) {
-                return is_square_like_ratio(w, h);
-            }
+        ) && let (Some(w), Some(h)) = (parse_svg_len(&w_raw), parse_svg_len(&h_raw))
+        {
+            return is_square_like_ratio(w, h);
         }
         return true;
     }
@@ -2463,14 +2462,12 @@ fn decode_percent_uri_bytes(raw: &str) -> Vec<u8> {
             && i + 2 < bytes.len()
             && bytes[i + 1].is_ascii_hexdigit()
             && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
         {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -3137,11 +3134,11 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> std::io::Result<
         }
     }
     for hc in html_cands {
-        if let HtmlIconCandidate::InlineSvg(svg_bytes) = hc {
-            if let Some(cached) = try_cache_bytes(svg_bytes, "svg") {
-                span.record("found", true);
-                return cached;
-            }
+        if let HtmlIconCandidate::InlineSvg(svg_bytes) = hc
+            && let Some(cached) = try_cache_bytes(svg_bytes, "svg")
+        {
+            span.record("found", true);
+            return cached;
         }
     }
     span.record("found", false);

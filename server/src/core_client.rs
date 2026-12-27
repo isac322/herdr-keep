@@ -830,22 +830,22 @@ impl CoreClient {
                     false,
                 ),
             };
-            if let Some(expected) = expected_core_id {
+            if let Some(expected) = expected_core_id
+                && conn.core_id() != Some(expected)
+            {
+                if was_cached {
+                    drop(conn);
+                    conn = RpcConn::connect(&self.sock_path)
+                        .await
+                        .map_err(ScopedCallError::Transport)?;
+                }
                 if conn.core_id() != Some(expected) {
-                    if was_cached {
-                        drop(conn);
-                        conn = RpcConn::connect(&self.sock_path)
-                            .await
-                            .map_err(ScopedCallError::Transport)?;
-                    }
-                    if conn.core_id() != Some(expected) {
-                        let actual = conn.core_id().map(str::to_string);
-                        *guard = Some(conn);
-                        return Err(ScopedCallError::CoreMismatch {
-                            expected: expected.to_string(),
-                            actual,
-                        });
-                    }
+                    let actual = conn.core_id().map(str::to_string);
+                    *guard = Some(conn);
+                    return Err(ScopedCallError::CoreMismatch {
+                        expected: expected.to_string(),
+                        actual,
+                    });
                 }
             }
             let conn_cid = conn.core_id().map(str::to_string);
@@ -870,14 +870,14 @@ impl CoreClient {
                         .await
                         .map_err(ScopedCallError::Transport)?;
                     let fresh_cid = fresh.core_id().map(str::to_string);
-                    if let Some(expected) = expected_core_id {
-                        if fresh_cid.as_deref() != Some(expected) {
-                            *guard = Some(fresh);
-                            return Err(ScopedCallError::CoreMismatch {
-                                expected: expected.to_string(),
-                                actual: fresh_cid,
-                            });
-                        }
+                    if let Some(expected) = expected_core_id
+                        && fresh_cid.as_deref() != Some(expected)
+                    {
+                        *guard = Some(fresh);
+                        return Err(ScopedCallError::CoreMismatch {
+                            expected: expected.to_string(),
+                            actual: fresh_cid,
+                        });
                     }
                     match fresh.call(method, params).await {
                         Ok(val) => {
@@ -1034,12 +1034,11 @@ impl CoreClient {
                             tracing::warn!(%err, "refresh_all doc.get failed; keeping previous doc state");
                         }
                     }
-                    if let Some(ref machines) = machines_opt {
-                        if snap.machines != *machines {
+                    if let Some(ref machines) = machines_opt
+                        && snap.machines != *machines {
                             snap.machines = machines.clone();
                             machines_changed = Some(machines.clone());
                         }
-                    }
                     applied_meta_and_doc = true;
                 }
 
@@ -1377,26 +1376,25 @@ impl CoreClient {
                     if let Ok(Some((actual_val, actual_ver))) = self
                         .doc_get_raw_for_core("herdr-app", expected_core_id)
                         .await
+                        && actual_ver > version
                     {
-                        if actual_ver > version {
-                            if actual_val == val {
-                                {
-                                    let mut guard = self.snapshot.write().await;
-                                    let _ = apply_doc_value_to_snapshot(
-                                        Arc::make_mut(&mut *guard),
-                                        &actual_val,
-                                        Some(actual_ver),
-                                        true,
-                                    );
-                                }
-                                self.send_update(CoreUpdate::DocChanged);
-                                self.send_update(CoreUpdate::DocWriteCompleted {
-                                    version: actual_ver,
-                                });
-                                return Ok(res);
+                        if actual_val == val {
+                            {
+                                let mut guard = self.snapshot.write().await;
+                                let _ = apply_doc_value_to_snapshot(
+                                    Arc::make_mut(&mut *guard),
+                                    &actual_val,
+                                    Some(actual_ver),
+                                    true,
+                                );
                             }
-                            return Err(DocUpdateError::Definitive(msg));
+                            self.send_update(CoreUpdate::DocChanged);
+                            self.send_update(CoreUpdate::DocWriteCompleted {
+                                version: actual_ver,
+                            });
+                            return Ok(res);
                         }
+                        return Err(DocUpdateError::Definitive(msg));
                     }
                     return Err(DocUpdateError::Uncertain {
                         pre_write_version: version,
@@ -1424,20 +1422,20 @@ impl CoreClient {
         expected_core_id: Option<&str>,
     ) -> Result<(String, Option<String>), String> {
         let mut params = serde_json::Map::new();
-        if let Some(ref argv) = opts.argv {
-            if !argv.is_empty() {
-                params.insert("argv".into(), json!(argv));
-            }
+        if let Some(ref argv) = opts.argv
+            && !argv.is_empty()
+        {
+            params.insert("argv".into(), json!(argv));
         }
-        if let Some(ref line) = opts.line {
-            if !line.trim().is_empty() {
-                params.insert("line".into(), json!(line));
-            }
+        if let Some(ref line) = opts.line
+            && !line.trim().is_empty()
+        {
+            params.insert("line".into(), json!(line));
         }
-        if let Some(ref cwd) = opts.cwd {
-            if !cwd.trim().is_empty() {
-                params.insert("cwd".into(), json!(cwd));
-            }
+        if let Some(ref cwd) = opts.cwd
+            && !cwd.trim().is_empty()
+        {
+            params.insert("cwd".into(), json!(cwd));
         }
         params.insert("keep".into(), json!(opts.keep));
         params.insert("rm".into(), json!(opts.rm));
@@ -1453,10 +1451,10 @@ impl CoreClient {
         if !opts.labels.is_empty() {
             params.insert("labels".into(), json!(opts.labels));
         }
-        if let Some(ref name) = opts.name {
-            if !name.trim().is_empty() {
-                params.insert("name".into(), json!(name));
-            }
+        if let Some(ref name) = opts.name
+            && !name.trim().is_empty()
+        {
+            params.insert("name".into(), json!(name));
         }
 
         let (conn_cid, res) = self
@@ -2061,16 +2059,15 @@ async fn run_terminal_subscription(
     } else if let Ok(terms_res) = client
         .call_rpc("terminal.list", json!({ "all": false }))
         .await
+        && let Some(arr) = terms_res.get("terminals").and_then(|v| v.as_array())
     {
-        if let Some(arr) = terms_res.get("terminals").and_then(|v| v.as_array()) {
-            let mut term_map = BTreeMap::new();
-            for item in arr {
-                if let Some(t) = parse_terminal(item) {
-                    term_map.insert(t.address.clone(), t);
-                }
+        let mut term_map = BTreeMap::new();
+        for item in arr {
+            if let Some(t) = parse_terminal(item) {
+                term_map.insert(t.address.clone(), t);
             }
-            parsed_terminals = Some(term_map);
         }
+        parsed_terminals = Some(term_map);
     }
 
     let machines_opt = match client.call_rpc("machine.list", json!({})).await {
@@ -2124,11 +2121,11 @@ async fn run_terminal_subscription(
         } else {
             need_initial_terminal_sync = true;
         }
-        if let Some(machines) = machines_opt {
-            if snap.machines != machines {
-                snap.machines = machines.clone();
-                machines_changed = Some(machines);
-            }
+        if let Some(machines) = machines_opt
+            && snap.machines != machines
+        {
+            snap.machines = machines.clone();
+            machines_changed = Some(machines);
         }
     }
     *backoff_ms = 500;
@@ -2170,12 +2167,11 @@ async fn run_terminal_subscription(
             for (addr, expected_rev) in fetch_reqs {
                 if let Ok(tval) = bg_client.get_terminal(&addr).await {
                     let raw = tval.get("terminal").unwrap_or(&tval);
-                    if let Some(t) = parse_terminal(raw) {
-                        if apply_fetched_terminal_if_current(&bg_client, &addr, t, expected_rev)
+                    if let Some(t) = parse_terminal(raw)
+                        && apply_fetched_terminal_if_current(&bg_client, &addr, t, expected_rev)
                             .await
-                        {
-                            bg_client.send_update(CoreUpdate::TerminalChanged { address: addr });
-                        }
+                    {
+                        bg_client.send_update(CoreUpdate::TerminalChanged { address: addr });
                     }
                 }
             }
@@ -2614,17 +2610,18 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                         client.bump_terminal_rev(&addr);
                         None
                     } else {
-                        if kind != "created" && kind != "restarted" {
-                            if let Some(prev) = snap.terminals.get(&addr) {
-                                t.ever_reported |= prev.ever_reported;
-                                carry_status_since(&mut t, prev);
-                                if t.term_state == "finished" {
-                                    t.agent_at_exit |= if prev.term_state == "finished" {
-                                        prev.agent_at_exit && t.finished_ms == prev.finished_ms
-                                    } else {
-                                        terminal_has_agent_identity(prev)
-                                    };
-                                }
+                        if kind != "created"
+                            && kind != "restarted"
+                            && let Some(prev) = snap.terminals.get(&addr)
+                        {
+                            t.ever_reported |= prev.ever_reported;
+                            carry_status_since(&mut t, prev);
+                            if t.term_state == "finished" {
+                                t.agent_at_exit |= if prev.term_state == "finished" {
+                                    prev.agent_at_exit && t.finished_ms == prev.finished_ms
+                                } else {
+                                    terminal_has_agent_identity(prev)
+                                };
                             }
                         }
                         let cmp = if kind == "title" {
@@ -2758,48 +2755,49 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                         entry.app.clear();
                         entry.agent = entry.program.clone();
                     }
-                } else if kind == "turn" && payload.get("status").is_none() {
-                    if let Some(st) = payload.get("state").and_then(|v| v.as_str()) {
-                        let explicit_kind = payload.get("kind").and_then(|v| v.as_str());
-                        let is_blocked_state = st.trim().eq_ignore_ascii_case("blocked");
-                        let already_blocked = is_blocked_status(&prev_status);
-                        // herdr-core emits a `status` event (e.g. `state=blocked, kind=question, msg=...`)
-                        // followed immediately by a `turn` event (`state=blocked, turn=N`) that omits `kind`/`msg`.
-                        // Preserve existing blocked sub-metadata when `turn` stays in the blocked family without
-                        // an explicit `kind` field; clear it on state transitions or when `kind` is explicit.
-                        let preserve_blocked_meta =
-                            is_blocked_state && already_blocked && explicit_kind.is_none();
-                        if let Some(k) = explicit_kind {
-                            entry.status_kind = k.to_string();
-                        } else if !preserve_blocked_meta {
-                            entry.status_kind.clear();
+                } else if kind == "turn"
+                    && payload.get("status").is_none()
+                    && let Some(st) = payload.get("state").and_then(|v| v.as_str())
+                {
+                    let explicit_kind = payload.get("kind").and_then(|v| v.as_str());
+                    let is_blocked_state = st.trim().eq_ignore_ascii_case("blocked");
+                    let already_blocked = is_blocked_status(&prev_status);
+                    // herdr-core emits a `status` event (e.g. `state=blocked, kind=question, msg=...`)
+                    // followed immediately by a `turn` event (`state=blocked, turn=N`) that omits `kind`/`msg`.
+                    // Preserve existing blocked sub-metadata when `turn` stays in the blocked family without
+                    // an explicit `kind` field; clear it on state transitions or when `kind` is explicit.
+                    let preserve_blocked_meta =
+                        is_blocked_state && already_blocked && explicit_kind.is_none();
+                    if let Some(k) = explicit_kind {
+                        entry.status_kind = k.to_string();
+                    } else if !preserve_blocked_meta {
+                        entry.status_kind.clear();
+                    }
+                    if let Some(msg_v) = payload.get("msg") {
+                        entry.status_msg = msg_v
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    } else if !preserve_blocked_meta {
+                        entry.status_msg = None;
+                    }
+                    if let Some(prog_v) = payload.get("progress") {
+                        entry.status_progress =
+                            prog_v.as_u64().and_then(|n| u8::try_from(n.min(100)).ok());
+                    } else if !preserve_blocked_meta {
+                        entry.status_progress = None;
+                    }
+                    let norm = normalize_core_status(st, &entry.status_kind);
+                    entry.status = norm;
+                    entry.has_live_agent_status = entry.status != "idle";
+                    if entry.status == "working" {
+                        if prev_status != "working" || entry.working_since.is_none() {
+                            entry.working_since =
+                                status_ms.or_else(|| Some(crate::store::now_ms()));
                         }
-                        if let Some(msg_v) = payload.get("msg") {
-                            entry.status_msg = msg_v
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                        } else if !preserve_blocked_meta {
-                            entry.status_msg = None;
-                        }
-                        if let Some(prog_v) = payload.get("progress") {
-                            entry.status_progress =
-                                prog_v.as_u64().and_then(|n| u8::try_from(n.min(100)).ok());
-                        } else if !preserve_blocked_meta {
-                            entry.status_progress = None;
-                        }
-                        let norm = normalize_core_status(st, &entry.status_kind);
-                        entry.status = norm;
-                        entry.has_live_agent_status = entry.status != "idle";
-                        if entry.status == "working" {
-                            if prev_status != "working" || entry.working_since.is_none() {
-                                entry.working_since =
-                                    status_ms.or_else(|| Some(crate::store::now_ms()));
-                            }
-                        } else {
-                            entry.working_since = None;
-                        }
+                    } else {
+                        entry.working_since = None;
                     }
                 }
 
@@ -2856,10 +2854,10 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                 if let Some(title) = payload.get("title").and_then(|v| v.as_str()) {
                     entry.title = title.to_string();
                 }
-                if kind != "foreground" {
-                    if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
-                        entry.name = name.trim().to_string();
-                    }
+                if kind != "foreground"
+                    && let Some(name) = payload.get("name").and_then(|v| v.as_str())
+                {
+                    entry.name = name.trim().to_string();
                 }
                 if let Some(p_val) = payload.get("parent") {
                     entry.parent = p_val
@@ -2907,10 +2905,10 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                             entry.agent = entry.program.clone();
                         }
                     }
-                    if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str()) {
-                        if !cwd.is_empty() {
-                            entry.cwd = cwd.to_string();
-                        }
+                    if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str())
+                        && !cwd.is_empty()
+                    {
+                        entry.cwd = cwd.to_string();
                     }
                     if let Some(arr) = payload.get("argv").and_then(|v| v.as_array()) {
                         entry.fg_argv = arr
@@ -3038,14 +3036,12 @@ fn apply_doc_value_to_snapshot(
     new_version: Option<u64>,
     force_equal_version: bool,
 ) -> bool {
-    if let Some(nv) = new_version {
-        if snap.doc_loaded {
-            if let Some(cv) = snap.doc_version {
-                if nv < cv || (nv == cv && !force_equal_version) {
-                    return false;
-                }
-            }
-        }
+    if let Some(nv) = new_version
+        && snap.doc_loaded
+        && let Some(cv) = snap.doc_version
+        && (nv < cv || (nv == cv && !force_equal_version))
+    {
+        return false;
     }
     let (spaces, panes) = parse_herdr_app_doc(doc_val);
     snap.spaces = spaces;
@@ -3082,14 +3078,14 @@ async fn run_doc_subscription(
             let applied = {
                 let mut guard = client.snapshot.write().await;
                 let snap = Arc::make_mut(&mut *guard);
-                if let Some(ref cid) = conn_core_id {
-                    if snap.core_id.as_deref() != Some(cid.as_str()) {
-                        snap.doc_loaded = false;
-                        snap.doc_version = None;
-                        snap.raw_doc = None;
-                        snap.terminals_loaded = false;
-                        snap.core_id = Some(cid.clone());
-                    }
+                if let Some(ref cid) = conn_core_id
+                    && snap.core_id.as_deref() != Some(cid.as_str())
+                {
+                    snap.doc_loaded = false;
+                    snap.doc_version = None;
+                    snap.raw_doc = None;
+                    snap.terminals_loaded = false;
+                    snap.core_id = Some(cid.clone());
                 }
                 apply_doc_value_to_snapshot(snap, &val, Some(ver), true)
             };
@@ -3101,12 +3097,12 @@ async fn run_doc_subscription(
             let changed = {
                 let mut guard = client.snapshot.write().await;
                 let snap = Arc::make_mut(&mut *guard);
-                if let Some(ref cid) = conn_core_id {
-                    if snap.core_id.as_deref() != Some(cid.as_str()) {
-                        snap.doc_version = None;
-                        snap.terminals_loaded = false;
-                        snap.core_id = Some(cid.clone());
-                    }
+                if let Some(ref cid) = conn_core_id
+                    && snap.core_id.as_deref() != Some(cid.as_str())
+                {
+                    snap.doc_version = None;
+                    snap.terminals_loaded = false;
+                    snap.core_id = Some(cid.clone());
                 }
                 let had_content =
                     !snap.spaces.is_empty() || !snap.panes.is_empty() || !snap.doc_loaded;
@@ -3176,8 +3172,8 @@ async fn run_doc_subscription(
                     let _ = doc_bg_tx.try_send(());
                     continue;
                 }
-                if method == "event" {
-                    if let Some(params) = parsed.get("params") {
+                if method == "event"
+                    && let Some(params) = parsed.get("params") {
                         let remote_machine = params
                             .get("machine")
                             .and_then(|v| v.as_str())
@@ -3221,7 +3217,6 @@ async fn run_doc_subscription(
                             }
                         }
                     }
-                }
             }
         }
     }
@@ -3435,12 +3430,12 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
     if is_killed && term.status == "failed" {
         term.status = "idle".to_string();
     }
-    if let Some(rep) = explicit_reported {
-        if !(rep && status_is_null) {
-            term.reported = rep;
-            if !rep && term.status == "idle" {
-                term.has_live_agent_status = false;
-            }
+    if let Some(rep) = explicit_reported
+        && !(rep && status_is_null)
+    {
+        term.reported = rep;
+        if !rep && term.status == "idle" {
+            term.has_live_agent_status = false;
         }
     }
     if term.term_state == "finished" {

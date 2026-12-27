@@ -39,12 +39,11 @@ struct SlotGuard {
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.registry.lock() {
-            if let Some((cur_id, _)) = map.get(&self.slot) {
-                if *cur_id == self.conn_id {
-                    map.remove(&self.slot);
-                }
-            }
+        if let Ok(mut map) = self.registry.lock()
+            && let Some((cur_id, _)) = map.get(&self.slot)
+            && *cur_id == self.conn_id
+        {
+            map.remove(&self.slot);
         }
     }
 }
@@ -197,13 +196,12 @@ fn push_coalesced_staged(
     env: Arc<BroadcastEnvelope>,
     local_cid: &str,
 ) {
-    if let Some(key) = event_coalesce_key(&env.event) {
-        if let Some(pos) = staged
+    if let Some(key) = event_coalesce_key(&env.event)
+        && let Some(pos) = staged
             .iter()
             .position(|prev| event_coalesce_key(&prev.event) == Some(key))
-        {
-            staged.remove(pos);
-        }
+    {
+        staged.remove(pos);
     }
     if staged.len() >= 512 {
         staged.clear();
@@ -294,61 +292,57 @@ fn fill_coalesced_batch(
             && ev_reads < MAX_EV_DRAIN_PER_PASS
             && batch.len() < max_frames
             && batch_bytes < MAX_BATCH_BYTES
+            && let Some(rx) = ev_rx.as_deref_mut()
         {
-            if let Some(rx) = ev_rx.as_deref_mut() {
-                while ev_reads < MAX_EV_DRAIN_PER_PASS {
-                    ev_reads += 1;
-                    match rx.try_recv() {
-                        Ok(env) if !should_deliver_event(schema_version, &env.event) => continue,
-                        Ok(env)
-                            if local_cid_filter.is_some_and(|cid| env.event.core_id() != cid) =>
-                        {
-                            continue;
-                        }
-                        Ok(env) => {
-                            let approx = approx_event_bytes(&env.event);
-                            if let Some(key) = event_coalesce_key(&env.event) {
-                                if let Some(prev_idx) = batch.iter().position(|f| match f {
-                                    OutFrame::Event(prev) => {
-                                        event_coalesce_key(&prev.event) == Some(key)
-                                    }
-                                    _ => false,
-                                }) {
-                                    if let OutFrame::Event(prev_env) = batch.remove(prev_idx) {
-                                        let prev_bytes = approx_event_bytes(&prev_env.event);
-                                        batch_bytes = batch_bytes.saturating_sub(prev_bytes);
-                                    }
+            while ev_reads < MAX_EV_DRAIN_PER_PASS {
+                ev_reads += 1;
+                match rx.try_recv() {
+                    Ok(env) if !should_deliver_event(schema_version, &env.event) => continue,
+                    Ok(env) if local_cid_filter.is_some_and(|cid| env.event.core_id() != cid) => {
+                        continue;
+                    }
+                    Ok(env) => {
+                        let approx = approx_event_bytes(&env.event);
+                        if let Some(key) = event_coalesce_key(&env.event)
+                            && let Some(prev_idx) = batch.iter().position(|f| match f {
+                                OutFrame::Event(prev) => {
+                                    event_coalesce_key(&prev.event) == Some(key)
                                 }
-                            }
-                            batch_bytes = batch_bytes.saturating_add(approx);
-                            batch.push(OutFrame::Event(env));
-                            progressed = true;
-                            break;
+                                _ => false,
+                            })
+                            && let OutFrame::Event(prev_env) = batch.remove(prev_idx)
+                        {
+                            let prev_bytes = approx_event_bytes(&prev_env.event);
+                            batch_bytes = batch_bytes.saturating_sub(prev_bytes);
                         }
-                        Err(broadcast::error::TryRecvError::Empty) => break,
-                        Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                            if lagged_span_name == "ws.broadcast_lagged" {
-                                tracing::info_span!("ws.broadcast_lagged", lagged = n as i64)
-                                    .in_scope(|| {});
-                            } else if lagged_span_name == "tcp.broadcast_lagged" {
-                                tracing::info_span!("tcp.broadcast_lagged", lagged = n as i64)
-                                    .in_scope(|| {});
-                            } else {
-                                tracing::info_span!("unix.broadcast_lagged", lagged = n as i64)
-                                    .in_scope(|| {});
-                            }
-                            let rst =
-                                Arc::new(BroadcastEnvelope::new(DomainEvent::SyncResetRequired {
-                                    core_id: local_cid.to_string(),
-                                    reason: format!("broadcast_lagged:{n}"),
-                                }));
-                            batch.push(OutFrame::Event(rst));
-                            return;
+                        batch_bytes = batch_bytes.saturating_add(approx);
+                        batch.push(OutFrame::Event(env));
+                        progressed = true;
+                        break;
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                        if lagged_span_name == "ws.broadcast_lagged" {
+                            tracing::info_span!("ws.broadcast_lagged", lagged = n as i64)
+                                .in_scope(|| {});
+                        } else if lagged_span_name == "tcp.broadcast_lagged" {
+                            tracing::info_span!("tcp.broadcast_lagged", lagged = n as i64)
+                                .in_scope(|| {});
+                        } else {
+                            tracing::info_span!("unix.broadcast_lagged", lagged = n as i64)
+                                .in_scope(|| {});
                         }
-                        Err(broadcast::error::TryRecvError::Closed) => {
-                            *ev_closed = true;
-                            break;
-                        }
+                        let rst =
+                            Arc::new(BroadcastEnvelope::new(DomainEvent::SyncResetRequired {
+                                core_id: local_cid.to_string(),
+                                reason: format!("broadcast_lagged:{n}"),
+                            }));
+                        batch.push(OutFrame::Event(rst));
+                        return;
+                    }
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        *ev_closed = true;
+                        break;
                     }
                 }
             }
@@ -443,10 +437,10 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
         "schema_range": { "min": range.min, "max": range.max },
     });
     #[cfg(any(debug_assertions, feature = "ui-bridge"))]
-    if hub.ui_bridge.is_enabled() {
-        if let Some(obj) = ws_meta.as_object_mut() {
-            obj.insert("ui_bridge".to_string(), json!(true));
-        }
+    if hub.ui_bridge.is_enabled()
+        && let Some(obj) = ws_meta.as_object_mut()
+    {
+        obj.insert("ui_bridge".to_string(), json!(true));
     }
     // Write ws.json + pid BEFORE binding daemon.sock so any client observing daemon.sock
     // ready can immediately read ws.json without an ENOENT race.
@@ -2160,18 +2154,18 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         _ => return,
     };
 
-    if let Ok(Value::Object(ref obj)) = serde_json::from_str::<Value>(first_line.trim()) {
-        if obj.get("type").and_then(|x| x.as_str()) == Some("daemon_shutdown") {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                let _ = write_half
-                    .write_all(b"{\"type\":\"daemon_shutdown_ack\",\"ok\":true}\n")
-                    .await;
-                let _ = write_half.flush().await;
-            })
-            .await;
-            hub.shutdown();
-            return;
-        }
+    if let Ok(Value::Object(ref obj)) = serde_json::from_str::<Value>(first_line.trim())
+        && obj.get("type").and_then(|x| x.as_str()) == Some("daemon_shutdown")
+    {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let _ = write_half
+                .write_all(b"{\"type\":\"daemon_shutdown_ack\",\"ok\":true}\n")
+                .await;
+            let _ = write_half.flush().await;
+        })
+        .await;
+        hub.shutdown();
+        return;
     }
 
     let local_transport = if cfg!(windows) { "named_pipe" } else { "unix" };

@@ -226,10 +226,10 @@ fn spaces_metadata_compatible(winner: &Value, candidate: &Value) -> bool {
         .get("folder")
         .and_then(|v| v.as_str())
         .and_then(canonical_folder_key);
-    if let (Some(wf), Some(cf)) = (&w_folder, &c_folder) {
-        if wf != cf {
-            return false;
-        }
+    if let (Some(wf), Some(cf)) = (&w_folder, &c_folder)
+        && wf != cf
+    {
+        return false;
     }
 
     true
@@ -595,10 +595,10 @@ pub fn canonicalize_herdr_app_doc(val: &mut Value) -> CanonicalizeReport {
                         .to_string();
                     keep_flags[si] = false;
                     report.pruned_space_ids.push(sid.clone());
-                    if let Some(target_sid) = space_winner_hint.get(&si) {
-                        if target_sid != &sid {
-                            removed_space_ids.insert(sid, target_sid.clone());
-                        }
+                    if let Some(target_sid) = space_winner_hint.get(&si)
+                        && target_sid != &sid
+                    {
+                        removed_space_ids.insert(sid, target_sid.clone());
                     }
                 }
             }
@@ -749,12 +749,11 @@ fn reconcile_focus_and_recent(
     }
 
     for key in ["focused_tab", "focusedTab"] {
-        if let Some(cur) = val.get(key).and_then(|v| v.as_str()).map(str::to_string) {
-            if !surviving_tabs.contains_key(&cur) {
-                if let Some((_, new_tid)) = tab_remap.get(&cur) {
-                    val[key] = json!(new_tid);
-                }
-            }
+        if let Some(cur) = val.get(key).and_then(|v| v.as_str()).map(str::to_string)
+            && !surviving_tabs.contains_key(&cur)
+            && let Some((_, new_tid)) = tab_remap.get(&cur)
+        {
+            val[key] = json!(new_tid);
         }
     }
 
@@ -770,23 +769,21 @@ fn reconcile_focus_and_recent(
 
     for key in ["focused_space", "focusedSpace"] {
         if let Some(cur) = val.get(key).and_then(|v| v.as_str()).map(str::to_string) {
-            if let Some(ft) = &focused_tab_now {
-                if let Some(sp_for_ft) = surviving_tabs.get(ft) {
-                    if !surviving_spaces.contains(&cur)
-                        || (focused_tab_relocated && sp_for_ft != &cur)
-                        || (removed_space_ids.contains_key(&cur) && sp_for_ft != &cur)
-                    {
-                        val[key] = json!(sp_for_ft);
-                        continue;
-                    }
-                }
+            if let Some(ft) = &focused_tab_now
+                && let Some(sp_for_ft) = surviving_tabs.get(ft)
+                && (!surviving_spaces.contains(&cur)
+                    || (focused_tab_relocated && sp_for_ft != &cur)
+                    || (removed_space_ids.contains_key(&cur) && sp_for_ft != &cur))
+            {
+                val[key] = json!(sp_for_ft);
+                continue;
             }
             if !surviving_spaces.contains(&cur) {
-                if let Some(new_sid) = removed_space_ids.get(&cur) {
-                    if surviving_spaces.contains(new_sid) {
-                        val[key] = json!(new_sid);
-                        continue;
-                    }
+                if let Some(new_sid) = removed_space_ids.get(&cur)
+                    && surviving_spaces.contains(new_sid)
+                {
+                    val[key] = json!(new_sid);
+                    continue;
                 }
                 if let Some(first_sp) = surviving_spaces.iter().next() {
                     val[key] = json!(first_sp);
@@ -800,39 +797,36 @@ fn reconcile_focus_and_recent(
     if let Some(recent) = val.get_mut("recent").and_then(|v| v.as_array_mut()) {
         for item in recent.iter_mut() {
             if let Some(s) = item.as_str().map(str::to_string) {
-                if !surviving_tabs.contains_key(&s) {
-                    if let Some((_, new_tid)) = tab_remap.get(&s) {
-                        *item = json!(new_tid);
-                    }
+                if !surviving_tabs.contains_key(&s)
+                    && let Some((_, new_tid)) = tab_remap.get(&s)
+                {
+                    *item = json!(new_tid);
                 }
             } else if let Some(obj) = item.as_object_mut() {
-                if let Some(t) = obj.get("tab").and_then(|v| v.as_str()).map(str::to_string) {
-                    if !surviving_tabs.contains_key(&t) {
-                        if let Some((new_sid, new_tid)) = tab_remap.get(&t) {
-                            obj.insert("tab".into(), json!(new_tid));
-                            if obj.contains_key("space") {
-                                obj.insert("space".into(), json!(new_sid));
-                            }
-                        }
+                if let Some(t) = obj.get("tab").and_then(|v| v.as_str()).map(str::to_string)
+                    && !surviving_tabs.contains_key(&t)
+                    && let Some((new_sid, new_tid)) = tab_remap.get(&t)
+                {
+                    obj.insert("tab".into(), json!(new_tid));
+                    if obj.contains_key("space") {
+                        obj.insert("space".into(), json!(new_sid));
                     }
                 }
-                if let Some(t) = obj.get("tab").and_then(|v| v.as_str()).map(str::to_string) {
-                    if let Some(win_sp) = relocated_tab_ids.get(&t) {
-                        if obj.contains_key("space") && surviving_spaces.contains(win_sp) {
-                            obj.insert("space".into(), json!(win_sp));
-                        }
-                    }
+                if let Some(t) = obj.get("tab").and_then(|v| v.as_str()).map(str::to_string)
+                    && let Some(win_sp) = relocated_tab_ids.get(&t)
+                    && obj.contains_key("space")
+                    && surviving_spaces.contains(win_sp)
+                {
+                    obj.insert("space".into(), json!(win_sp));
                 }
                 if let Some(s) = obj
                     .get("space")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
+                    && !surviving_spaces.contains(&s)
+                    && let Some(new_sid) = removed_space_ids.get(&s)
                 {
-                    if !surviving_spaces.contains(&s) {
-                        if let Some(new_sid) = removed_space_ids.get(&s) {
-                            obj.insert("space".into(), json!(new_sid));
-                        }
-                    }
+                    obj.insert("space".into(), json!(new_sid));
                 }
             }
         }
@@ -859,12 +853,12 @@ fn reconcile_focus_and_recent(
         let sp_needs_norm = active_sp_indices.len() > 1
             || (focused_tab_relocated && focused_sp_idx.is_some())
             || (!removed_space_ids.is_empty() && focused_sp_idx.is_some());
-        if sp_needs_norm {
-            if let Some(keep_sp) = focused_sp_idx.or_else(|| active_sp_indices.first().copied()) {
-                for (i, sp) in spaces.iter_mut().enumerate() {
-                    if sp.get("active").is_some() || i == keep_sp {
-                        sp["active"] = json!(i == keep_sp);
-                    }
+        if sp_needs_norm
+            && let Some(keep_sp) = focused_sp_idx.or_else(|| active_sp_indices.first().copied())
+        {
+            for (i, sp) in spaces.iter_mut().enumerate() {
+                if sp.get("active").is_some() || i == keep_sp {
+                    sp["active"] = json!(i == keep_sp);
                 }
             }
         }
@@ -889,14 +883,13 @@ fn reconcile_focus_and_recent(
                     || (focused_tab_relocated
                         && focused_space_now.as_deref() == Some(sp_id_here.as_str())
                         && focused_tb_idx.is_some());
-                if tb_needs_norm {
-                    if let Some(keep_tb) =
+                if tb_needs_norm
+                    && let Some(keep_tb) =
                         focused_tb_idx.or_else(|| active_tb_indices.first().copied())
-                    {
-                        for (i, tb) in tabs.iter_mut().enumerate() {
-                            if tb.get("active").is_some() || i == keep_tb {
-                                tb["active"] = json!(i == keep_tb);
-                            }
+                {
+                    for (i, tb) in tabs.iter_mut().enumerate() {
+                        if tb.get("active").is_some() || i == keep_tb {
+                            tb["active"] = json!(i == keep_tb);
                         }
                     }
                 }
@@ -970,12 +963,12 @@ pub fn project_runtime_doc(val: &Value) -> RuntimeDocProjection {
     let mut raw_to_parsed_tab: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
     let mut parsed_tb_counters: BTreeMap<usize, usize> = BTreeMap::new();
     for t in &analysis.tabs {
-        if let Some(&p_si) = raw_to_parsed_space.get(&t.space_idx) {
-            if !t.tab_id_raw.is_empty() {
-                let p_ti = parsed_tb_counters.entry(t.space_idx).or_insert(0);
-                raw_to_parsed_tab.insert((t.space_idx, t.tab_idx), (p_si, *p_ti));
-                *p_ti += 1;
-            }
+        if let Some(&p_si) = raw_to_parsed_space.get(&t.space_idx)
+            && !t.tab_id_raw.is_empty()
+        {
+            let p_ti = parsed_tb_counters.entry(t.space_idx).or_insert(0);
+            raw_to_parsed_tab.insert((t.space_idx, t.tab_idx), (p_si, *p_ti));
+            *p_ti += 1;
         }
     }
 
@@ -1040,10 +1033,9 @@ pub fn project_runtime_doc(val: &Value) -> RuntimeDocProjection {
                 sp.tab_count,
                 usize::MAX - sp.space_idx,
             )
-        }) {
-            if let Some(&p_si) = raw_to_parsed_space.get(&best.space_idx) {
-                proj.winning_space_indices.insert(p_si);
-            }
+        }) && let Some(&p_si) = raw_to_parsed_space.get(&best.space_idx)
+        {
+            proj.winning_space_indices.insert(p_si);
         }
     }
 
@@ -1342,10 +1334,10 @@ pub fn attach_tab_transaction(
         new_sp.insert("name".into(), json!(space_name));
         new_sp.insert("folder".into(), json!(space_folder));
         new_sp.insert("machine".into(), Value::Null);
-        if let Some(br) = branch {
-            if !br.is_empty() {
-                new_sp.insert("branch".into(), json!(br));
-            }
+        if let Some(br) = branch
+            && !br.is_empty()
+        {
+            new_sp.insert("branch".into(), json!(br));
         }
         new_sp.insert("active".into(), json!(is_first));
         new_sp.insert("tabs".into(), json!([tab_obj]));

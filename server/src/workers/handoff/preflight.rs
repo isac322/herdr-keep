@@ -72,15 +72,15 @@ pub fn evaluate_preflight(
     }
 
     let git_root = detect_git_root(src_cwd);
-    if let Some(ref root) = git_root {
-        if let Some(git_err) = check_in_progress_git_state(root) {
-            issues.push(HandoffIssue {
-                severity: "block".into(),
-                code: "git_in_progress".into(),
-                title: "Unresolved Git merge/rebase state".into(),
-                detail: git_err,
-            });
-        }
+    if let Some(ref root) = git_root
+        && let Some(git_err) = check_in_progress_git_state(root)
+    {
+        issues.push(HandoffIssue {
+            severity: "block".into(),
+            code: "git_in_progress".into(),
+            title: "Unresolved Git merge/rebase state".into(),
+            detail: git_err,
+        });
     }
 
     let target_os = if target_machine == "local" {
@@ -90,15 +90,15 @@ pub fn evaluate_preflight(
             .and_then(|p| p.os.clone())
             .unwrap_or_else(|| "linux".into())
     };
-    if target_os == "windows" {
-        if let Some(hz) = check_windows_path_hazards(tracked_paths_sample) {
-            issues.push(HandoffIssue {
-                severity: "block".into(),
-                code: "windows_path_hazard".into(),
-                title: "Incompatible path for Windows target".into(),
-                detail: hz,
-            });
-        }
+    if target_os == "windows"
+        && let Some(hz) = check_windows_path_hazards(tracked_paths_sample)
+    {
+        issues.push(HandoffIssue {
+            severity: "block".into(),
+            code: "windows_path_hazard".into(),
+            title: "Incompatible path for Windows target".into(),
+            detail: hz,
+        });
     }
 
     let target_agents: Vec<AgentRuntimeInfo> = target_peer
@@ -235,77 +235,76 @@ pub fn evaluate_preflight(
     }
 
     // Check used MCP servers only (avoid alert fatigue for unused MCPs)
-    if !used_mcps.is_empty() {
-        if let Some(t_info) = target_agents.iter().find(|a| a.agent == target_agent) {
-            let missing: Vec<String> = used_mcps
-                .iter()
-                .filter(|m| !t_info.mcp_servers.iter().any(|tm| tm == *m))
-                .cloned()
-                .collect();
-            if !missing.is_empty() {
-                issues.push(HandoffIssue {
-                    severity: "warn".into(),
-                    code: "used_mcp_missing".into(),
-                    title: format!("Used MCP server missing: {}", missing.join(", ")),
-                    detail: format!(
-                        "This session called MCP tool(s) ({}) not configured in {} on @{}.",
-                        missing.join(", "),
-                        target_agent,
-                        target_machine
-                    ),
-                });
-            }
+    if !used_mcps.is_empty()
+        && let Some(t_info) = target_agents.iter().find(|a| a.agent == target_agent)
+    {
+        let missing: Vec<String> = used_mcps
+            .iter()
+            .filter(|m| !t_info.mcp_servers.iter().any(|tm| tm == *m))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            issues.push(HandoffIssue {
+                severity: "warn".into(),
+                code: "used_mcp_missing".into(),
+                title: format!("Used MCP server missing: {}", missing.join(", ")),
+                detail: format!(
+                    "This session called MCP tool(s) ({}) not configured in {} on @{}.",
+                    missing.join(", "),
+                    target_agent,
+                    target_machine
+                ),
+            });
         }
     }
 
     // Codex provider mismatch guard
-    if agent == "codex" && !will_fallback {
-        if let (Some(sp), Some(t_info)) = (
+    if agent == "codex"
+        && !will_fallback
+        && let (Some(sp), Some(t_info)) = (
             src_provider,
             target_agents.iter().find(|a| a.agent == "codex"),
-        ) {
-            if !t_info.providers.is_empty() && !t_info.providers.iter().any(|p| p == sp) {
-                if mode == "native_only" {
-                    issues.push(HandoffIssue {
-                        severity: "block".into(),
-                        code: "codex_provider_mismatch".into(),
-                        title: format!("Codex model_provider '{}' missing on target", sp),
-                        detail:
-                            "Cross-provider encrypted reasoning tokens will fail on native resume."
-                                .into(),
-                    });
-                } else {
-                    will_fallback = true;
-                    fallback_reason = Some(format!(
-                        "Codex model_provider '{}' differs on target → continuing via HANDOFF.md",
-                        sp
-                    ));
-                }
-            }
+        )
+        && !t_info.providers.is_empty()
+        && !t_info.providers.iter().any(|p| p == sp)
+    {
+        if mode == "native_only" {
+            issues.push(HandoffIssue {
+                severity: "block".into(),
+                code: "codex_provider_mismatch".into(),
+                title: format!("Codex model_provider '{}' missing on target", sp),
+                detail: "Cross-provider encrypted reasoning tokens will fail on native resume."
+                    .into(),
+            });
+        } else {
+            will_fallback = true;
+            fallback_reason = Some(format!(
+                "Codex model_provider '{}' differs on target → continuing via HANDOFF.md",
+                sp
+            ));
         }
     }
 
     // Linux linger warning
-    if target_os == "linux" {
-        if let Some(peer) = target_peer {
-            if peer.keeps_running_after_logout == Some(false) {
-                issues.push(HandoffIssue {
+    if target_os == "linux"
+        && let Some(peer) = target_peer
+    {
+        if peer.keeps_running_after_logout == Some(false) {
+            issues.push(HandoffIssue {
                     severity: "warn".into(),
                     code: "linux_linger_disabled".into(),
                     title: "Target user linger is disabled".into(),
                     detail: "loginctl enable-linger is off on Linux target; SSH logout may terminate background agent processes.".into(),
                 });
-            }
-            if peer.gh_authenticated == Some(false) {
-                issues.push(HandoffIssue {
-                    severity: "info".into(),
-                    code: "gh_auth_missing".into(),
-                    title: "GitHub CLI (gh) not authenticated on target".into(),
-                    detail:
-                        "PR tracking badges and auto-settle on merge will be paused on the target."
-                            .into(),
-                });
-            }
+        }
+        if peer.gh_authenticated == Some(false) {
+            issues.push(HandoffIssue {
+                severity: "info".into(),
+                code: "gh_auth_missing".into(),
+                title: "GitHub CLI (gh) not authenticated on target".into(),
+                detail: "PR tracking badges and auto-settle on merge will be paused on the target."
+                    .into(),
+            });
         }
     }
 

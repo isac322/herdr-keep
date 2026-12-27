@@ -190,16 +190,16 @@ fn is_generic_title_token(low: &str) -> bool {
     if let Some(rest) = low
         .strip_prefix("thread ")
         .or_else(|| low.strip_prefix("tab "))
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
     {
-        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-            return true;
-        }
+        return true;
     }
     for slug in ["keep-", "t3-"] {
-        if let Some(rest) = low.strip_prefix(slug) {
-            if is_worktree_slug_rest(rest) {
-                return true;
-            }
+        if let Some(rest) = low.strip_prefix(slug)
+            && is_worktree_slug_rest(rest)
+        {
+            return true;
         }
     }
     false
@@ -687,14 +687,14 @@ impl AgyConversationResolution {
 fn agy_summary_columns(conn: &Connection) -> (bool, bool) {
     let mut has_nesting_depth = false;
     let mut has_agent_name = false;
-    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(conversation_summaries)") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
-            for col in rows.flatten() {
-                if col == "nesting_depth" {
-                    has_nesting_depth = true;
-                } else if col == "agent_name" {
-                    has_agent_name = true;
-                }
+    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(conversation_summaries)")
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1))
+    {
+        for col in rows.flatten() {
+            if col == "nesting_depth" {
+                has_nesting_depth = true;
+            } else if col == "agent_name" {
+                has_agent_name = true;
             }
         }
     }
@@ -1044,12 +1044,11 @@ pub fn discover_session_filtered(
             let pid_file = home
                 .join(".claude/sessions")
                 .join(format!("{}.json", fg_pid));
-            if pid_file.is_file() {
-                if let Some(hit) =
+            if pid_file.is_file()
+                && let Some(hit) =
                     try_claude_session_file(&pid_file, &target_cwd, pdir.as_ref(), filter)
-                {
-                    sid = hit;
-                }
+            {
+                sid = hit;
             }
         }
 
@@ -1098,47 +1097,46 @@ pub fn discover_session_filtered(
                 break;
             }
             let line = read_first_line(&f);
-            if let Ok(obj) = serde_json::from_str::<Value>(&line) {
-                if let Some(payload) = obj.get("payload") {
-                    let cwd_val = payload.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-                    let id_val = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    if !cwd_val.is_empty()
-                        && !id_val.is_empty()
-                        && canonical_path(Path::new(cwd_val)) == target_cwd
-                        && passes_filter(id_val, &f, filter)
-                    {
-                        let disp = clean_display_path(&f);
-                        if let Some(started) = target_started {
-                            let line_ts = payload
-                                .get("timestamp")
-                                .or_else(|| obj.get("timestamp"))
-                                .and_then(|v| v.as_str())
-                                .and_then(parse_iso_timestamp_ms)
-                                .or_else(|| file_mtime_ms(&f));
-                            if let Some(ts) = line_ts {
-                                // Ignore sessions whose start timestamp predates launch by > 30s.
-                                if ts + 30_000 < started {
-                                    continue;
-                                }
-                                let delta = (ts - started).abs();
-                                let replace = match &best {
-                                    None => true,
-                                    Some((b_delta, b_mtime, _, _)) => {
-                                        delta < *b_delta
-                                            || (delta == *b_delta && mtime_ns > *b_mtime)
-                                    }
-                                };
-                                if replace {
-                                    best = Some((delta, mtime_ns, id_val.to_string(), disp));
-                                }
-                            } else if best.is_none() {
-                                best = Some((i64::MAX, mtime_ns, id_val.to_string(), disp));
+            if let Ok(obj) = serde_json::from_str::<Value>(&line)
+                && let Some(payload) = obj.get("payload")
+            {
+                let cwd_val = payload.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+                let id_val = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if !cwd_val.is_empty()
+                    && !id_val.is_empty()
+                    && canonical_path(Path::new(cwd_val)) == target_cwd
+                    && passes_filter(id_val, &f, filter)
+                {
+                    let disp = clean_display_path(&f);
+                    if let Some(started) = target_started {
+                        let line_ts = payload
+                            .get("timestamp")
+                            .or_else(|| obj.get("timestamp"))
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_iso_timestamp_ms)
+                            .or_else(|| file_mtime_ms(&f));
+                        if let Some(ts) = line_ts {
+                            // Ignore sessions whose start timestamp predates launch by > 30s.
+                            if ts + 30_000 < started {
+                                continue;
                             }
-                        } else {
-                            sid = id_val.to_string();
-                            sfile = disp;
-                            break;
+                            let delta = (ts - started).abs();
+                            let replace = match &best {
+                                None => true,
+                                Some((b_delta, b_mtime, _, _)) => {
+                                    delta < *b_delta || (delta == *b_delta && mtime_ns > *b_mtime)
+                                }
+                            };
+                            if replace {
+                                best = Some((delta, mtime_ns, id_val.to_string(), disp));
+                            }
+                        } else if best.is_none() {
+                            best = Some((i64::MAX, mtime_ns, id_val.to_string(), disp));
                         }
+                    } else {
+                        sid = id_val.to_string();
+                        sfile = disp;
+                        break;
                     }
                 }
             }
@@ -1205,10 +1203,10 @@ pub fn discover_session_filtered(
                     .and_then(|obj| Some(obj.get("id")?.as_str()?.trim().to_owned()))
                     .unwrap_or_default()
             };
-            if cand_sid.is_empty() {
-                if let Some(stem) = cand.file_stem().and_then(|s| s.to_str()) {
-                    cand_sid = stem.rsplit('_').next().unwrap_or(stem).to_string();
-                }
+            if cand_sid.is_empty()
+                && let Some(stem) = cand.file_stem().and_then(|s| s.to_str())
+            {
+                cand_sid = stem.rsplit('_').next().unwrap_or(stem).to_string();
             }
             if passes_filter(&cand_sid, &cand, filter) {
                 sfile = clean_display_path(&cand);
@@ -1613,22 +1611,22 @@ pub(crate) fn resolve_hook_labels_with_existing(
             }
         } else if explicit_subagent {
             return None;
-        } else if !sid.is_empty() {
-            if let Some(db) = db_opt {
-                match resolve_agy_conversation_from_db(db, &sid) {
-                    AgyConversationResolution::Root {
-                        conversation_id, ..
-                    } => {
-                        sid = conversation_id;
-                    }
-                    AgyConversationResolution::SubagentOfRoot { root_id, .. } => {
-                        sid = root_id;
-                    }
-                    AgyConversationResolution::UnresolvedSubagent => return None,
-                    AgyConversationResolution::NotFound => {
-                        if existing_sid_clean.is_some_and(|ex| ex != sid) {
-                            pending_sid = std::mem::take(&mut sid);
-                        }
+        } else if !sid.is_empty()
+            && let Some(db) = db_opt
+        {
+            match resolve_agy_conversation_from_db(db, &sid) {
+                AgyConversationResolution::Root {
+                    conversation_id, ..
+                } => {
+                    sid = conversation_id;
+                }
+                AgyConversationResolution::SubagentOfRoot { root_id, .. } => {
+                    sid = root_id;
+                }
+                AgyConversationResolution::UnresolvedSubagent => return None,
+                AgyConversationResolution::NotFound => {
+                    if existing_sid_clean.is_some_and(|ex| ex != sid) {
+                        pending_sid = std::mem::take(&mut sid);
                     }
                 }
             }

@@ -29,10 +29,10 @@ impl<K: Eq + std::hash::Hash + Clone> Drop for InflightGuard<K> {
     fn drop(&mut self) {
         let _ = self.tx.send(true);
         let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = guard.get(&self.key) {
-            if Arc::ptr_eq(cur, &self.tx) {
-                guard.remove(&self.key);
-            }
+        if let Some(cur) = guard.get(&self.key)
+            && Arc::ptr_eq(cur, &self.tx)
+        {
+            guard.remove(&self.key);
         }
     }
 }
@@ -945,15 +945,13 @@ impl GitPrWorker {
                         Duration::from_secs(6),
                     )
                     .await
-                    {
-                        if let Ok(cnt) = String::from_utf8_lossy(&ah_out.stdout)
+                        && let Ok(cnt) = String::from_utf8_lossy(&ah_out.stdout)
                             .trim()
                             .parse::<i64>()
-                        {
-                            ahead_count = cnt;
-                            ahead_known = true;
-                            break;
-                        }
+                    {
+                        ahead_count = cnt;
+                        ahead_known = true;
+                        break;
                     }
                 }
             }
@@ -1249,12 +1247,13 @@ impl GitPrWorker {
                 if changed {
                     res.git_changed += 1;
                 }
-                if gi.is_git {
-                    if let Some(ref br) = gi.branch {
-                        if !br.is_empty() && br != "main" && br != "master" {
-                            pr_pairs.insert((gi.root.clone(), br.clone()), gi.common_dir.clone());
-                        }
-                    }
+                if gi.is_git
+                    && let Some(ref br) = gi.branch
+                    && !br.is_empty()
+                    && br != "main"
+                    && br != "master"
+                {
+                    pr_pairs.insert((gi.root.clone(), br.clone()), gi.common_dir.clone());
                 }
                 res.git_records.push(gi);
             }

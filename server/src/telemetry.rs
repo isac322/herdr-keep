@@ -32,11 +32,11 @@ impl TelemetryGuard {
             let _ = provider.force_flush();
             let _ = provider.shutdown();
         };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(do_shutdown);
-                return;
-            }
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(do_shutdown);
+            return;
         }
         do_shutdown();
     }
@@ -63,16 +63,16 @@ pub struct JsonlSpanExporter {
 impl JsonlSpanExporter {
     pub fn new(path: impl AsRef<Path>) -> Result<Self, String> {
         let p = path.as_ref().to_path_buf();
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "Failed to create OTel JSONL dir {}: {}",
-                        parent.display(),
-                        e
-                    )
-                })?;
-            }
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create OTel JSONL dir {}: {}",
+                    parent.display(),
+                    e
+                )
+            })?;
         }
         let file = OpenOptions::new()
             .create(true)

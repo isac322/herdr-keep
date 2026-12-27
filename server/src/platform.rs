@@ -133,17 +133,17 @@ mod imp {
             }
         }
 
-        if !stopped_via_ipc || connect_local(sock_path).await.is_ok() {
-            if let Some(pid) = pid_opt {
-                let _ = Command::new("kill")
-                    .arg("-TERM")
-                    .arg(pid.to_string())
-                    .status();
-                for _ in 0..40 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if !sock_path.exists() {
-                        break;
-                    }
+        if (!stopped_via_ipc || connect_local(sock_path).await.is_ok())
+            && let Some(pid) = pid_opt
+        {
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .status();
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !sock_path.exists() {
+                    break;
                 }
             }
         }

@@ -431,13 +431,13 @@ pub fn apply_project_set_icon(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if let Some(ref slug) = clean_icon {
-        if !is_valid_icon_slug(slug) {
-            return Err(DomainError::InvalidInput(format!(
-                "invalid project icon slug: {}",
-                slug
-            )));
-        }
+    if let Some(ref slug) = clean_icon
+        && !is_valid_icon_slug(slug)
+    {
+        return Err(DomainError::InvalidInput(format!(
+            "invalid project icon slug: {}",
+            slug
+        )));
     }
     let mut next = prev.clone();
     next.icon = clean_icon;

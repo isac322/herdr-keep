@@ -468,14 +468,12 @@ impl StoreReadCache {
             .entry(key.to_string())
             .and_modify(|cur| *cur = (*cur).max(checked_at))
             .or_insert(checked_at);
-        if let Some(ref mut arc) = self.cached_tables {
-            if let Some(ent) = arc.git_cache.get(key) {
-                if checked_at > ent.checked_at {
-                    if let Some(m_ent) = Arc::make_mut(arc).git_cache.get_mut(key) {
-                        m_ent.checked_at = checked_at;
-                    }
-                }
-            }
+        if let Some(ref mut arc) = self.cached_tables
+            && let Some(ent) = arc.git_cache.get(key)
+            && checked_at > ent.checked_at
+            && let Some(m_ent) = Arc::make_mut(arc).git_cache.get_mut(key)
+        {
+            m_ent.checked_at = checked_at;
         }
     }
 
@@ -484,14 +482,12 @@ impl StoreReadCache {
             .entry(key.to_string())
             .and_modify(|cur| *cur = (*cur).max(checked_at))
             .or_insert(checked_at);
-        if let Some(ref mut arc) = self.cached_tables {
-            if let Some(ent) = arc.pr_cache.get(key) {
-                if checked_at > ent.checked_at {
-                    if let Some(m_ent) = Arc::make_mut(arc).pr_cache.get_mut(key) {
-                        m_ent.checked_at = checked_at;
-                    }
-                }
-            }
+        if let Some(ref mut arc) = self.cached_tables
+            && let Some(ent) = arc.pr_cache.get(key)
+            && checked_at > ent.checked_at
+            && let Some(m_ent) = Arc::make_mut(arc).pr_cache.get_mut(key)
+        {
+            m_ent.checked_at = checked_at;
         }
     }
 }
@@ -1016,12 +1012,12 @@ impl Store {
         for row_res in rows {
             let mut row = row_res?;
             row.snapshot = snap_by_tab.remove(&row.id);
-            if row.workspace_folder.is_empty() {
-                if let Some(ref snap) = row.snapshot {
-                    let cwd = snap.cwd.trim();
-                    if !cwd.is_empty() {
-                        row.workspace_folder = cwd.to_string();
-                    }
+            if row.workspace_folder.is_empty()
+                && let Some(ref snap) = row.snapshot
+            {
+                let cwd = snap.cwd.trim();
+                if !cwd.is_empty() {
+                    row.workspace_folder = cwd.to_string();
                 }
             }
             sessions.push(SessionAggregate::from_persisted_row(row));
@@ -2082,10 +2078,10 @@ impl Store {
         })?;
         for row in rows {
             let (k, vj) = row?;
-            if let Ok(v) = serde_json::from_str::<Value>(&vj) {
-                if let Some(norm) = normalize_stored_override_entry(&k, v) {
-                    map.insert(k, norm);
-                }
+            if let Ok(v) = serde_json::from_str::<Value>(&vj)
+                && let Some(norm) = normalize_stored_override_entry(&k, v)
+            {
+                map.insert(k, norm);
             }
         }
         Ok(map)
@@ -2183,20 +2179,19 @@ impl Store {
                         tombstone: true,
                     },
                 );
-            } else if let Some(raw_str) = vj {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&raw_str) {
-                    if let Some(norm) = normalize_stored_setting_entry(&k, parsed) {
-                        fleet_map.insert(k.clone(), norm.clone());
-                        entries.insert(
-                            k,
-                            FleetSettingEntry {
-                                value: Some(norm),
-                                hlc,
-                                tombstone: false,
-                            },
-                        );
-                    }
-                }
+            } else if let Some(raw_str) = vj
+                && let Ok(parsed) = serde_json::from_str::<Value>(&raw_str)
+                && let Some(norm) = normalize_stored_setting_entry(&k, parsed)
+            {
+                fleet_map.insert(k.clone(), norm.clone());
+                entries.insert(
+                    k,
+                    FleetSettingEntry {
+                        value: Some(norm),
+                        hlc,
+                        tombstone: false,
+                    },
+                );
             }
         }
         Ok((fleet_map, entries))
@@ -3166,22 +3161,21 @@ impl Store {
             tx.execute("DELETE FROM projects WHERE key = ?1", [alias_key])?;
             tx.execute("DELETE FROM deleted_projects WHERE key = ?1", [&key])?;
             Self::write_project_row_tx(&tx, &survivor)?;
-            if let Some(mut git) = Self::get_git_cache_conn(&tx, &alias.folder)? {
-                if git.canonical_cwd.as_deref() != Some(&survivor.folder) {
-                    git.canonical_cwd = Some(survivor.folder.clone());
-                    Self::write_git_cache_row(&tx, &git)?;
-                    let git_key = format!("local::{}", git.cwd);
-                    let payload = serde_json::to_value(git)?;
-                    let seq =
-                        Self::append_event_tx(&tx, "upsert_git_cache", &git_key, &payload, ts)?;
-                    emitted.push(EventLogEntry {
-                        seq,
-                        kind: "upsert_git_cache".into(),
-                        entity_id: git_key,
-                        payload,
-                        created_at: ts,
-                    });
-                }
+            if let Some(mut git) = Self::get_git_cache_conn(&tx, &alias.folder)?
+                && git.canonical_cwd.as_deref() != Some(&survivor.folder)
+            {
+                git.canonical_cwd = Some(survivor.folder.clone());
+                Self::write_git_cache_row(&tx, &git)?;
+                let git_key = format!("local::{}", git.cwd);
+                let payload = serde_json::to_value(git)?;
+                let seq = Self::append_event_tx(&tx, "upsert_git_cache", &git_key, &payload, ts)?;
+                emitted.push(EventLogEntry {
+                    seq,
+                    kind: "upsert_git_cache".into(),
+                    entity_id: git_key,
+                    payload,
+                    created_at: ts,
+                });
             }
             for (kind, entity_id, payload) in [
                 ("remove_project", alias_key, json!({ "key": alias_key })),
@@ -3899,10 +3893,10 @@ impl Store {
         }
 
         Self::write_session_row_tx(&tx, &next_agg)?;
-        if let Some(snap) = next_agg.snapshot() {
-            if existing.as_ref().and_then(|(e, _)| e.snapshot()) != Some(snap) {
-                Self::write_session_snapshot_tx(&tx, next_agg.id(), snap)?;
-            }
+        if let Some(snap) = next_agg.snapshot()
+            && existing.as_ref().and_then(|(e, _)| e.snapshot()) != Some(snap)
+        {
+            Self::write_session_snapshot_tx(&tx, next_agg.id(), snap)?;
         }
         if matches!(policy, MutationPolicy::CreateForce) {
             let mut dstmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
@@ -4231,12 +4225,12 @@ impl Store {
                 if ent.tombstone {
                     stmt.execute(params![k, Option::<String>::None, ent.hlc, 1_i64, ts])?;
                     changed = true;
-                } else if let Some(ref val) = ent.value {
-                    if let Some(norm) = normalize_stored_setting_entry(k, val.clone()) {
-                        let vj = serde_json::to_string(&norm)?;
-                        stmt.execute(params![k, Some(vj), ent.hlc, 0_i64, ts])?;
-                        changed = true;
-                    }
+                } else if let Some(ref val) = ent.value
+                    && let Some(norm) = normalize_stored_setting_entry(k, val.clone())
+                {
+                    let vj = serde_json::to_string(&norm)?;
+                    stmt.execute(params![k, Some(vj), ent.hlc, 0_i64, ts])?;
+                    changed = true;
                 }
             }
         }
@@ -4365,23 +4359,23 @@ impl Store {
             stmt.query_row(params![rec.cwd], Self::row_to_git_record)
                 .optional()?
         };
-        if let Some(mut cur) = existing {
-            if cur.semantic_eq(rec) {
-                let mem_prev = self
-                    .cache_read()
-                    .git_checked_at
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(0);
-                let effective_checked_at = cur.checked_at.max(mem_prev).max(rec.checked_at);
-                if effective_checked_at > cur.checked_at.max(mem_prev) {
-                    self.cache_write()
-                        .update_git_checked_at_in_place(&key, effective_checked_at);
-                }
-                cur.checked_at = effective_checked_at;
-                span.record("changed", false);
-                return Ok((cur, false, None));
+        if let Some(mut cur) = existing
+            && cur.semantic_eq(rec)
+        {
+            let mem_prev = self
+                .cache_read()
+                .git_checked_at
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
+            let effective_checked_at = cur.checked_at.max(mem_prev).max(rec.checked_at);
+            if effective_checked_at > cur.checked_at.max(mem_prev) {
+                self.cache_write()
+                    .update_git_checked_at_in_place(&key, effective_checked_at);
             }
+            cur.checked_at = effective_checked_at;
+            span.record("changed", false);
+            return Ok((cur, false, None));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::write_git_cache_row(&tx, rec)?;
@@ -4511,23 +4505,23 @@ impl Store {
             stmt.query_row(params![rec.root, rec.branch], Self::row_to_pr_record)
                 .optional()?
         };
-        if let Some(mut cur) = existing {
-            if cur.semantic_eq(rec) {
-                let mem_prev = self
-                    .cache_read()
-                    .pr_checked_at
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(0);
-                let effective_checked_at = cur.checked_at.max(mem_prev).max(rec.checked_at);
-                if effective_checked_at > cur.checked_at.max(mem_prev) {
-                    self.cache_write()
-                        .update_pr_checked_at_in_place(&key, effective_checked_at);
-                }
-                cur.checked_at = effective_checked_at;
-                span.record("changed", false);
-                return Ok((cur, false, None));
+        if let Some(mut cur) = existing
+            && cur.semantic_eq(rec)
+        {
+            let mem_prev = self
+                .cache_read()
+                .pr_checked_at
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
+            let effective_checked_at = cur.checked_at.max(mem_prev).max(rec.checked_at);
+            if effective_checked_at > cur.checked_at.max(mem_prev) {
+                self.cache_write()
+                    .update_pr_checked_at_in_place(&key, effective_checked_at);
             }
+            cur.checked_at = effective_checked_at;
+            span.record("changed", false);
+            return Ok((cur, false, None));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::write_pr_cache_row(&tx, rec)?;
@@ -4814,219 +4808,197 @@ impl Store {
 
         let mut imported_any = false;
         let shared_path = app_home.join("shared.json");
-        if shared_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&shared_path) {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(keep_state) = parsed.get("keep.state") {
-                        if let Some(projects) =
-                            keep_state.get("projects").and_then(|x| x.as_object())
-                        {
-                            for (k, v) in projects {
-                                if let Some(machine) = v.get("machine").and_then(|m| m.as_str()) {
-                                    if !machine.trim().is_empty() && machine != "local" {
-                                        continue;
-                                    }
-                                }
-                                let folder = v
-                                    .get("folder")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                if folder.is_empty() {
-                                    continue;
-                                }
-                                let rec = ProjectRecord {
-                                    key: k.clone(),
-                                    folder,
-                                    machine: None,
-                                    name: v
-                                        .get("name")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("Project")
-                                        .to_string(),
-                                    custom_name: v
-                                        .get("customName")
-                                        .and_then(|x| x.as_bool())
-                                        .unwrap_or(false),
-                                    color: v
-                                        .get("color")
-                                        .and_then(|x| x.as_str())
-                                        .map(str::to_string),
-                                    custom_color: v
-                                        .get("customColor")
-                                        .and_then(|x| x.as_bool())
-                                        .unwrap_or(false),
-                                    favicon_path: v
-                                        .get("faviconPath")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    favicon_checked_at: v
-                                        .get("faviconCheckedAt")
-                                        .and_then(|x| x.as_i64())
-                                        .unwrap_or(0),
-                                    icon: v
-                                        .get("icon")
-                                        .and_then(|x| x.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_string),
-                                    sort_order: v
-                                        .get("sortOrder")
-                                        .and_then(|x| x.as_i64())
-                                        .unwrap_or(0)
-                                        as i32,
-                                    created_at: v
-                                        .get("createdAt")
-                                        .and_then(|x| x.as_i64())
-                                        .unwrap_or_else(now_ms),
-                                    updated_at: v
-                                        .get("updatedAt")
-                                        .and_then(|x| x.as_i64())
-                                        .unwrap_or_else(now_ms),
-                                    archived_at: None,
-                                };
-                                let _ = self.upsert_project(&rec);
-                                imported_any = true;
-                            }
-                        }
-
-                        if let Some(threads) = keep_state.get("threads").and_then(|x| x.as_object())
-                        {
-                            for (tid, v) in threads {
-                                if let Some(snap_m) =
-                                    v.pointer("/snapshot/machine").and_then(|m| m.as_str())
-                                {
-                                    if !snap_m.trim().is_empty() && snap_m != "local" {
-                                        continue;
-                                    }
-                                }
-                                let created_at = v
-                                    .get("createdAt")
-                                    .and_then(|x| x.as_i64())
-                                    .unwrap_or_else(now_ms);
-                                let updated_at = v
-                                    .get("updatedAt")
-                                    .and_then(|x| x.as_i64())
-                                    .unwrap_or(created_at);
-                                let settled =
-                                    v.get("settled").and_then(|x| x.as_bool()).unwrap_or(false);
-                                let id = v
-                                    .get("id")
-                                    .and_then(|x| x.as_str())
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or(tid.as_str())
-                                    .to_string();
-                                let row = StoredSessionRow {
-                                    id: id.clone(),
-                                    space_id: v
-                                        .get("spaceId")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    workspace_folder: String::new(),
-                                    title: v
-                                        .get("title")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    title_source: v
-                                        .get("titleSource")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("auto")
-                                        .to_string(),
-                                    last_seen_tab_name: String::new(),
-                                    jsonl_title: String::new(),
-                                    jsonl_title_checked_at: 0,
-                                    session_discovery_checked_at: 0,
-                                    created_at,
-                                    updated_at,
-                                    last_activity_at: v
-                                        .get("lastActivityAt")
-                                        .and_then(|x| x.as_i64())
-                                        .unwrap_or(updated_at),
-                                    shelf_state: if settled {
-                                        "settled".into()
-                                    } else {
-                                        "active".into()
-                                    },
-                                    activated_at: None,
-                                    pinned_at: None,
-                                    settled_at: if settled { Some(updated_at) } else { None },
-                                    settled_reason: if settled {
-                                        Some("manual".into())
-                                    } else {
-                                        None
-                                    },
-                                    settled_active_anchor: None,
-                                    snoozed_at: None,
-                                    snoozed_until: None,
-                                    archived_at: None,
-                                    child_baseline: None,
-                                    dormant: v
-                                        .get("unloaded")
-                                        .and_then(|x| x.as_bool())
-                                        .unwrap_or(false),
-                                    unloaded_at: None,
-                                    last_status: "idle".into(),
-                                    working_since: None,
-                                    working_left_at: None,
-                                    awaiting_children_since: None,
-                                    status_kind: None,
-                                    status_msg: None,
-                                    status_progress: None,
-                                    wake: None,
-                                    next_wake_seq: 1,
-                                    unread: false,
-                                    seen_turn: 0,
-                                    last_turn: 0,
-                                    turn_starts: 0,
-                                    snapshot: None,
-                                    last_known_agent: None,
-                                    live_agent: None,
-                                    transcript_id: None,
-                                    transcript_file: None,
-                                    agent_started_at_ms: None,
-                                    handoff_lineage: None,
-                                    handoff_banner: None,
-                                    revision: 0,
-                                };
-                                let agg = SessionAggregate::from_persisted_row(row);
-                                let _ = self.upsert_session(&agg);
-                                imported_any = true;
-                            }
-                        }
+        if shared_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&shared_path)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+            && let Some(keep_state) = parsed.get("keep.state")
+        {
+            if let Some(projects) = keep_state.get("projects").and_then(|x| x.as_object()) {
+                for (k, v) in projects {
+                    if let Some(machine) = v.get("machine").and_then(|m| m.as_str())
+                        && !machine.trim().is_empty()
+                        && machine != "local"
+                    {
+                        continue;
                     }
+                    let folder = v
+                        .get("folder")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if folder.is_empty() {
+                        continue;
+                    }
+                    let rec = ProjectRecord {
+                        key: k.clone(),
+                        folder,
+                        machine: None,
+                        name: v
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("Project")
+                            .to_string(),
+                        custom_name: v
+                            .get("customName")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false),
+                        color: v.get("color").and_then(|x| x.as_str()).map(str::to_string),
+                        custom_color: v
+                            .get("customColor")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false),
+                        favicon_path: v
+                            .get("faviconPath")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        favicon_checked_at: v
+                            .get("faviconCheckedAt")
+                            .and_then(|x| x.as_i64())
+                            .unwrap_or(0),
+                        icon: v
+                            .get("icon")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        sort_order: v.get("sortOrder").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                        created_at: v
+                            .get("createdAt")
+                            .and_then(|x| x.as_i64())
+                            .unwrap_or_else(now_ms),
+                        updated_at: v
+                            .get("updatedAt")
+                            .and_then(|x| x.as_i64())
+                            .unwrap_or_else(now_ms),
+                        archived_at: None,
+                    };
+                    let _ = self.upsert_project(&rec);
+                    imported_any = true;
+                }
+            }
+
+            if let Some(threads) = keep_state.get("threads").and_then(|x| x.as_object()) {
+                for (tid, v) in threads {
+                    if let Some(snap_m) = v.pointer("/snapshot/machine").and_then(|m| m.as_str())
+                        && !snap_m.trim().is_empty()
+                        && snap_m != "local"
+                    {
+                        continue;
+                    }
+                    let created_at = v
+                        .get("createdAt")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or_else(now_ms);
+                    let updated_at = v
+                        .get("updatedAt")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(created_at);
+                    let settled = v.get("settled").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let id = v
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(tid.as_str())
+                        .to_string();
+                    let row = StoredSessionRow {
+                        id: id.clone(),
+                        space_id: v
+                            .get("spaceId")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        workspace_folder: String::new(),
+                        title: v
+                            .get("title")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        title_source: v
+                            .get("titleSource")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("auto")
+                            .to_string(),
+                        last_seen_tab_name: String::new(),
+                        jsonl_title: String::new(),
+                        jsonl_title_checked_at: 0,
+                        session_discovery_checked_at: 0,
+                        created_at,
+                        updated_at,
+                        last_activity_at: v
+                            .get("lastActivityAt")
+                            .and_then(|x| x.as_i64())
+                            .unwrap_or(updated_at),
+                        shelf_state: if settled {
+                            "settled".into()
+                        } else {
+                            "active".into()
+                        },
+                        activated_at: None,
+                        pinned_at: None,
+                        settled_at: if settled { Some(updated_at) } else { None },
+                        settled_reason: if settled { Some("manual".into()) } else { None },
+                        settled_active_anchor: None,
+                        snoozed_at: None,
+                        snoozed_until: None,
+                        archived_at: None,
+                        child_baseline: None,
+                        dormant: v.get("unloaded").and_then(|x| x.as_bool()).unwrap_or(false),
+                        unloaded_at: None,
+                        last_status: "idle".into(),
+                        working_since: None,
+                        working_left_at: None,
+                        awaiting_children_since: None,
+                        status_kind: None,
+                        status_msg: None,
+                        status_progress: None,
+                        wake: None,
+                        next_wake_seq: 1,
+                        unread: false,
+                        seen_turn: 0,
+                        last_turn: 0,
+                        turn_starts: 0,
+                        snapshot: None,
+                        last_known_agent: None,
+                        live_agent: None,
+                        transcript_id: None,
+                        transcript_file: None,
+                        agent_started_at_ms: None,
+                        handoff_lineage: None,
+                        handoff_banner: None,
+                        revision: 0,
+                    };
+                    let agg = SessionAggregate::from_persisted_row(row);
+                    let _ = self.upsert_session(&agg);
+                    imported_any = true;
                 }
             }
         }
 
         let settings_path = app_home.join("keep-settings.json");
-        if settings_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&settings_path) {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(obj) = parsed.as_object() {
-                        let mut patch = Map::new();
-                        for &k in SYNCED_SETTINGS_KEYS {
-                            if let Some(val) = obj.get(k) {
-                                patch.insert(k.to_string(), val.clone());
-                            }
-                        }
-                        if let Some(local_ms) = obj
-                            .get("machineSettings")
-                            .and_then(|m| m.get("local"))
-                            .and_then(|x| x.as_object())
-                        {
-                            for (k, val) in local_ms {
-                                patch.insert(k.clone(), val.clone());
-                            }
-                        }
-                        if !patch.is_empty() {
-                            let _ = self.update_settings_patch(&patch);
-                            imported_any = true;
-                        }
-                    }
+        if settings_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&settings_path)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+            && let Some(obj) = parsed.as_object()
+        {
+            let mut patch = Map::new();
+            for &k in SYNCED_SETTINGS_KEYS {
+                if let Some(val) = obj.get(k) {
+                    patch.insert(k.to_string(), val.clone());
                 }
+            }
+            if let Some(local_ms) = obj
+                .get("machineSettings")
+                .and_then(|m| m.get("local"))
+                .and_then(|x| x.as_object())
+            {
+                for (k, val) in local_ms {
+                    patch.insert(k.clone(), val.clone());
+                }
+            }
+            if !patch.is_empty() {
+                let _ = self.update_settings_patch(&patch);
+                imported_any = true;
             }
         }
 

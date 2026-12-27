@@ -77,10 +77,10 @@ pub(crate) fn req_str(v: &Value, keys: &[&str]) -> Result<String, ProtocolError>
 
 pub(crate) fn opt_str(v: &Value, keys: &[&str]) -> Option<String> {
     for &k in keys {
-        if let Some(val) = v.get(k) {
-            if let Some(s) = val.as_str() {
-                return Some(s.to_string());
-            }
+        if let Some(val) = v.get(k)
+            && let Some(s) = val.as_str()
+        {
+            return Some(s.to_string());
         }
     }
     None

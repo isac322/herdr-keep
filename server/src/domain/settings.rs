@@ -81,10 +81,10 @@ fn present_value<'de, D: serde::Deserializer<'de>>(raw: D) -> Result<Option<Valu
 pub fn fleet_entries_for_wire(
     mut entries: BTreeMap<String, FleetSettingEntry>,
 ) -> BTreeMap<String, FleetSettingEntry> {
-    if let Some(days) = entries.get_mut("sidebarAutoSettleAfterDays") {
-        if days.value == Some(Value::Null) {
-            days.value = Some(json!(0));
-        }
+    if let Some(days) = entries.get_mut("sidebarAutoSettleAfterDays")
+        && days.value == Some(Value::Null)
+    {
+        days.value = Some(json!(0));
     }
     entries
 }
@@ -170,11 +170,11 @@ pub fn compute_effective_settings(
         }
     }
     for (k, v) in overrides {
-        if let (Some(Value::Object(base)), Value::Object(fields)) = (out.get_mut(k), v) {
-            if k == "worktreeCleanup" {
-                base.extend(fields.iter().map(|(f, fv)| (f.clone(), fv.clone())));
-                continue;
-            }
+        if let (Some(Value::Object(base)), Value::Object(fields)) = (out.get_mut(k), v)
+            && k == "worktreeCleanup"
+        {
+            base.extend(fields.iter().map(|(f, fv)| (f.clone(), fv.clone())));
+            continue;
         }
         out.insert(k.clone(), v.clone());
     }
@@ -433,12 +433,12 @@ pub fn validate_session_handoff_rule(
             }
             "gitignoredPatterns" => {
                 let arr = expect_string_array("sessionHandoff.gitignoredPatterns", v)?;
-                if let Some(items) = arr.as_array() {
-                    if items.len() > 64 {
-                        return Err(DomainError::InvalidInput(
-                            "sessionHandoff.gitignoredPatterns exceeds max 64 patterns".into(),
-                        ));
-                    }
+                if let Some(items) = arr.as_array()
+                    && items.len() > 64
+                {
+                    return Err(DomainError::InvalidInput(
+                        "sessionHandoff.gitignoredPatterns exceeds max 64 patterns".into(),
+                    ));
                 }
                 out.insert(k.clone(), arr);
             }
@@ -483,34 +483,32 @@ fn normalize_session_handoff_map(
     let Some(obj) = raw else {
         return out;
     };
-    if is_project_override {
-        if let Some(om) = obj.get("overrideMode").and_then(|v| v.as_str()) {
-            let norm = if om == "custom" { "custom" } else { "inherit" };
-            out.insert("overrideMode".into(), json!(norm));
-        }
+    if is_project_override && let Some(om) = obj.get("overrideMode").and_then(|v| v.as_str()) {
+        let norm = if om == "custom" { "custom" } else { "inherit" };
+        out.insert("overrideMode".into(), json!(norm));
     }
-    if let Some(m) = obj.get("mode").and_then(|v| v.as_str()) {
-        if VALID_HANDOFF_MODES.contains(&m) {
-            out.insert("mode".into(), json!(m));
-        }
+    if let Some(m) = obj.get("mode").and_then(|v| v.as_str())
+        && VALID_HANDOFF_MODES.contains(&m)
+    {
+        out.insert("mode".into(), json!(m));
     }
-    if let Some(d) = obj.get("sourceDisposition").and_then(|v| v.as_str()) {
-        if VALID_HANDOFF_DISPOSITIONS.contains(&d) {
-            out.insert("sourceDisposition".into(), json!(d));
-        }
+    if let Some(d) = obj.get("sourceDisposition").and_then(|v| v.as_str())
+        && VALID_HANDOFF_DISPOSITIONS.contains(&d)
+    {
+        out.insert("sourceDisposition".into(), json!(d));
     }
-    if let Some(cs) = obj.get("codeScope").and_then(|v| v.as_str()) {
-        if VALID_HANDOFF_CODE_SCOPES.contains(&cs) {
-            out.insert("codeScope".into(), json!(cs));
-        }
+    if let Some(cs) = obj.get("codeScope").and_then(|v| v.as_str())
+        && VALID_HANDOFF_CODE_SCOPES.contains(&cs)
+    {
+        out.insert("codeScope".into(), json!(cs));
     }
     if let Some(b) = obj.get("crossAgentFallback").and_then(|v| v.as_bool()) {
         out.insert("crossAgentFallback".into(), Value::Bool(b));
     }
-    if let Some(gp) = obj.get("gitignoredPolicy").and_then(|v| v.as_str()) {
-        if VALID_HANDOFF_GITIGNORED_POLICIES.contains(&gp) {
-            out.insert("gitignoredPolicy".into(), json!(gp));
-        }
+    if let Some(gp) = obj.get("gitignoredPolicy").and_then(|v| v.as_str())
+        && VALID_HANDOFF_GITIGNORED_POLICIES.contains(&gp)
+    {
+        out.insert("gitignoredPolicy".into(), json!(gp));
     }
     if let Some(arr) = obj.get("gitignoredPatterns").and_then(|v| v.as_array()) {
         let cleaned: Vec<Value> = arr
@@ -1103,33 +1101,33 @@ pub fn find_project_override<'a>(
     }
     for &raw in candidates {
         let canon = canonical_folder_key(raw);
-        if let Some(c) = canon.as_deref() {
-            if let Some(rule) = ov_map.get(&format!("local::{c}")).or_else(|| ov_map.get(c)) {
-                return Some(rule);
-            }
+        if let Some(c) = canon.as_deref()
+            && let Some(rule) = ov_map.get(&format!("local::{c}")).or_else(|| ov_map.get(c))
+        {
+            return Some(rule);
         }
         let norm = normalize_folder(raw);
-        if !norm.is_empty() && canon.as_deref() != Some(norm.as_str()) {
-            if let Some(rule) = ov_map
+        if !norm.is_empty()
+            && canon.as_deref() != Some(norm.as_str())
+            && let Some(rule) = ov_map
                 .get(&format!("local::{norm}"))
                 .or_else(|| ov_map.get(&norm))
-            {
-                return Some(rule);
-            }
+        {
+            return Some(rule);
         }
-        if !raw.is_empty() {
-            if let Some(rule) = ov_map.get(raw) {
-                return Some(rule);
-            }
+        if !raw.is_empty()
+            && let Some(rule) = ov_map.get(raw)
+        {
+            return Some(rule);
         }
         // Stored keys may use a symlink or an unnormalized path.
-        if let Some(c) = canon.as_deref() {
-            if let Some(rule) = ov_map.iter().find_map(|(key, rule)| {
+        if let Some(c) = canon.as_deref()
+            && let Some(rule) = ov_map.iter().find_map(|(key, rule)| {
                 let path = key.strip_prefix("local::").unwrap_or(key);
                 (canonical_folder_key(path).as_deref() == Some(c)).then_some(rule)
-            }) {
-                return Some(rule);
-            }
+            })
+        {
+            return Some(rule);
         }
     }
     None

@@ -189,31 +189,31 @@ impl UiBridgeHub {
         let mut changed = false;
         {
             let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(peer) = map.get_mut(instance_id) {
-                if peer.conn_id == conn_id {
-                    if let Some(v) = patch.get("visible").and_then(|x| x.as_bool()) {
-                        changed |= peer.info.visible != v;
-                        peer.info.visible = v;
-                    }
-                    if let Some(v) = patch.get("modal").and_then(|x| x.as_bool()) {
-                        changed |= peer.info.modal != v;
-                        peer.info.modal = v;
-                    }
-                    if let Some(v) = patch.get("treeVersion").and_then(|x| x.as_u64()) {
-                        changed |= peer.info.tree_version != v;
-                        peer.info.tree_version = v;
-                    }
-                    if let Some(v) = patch.get("renderEpoch").and_then(|x| x.as_u64()) {
-                        peer.info.render_epoch = v;
-                    }
-                    if let Some(v) = patch.get("focused").and_then(|x| x.as_bool()) {
-                        changed |= peer.info.focused != v;
-                        peer.info.focused = v;
-                    }
-                    if let Some(v) = patch.get("busy").and_then(|x| x.as_bool()) {
-                        changed |= peer.info.busy != v;
-                        peer.info.busy = v;
-                    }
+            if let Some(peer) = map.get_mut(instance_id)
+                && peer.conn_id == conn_id
+            {
+                if let Some(v) = patch.get("visible").and_then(|x| x.as_bool()) {
+                    changed |= peer.info.visible != v;
+                    peer.info.visible = v;
+                }
+                if let Some(v) = patch.get("modal").and_then(|x| x.as_bool()) {
+                    changed |= peer.info.modal != v;
+                    peer.info.modal = v;
+                }
+                if let Some(v) = patch.get("treeVersion").and_then(|x| x.as_u64()) {
+                    changed |= peer.info.tree_version != v;
+                    peer.info.tree_version = v;
+                }
+                if let Some(v) = patch.get("renderEpoch").and_then(|x| x.as_u64()) {
+                    peer.info.render_epoch = v;
+                }
+                if let Some(v) = patch.get("focused").and_then(|x| x.as_bool()) {
+                    changed |= peer.info.focused != v;
+                    peer.info.focused = v;
+                }
+                if let Some(v) = patch.get("busy").and_then(|x| x.as_bool()) {
+                    changed |= peer.info.busy != v;
+                    peer.info.busy = v;
                 }
             }
         }
@@ -537,10 +537,10 @@ impl UiBridgeHub {
         {
             return Ok(inst.to_string());
         }
-        if let Some(r) = params.get("ref").and_then(|v| v.as_str()) {
-            if let Some((inst, _)) = parse_ref_instance(r) {
-                return Ok(inst.to_string());
-            }
+        if let Some(r) = params.get("ref").and_then(|v| v.as_str())
+            && let Some((inst, _)) = parse_ref_instance(r)
+        {
+            return Ok(inst.to_string());
         }
         if let Some(target) = params.get("target") {
             if let Some(inst) = target
@@ -716,16 +716,14 @@ impl UiBridgeHub {
                         .and_then(|v| v.as_array())
                         .is_some_and(|a| !a.is_empty());
                 }
-                if expect_ok {
-                    if let Some(ref aid) = expect_absent {
-                        let mut p = base_q;
-                        p.insert("id".to_string(), json!(aid));
-                        let q = self.query(Value::Object(p)).await?;
-                        expect_ok = q
-                            .get("matches")
-                            .and_then(|v| v.as_array())
-                            .is_some_and(|a| a.is_empty());
-                    }
+                if expect_ok && let Some(ref aid) = expect_absent {
+                    let mut p = base_q;
+                    p.insert("id".to_string(), json!(aid));
+                    let q = self.query(Value::Object(p)).await?;
+                    expect_ok = q
+                        .get("matches")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.is_empty());
                 }
                 if !expect_ok {
                     quiet_since = tokio::time::Instant::now();

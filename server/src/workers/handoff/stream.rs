@@ -203,10 +203,10 @@ pub fn unpack_tar_gz_safe(
                 return Err(format!("zip-slip target escaped destination: {:?}", rel));
             }
         }
-        if let Ok(existing_meta) = fs::symlink_metadata(&out_path) {
-            if existing_meta.file_type().is_symlink() {
-                return Err(format!("refusing to extract over symlink: {:?}", rel));
-            }
+        if let Ok(existing_meta) = fs::symlink_metadata(&out_path)
+            && existing_meta.file_type().is_symlink()
+        {
+            return Err(format!("refusing to extract over symlink: {:?}", rel));
         }
         let mut out_file = OpenOptions::new()
             .create(true)

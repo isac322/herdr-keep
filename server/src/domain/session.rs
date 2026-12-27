@@ -1505,15 +1505,16 @@ impl SessionAggregate {
         let is_busy = rt.has_busy_pane || rt.children.has_active;
 
         // 1. Working hysteresis deadline
-        if !self.is_archived() && rt.has_term_pane {
-            if let Some(left_at) = self.activity.working_left_at {
-                let due = left_at + cfg.working_hysteresis_ms;
-                out.working_hysteresis_at = Some(due);
-                if due > now_ms {
-                    push_dl(due);
-                } else if shared_evaluated_at.is_some_and(|r| due > r) && !is_busy {
-                    push_dl(now_ms + 50);
-                }
+        if !self.is_archived()
+            && rt.has_term_pane
+            && let Some(left_at) = self.activity.working_left_at
+        {
+            let due = left_at + cfg.working_hysteresis_ms;
+            out.working_hysteresis_at = Some(due);
+            if due > now_ms {
+                push_dl(due);
+            } else if shared_evaluated_at.is_some_and(|r| due > r) && !is_busy {
+                push_dl(now_ms + 50);
             }
         }
 
@@ -1528,14 +1529,15 @@ impl SessionAggregate {
         }
 
         // 3. Auto-settle by idle days
-        if !pr_settle_ready && !is_busy {
-            if let Some(due) = self.idle_settle_due_at(cfg) {
-                out.auto_settle_days_at = Some(due);
-                if due <= now_ms {
-                    out.days_settle_due = !(cfg.keep_open_prs && pending_open_pr);
-                } else {
-                    push_dl(due);
-                }
+        if !pr_settle_ready
+            && !is_busy
+            && let Some(due) = self.idle_settle_due_at(cfg)
+        {
+            out.auto_settle_days_at = Some(due);
+            if due <= now_ms {
+                out.days_settle_due = !(cfg.keep_open_prs && pending_open_pr);
+            } else {
+                push_dl(due);
             }
         }
 
@@ -2155,8 +2157,7 @@ pub fn merge_resume_snapshot(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_none()
-        {
-            if let Some(psid) = fb
+            && let Some(psid) = fb
                 .pending_transcript_id
                 .as_deref()
                 .map(str::trim)
@@ -2166,9 +2167,8 @@ pub fn merge_resume_snapshot(
                         && (snap.transcript_id.trim().is_empty()
                             || fb.transcript_id.trim() == snap.transcript_id.trim())
                 })
-            {
-                snap.pending_transcript_id = Some(psid.to_string());
-            }
+        {
+            snap.pending_transcript_id = Some(psid.to_string());
         }
         if snap.transcript_file.trim().is_empty() && !fb.transcript_file.trim().is_empty() {
             snap.transcript_file = fb.transcript_file.clone();
@@ -2236,17 +2236,17 @@ pub fn apply_event(
             child_baseline,
         } => {
             if settled {
-                if let Some(act) = live_activity {
-                    if !matches!(act, ActivityState::Idle) {
-                        next.activity.working_since = act.working_since();
-                        next.activity.state = act;
-                        next.activity.working_left_at = None;
-                    }
+                if let Some(act) = live_activity
+                    && !matches!(act, ActivityState::Idle)
+                {
+                    next.activity.working_since = act.working_since();
+                    next.activity.state = act;
+                    next.activity.working_left_at = None;
                 }
-                if let Some(turn) = live_turn {
-                    if turn > next.attention.last_turn {
-                        next.attention.last_turn = turn;
-                    }
+                if let Some(turn) = live_turn
+                    && turn > next.attention.last_turn
+                {
+                    next.attention.last_turn = turn;
                 }
                 let anchor = next
                     .activity
@@ -2280,17 +2280,17 @@ pub fn apply_event(
             children_active,
             child_baseline,
         } => {
-            if let Some(act) = live_activity {
-                if !matches!(act, ActivityState::Idle) {
-                    next.activity.working_since = act.working_since();
-                    next.activity.state = act;
-                    next.activity.working_left_at = None;
-                }
+            if let Some(act) = live_activity
+                && !matches!(act, ActivityState::Idle)
+            {
+                next.activity.working_since = act.working_since();
+                next.activity.state = act;
+                next.activity.working_left_at = None;
             }
-            if let Some(turn) = live_turn {
-                if turn > next.attention.last_turn {
-                    next.attention.last_turn = turn;
-                }
+            if let Some(turn) = live_turn
+                && turn > next.attention.last_turn
+            {
+                next.attention.last_turn = turn;
             }
             let anchor = next
                 .activity
@@ -2457,54 +2457,50 @@ pub fn apply_event(
         } => {
             if snooze_expired
                 && matches!(next.shelf, Shelf::Snoozed { until_ms, .. } if until_ms <= now)
-            {
-                if let Shelf::Snoozed {
+                && let Shelf::Snoozed {
                     snoozed_at,
                     until_ms,
                     ..
                 } = next.shelf
-                {
-                    next.shelf.activate(now);
-                    let seq = next.attention.alloc_wake_seq();
-                    next.attention.wake = Some(WakeSignal {
-                        seq,
-                        origin: WakeOrigin::TimerExpired {
-                            snoozed_at,
-                            until_ms,
-                        },
-                        woke_at_ms: now,
-                        awaiting_restore_settle: true,
-                        restore_grace_until_ms: Some(
-                            now.saturating_add(RESUME_RESTORE_WOKE_GRACE_MS),
-                        ),
-                    });
-                }
+            {
+                next.shelf.activate(now);
+                let seq = next.attention.alloc_wake_seq();
+                next.attention.wake = Some(WakeSignal {
+                    seq,
+                    origin: WakeOrigin::TimerExpired {
+                        snoozed_at,
+                        until_ms,
+                    },
+                    woke_at_ms: now,
+                    awaiting_restore_settle: true,
+                    restore_grace_until_ms: Some(now.saturating_add(RESUME_RESTORE_WOKE_GRACE_MS)),
+                });
             }
-            if sync_resolved_snapshot {
-                if let (Some(cur_snap), Some(fb)) = (&mut next.snapshot, &fallback_snapshot) {
-                    cur_snap.pending_transcript_id = fb.pending_transcript_id.clone();
-                    if fb.agent == "agy"
-                        && !fb.transcript_id.trim().is_empty()
-                        && cur_snap.transcript_id != fb.transcript_id
+            if sync_resolved_snapshot
+                && let (Some(cur_snap), Some(fb)) = (&mut next.snapshot, &fallback_snapshot)
+            {
+                cur_snap.pending_transcript_id = fb.pending_transcript_id.clone();
+                if fb.agent == "agy"
+                    && !fb.transcript_id.trim().is_empty()
+                    && cur_snap.transcript_id != fb.transcript_id
+                {
+                    cur_snap.transcript_id = fb.transcript_id.clone();
+                    cur_snap.transcript_file = fb.transcript_file.clone();
+                    cur_snap.transcript_file_exists = fb.transcript_file_exists;
+                }
+                for (cur_sec, new_sec) in cur_snap
+                    .secondary_panes
+                    .iter_mut()
+                    .zip(fb.secondary_panes.iter())
+                {
+                    cur_sec.pending_transcript_id = new_sec.pending_transcript_id.clone();
+                    if new_sec.agent == "agy"
+                        && !new_sec.transcript_id.trim().is_empty()
+                        && cur_sec.transcript_id != new_sec.transcript_id
                     {
-                        cur_snap.transcript_id = fb.transcript_id.clone();
-                        cur_snap.transcript_file = fb.transcript_file.clone();
-                        cur_snap.transcript_file_exists = fb.transcript_file_exists;
-                    }
-                    for (cur_sec, new_sec) in cur_snap
-                        .secondary_panes
-                        .iter_mut()
-                        .zip(fb.secondary_panes.iter())
-                    {
-                        cur_sec.pending_transcript_id = new_sec.pending_transcript_id.clone();
-                        if new_sec.agent == "agy"
-                            && !new_sec.transcript_id.trim().is_empty()
-                            && cur_sec.transcript_id != new_sec.transcript_id
-                        {
-                            cur_sec.transcript_id = new_sec.transcript_id.clone();
-                            cur_sec.transcript_file = new_sec.transcript_file.clone();
-                            cur_sec.transcript_file_exists = new_sec.transcript_file_exists;
-                        }
+                        cur_sec.transcript_id = new_sec.transcript_id.clone();
+                        cur_sec.transcript_file = new_sec.transcript_file.clone();
+                        cur_sec.transcript_file_exists = new_sec.transcript_file_exists;
                     }
                 }
             }
@@ -2531,35 +2527,32 @@ pub fn apply_event(
             pin,
             has_live_term,
         } => {
-            if let Some(sid) = space_id {
-                if !sid.trim().is_empty() && next.space_id != sid {
-                    next.space_id = sid;
-                }
+            if let Some(sid) = space_id
+                && !sid.trim().is_empty()
+                && next.space_id != sid
+            {
+                next.space_id = sid;
             }
             if snooze_expired
                 && matches!(next.shelf, Shelf::Snoozed { until_ms, .. } if until_ms <= now)
-            {
-                if let Shelf::Snoozed {
+                && let Shelf::Snoozed {
                     snoozed_at,
                     until_ms,
                     ..
                 } = next.shelf
-                {
-                    next.shelf.activate(now);
-                    let seq = next.attention.alloc_wake_seq();
-                    next.attention.wake = Some(WakeSignal {
-                        seq,
-                        origin: WakeOrigin::TimerExpired {
-                            snoozed_at,
-                            until_ms,
-                        },
-                        woke_at_ms: now,
-                        awaiting_restore_settle: true,
-                        restore_grace_until_ms: Some(
-                            now.saturating_add(RESUME_RESTORE_WOKE_GRACE_MS),
-                        ),
-                    });
-                }
+            {
+                next.shelf.activate(now);
+                let seq = next.attention.alloc_wake_seq();
+                next.attention.wake = Some(WakeSignal {
+                    seq,
+                    origin: WakeOrigin::TimerExpired {
+                        snoozed_at,
+                        until_ms,
+                    },
+                    woke_at_ms: now,
+                    awaiting_restore_settle: true,
+                    restore_grace_until_ms: Some(now.saturating_add(RESUME_RESTORE_WOKE_GRACE_MS)),
+                });
             }
             if unarchive && matches!(next.shelf, Shelf::Archived { .. }) {
                 next.shelf.activate(now);
@@ -2598,10 +2591,11 @@ pub fn apply_event(
             snapshot,
             ensure_dormant,
         } => {
-            if let Some(sid) = space_id {
-                if !sid.trim().is_empty() && next.space_id != sid {
-                    next.space_id = sid;
-                }
+            if let Some(sid) = space_id
+                && !sid.trim().is_empty()
+                && next.space_id != sid
+            {
+                next.space_id = sid;
             }
             if unarchive && matches!(next.shelf, Shelf::Archived { .. }) {
                 next.shelf.activate(now);
@@ -2626,31 +2620,30 @@ pub fn apply_event(
             resolved_root_id,
             title_if_auto,
         } => {
-            if state.dormancy.is_unloaded() {
-                if let Some(ref mut snap_mut) = next.snapshot {
-                    if snap_mut.pending_transcript_id.as_deref().map(str::trim)
-                        == Some(pending_transcript_id.trim())
+            if state.dormancy.is_unloaded()
+                && let Some(ref mut snap_mut) = next.snapshot
+                && snap_mut.pending_transcript_id.as_deref().map(str::trim)
+                    == Some(pending_transcript_id.trim())
+            {
+                if let Some(root_id) = resolved_root_id {
+                    snap_mut.transcript_id = root_id.clone();
+                    snap_mut.transcript_file.clear();
+                    snap_mut.transcript_file_exists = false;
+                    snap_mut.pending_transcript_id = None;
+                    if let Some(clean) = title_if_auto
+                        && !clean.trim().is_empty()
+                        && next.title_source != "manual"
                     {
-                        if let Some(root_id) = resolved_root_id {
-                            snap_mut.transcript_id = root_id.clone();
-                            snap_mut.transcript_file.clear();
-                            snap_mut.transcript_file_exists = false;
-                            snap_mut.pending_transcript_id = None;
-                            if let Some(clean) = title_if_auto {
-                                if !clean.trim().is_empty() && next.title_source != "manual" {
-                                    snap_mut.title = clean;
-                                }
-                            }
-                            next.transcript = AgentTranscript {
-                                agent: Some("agy".to_string()),
-                                transcript_id: Some(root_id),
-                                transcript_file: None,
-                                started_at_ms: next.transcript.started_at_ms,
-                            };
-                        } else {
-                            snap_mut.pending_transcript_id = None;
-                        }
+                        snap_mut.title = clean;
                     }
+                    next.transcript = AgentTranscript {
+                        agent: Some("agy".to_string()),
+                        transcript_id: Some(root_id),
+                        transcript_file: None,
+                        started_at_ms: next.transcript.started_at_ms,
+                    };
+                } else {
+                    snap_mut.pending_transcript_id = None;
                 }
             }
         }
@@ -2690,23 +2683,22 @@ pub fn apply_event(
                 until_ms,
                 ..
             } = state.shelf
+                && until_ms <= now
             {
-                if until_ms <= now {
-                    next.shelf.activate(now);
-                    next.awaiting_children_since = None;
-                    let seq = next.attention.alloc_wake_seq();
-                    next.attention.wake = Some(WakeSignal {
-                        seq,
-                        origin: WakeOrigin::TimerExpired {
-                            snoozed_at,
-                            until_ms,
-                        },
-                        woke_at_ms: now,
-                        awaiting_restore_settle: will_auto_resume,
-                        restore_grace_until_ms: will_auto_resume
-                            .then_some(now.saturating_add(RESUME_RESTORE_WOKE_GRACE_MS)),
-                    });
-                }
+                next.shelf.activate(now);
+                next.awaiting_children_since = None;
+                let seq = next.attention.alloc_wake_seq();
+                next.attention.wake = Some(WakeSignal {
+                    seq,
+                    origin: WakeOrigin::TimerExpired {
+                        snoozed_at,
+                        until_ms,
+                    },
+                    woke_at_ms: now,
+                    awaiting_restore_settle: will_auto_resume,
+                    restore_grace_until_ms: will_auto_resume
+                        .then_some(now.saturating_add(RESUME_RESTORE_WOKE_GRACE_MS)),
+                });
             }
         }
         SessionEvent::AutoSettle { reason } => {
@@ -2756,10 +2748,10 @@ pub fn apply_event(
             } else if let Some(jt) = jsonl_title {
                 next.jsonl_title = jt;
             }
-            if let Some(t) = title {
-                if !t.trim().is_empty() {
-                    next.title = t;
-                }
+            if let Some(t) = title
+                && !t.trim().is_empty()
+            {
+                next.title = t;
             }
             next.enrichment.jsonl_title_checked_at = jsonl_title_checked_at;
             if let Some(sd) = session_discovery_checked_at {
@@ -2798,12 +2790,13 @@ pub fn apply_event(
             if tick.clear_jsonl_title && !next.jsonl_title.is_empty() {
                 next.jsonl_title.clear();
             }
-            if let Some((t, src)) = tick.desired_title {
-                if (src == "manual" || next.title_source != "manual") && !t.is_empty() {
-                    next.title = t;
-                    if !src.is_empty() {
-                        next.title_source = src;
-                    }
+            if let Some((t, src)) = tick.desired_title
+                && (src == "manual" || next.title_source != "manual")
+                && !t.is_empty()
+            {
+                next.title = t;
+                if !src.is_empty() {
+                    next.title_source = src;
                 }
             }
 
@@ -2814,10 +2807,10 @@ pub fn apply_event(
                 next.dormancy = Dormancy::Live;
             } else if !tick.has_live_term && tick.has_dormant_pane {
                 let u_at = next.dormancy.unloaded_at().unwrap_or(now);
-                if next.snapshot.is_none() {
-                    if let Some(recov) = tick.recovered_snapshot {
-                        next.snapshot = Some(recov);
-                    }
+                if next.snapshot.is_none()
+                    && let Some(recov) = tick.recovered_snapshot
+                {
+                    next.snapshot = Some(recov);
                 }
                 if (tick.has_keep_dormant && tick.all_panes_detached)
                     || matches!(next.dormancy, Dormancy::Live)

@@ -110,14 +110,14 @@ pub fn probe_installed_agents_fast() -> Vec<AgentRuntimeInfo> {
                 }
             }
         } else if ag == "claude" {
-            if let Ok(txt) = fs::read_to_string(home.join(".claude/settings.json")) {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if let Some(m) = v.get("model").and_then(Value::as_str) {
-                        default_model = Some(m.to_string());
-                    }
-                    if let Some(obj) = v.get("mcpServers").and_then(Value::as_object) {
-                        mcp_servers.extend(obj.keys().cloned());
-                    }
+            if let Ok(txt) = fs::read_to_string(home.join(".claude/settings.json"))
+                && let Ok(v) = serde_json::from_str::<Value>(&txt)
+            {
+                if let Some(m) = v.get("model").and_then(Value::as_str) {
+                    default_model = Some(m.to_string());
+                }
+                if let Some(obj) = v.get("mcpServers").and_then(Value::as_object) {
+                    mcp_servers.extend(obj.keys().cloned());
                 }
             }
         } else if ag == "omp" || ag == "omo" {
@@ -300,10 +300,11 @@ fn rewrite_json_cwd_recursive(val: &mut Value, from_cwd: &str, to_cwd: &str) {
             }
             if let Some(Value::Array(roots)) = map.get_mut("runtime_workspace_roots") {
                 for r in roots.iter_mut() {
-                    if let Value::String(s) = r {
-                        if !from_cwd.is_empty() && s.starts_with(from_cwd) {
-                            *s = format!("{}{}", to_cwd, &s[from_cwd.len()..]);
-                        }
+                    if let Value::String(s) = r
+                        && !from_cwd.is_empty()
+                        && s.starts_with(from_cwd)
+                    {
+                        *s = format!("{}{}", to_cwd, &s[from_cwd.len()..]);
                     }
                 }
             }
@@ -344,10 +345,10 @@ pub fn transform_claude_jsonl(
             out_lines.push(tr.to_string());
             continue;
         };
-        if let Some(slug) = val.get("slug").and_then(Value::as_str) {
-            if !slug.trim().is_empty() {
-                plan_slugs.insert(slug.trim().to_string());
-            }
+        if let Some(slug) = val.get("slug").and_then(Value::as_str)
+            && !slug.trim().is_empty()
+        {
+            plan_slugs.insert(slug.trim().to_string());
         }
         if let Some(arr) = val
             .get("message")
@@ -355,39 +356,35 @@ pub fn transform_claude_jsonl(
             .and_then(Value::as_array)
         {
             for item in arr {
-                if item.get("type").and_then(Value::as_str) == Some("tool_use") {
-                    if let Some(name) = item.get("name").and_then(Value::as_str) {
-                        if let Some(rest) = name.strip_prefix("mcp__") {
-                            if let Some((srv, _)) = rest.split_once("__") {
-                                used_mcps.insert(srv.to_string());
-                            }
-                        }
-                    }
+                if item.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(name) = item.get("name").and_then(Value::as_str)
+                    && let Some(rest) = name.strip_prefix("mcp__")
+                    && let Some((srv, _)) = rest.split_once("__")
+                {
+                    used_mcps.insert(srv.to_string());
                 }
             }
         }
         rewrite_json_cwd_recursive(&mut val, from_cwd, to_cwd);
-        if strip_thinking {
-            if let Some(content_arr) = val
+        if strip_thinking
+            && let Some(content_arr) = val
                 .get_mut("message")
                 .and_then(|m| m.get_mut("content"))
                 .and_then(Value::as_array_mut)
-            {
-                let mut filtered: Vec<Value> = content_arr
-                    .drain(..)
-                    .filter(|item| {
-                        !matches!(
-                            item.get("type").and_then(Value::as_str),
-                            Some("thinking") | Some("redacted_thinking")
-                        )
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    filtered
-                        .push(json!({ "type": "text", "text": "(thinking cleared across hosts)" }));
-                }
-                *content_arr = filtered;
+        {
+            let mut filtered: Vec<Value> = content_arr
+                .drain(..)
+                .filter(|item| {
+                    !matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("thinking") | Some("redacted_thinking")
+                    )
+                })
+                .collect();
+            if filtered.is_empty() {
+                filtered.push(json!({ "type": "text", "text": "(thinking cleared across hosts)" }));
             }
+            *content_arr = filtered;
         }
         out_lines.push(serde_json::to_string(&val).unwrap_or_else(|_| tr.to_string()));
     }
@@ -446,12 +443,10 @@ pub fn inspect_codex_rollout(path: &Path) -> Result<(bool, Vec<String>), String>
             .get("payload")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
+            && let Some(rest) = name.strip_prefix("mcp__")
+            && let Some((srv, _)) = rest.split_once("__")
         {
-            if let Some(rest) = name.strip_prefix("mcp__") {
-                if let Some((srv, _)) = rest.split_once("__") {
-                    used_mcps.insert(srv.to_string());
-                }
-            }
+            used_mcps.insert(srv.to_string());
         }
     }
     Ok((is_paginated, used_mcps.into_iter().collect()))
@@ -477,10 +472,11 @@ pub fn rewrite_codex_rollout(
             lines.push(tr.to_string());
             continue;
         };
-        if idx == 0 && val.get("type").and_then(Value::as_str) == Some("session_meta") {
-            if let Some(payload) = val.get_mut("payload").and_then(Value::as_object_mut) {
-                payload.insert("id".into(), Value::String(new_uuid.to_string()));
-            }
+        if idx == 0
+            && val.get("type").and_then(Value::as_str) == Some("session_meta")
+            && let Some(payload) = val.get_mut("payload").and_then(Value::as_object_mut)
+        {
+            payload.insert("id".into(), Value::String(new_uuid.to_string()));
         }
         rewrite_json_cwd_recursive(&mut val, from_cwd, to_cwd);
         lines.push(serde_json::to_string(&val).unwrap_or_else(|_| tr.to_string()));
@@ -562,10 +558,11 @@ pub fn build_dual_layer_handoff_docs(
             let serialized = line;
             if let Some(pos) = serialized.find("mcp__") {
                 let tail = &serialized[pos + 5..];
-                if let Some((srv, _)) = tail.split_once("__") {
-                    if !srv.is_empty() && srv.len() < 48 {
-                        used_mcps.insert(srv.to_string());
-                    }
+                if let Some((srv, _)) = tail.split_once("__")
+                    && !srv.is_empty()
+                    && srv.len() < 48
+                {
+                    used_mcps.insert(srv.to_string());
                 }
             }
             if let Some(msg) = v.get("message") {
@@ -592,12 +589,12 @@ pub fn build_dual_layer_handoff_docs(
                         assistant_turns.push(clip);
                     }
                 }
-            } else if let Some(payload) = v.get("payload") {
-                if let Some(msg) = payload.get("message").and_then(Value::as_str) {
-                    let clip: String = msg.chars().take(320).collect();
-                    all_transcript_lines.push(format!("[user] {}", clip));
-                    user_turns.push(clip);
-                }
+            } else if let Some(payload) = v.get("payload")
+                && let Some(msg) = payload.get("message").and_then(Value::as_str)
+            {
+                let clip: String = msg.chars().take(320).collect();
+                all_transcript_lines.push(format!("[user] {}", clip));
+                user_turns.push(clip);
             }
         }
     }
@@ -792,17 +789,18 @@ pub fn capture_agent_state(
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 crate::platform::configure_isolated_subprocess(&mut cmd);
-                if let Ok(out) = cmd.output() {
-                    if out.status.success() && pack_out.is_file() {
-                        packed = true;
-                        specs.push(ArchiveEntrySpec {
-                            rel_path: "omp/session.tar".into(),
-                            src_path: pack_out.clone(),
-                            mode: 0o600,
-                        });
-                        staged_rel_entry = Some("omp/session.tar".into());
-                        method = "native_pack".into();
-                    }
+                if let Ok(out) = cmd.output()
+                    && out.status.success()
+                    && pack_out.is_file()
+                {
+                    packed = true;
+                    specs.push(ArchiveEntrySpec {
+                        rel_path: "omp/session.tar".into(),
+                        src_path: pack_out.clone(),
+                        mode: 0o600,
+                    });
+                    staged_rel_entry = Some("omp/session.tar".into());
+                    method = "native_pack".into();
                 }
             }
             if !packed && !transcript_file.is_empty() && Path::new(transcript_file).is_file() {
@@ -965,10 +963,11 @@ pub fn capture_agent_state(
     if mode == "native_only" && used_fallback {
         return Err(fallback_reason.unwrap_or_else(|| "native resume unavailable".into()));
     }
-    if used_fallback && !handoff_md.contains("Handoff Mode Note") {
-        if let Some(ref reason) = fallback_reason {
-            handoff_md.push_str(&format!("\n*Note: {}*\n", reason));
-        }
+    if used_fallback
+        && !handoff_md.contains("Handoff Mode Note")
+        && let Some(ref reason) = fallback_reason
+    {
+        handoff_md.push_str(&format!("\n*Note: {}*\n", reason));
     }
 
     let _ = transfer_id;
@@ -1110,25 +1109,25 @@ pub fn materialize_agent_on_target(
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 crate::platform::configure_isolated_subprocess(&mut cmd);
-                if let Ok(out) = cmd.output() {
-                    if out.status.success() {
-                        let dirs = omp_session_dirs(&home, &dest_cwd_str);
-                        let unpacked = find_newest_jsonl_in_dirs(&dirs).unwrap_or_default();
-                        if !unpacked.is_empty() {
-                            return Ok(AgentMaterializeResult {
-                                target_agent: "omp".into(),
-                                transcript_id: manifest.transcript_id.clone(),
-                                transcript_file: unpacked.clone(),
-                                method: "native_pack".into(),
-                                used_fallback: false,
-                                fallback_reason: None,
-                                handoff_md_path: None,
-                                launch_argv: wrap_unix_win(
-                                    &dest_cwd_str,
-                                    Some(vec![omp_bin.clone(), format!("--resume={}", unpacked)]),
-                                ),
-                            });
-                        }
+                if let Ok(out) = cmd.output()
+                    && out.status.success()
+                {
+                    let dirs = omp_session_dirs(&home, &dest_cwd_str);
+                    let unpacked = find_newest_jsonl_in_dirs(&dirs).unwrap_or_default();
+                    if !unpacked.is_empty() {
+                        return Ok(AgentMaterializeResult {
+                            target_agent: "omp".into(),
+                            transcript_id: manifest.transcript_id.clone(),
+                            transcript_file: unpacked.clone(),
+                            method: "native_pack".into(),
+                            used_fallback: false,
+                            fallback_reason: None,
+                            handoff_md_path: None,
+                            launch_argv: wrap_unix_win(
+                                &dest_cwd_str,
+                                Some(vec![omp_bin.clone(), format!("--resume={}", unpacked)]),
+                            ),
+                        });
                     }
                 }
             }
@@ -1210,23 +1209,23 @@ pub fn materialize_agent_on_target(
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
                     crate::platform::configure_isolated_subprocess(&mut cmd);
-                    if let Ok(out) = cmd.output() {
-                        if out.status.success() {
-                            let dj_str = dest_j.to_string_lossy().into_owned();
-                            return Ok(AgentMaterializeResult {
-                                target_agent: "omo".into(),
-                                transcript_id: manifest.transcript_id.clone(),
-                                transcript_file: dj_str.clone(),
-                                method: "native_rebind".into(),
-                                used_fallback: false,
-                                fallback_reason: None,
-                                handoff_md_path: None,
-                                launch_argv: wrap_unix_win(
-                                    &dest_cwd_str,
-                                    Some(vec![omo_bin, "--session".into(), dj_str]),
-                                ),
-                            });
-                        }
+                    if let Ok(out) = cmd.output()
+                        && out.status.success()
+                    {
+                        let dj_str = dest_j.to_string_lossy().into_owned();
+                        return Ok(AgentMaterializeResult {
+                            target_agent: "omo".into(),
+                            transcript_id: manifest.transcript_id.clone(),
+                            transcript_file: dj_str.clone(),
+                            method: "native_rebind".into(),
+                            used_fallback: false,
+                            fallback_reason: None,
+                            handoff_md_path: None,
+                            launch_argv: wrap_unix_win(
+                                &dest_cwd_str,
+                                Some(vec![omo_bin, "--session".into(), dj_str]),
+                            ),
+                        });
                     }
                 }
             }

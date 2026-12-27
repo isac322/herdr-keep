@@ -362,15 +362,15 @@ fn spawn_app_lifecycle_watchdog(hub: std::sync::Arc<Hub>, opts: ServeLifecycleOp
             if *shutdown_rx.borrow() {
                 return;
             }
-            if let Some(wp) = watch_pid {
-                if !platform::is_process_alive(wp) {
-                    tracing::info!(
-                        pid = wp,
-                        "watched herdr-app PID exited; shutting down managed daemon"
-                    );
-                    hub.shutdown();
-                    return;
-                }
+            if let Some(wp) = watch_pid
+                && !platform::is_process_alive(wp)
+            {
+                tracing::info!(
+                    pid = wp,
+                    "watched herdr-app PID exited; shutting down managed daemon"
+                );
+                hub.shutdown();
+                return;
             }
 
             if hub.active_app_client_count() == 0 {
