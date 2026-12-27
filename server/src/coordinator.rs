@@ -1,15 +1,15 @@
+use crate::domain::DomainError;
 use crate::domain::session::{
-    apply_event, SessionAggregate, SessionEffect, SessionEvent, SnoozeWakePolicy, TransitionCtx,
-    DEFAULT_WORKING_HYSTERESIS_MS, WORKING_HYSTERESIS_MAX_MS,
+    DEFAULT_WORKING_HYSTERESIS_MS, SessionAggregate, SessionEffect, SessionEvent, SnoozeWakePolicy,
+    TransitionCtx, WORKING_HYSTERESIS_MAX_MS, apply_event,
 };
 use crate::domain::settings::normalize_child_await_mode;
 use crate::domain::terminal_tree::LiveTerminalForest;
-use crate::domain::DomainError;
-use crate::protocol::domain::{DomainEvent, SessionView, TrackedPr};
 use crate::protocol::EventBus;
+use crate::protocol::domain::{DomainEvent, SessionView, TrackedPr};
 #[cfg(test)]
 use crate::store::CachedTables;
-use crate::store::{now_ms, MutationPolicy, PublishTicket, Store, StoreError, StoreMutationError};
+use crate::store::{MutationPolicy, PublishTicket, Store, StoreError, StoreMutationError, now_ms};
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use serde_json::{Map, Value};
 #[cfg(test)]

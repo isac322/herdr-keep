@@ -2481,9 +2481,7 @@ pub fn apply_event(
                 }
             }
             if sync_resolved_snapshot {
-                if let (Some(ref mut cur_snap), Some(ref fb)) =
-                    (&mut next.snapshot, &fallback_snapshot)
-                {
+                if let (Some(cur_snap), Some(fb)) = (&mut next.snapshot, &fallback_snapshot) {
                     cur_snap.pending_transcript_id = fb.pending_transcript_id.clone();
                     if fb.agent == "agy"
                         && !fb.transcript_id.trim().is_empty()

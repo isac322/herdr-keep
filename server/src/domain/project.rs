@@ -1,7 +1,7 @@
+use crate::domain::DomainError;
 use crate::domain::path::{
     canonical_folder_key, is_home_folder, is_managed_worktree_folder, is_scratch_folder,
 };
-use crate::domain::DomainError;
 use crate::protocol::domain::ProjectRecord;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -572,20 +572,24 @@ mod tests {
         assert_eq!(refreshed.favicon_checked_at, 4_000);
         assert_eq!(refreshed.icon.as_deref(), Some("server"));
 
-        assert!(apply_project_set_icon(
-            &created.key,
-            Some(&refreshed),
-            Some("bad slug!".into()),
-            5_000
-        )
-        .is_err());
-        assert!(apply_project_set_icon(
-            &created.key,
-            Some(&refreshed),
-            Some("unknown-icon".into()),
-            5_000
-        )
-        .is_err());
+        assert!(
+            apply_project_set_icon(
+                &created.key,
+                Some(&refreshed),
+                Some("bad slug!".into()),
+                5_000
+            )
+            .is_err()
+        );
+        assert!(
+            apply_project_set_icon(
+                &created.key,
+                Some(&refreshed),
+                Some("unknown-icon".into()),
+                5_000
+            )
+            .is_err()
+        );
         let reset =
             apply_project_set_icon(&created.key, Some(&refreshed), Some("   ".into()), 5_000)
                 .unwrap();

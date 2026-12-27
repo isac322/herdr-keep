@@ -16,8 +16,8 @@ mod ws_server;
 use clap::{Parser, Subcommand};
 use config::DaemonPaths;
 use hub::Hub;
-use protocol::{server_schema_range, SERVER_RELEASE_VERSION};
-use serde_json::{json, Value};
+use protocol::{SERVER_RELEASE_VERSION, server_schema_range};
+use serde_json::{Value, json};
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -607,7 +607,7 @@ async fn run_serve(paths: DaemonPaths, opts: ServeLifecycleOpts) -> i32 {
 
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let mut sigint = signal(SignalKind::interrupt()).expect("sigint");
         let mut sigterm = signal(SignalKind::terminate()).expect("sigterm");
         tokio::select! {

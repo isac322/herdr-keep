@@ -232,8 +232,10 @@ mod tests {
         let iso_a = windows_daemon_pipe_path(&user, "default", Some(r"C:\tmp\a"));
         let iso_b = windows_daemon_pipe_path(&user, "default", Some(r"C:\tmp\b"));
         assert_ne!(iso_a, iso_b);
-        assert!(iso_a
-            .to_string_lossy()
-            .starts_with(r"\\.\pipe\herdr-keepd-AlicePC1-default-"));
+        assert!(
+            iso_a
+                .to_string_lossy()
+                .starts_with(r"\\.\pipe\herdr-keepd-AlicePC1-default-")
+        );
     }
 }

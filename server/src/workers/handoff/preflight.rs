@@ -442,10 +442,12 @@ mod tests {
             assert!(fallback.can_move);
             assert_eq!(fallback.target_agent, "claude");
             assert!(fallback.will_fallback);
-            assert!(fallback
-                .issues
-                .iter()
-                .any(|i| i.code == "cross_agent_fallback"));
+            assert!(
+                fallback
+                    .issues
+                    .iter()
+                    .any(|i| i.code == "cross_agent_fallback")
+            );
         }
     }
 
@@ -554,10 +556,12 @@ mod tests {
         assert!(explicit_ok.can_move);
         assert_eq!(explicit_ok.target_agent, "claude");
         assert!(explicit_ok.will_fallback);
-        assert!(explicit_ok
-            .fallback_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("omp → claude")));
+        assert!(
+            explicit_ok
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("omp → claude"))
+        );
 
         let explicit_missing = evaluate_preflight(
             "tab_1",

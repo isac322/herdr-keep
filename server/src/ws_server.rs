@@ -1,23 +1,23 @@
 use crate::config::write_atomic_private;
 use crate::hub::{ConnContext, Hub};
-use crate::platform::{split_server, LocalListener, LocalServerStream};
+use crate::platform::{LocalListener, LocalServerStream, split_server};
 use crate::protocol::domain::{DomainEvent, DomainRequest};
 use crate::protocol::{
-    codec_for, negotiate_client, negotiate_peer, parse_handshake_frame, server_schema_range,
-    BroadcastEnvelope, HandshakeFrame, RpcResult, WireCodec, SERVER_RELEASE_VERSION,
+    BroadcastEnvelope, HandshakeFrame, RpcResult, SERVER_RELEASE_VERSION, WireCodec, codec_for,
+    negotiate_client, negotiate_peer, parse_handshake_frame, server_schema_range,
 };
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::Instrument;
 
 const WS_MAX_BATCH_FRAMES: usize = 4;
@@ -2685,9 +2685,11 @@ mod tests {
                 .expect("reply some");
             replies.push(serde_json::from_str::<Value>(&line).unwrap());
         }
-        assert!(replies
-            .iter()
-            .any(|v| v["id"] == "desc-1" && v["ok"] == true));
+        assert!(
+            replies
+                .iter()
+                .any(|v| v["id"] == "desc-1" && v["ok"] == true)
+        );
         let (stored, _) = hub.store.get_session("tb-fifo").unwrap().unwrap();
         assert_eq!(stored.title(), "FinalFifoTitle");
     }
@@ -2711,9 +2713,11 @@ mod tests {
         let raw = std::fs::read_to_string(&hub.paths.ws_json_path).expect("read ws.json");
         let meta: Value = serde_json::from_str(&raw).expect("parse ws.json");
         assert_eq!(meta["port"].as_u64(), Some(port as u64));
-        assert!(crate::platform::connect_local(&hub.paths.daemon_sock_path)
-            .await
-            .is_ok());
+        assert!(
+            crate::platform::connect_local(&hub.paths.daemon_sock_path)
+                .await
+                .is_ok()
+        );
         hub.shutdown();
     }
 
@@ -3841,15 +3845,16 @@ mod tests {
         let mut staged = std::collections::VecDeque::new();
         let total = MAX_EV_DRAIN_PER_PASS + 20;
         for i in 0..total {
-            assert!(tx
-                .send(Arc::new(BroadcastEnvelope::new(
+            assert!(
+                tx.send(Arc::new(BroadcastEnvelope::new(
                     DomainEvent::GitPrUpdated {
                         core_id: "core-a".into(),
                         git_count: i,
                         pr_count: 0,
                     }
                 )))
-                .is_ok());
+                .is_ok()
+            );
         }
         drain_ev_rx_into_staged(&mut ev_rx, &mut ev_closed, &mut staged, 2, "core-a");
         assert_eq!(staged.len(), MAX_EV_DRAIN_PER_PASS);
@@ -3868,14 +3873,15 @@ mod tests {
         let mut ev_closed = false;
         let total = MAX_EV_DRAIN_PER_PASS + 20;
         for _ in 0..total {
-            assert!(tx
-                .send(Arc::new(BroadcastEnvelope::new(
+            assert!(
+                tx.send(Arc::new(BroadcastEnvelope::new(
                     DomainEvent::MachinesUpdated {
                         core_id: "core-a".into(),
                         machines: Vec::new(),
                     },
                 )))
-                .is_ok());
+                .is_ok()
+            );
         }
         let mut batch = Vec::new();
         fill_coalesced_batch(

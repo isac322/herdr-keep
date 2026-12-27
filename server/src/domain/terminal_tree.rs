@@ -2,7 +2,7 @@ use crate::core_client::{CorePane, CoreSnapshot, CoreTerminal};
 use crate::domain::path::canonical_folder_key;
 use crate::domain::project::canonical_project_identity;
 use crate::domain::session::{
-    activity_severity, ActivityState, BlockedKind, LiveRuntime, PaneObservation, SessionAggregate,
+    ActivityState, BlockedKind, LiveRuntime, PaneObservation, SessionAggregate, activity_severity,
 };
 use crate::protocol::domain::{
     ChildAgentView, ChildrenRollup, GitInfoRecord, ProjectRecord, SessionView, TrackedPr,

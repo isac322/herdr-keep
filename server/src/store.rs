@@ -1,21 +1,21 @@
+use crate::domain::DomainError;
 use crate::domain::path::verified_folder_key;
 use crate::domain::session::{LiveRuntime, SessionAggregate, StoredSessionRow, WakeSignal};
 use crate::domain::settings::{
+    FLEET_SYNCED_KEYS, FleetSettingEntry, PROJECT_OVERRIDE_MAP_KEYS, SYNCED_SETTINGS_KEYS,
     compare_hlc, compute_effective_settings, default_session_handoff_map, inherited_setting,
     normalize_stored_override_entry, normalize_stored_setting_entry, parse_hlc_timestamp,
-    sparse_machine_override, FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS,
-    SYNCED_SETTINGS_KEYS,
+    sparse_machine_override,
 };
-use crate::domain::DomainError;
+use crate::protocol::EventBus;
 use crate::protocol::domain::{
     DomainEvent, EventLogEntry, GitInfoRecord, HandoffBanner, HandoffLineage, HandoffTransferView,
     MachineStateSnapshot, PaneLayoutNode, PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot,
     SessionSnapshot, SessionView, SyncSinceOutcome, TrackedPr, WakeOrigin,
 };
-use crate::protocol::EventBus;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use uhlc::{HLCBuilder, HLC};
+use uhlc::{HLC, HLCBuilder};
 
 pub type SessionPrCommit = (
     SessionAggregate,
@@ -5481,10 +5481,12 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let imported = store.import_legacy_if_needed(&app_home).unwrap();
         assert!(imported);
-        assert!(store
-            .list_projects()
-            .unwrap()
-            .contains_key("local::/tmp/demo"));
+        assert!(
+            store
+                .list_projects()
+                .unwrap()
+                .contains_key("local::/tmp/demo")
+        );
         assert_eq!(
             store.get_session("tab_x").unwrap().unwrap().0.title(),
             "Migrated thread"
@@ -5704,9 +5706,11 @@ mod tests {
             snap1.settings_overrides.get("prPollSeconds"),
             Some(&json!(120))
         );
-        assert!(!snap1
-            .settings_overrides
-            .contains_key("sidebarAutoSettleAfterDays"));
+        assert!(
+            !snap1
+                .settings_overrides
+                .contains_key("sidebarAutoSettleAfterDays")
+        );
 
         let ev2 = store.reset_settings_keys(&["unloadGraceSeconds"]).unwrap();
         let ov2 = ev2
@@ -5767,9 +5771,11 @@ mod tests {
         assert!(c1_changed);
         let snap1_final = s1.snapshot("c1", vec![], json!({})).unwrap();
         assert_eq!(snap1_final.settings["unloadSettledWhenIdle"], json!(true));
-        assert!(!snap1_final
-            .fleet_settings
-            .contains_key("unloadSettledWhenIdle"));
+        assert!(
+            !snap1_final
+                .fleet_settings
+                .contains_key("unloadSettledWhenIdle")
+        );
 
         // Older stale HLC from e1 does NOT resurrect deleted/reset key on s2
         let (stale_changed, _) = s2.merge_fleet_settings_with_bus("c2", &e1, None).unwrap();
@@ -5841,16 +5847,20 @@ mod tests {
             .merge_fleet_settings_with_bus("c2", &local.list_fleet_setting_entries().unwrap(), None)
             .unwrap();
         assert!(changed);
-        assert!(local
-            .snapshot("c1", vec![], json!({}))
-            .unwrap()
-            .settings_overrides
-            .is_empty());
-        assert!(remote
-            .snapshot("c2", vec![], json!({}))
-            .unwrap()
-            .settings_overrides
-            .is_empty());
+        assert!(
+            local
+                .snapshot("c1", vec![], json!({}))
+                .unwrap()
+                .settings_overrides
+                .is_empty()
+        );
+        assert!(
+            remote
+                .snapshot("c2", vec![], json!({}))
+                .unwrap()
+                .settings_overrides
+                .is_empty()
+        );
 
         // The next Fleet edit reaches both machines instead of being hidden by equal overrides.
         let edit = patch(&[("unloadGraceSeconds", json!(30))]);
@@ -5897,10 +5907,12 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(!local
-            .get_explicit_settings_map()
-            .unwrap()
-            .contains_key("worktreeCleanup"));
+        assert!(
+            !local
+                .get_explicit_settings_map()
+                .unwrap()
+                .contains_key("worktreeCleanup")
+        );
 
         // Rows already on disk that equal the inherited value are dropped at startup.
         let path = d2.path().join("remote.db");
@@ -6007,11 +6019,13 @@ mod tests {
 
         assert_eq!(store.prune_deleted_tabs(&empty_present).unwrap(), 1);
         assert!(store.list_deleted_tabs().unwrap().is_empty());
-        assert!(store
-            .snapshot("c", vec![], json!({}))
-            .unwrap()
-            .deleted_tabs
-            .is_empty());
+        assert!(
+            store
+                .snapshot("c", vec![], json!({}))
+                .unwrap()
+                .deleted_tabs
+                .is_empty()
+        );
 
         // Deleting again then explicitly re-creating with CreateForce clears the tombstone
         store.upsert_session(&agg).unwrap();
@@ -6332,10 +6346,12 @@ mod tests {
         store.upsert_session(&mk_session("tb-1", "t")).unwrap();
         let (_, empty_prs) = store.get_session("tb-1").unwrap().unwrap();
         assert!(empty_prs.is_empty());
-        assert!(store
-            .record_pending_push("tb-1", "github.com/o/r", "feat", "s1", 10)
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .record_pending_push("tb-1", "github.com/o/r", "feat", "s1", 10)
+                .unwrap()
+                .is_some()
+        );
         let row = store.list_pending_prs().unwrap().remove(0);
 
         let head = store.head_seq().unwrap();
@@ -6382,10 +6398,12 @@ mod tests {
         assert_eq!(listed[0].number, Some(7));
 
         // Consuming keeps the finished PR listed, stamped; only pushes that never got a PR are dropped.
-        assert!(store
-            .record_pending_push("tb-1", "github.com/o/r", "other", "s2", 15)
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .record_pending_push("tb-1", "github.com/o/r", "other", "s2", 15)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             store.consume_finished_pending_prs("tb-1", 100).unwrap().0,
             2
@@ -6405,10 +6423,12 @@ mod tests {
             state: "OPEN".into(),
             ..merged_lookup()
         };
-        assert!(store
-            .update_pending_pr_lookup(&consumed, &reopened, 40)
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .update_pending_pr_lookup(&consumed, &reopened, 40)
+                .unwrap()
+                .is_some()
+        );
         assert!(!store.list_pending_prs().unwrap()[0].is_consumed());
 
         // Pushing the branch again after it finished starts a fresh cycle with no stale PR details.
@@ -6417,14 +6437,18 @@ mod tests {
             ..merged_lookup()
         };
         let row = store.list_pending_prs().unwrap().remove(0);
-        assert!(store
-            .update_pending_pr_lookup(&row, &closed, 50)
-            .unwrap()
-            .is_some());
-        assert!(store
-            .record_pending_push("tb-1", "github.com/o/r", "feat", "s3", 60)
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .update_pending_pr_lookup(&row, &closed, 50)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .record_pending_push("tb-1", "github.com/o/r", "feat", "s3", 60)
+                .unwrap()
+                .is_some()
+        );
         let fresh = store.list_pending_prs().unwrap().remove(0);
         assert!(!fresh.is_consumed());
         assert_eq!((fresh.pr_number, fresh.pr_title.as_str()), (None, ""));
@@ -6435,10 +6459,12 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         store.upsert_session(&mk_session("tb-1", "t")).unwrap();
         let finish = |branch: &str, number: i64, state: &str| {
-            assert!(store
-                .record_pending_push("tb-1", "github.com/o/r", branch, "s", 10)
-                .unwrap()
-                .is_some());
+            assert!(
+                store
+                    .record_pending_push("tb-1", "github.com/o/r", branch, "s", 10)
+                    .unwrap()
+                    .is_some()
+            );
             let row = store
                 .list_pending_prs()
                 .unwrap()
@@ -6450,10 +6476,12 @@ mod tests {
                 state: state.into(),
                 ..merged_lookup()
             };
-            assert!(store
-                .update_pending_pr_lookup(&row, &lookup, 20)
-                .unwrap()
-                .is_some());
+            assert!(
+                store
+                    .update_pending_pr_lookup(&row, &lookup, 20)
+                    .unwrap()
+                    .is_some()
+            );
         };
         let cause_of = |n: i64| {
             store
@@ -6498,10 +6526,12 @@ mod tests {
             state: "OPEN".into(),
             ..merged_lookup()
         };
-        assert!(store
-            .update_pending_pr_lookup(&row, &reopened, 30)
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .update_pending_pr_lookup(&row, &reopened, 30)
+                .unwrap()
+                .is_some()
+        );
         assert!(cause_of(1).is_some());
     }
 

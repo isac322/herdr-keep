@@ -1,7 +1,7 @@
-use crate::domain::path::{canonical_folder_key, clean_display_path, normalize_folder};
 use crate::domain::DomainError;
+use crate::domain::path::{canonical_folder_key, clean_display_path, normalize_folder};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -771,7 +771,7 @@ fn validate_snooze_presets(val: &Value) -> Result<Value, DomainError> {
                 return Err(DomainError::InvalidInput(format!(
                     "Invalid snoozePreset kind: {}",
                     kind
-                )))
+                )));
             }
         }
     }
@@ -1683,11 +1683,13 @@ mod tests {
             clean_ov["projectHandoffOverrides"]["remote:github.com/isac322/herdr-keep"]["mode"],
             json!("native_only")
         );
-        assert!(clean_ov["projectHandoffOverrides"]
-            .as_object()
-            .unwrap()
-            .get("local::/tmp/drop")
-            .is_none());
+        assert!(
+            clean_ov["projectHandoffOverrides"]
+                .as_object()
+                .unwrap()
+                .get("local::/tmp/drop")
+                .is_none()
+        );
 
         let mut bad = Map::new();
         bad.insert("sessionHandoff".into(), json!({ "mode": "bogus" }));

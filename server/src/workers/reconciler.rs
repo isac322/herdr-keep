@@ -1,51 +1,51 @@
 use crate::config::home_dir;
 use crate::coordinator::{AppliedSession, SessionCoordinator};
 use crate::core_client::{
-    is_shell_program, terminal_program_is_shell, CoreClient, CorePane, CoreScopedRpcError,
-    CoreSnapshot, CoreSpace, CoreTab, CoreTerminal, TerminalRunOpts,
+    CoreClient, CorePane, CoreScopedRpcError, CoreSnapshot, CoreSpace, CoreTab, CoreTerminal,
+    TerminalRunOpts, is_shell_program, terminal_program_is_shell,
 };
+use crate::domain::DomainError;
 use crate::domain::path::{canonical_folder_key, expand_tilde_nonempty};
 pub use crate::domain::path::{
     is_home_folder, is_managed_worktree_folder, is_scratch_folder, normalize_folder,
 };
 pub use crate::domain::project::{
-    apply_project_upsert, canonical_project_identity, ProjectUpsertSpec,
+    ProjectUpsertSpec, apply_project_upsert, canonical_project_identity,
 };
 use crate::domain::session::{
-    apply_event, merge_resume_snapshot, pick_lead_pane_index, sanitize_preview_lines,
-    validate_compound_resume_flags, ActivityState, BlockedKind, RuntimeTickInput, SessionAggregate,
-    SessionEffect, SessionEvent, DORMANT_PREVIEW_LINE_CAP,
+    ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, RuntimeTickInput, SessionAggregate,
+    SessionEffect, SessionEvent, apply_event, merge_resume_snapshot, pick_lead_pane_index,
+    sanitize_preview_lines, validate_compound_resume_flags,
 };
 #[cfg(test)]
 use crate::domain::terminal_tree::LiveTerminalForest;
 use crate::domain::terminal_tree::{
-    descendant_terminals_in_snapshot, has_live_descendants_in_snapshot, ChildTickSignals,
+    ChildTickSignals, descendant_terminals_in_snapshot, has_live_descendants_in_snapshot,
 };
-use crate::domain::DomainError;
+use crate::protocol::EventBus;
 use crate::protocol::domain::{
     DomainEvent, PaneLayoutNode, SecondaryPaneSnapshot, SessionSnapshot, SessionView,
 };
-use crate::protocol::EventBus;
-use crate::store::{now_ms, DeferredOrphanCleanup, MutationPolicy, Store, StoreMutationError};
+use crate::store::{DeferredOrphanCleanup, MutationPolicy, Store, StoreMutationError, now_ms};
 use crate::tab_locks::TabLockGuard;
 #[cfg(test)]
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::fs_api::detect_project_favicon;
-use crate::workers::git_cmd::{run_git_async, GitError};
+use crate::workers::git_cmd::{GitError, run_git_async};
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::scheduler::{
-    resolve_session_workspace_root, ClosedWorktreeCandidate, DeadlineEvalCtx,
+    ClosedWorktreeCandidate, DeadlineEvalCtx, resolve_session_workspace_root,
 };
 use crate::workers::sessions::{
-    can_scan_fallback_sessions, canonical_path, clean_display_path, clean_harness_title,
-    detect_agent_from_argv, detect_agent_kind, discover_session_filtered,
-    extract_first_message_title, is_auto_placeholder_title, probe_agy_conversation,
-    read_agy_conversation_meta_filtered, read_session_jsonl_title,
-    resolve_agy_conversation_default, AgyConversationResolution, SessionDiscoveryFilter,
+    AgyConversationResolution, SessionDiscoveryFilter, can_scan_fallback_sessions, canonical_path,
+    clean_display_path, clean_harness_title, detect_agent_from_argv, detect_agent_kind,
+    discover_session_filtered, extract_first_message_title, is_auto_placeholder_title,
+    probe_agy_conversation, read_agy_conversation_meta_filtered, read_session_jsonl_title,
+    resolve_agy_conversation_default,
 };
 use futures_util::future::join_all;
 use rand::Rng;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -1247,11 +1247,7 @@ fn parse_dormant_pane_snapshot(
     };
     let get_either = |primary: &str, alias: &str| {
         let p = get_s(primary);
-        if !p.is_empty() {
-            p
-        } else {
-            get_s(alias)
-        }
+        if !p.is_empty() { p } else { get_s(alias) }
     };
     let raw_preview = snap_obj
         .get("previewLines")
@@ -1276,11 +1272,7 @@ fn parse_dormant_pane_snapshot(
         .and_then(|v| serde_json::from_value(v.clone()).ok());
     let agent = {
         let a = get_s("agent");
-        if a.is_empty() {
-            "shell".into()
-        } else {
-            a
-        }
+        if a.is_empty() { "shell".into() } else { a }
     };
     let cwd = {
         let c = get_s("cwd");
@@ -4743,7 +4735,7 @@ pub(crate) fn attach_tab_into_doc_or_recreate_space(
 ) -> crate::domain::doc_canonical::AttachOutcome {
     let mut owned_terminals = Vec::new();
     collect_doc_terminal_ids(&root_val, &mut owned_terminals);
-    let mut gen = || random_hex_id("sp");
+    let mut next_id = || random_hex_id("sp");
     crate::domain::doc_canonical::attach_tab_transaction(
         val,
         tab_id,
@@ -4755,7 +4747,7 @@ pub(crate) fn attach_tab_into_doc_or_recreate_space(
         tab_name,
         root_val,
         &owned_terminals,
-        &mut gen,
+        &mut next_id,
     )
 }
 
@@ -6831,12 +6823,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().canonicalize().unwrap().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "-q", "-b", "main"])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
         let old = repo.join("old");
         let new = repo.join("new");
         std::fs::create_dir(&old).unwrap();
@@ -7474,9 +7468,11 @@ mod tests {
         let res_block = &res_root["children"][0];
         assert_eq!(res_block["content"]["mod"], "keep-dormant");
         assert_eq!(res_block["content"]["props"]["tabId"], "tb-residual");
-        assert!(res_block["content"]["props"]["snapshot"]
-            .get("machine")
-            .is_none());
+        assert!(
+            res_block["content"]["props"]["snapshot"]
+                .get("machine")
+                .is_none()
+        );
         assert!(
             st.calls.iter().any(|(m, p)| m == "terminal.rm"
                 && p.get("terminal").and_then(|v| v.as_str()) == Some("t-fin")),
@@ -7752,8 +7748,8 @@ mod tests {
         assert_eq!(snap.agent, "agy");
         assert_eq!(snap.transcript_id, "");
         assert_eq!(
-            mock.state.lock().unwrap().doc["spaces"][0]["tabs"][1]["root"]["children"][0]
-                ["content"]["mod"],
+            mock.state.lock().unwrap().doc["spaces"][0]["tabs"][1]["root"]["children"][0]["content"]
+                ["mod"],
             "keep-dormant"
         );
     }
@@ -8719,10 +8715,10 @@ mod tests {
             let mut st = mock.state.lock().unwrap();
             st.terminals.get_mut("term-unload-ok").unwrap()["labels"]["keep.pending_session_id"] =
                 json!("cid-late-dormant");
-            st.terminals.get_mut("term-unload-resume").unwrap()["labels"]
-                ["keep.pending_session_id"] = json!("cid-late-resume");
-            st.terminals.get_mut("term-unload-drop").unwrap()["labels"]
-                ["keep.pending_session_id"] = json!("cid-orphan-late");
+            st.terminals.get_mut("term-unload-resume").unwrap()["labels"]["keep.pending_session_id"] =
+                json!("cid-late-resume");
+            st.terminals.get_mut("term-unload-drop").unwrap()["labels"]["keep.pending_session_id"] =
+                json!("cid-orphan-late");
         }
         core_client.refresh_all().await.unwrap();
 
@@ -9304,10 +9300,12 @@ mod tests {
         .await;
 
         let coord = make_coord(&store, &events, &tab_locks);
-        assert!(unload_local_session(&coord, &core_client, "tb1", false)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            unload_local_session(&coord, &core_client, "tb1", false)
+                .await
+                .unwrap()
+                .is_some()
+        );
         let (unloaded, _) = store.get_session("tb1").unwrap().unwrap();
         assert!(unloaded.is_dormant());
         let snap = unloaded.snapshot().unwrap();
@@ -9642,14 +9640,15 @@ mod tests {
         // F-24: Tick-1 worktree was NOT auto-registered as a project!
         assert!(store.list_projects().unwrap().is_empty());
         // F-11: sticky labels cleared via terminal.label and unload stores agent=="shell"
-        assert!(mock
-            .state
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .any(|(m, p)| m == "terminal.label"
-                && p.get("terminal").and_then(|v| v.as_str()) == Some("t-sh")));
+        assert!(
+            mock.state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .any(|(m, p)| m == "terminal.label"
+                    && p.get("terminal").and_then(|v| v.as_str()) == Some("t-sh"))
+        );
         {
             let st = mock.state.lock().unwrap();
             let mock_labels = st.terminals["t-sh"]
@@ -9660,12 +9659,16 @@ mod tests {
             assert!(!mock_labels.contains_key("keep.session_id"));
         }
         let snap_after_f11 = core_client.snapshot().await;
-        assert!(!snap_after_f11.terminals["t-sh"]
-            .labels
-            .contains_key("keep.agent"));
-        assert!(!snap_after_f11.terminals["t-sh"]
-            .labels
-            .contains_key("keep.session_id"));
+        assert!(
+            !snap_after_f11.terminals["t-sh"]
+                .labels
+                .contains_key("keep.agent")
+        );
+        assert!(
+            !snap_after_f11.terminals["t-sh"]
+                .labels
+                .contains_key("keep.session_id")
+        );
         // F-09: not yet pruned at t=0, missing_prune_due_at is set
         assert!(store.get_session("tb-orphan-live").unwrap().is_some());
         assert!(out1.missing_prune_due_at.is_some());
@@ -9702,10 +9705,12 @@ mod tests {
 
         // F-11 unload: stays "shell" even if pane.app was "codex"
         let coord = make_coord(&store, &events, &tab_locks);
-        assert!(unload_local_session(&coord, &core_client, "tb-sh", false)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            unload_local_session(&coord, &core_client, "tb-sh", false)
+                .await
+                .unwrap()
+                .is_some()
+        );
         let (sh_unloaded, _) = store.get_session("tb-sh").unwrap().unwrap();
         assert_eq!(sh_unloaded.snapshot().unwrap().agent, "shell");
     }
@@ -9914,10 +9919,12 @@ mod tests {
         .await;
 
         let coord = make_coord(&store, &events, &tab_locks);
-        assert!(unload_local_session(&coord, &core_client, "tb1", false)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            unload_local_session(&coord, &core_client, "tb1", false)
+                .await
+                .unwrap()
+                .is_some()
+        );
         {
             let st = mock.state.lock().unwrap();
             let root = &st.doc["spaces"][0]["tabs"][0]["root"];
@@ -10019,10 +10026,12 @@ mod tests {
         )
         .await;
 
-        assert!(unload_local_session(&coord, &core_client, "tb1", true)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            unload_local_session(&coord, &core_client, "tb1", true)
+                .await
+                .unwrap()
+                .is_some()
+        );
         let (reunloaded, _) = store.get_session("tb1").unwrap().unwrap();
         let snap2 = reunloaded.snapshot().expect("re-unloaded snapshot");
         assert_eq!(snap2.agent, "codex");
@@ -10400,12 +10409,13 @@ mod tests {
             OrphanFlushOutcome::PendingWait
         );
         assert!(store.has_deferred_orphan_cleanups());
-        assert!(mock
-            .state
-            .lock()
-            .unwrap()
-            .terminals
-            .contains_key("t-spawn-unc"));
+        assert!(
+            mock.state
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key("t-spawn-unc")
+        );
 
         // Once Core advances to version == 2 without referencing t-spawn-unc, deferred flush cleans it up.
         mock.state.lock().unwrap().doc_version = 2;
@@ -10416,7 +10426,12 @@ mod tests {
         );
         assert!(!store.has_deferred_orphan_cleanups());
         assert!(
-            !mock.state.lock().unwrap().terminals.contains_key("t-spawn-unc"),
+            !mock
+                .state
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key("t-spawn-unc"),
             "orphan spawned terminal should be cleaned up once version advances past pre_write_version"
         );
 
@@ -10784,8 +10799,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_spawned_after_doc_update_err_preserves_spawning_core_owner_when_snapshot_switches(
-    ) {
+    async fn cleanup_spawned_after_doc_update_err_preserves_spawning_core_owner_when_snapshot_switches()
+     {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("state.db")).unwrap();
         let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
@@ -11885,9 +11900,11 @@ mod tests {
         );
         let snap_ok = core_client.snapshot().await;
         assert!(!snap_ok.terminals["t-err"].labels.contains_key("keep.agent"));
-        assert!(!snap_ok.terminals["t-err"]
-            .labels
-            .contains_key("keep.session_id"));
+        assert!(
+            !snap_ok.terminals["t-err"]
+                .labels
+                .contains_key("keep.session_id")
+        );
         assert_eq!(
             snap_ok.terminals["t-err"]
                 .labels

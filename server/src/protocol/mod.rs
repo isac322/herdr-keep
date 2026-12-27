@@ -4,7 +4,7 @@ pub mod v3;
 include!(concat!(env!("OUT_DIR"), "/schema_build_info.rs"));
 
 use domain::{ClientIdentity, DomainEvent, DomainRequest, SchemaRange};
-use serde_json::{value::RawValue, Value};
+use serde_json::{Value, value::RawValue};
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -24,13 +24,17 @@ pub enum NegotiateError {
         min: u32,
         max: u32,
     },
-    #[error("Client schema {client_schema} is older than minimum supported {min} (range [{min}, {max}])")]
+    #[error(
+        "Client schema {client_schema} is older than minimum supported {min} (range [{min}, {max}])"
+    )]
     ClientTooOld {
         client_schema: u32,
         min: u32,
         max: u32,
     },
-    #[error("Peer schema ranges [{local_min}, {local_max}] and [{remote_min}, {remote_max}] do not overlap")]
+    #[error(
+        "Peer schema ranges [{local_min}, {local_max}] and [{remote_min}, {remote_max}] do not overlap"
+    )]
     PeerIncompatible {
         local_min: u32,
         local_max: u32,

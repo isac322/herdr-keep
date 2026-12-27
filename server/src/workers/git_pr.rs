@@ -1,21 +1,21 @@
 use crate::domain::path::{clean_display_path, verified_folder_key};
-use crate::protocol::domain::{DomainEvent, GitInfoRecord, PrInfoRecord};
 use crate::protocol::EventBus;
-use crate::store::{now_ms, Store};
-use crate::workers::git_cmd::{is_gh_transient_or_auth_error, run_git_async, GitError};
+use crate::protocol::domain::{DomainEvent, GitInfoRecord, PrInfoRecord};
+use crate::store::{Store, now_ms};
+use crate::workers::git_cmd::{GitError, is_gh_transient_or_auth_error, run_git_async};
 use crate::workers::pending_prs::{
-    is_default_branch, parse_fetch_specs, parse_push_reflog_line, reflog_line_identity,
-    repo_spec_from_remote_url, resolve_tracking_ref, split_push_reflog_path, ObservedPush,
+    ObservedPush, is_default_branch, parse_fetch_specs, parse_push_reflog_line,
+    reflog_line_identity, repo_spec_from_remote_url, resolve_tracking_ref, split_push_reflog_path,
 };
 use futures_util::future::join_all;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 use tokio::time::{Duration, Instant};
 use tracing::Instrument;
 

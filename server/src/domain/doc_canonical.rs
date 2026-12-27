@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::path::canonical_folder_key;
@@ -1411,11 +1411,7 @@ pub fn compute_placement_label_patch(
     {
         patch.insert("herdr.seen".into(), "1".into());
     }
-    if patch.is_empty() {
-        None
-    } else {
-        Some(patch)
-    }
+    if patch.is_empty() { None } else { Some(patch) }
 }
 
 /// Safe detach-first rollback compensator:
@@ -1698,7 +1694,7 @@ mod tests {
     #[test]
     fn adoption_and_cas_races_r1_to_r9() {
         let mut seq = 0usize;
-        let mut gen = || {
+        let mut next_id = || {
             seq += 1;
             format!("sp_fresh_{seq}")
         };
@@ -1718,7 +1714,7 @@ mod tests {
             "Session A",
             make_rich_root("p_a", "t1"),
             &["t1".into()],
-            &mut gen,
+            &mut next_id,
         );
         assert_eq!(
             r1,
@@ -1748,7 +1744,7 @@ mod tests {
             "Session B",
             make_rich_root("p_b", "t2"),
             &["t2".into()],
-            &mut gen,
+            &mut next_id,
         );
         assert_eq!(
             r2,
@@ -1773,7 +1769,7 @@ mod tests {
             "Session B",
             make_rich_root("p_b", "t2"),
             &["t2".into()],
-            &mut gen,
+            &mut next_id,
         );
         assert_eq!(
             r_replay,
@@ -1795,7 +1791,7 @@ mod tests {
             "Session C",
             make_rich_root("p_c", "t3"),
             &["t3".into()],
-            &mut gen,
+            &mut next_id,
         );
         assert_eq!(
             r_occ,
@@ -1819,7 +1815,7 @@ mod tests {
             "Conflict",
             make_rich_root("p_x", "t_other"),
             &["t_other".into()],
-            &mut gen,
+            &mut next_id,
         );
         assert!(matches!(r_conf, AttachOutcome::Conflict(_)));
         assert_eq!(doc, snap);
@@ -1914,7 +1910,7 @@ mod tests {
             make_adopt_space("sp_other_stub", "/wt/other", "tb_target", "t_unrelated")
         ]});
         let mut seq = 0usize;
-        let mut gen = || {
+        let mut next_id = || {
             seq += 1;
             format!("sp_new_{seq}")
         };
@@ -1929,7 +1925,7 @@ mod tests {
             "New",
             make_rich_root("p_new", "t_incoming"),
             &["t_incoming".into()],
-            &mut gen,
+            &mut next_id,
         );
         assert!(matches!(conf, AttachOutcome::Conflict(_)));
 

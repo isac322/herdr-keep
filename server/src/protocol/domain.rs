@@ -1449,7 +1449,7 @@ impl DomainRequest {
             } => {
                 *target = TargetSpec::default();
                 strip_tab(tab_id);
-                if let Some(Value::Object(ref mut obj)) = fallback_snapshot {
+                if let Some(Value::Object(obj)) = fallback_snapshot {
                     for k in ["tabId", "tab_id"] {
                         if let Some(s) = obj.get(k).and_then(|v| v.as_str()).map(str::to_string) {
                             if let Some(rest) = s.strip_prefix(&tab_prefix) {
@@ -1483,7 +1483,7 @@ impl DomainRequest {
             }
             Self::SettingsUpdate { target, patch, .. } => {
                 *target = TargetSpec::default();
-                if let Some(Value::Array(ref mut arr)) = patch.get_mut("projectOrder") {
+                if let Some(Value::Array(arr)) = patch.get_mut("projectOrder") {
                     for item in arr.iter_mut() {
                         if let Some(s) = item.as_str().map(str::to_string) {
                             if let Some(rest) = s.strip_prefix(&proj_prefix) {

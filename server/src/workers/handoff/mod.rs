@@ -6,29 +6,29 @@ pub mod stream;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify};
 
 use crate::config::write_atomic_private;
 use crate::core_client::TerminalRunOpts;
-use crate::domain::doc_canonical::{rollback_detach_owned_tab, AttachOutcome};
-use crate::domain::session::{
-    sanitize_preview_lines, ActivityState, SessionAggregate, SessionEvent, TransitionCtx,
-    DORMANT_PREVIEW_LINE_CAP,
-};
 use crate::domain::DomainError;
+use crate::domain::doc_canonical::{AttachOutcome, rollback_detach_owned_tab};
+use crate::domain::session::{
+    ActivityState, DORMANT_PREVIEW_LINE_CAP, SessionAggregate, SessionEvent, TransitionCtx,
+    sanitize_preview_lines,
+};
 use crate::hub::{Hub, RpcErr};
 use crate::protocol::domain::{
     AgentRuntimeInfo, DomainEvent, DomainRequest, HandoffBanner, HandoffGitignoredCandidate,
     HandoffLineage, HandoffLogEntry, HandoffPreflightReport, HandoffTransferView, PeerStatusInfo,
     PrInfoRecord, SessionSnapshot, TargetSpec,
 };
-use crate::store::{now_ms, MutationPolicy, PendingPrRow, StoreMutationError};
+use crate::store::{MutationPolicy, PendingPrRow, StoreMutationError, now_ms};
 use crate::workers::reconciler::{
     attach_tab_into_doc_or_recreate_space, build_keep_dormant_root, build_terminal_spawn_labels,
     cleanup_spawned_after_doc_update_err, collect_doc_terminal_ids, detect_terminal_agent_kind,
@@ -36,16 +36,16 @@ use crate::workers::reconciler::{
 };
 
 use agents::{
-    build_dual_layer_handoff_docs, capture_agent_state, check_gh_authenticated_fast,
-    current_arch_name, current_os_name, fallback_discover_transcript, finalize_source_agent_state,
-    home_dir, materialize_agent_on_target, probe_installed_agents_fast,
-    resolve_effective_handoff_agent, AgentCaptureManifest, AgentMaterializeResult,
+    AgentCaptureManifest, AgentMaterializeResult, build_dual_layer_handoff_docs,
+    capture_agent_state, check_gh_authenticated_fast, current_arch_name, current_os_name,
+    fallback_discover_transcript, finalize_source_agent_state, home_dir,
+    materialize_agent_on_target, probe_installed_agents_fast, resolve_effective_handoff_agent,
 };
 use git_bundle::{
-    canonicalize_path_or_self, capture_git_bundle_zero_mutation, collect_candidate_shas,
-    detect_git_common_dir, detect_git_root, ensure_git_info_exclude, filter_existing_shas,
-    git_stdout, is_clean_existing_worktree, list_gitignored_candidates, pack_selected_gitignored,
-    restore_git_bundle_on_target, GitCaptureManifest,
+    GitCaptureManifest, canonicalize_path_or_self, capture_git_bundle_zero_mutation,
+    collect_candidate_shas, detect_git_common_dir, detect_git_root, ensure_git_info_exclude,
+    filter_existing_shas, git_stdout, is_clean_existing_worktree, list_gitignored_candidates,
+    pack_selected_gitignored, restore_git_bundle_on_target,
 };
 use preflight::evaluate_preflight;
 use stream::{
@@ -3774,7 +3774,7 @@ impl HandoffManager {
                 }
             }
         }
-        if let (Some(ref wt), Some(ref repo)) = (&rb.created_worktree, &rb.main_repo) {
+        if let (Some(wt), Some(repo)) = (&rb.created_worktree, &rb.main_repo) {
             if let Err(e) = git_bundle::remove_worktree_safe(Path::new(repo), Path::new(wt)) {
                 rb_errs.push(format!("remove created worktree {}: {}", wt, e));
             }
@@ -4837,7 +4837,7 @@ mod tests {
     use crate::store::Store;
     use crate::workers::git_pr::GitPrWorker;
     use agents::{rewrite_codex_rollout, transform_claude_jsonl};
-    use stream::{pack_tar_gz, unpack_tar_gz_safe, ArchiveEntrySpec};
+    use stream::{ArchiveEntrySpec, pack_tar_gz, unpack_tar_gz_safe};
 
     fn run_git(dir: &Path, args: &[&str]) {
         let st = std::process::Command::new("git")
@@ -5156,10 +5156,11 @@ mod tests {
         assert!(!rep.can_move);
         assert!(rep.issues.iter().any(|i| i.code == "target_offline"));
         assert!(rep.issues.iter().any(|i| i.code == "session_busy"));
-        assert!(rep
-            .issues
-            .iter()
-            .any(|i| i.code == "session_busy" && i.detail.contains("working child subagents")));
+        assert!(
+            rep.issues
+                .iter()
+                .any(|i| i.code == "session_busy" && i.detail.contains("working child subagents"))
+        );
     }
 
     fn make_handoff_test_hub(tmp: &tempfile::TempDir) -> Arc<Hub> {
@@ -6019,11 +6020,13 @@ mod tests {
                 "activation reply lost".into(),
             )
             .await;
-        assert!(view_f6_unreach
-            .fail_reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("split-brain"));
+        assert!(
+            view_f6_unreach
+                .fail_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("split-brain")
+        );
         assert_eq!(
             mock_state.lock().unwrap().doc["spaces"][0]["tabs"][0]["root"],
             dormant_marker
@@ -6054,9 +6057,11 @@ mod tests {
             .await
             .expect_err("F6: handle_peer_rollback must propagate terminal kill failure");
         assert!(rb_err.message.contains("kill denied"));
-        assert!(transfer_work_dir(&hub.paths.state_dir, "hoff_f6_rberr")
-            .join("rollback.json")
-            .is_file());
+        assert!(
+            transfer_work_dir(&hub.paths.state_dir, "hoff_f6_rberr")
+                .join("rollback.json")
+                .is_file()
+        );
         mock_state.lock().unwrap().fail_methods.clear();
         rb_fail.spawned_terminal = Some("term-rb-err".into());
         save_target_rollback(&hub.paths.state_dir, "hoff_f6_rberr", &rb_fail).unwrap();
@@ -6221,9 +6226,11 @@ mod tests {
             .await
             .expect_err("F7: finalize must fail when settle_unload doc update fails");
         assert!(f8_fail_err.message.contains("doc CAS unavailable"));
-        assert!(!transfer_work_dir(&hub.paths.state_dir, "hoff_f8_err")
-            .join("source_finalized.json")
-            .is_file());
+        assert!(
+            !transfer_work_dir(&hub.paths.state_dir, "hoff_f8_err")
+                .join("source_finalized.json")
+                .is_file()
+        );
         mock_state.lock().unwrap().fail_methods.clear();
 
         let fin1 = hub
@@ -6277,10 +6284,12 @@ mod tests {
             )
             .await;
         assert!(view_f6_werr.target_rollback_unconfirmed);
-        assert!(view_f6_werr
-            .logs
-            .iter()
-            .any(|l| l.text.contains("unconfirmed_target.json")));
+        assert!(
+            view_f6_werr
+                .logs
+                .iter()
+                .any(|l| l.text.contains("unconfirmed_target.json"))
+        );
         let stored_werr = hub
             .store
             .get_handoff_transfer("hoff_f6_write_err")
@@ -6485,9 +6494,11 @@ mod tests {
             ..Default::default()
         };
         hub.store.upsert_handoff_transfer(&atomic_tr).unwrap();
-        assert!(!transfer_work_dir(&hub.paths.state_dir, "hoff_f7_atomic")
-            .join("pending_source_finalize.json")
-            .is_file());
+        assert!(
+            !transfer_work_dir(&hub.paths.state_dir, "hoff_f7_atomic")
+                .join("pending_source_finalize.json")
+                .is_file()
+        );
         let rec_atomic = hub.handoff.reconcile_interrupted_transfers(&hub);
         assert!(
             rec_atomic.contains(&"hoff_f7_atomic".to_string()),

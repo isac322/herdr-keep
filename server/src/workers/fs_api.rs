@@ -5,11 +5,11 @@ use crate::domain::path::{
 };
 use crate::domain::settings::main_repo_root_from_common_dir;
 use crate::workers::git_cmd::{
-    generate_safe_worktree_leaf, run_git_async, run_git_blocking, validate_git_branch_name,
-    GitError,
+    GitError, generate_safe_worktree_leaf, run_git_async, run_git_blocking,
+    validate_git_branch_name,
 };
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
@@ -2811,20 +2811,12 @@ fn brand_dir_candidates(root: &Path, errors: &ReadErrors) -> Vec<String> {
                         || stem == format!("{}-mark", repo_name)
                         || stem == format!("{}-logo", repo_name))
                 {
-                    if low.ends_with(".svg") {
-                        0
-                    } else {
-                        1
-                    }
+                    if low.ends_with(".svg") { 0 } else { 1 }
                 } else if matches!(
                     stem,
                     "icon-app" | "icon-small" | "mark-color" | "favicon" | "icon" | "logo"
                 ) {
-                    if low.ends_with(".svg") {
-                        2
-                    } else {
-                        3
-                    }
+                    if low.ends_with(".svg") { 2 } else { 3 }
                 } else {
                     continue;
                 };
@@ -3398,12 +3390,14 @@ mod tests {
             ("status.relativePaths", "false"),
             ("diff.relative", "true"),
         ] {
-            assert!(std::process::Command::new("git")
-                .args(["config", key, value])
-                .current_dir(&repo)
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                std::process::Command::new("git")
+                    .args(["config", key, value])
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let nested = repo.join("nested");
         let diff = git_diff_for_dir_async(&nested.to_string_lossy()).await;
@@ -3497,11 +3491,13 @@ mod tests {
         // Nonexistent folder for list_dirs returns explicit Not a directory error
         let missing_dir = dir.path().join("does-not-exist");
         let missing_res = list_dirs(&missing_dir.to_string_lossy(), false, 0, 50, "");
-        assert!(missing_res
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .starts_with("Not a directory:"));
+        assert!(
+            missing_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Not a directory:")
+        );
     }
 
     fn git_sync(dir: &Path, args: &[&str]) {
@@ -3591,10 +3587,12 @@ mod tests {
             tmp.path(),
         );
         assert_eq!(clash["ok"], json!(false));
-        assert!(clash["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("already checked out"));
+        assert!(
+            clash["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("already checked out")
+        );
 
         // 3. Existing local branch attaches without `-b`
         let attached = prepare_thread_workspace(
@@ -3958,10 +3956,12 @@ mod tests {
             tmp.path(),
         );
         assert_eq!(missing_remote["ok"], json!(false));
-        assert!(missing_remote["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("does not exist"));
+        assert!(
+            missing_remote["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not exist")
+        );
         let local_refs_out = run_git_blocking(
             Some(&repo),
             &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
@@ -4078,9 +4078,11 @@ mod tests {
 
         let (fname, hex_data) = read_cached_favicon_hex(&app_home, &fav_rel).unwrap();
         assert!(fname.ends_with(".svg"));
-        assert!(String::from_utf8(hex::decode(&hex_data).unwrap())
-            .unwrap()
-            .contains("viewBox=\"0 0 32 32\""));
+        assert!(
+            String::from_utf8(hex::decode(&hex_data).unwrap())
+                .unwrap()
+                .contains("viewBox=\"0 0 32 32\"")
+        );
 
         // Wide PNG (320x80) rejected, square PNG (32x32) accepted
         let make_png = |w: u32, h: u32| -> Vec<u8> {

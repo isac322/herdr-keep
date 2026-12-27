@@ -2,13 +2,13 @@ use crate::protocol::SERVER_RELEASE_VERSION;
 use opentelemetry::trace::{SpanId, Status, TracerProvider as _};
 use opentelemetry::{Array, KeyValue, Value as OtelValue};
 use opentelemetry_otlp::SpanExporter as OtlpSpanExporter;
+use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::{
-    span_processor_with_async_runtime::BatchSpanProcessor as AsyncBatchSpanProcessor,
     BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider, SpanData, SpanExporter,
+    span_processor_with_async_runtime::BatchSpanProcessor as AsyncBatchSpanProcessor,
 };
-use opentelemetry_sdk::Resource;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -361,16 +361,20 @@ mod tests {
             parsed.get("name").and_then(|v| v.as_str()),
             Some("unit.test.span")
         );
-        assert!(parsed
-            .get("trace_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.len() == 32)
-            .unwrap_or(false));
-        assert!(parsed
-            .get("span_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.len() == 16)
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("trace_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len() == 32)
+                .unwrap_or(false)
+        );
+        assert!(
+            parsed
+                .get("span_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len() == 16)
+                .unwrap_or(false)
+        );
         assert!(parsed.get("duration_us").and_then(|v| v.as_f64()).is_some());
         assert_eq!(
             parsed

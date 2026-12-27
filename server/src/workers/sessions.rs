@@ -1888,8 +1888,11 @@ impl TestHomeGuard {
     pub(crate) fn set(path: &Path) -> Self {
         let prev_home = env::var_os("HOME");
         let prev_userprofile = env::var_os("USERPROFILE");
-        env::set_var("HOME", path);
-        env::set_var("USERPROFILE", path);
+        // SAFETY: tests that set or read these hold TEST_HOME_LOCK.
+        unsafe {
+            env::set_var("HOME", path);
+            env::set_var("USERPROFILE", path);
+        }
         Self {
             prev_home,
             prev_userprofile,
@@ -1900,15 +1903,17 @@ impl TestHomeGuard {
 #[cfg(test)]
 impl Drop for TestHomeGuard {
     fn drop(&mut self) {
-        if let Some(v) = self.prev_home.take() {
-            env::set_var("HOME", v);
-        } else {
-            env::remove_var("HOME");
-        }
-        if let Some(v) = self.prev_userprofile.take() {
-            env::set_var("USERPROFILE", v);
-        } else {
-            env::remove_var("USERPROFILE");
+        for (key, prev) in [
+            ("HOME", self.prev_home.take()),
+            ("USERPROFILE", self.prev_userprofile.take()),
+        ] {
+            // SAFETY: as in `set`.
+            unsafe {
+                match prev {
+                    Some(v) => env::set_var(key, v),
+                    None => env::remove_var(key),
+                }
+            }
         }
     }
 }
@@ -2155,12 +2160,14 @@ mod tests {
             Some("")
         );
 
-        assert!(resolve_hook_labels(
-            "agy",
-            r#"{"conversation_id":"cid-x","is_subagent":true}"#,
-            Some(&db_path)
-        )
-        .is_none());
+        assert!(
+            resolve_hook_labels(
+                "agy",
+                r#"{"conversation_id":"cid-x","is_subagent":true}"#,
+                Some(&db_path)
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2289,20 +2296,24 @@ mod tests {
         assert_eq!(cwd_hit.session_id, "cid-root");
         assert_eq!(cwd_hit.title, "Root Task");
 
-        assert!(resolve_hook_labels_with_existing(
-            "agy",
-            r#"{"conversationId":"cid-orphan-agent"}"#,
-            Some(&db_path),
-            Some("cid-root"),
-        )
-        .is_none());
-        assert!(resolve_hook_labels_with_existing(
-            "agy",
-            r#"{"conversationId":"cid-dangling"}"#,
-            Some(&db_path),
-            Some("cid-root"),
-        )
-        .is_none());
+        assert!(
+            resolve_hook_labels_with_existing(
+                "agy",
+                r#"{"conversationId":"cid-orphan-agent"}"#,
+                Some(&db_path),
+                Some("cid-root"),
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_hook_labels_with_existing(
+                "agy",
+                r#"{"conversationId":"cid-dangling"}"#,
+                Some(&db_path),
+                Some("cid-root"),
+            )
+            .is_none()
+        );
         let uncommitted_switch = resolve_hook_labels_with_existing(
             "agy",
             r#"{"conversationId":"cid-uncommitted"}"#,
@@ -2483,13 +2494,15 @@ mod tests {
             min_modified_ms: Some(parse_iso_timestamp_ms("2026-11-30T04:50:18Z").unwrap()),
             ..Default::default()
         };
-        assert!(read_agy_conversation_meta_from_db_filtered(
-            &db_path,
-            &cwd_str,
-            "",
-            Some(&strict_filter)
-        )
-        .is_none());
+        assert!(
+            read_agy_conversation_meta_from_db_filtered(
+                &db_path,
+                &cwd_str,
+                "",
+                Some(&strict_filter)
+            )
+            .is_none()
+        );
 
         // Within 2s jitter tolerance still succeeds.
         let jitter_filter = SessionDiscoveryFilter {
@@ -2966,12 +2979,14 @@ mod tests {
             .is_none(),
             "copilot subagent events must not overwrite parent keep.session_id"
         );
-        assert!(resolve_hook_labels(
-            "cursor",
-            r#"{"conversation_id":"sub-2","parent_agent_id":"root-2"}"#,
-            None,
-        )
-        .is_none());
+        assert!(
+            resolve_hook_labels(
+                "cursor",
+                r#"{"conversation_id":"sub-2","parent_agent_id":"root-2"}"#,
+                None,
+            )
+            .is_none()
+        );
         assert!(
             is_subagent_hook_payload(
                 "copilot",

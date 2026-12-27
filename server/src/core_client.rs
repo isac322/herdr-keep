@@ -1,13 +1,13 @@
-use crate::platform::{connect_local, split_client, LocalClientReadHalf, LocalClientWriteHalf};
+use crate::platform::{LocalClientReadHalf, LocalClientWriteHalf, connect_local, split_client};
 #[cfg(test)]
-use crate::platform::{split_server, LocalListener};
-use serde_json::{json, Value};
+use crate::platform::{LocalListener, split_server};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tracing::Instrument;
 
 const CORE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -5282,7 +5282,11 @@ mod tests {
         *client_slot.lock().unwrap() = Some(Arc::clone(&client));
         assert!(client.refresh_all_checked().await.unwrap());
         assert!(
-            !client.snapshot().await.terminals.contains_key("t-vanishing"),
+            !client
+                .snapshot()
+                .await
+                .terminals
+                .contains_key("t-vanishing"),
             "superseded terminal.list must be rejected and retried without restoring removed terminal"
         );
         assert!(list_count.load(std::sync::atomic::Ordering::Relaxed) >= 2);
@@ -5525,8 +5529,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_subscription_retries_initial_terminal_snapshot_until_loaded_and_ratchets_baseline(
-    ) {
+    async fn terminal_subscription_retries_initial_terminal_snapshot_until_loaded_and_ratchets_baseline()
+     {
         let dir = tempfile::tempdir().unwrap();
         let sock_path =
             crate::platform::test_local_endpoint(dir.path(), "sub-retry-terminals.sock");
@@ -5817,8 +5821,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_all_checked_preserves_doc_state_when_background_doc_get_fails_during_terminal_recovery(
-    ) {
+    async fn refresh_all_checked_preserves_doc_state_when_background_doc_get_fails_during_terminal_recovery()
+     {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = crate::platform::test_local_endpoint(dir.path(), "doc-fail-term-ok.sock");
         let allow_terminal_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6478,11 +6482,13 @@ mod tests {
                     "terminal subscription must not clobber doc_loaded"
                 );
                 assert_eq!(stable.doc_version, Some(1));
-                assert!(stable
-                    .spaces
-                    .iter()
-                    .flat_map(|s| &s.tabs)
-                    .any(|t| t.id == "tb-gen2"));
+                assert!(
+                    stable
+                        .spaces
+                        .iter()
+                        .flat_map(|s| &s.tabs)
+                        .any(|t| t.id == "tb-gen2")
+                );
                 break;
             }
             assert!(

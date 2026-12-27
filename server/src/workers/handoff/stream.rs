@@ -1,7 +1,7 @@
-use crate::config::{write_atomic_private, DaemonPaths};
+use crate::config::{DaemonPaths, write_atomic_private};
+use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -1,7 +1,7 @@
 use crate::platform::{configure_isolated_subprocess, hide_window_async};
 use crate::protocol::domain::HandoffGitignoredCandidate;
-use crate::workers::git_cmd::{run_git_blocking, GIT_SAFE_PREFIX};
-use crate::workers::handoff::stream::{pack_tar_gz, unpack_tar_gz_safe, ArchiveEntrySpec};
+use crate::workers::git_cmd::{GIT_SAFE_PREFIX, run_git_blocking};
+use crate::workers::handoff::stream::{ArchiveEntrySpec, pack_tar_gz, unpack_tar_gz_safe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;

@@ -2,7 +2,7 @@ use super::domain::{DomainEvent, DomainRequest, TargetSpec};
 use super::{ProtocolError, WireCodec};
 use crate::domain::settings::FleetSettingEntry;
 use serde::Serialize;
-use serde_json::{json, value::RawValue, Map, Value};
+use serde_json::{Map, Value, json, value::RawValue};
 use std::collections::BTreeMap;
 
 pub struct V3Codec;
