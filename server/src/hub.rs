@@ -906,7 +906,7 @@ impl Hub {
     }
 
     async fn forward_to_peer(
-        &self,
+        self: &Arc<Self>,
         remote_cid: &str,
         req: &DomainRequest,
     ) -> Result<Value, RpcErr> {
@@ -974,6 +974,12 @@ impl Hub {
             };
             if !is_connected {
                 retry_notify.notify_one();
+            } else if matches!(
+                req,
+                DomainRequest::SettingsUpdate { .. } | DomainRequest::SettingsResetMachine { .. }
+            ) {
+                // The peer drops a value that equals its Fleet Common one, so that has to be current first.
+                self.sync_fleet_with_peer(remote_cid).await;
             }
 
             let mut fwd = req.clone();
@@ -7999,6 +8005,89 @@ mod tests {
             store_c.get_fleet_settings_map().unwrap()["unloadGraceSeconds"],
             json!(88)
         );
+    }
+
+    #[tokio::test]
+    async fn forwarded_machine_setting_meets_the_current_fleet_value() {
+        let fleet = |value: i64| Map::from_iter([("unloadGraceSeconds".to_string(), json!(value))]);
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = |store: &Arc<Store>| {
+            make_test_hub(
+                Arc::clone(store),
+                CoreClient::new(tmp.path().join("no.sock")),
+                EventBus::new(32),
+                tmp.path(),
+            )
+        };
+        let store_a = Arc::new(Store::open_in_memory().unwrap());
+        let store_b = Arc::new(Store::open_in_memory().unwrap());
+        let (hub_a, hub_b) = (hub(&store_a), hub(&store_b));
+
+        let (req_tx, mut rx) = mpsc::channel::<PeerRpcRequest>(16);
+        tokio::spawn(async move {
+            let codec = codec_for(3).unwrap();
+            while let Some(req) = rx.recv().await {
+                let out = hub_b
+                    .execute_local_json(codec.as_ref(), "core-b".into(), req.req)
+                    .await;
+                let _ = req.reply.send(out);
+            }
+        });
+        hub_a.peer_conns.lock().await.insert(
+            "core-b".into(),
+            PeerConnection {
+                core_id: "core-b".into(),
+                local_alias: "peer-b".into(),
+                target: "qa@peer-b".into(),
+                via: false,
+                session: None,
+                generation: 1,
+                req_tx,
+                stop_tx: watch::channel(false).0,
+                retry_notify: Arc::new(Notify::new()),
+            },
+        );
+        hub_a.peers_state.write().await.insert(
+            "core-b".into(),
+            PeerStateEntry {
+                status: Some(PeerStatusInfo {
+                    core_id: "core-b".into(),
+                    name: "peer-b".into(),
+                    state: "connected".into(),
+                    ..Default::default()
+                }),
+                snapshot: None,
+                generation: 1,
+                acked_seq: 0,
+            },
+        );
+
+        store_a
+            .update_fleet_settings_patch_with_bus("core-a", &fleet(30), None)
+            .unwrap();
+        hub_a.sync_fleet_with_peer("core-b").await;
+        // A newer Fleet Common value has not reached the peer yet, and the machine keeps the old one.
+        store_a
+            .update_fleet_settings_patch_with_bus("core-a", &fleet(45), None)
+            .unwrap();
+        let _ = hub_a
+            .forward_to_peer(
+                "core-b",
+                &DomainRequest::SettingsUpdate {
+                    target: TargetSpec::default(),
+                    patch: fleet(30),
+                    scope: None,
+                },
+            )
+            .await;
+        hub_a.broadcast_fleet_settings_to_peers(None).await;
+
+        let settings = store_b.snapshot("core-b", vec![], json!({})).unwrap();
+        assert_eq!(
+            settings.fleet_settings.get("unloadGraceSeconds"),
+            Some(&json!(45))
+        );
+        assert_eq!(settings.settings["unloadGraceSeconds"], json!(30));
     }
 
     #[tokio::test]

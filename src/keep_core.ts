@@ -5692,14 +5692,19 @@ export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | nu
     while (token === _outboxFlushToken && client.isConnected()) {
       const blocked = new Set(inFlight);
       const earlierMeta = new Set<string>();
+      let earlierFleet = false;
       for (const entry of readRpcOutbox()) {
         const core = outboxScopeCore(entry);
+        const isSettings = entry.method.startsWith("settings.");
+        // A machine drops a value that equals the shared one, so the shared one goes first.
+        const waitsForFleet = isSettings && earlierFleet;
+        if (isSettings && entry.params.scope === "fleet") earlierFleet = true;
         const rawTab = entry.params.tab_id || entry.params.tabId || null;
         const lane = JSON.stringify([core, rawTab]);
         if (!rawTab) earlierMeta.add(core);
         if (blocked.has(lane)) continue;
         blocked.add(lane);
-        if (entry.phase || (entry.method === "session.snooze" && earlierMeta.has(core))) continue;
+        if (entry.phase || waitsForFleet || (entry.method === "session.snooze" && earlierMeta.has(core))) continue;
         inFlight.add(lane);
         void dispatchOutboxEntry(client, entry, token, cx)
           .then((ok) => {
