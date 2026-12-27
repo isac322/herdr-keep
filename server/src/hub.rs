@@ -2872,9 +2872,12 @@ impl Hub {
                         let detected = tokio::task::spawn_blocking(move || {
                             detect_project_favicon(&norm_fav, &app_home_fav)
                         })
-                        .await
-                        .unwrap_or_default();
-                        (detected, true)
+                        .await;
+                        match detected {
+                            Ok(Ok(favicon)) => (favicon, true),
+                            // A search that failed says nothing about the icon.
+                            _ => (String::new(), false),
+                        }
                     }
                 };
                 let clean_color = color

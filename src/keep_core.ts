@@ -12017,7 +12017,7 @@ export async function refreshProjectIcons(keyOrId: string | null = null): Promis
     })
   );
 
-  // Without a machine to ask, the project is not registered: its folder cannot be searched.
+  // Without a machine to ask, the project is not registered and `checked` stays 0.
   const answered = failed.length < keysByMachine.size || keysByMachine.size === 0;
   return { single: Boolean(keyOrId), answered, checked, found, changed, failed: failed.sort() };
 }
@@ -12025,7 +12025,7 @@ export async function refreshProjectIcons(keyOrId: string | null = null): Promis
 export function projectIconRefreshText(res: ProjectIconRefresh): string {
   const parts: string[] = [];
   if (res.answered) {
-    if (res.single && res.checked === 0) parts.push(t("icons.noFolder"));
+    if (res.single && res.checked === 0) parts.push(t("icons.notChecked"));
     else if (res.single && res.found === 0) parts.push(t("icons.notFound"));
     else if (res.changed > 0) parts.push(t("icons.updated", { n: res.changed }));
     else parts.push(t("icons.upToDate", { n: res.checked }));

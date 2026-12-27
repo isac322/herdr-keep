@@ -2942,21 +2942,20 @@ pub fn read_cached_favicon_hex(
     Ok((fname, hex::encode(&bytes)))
 }
 
-pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
+/// Finds the icon of the repository in `folder` and caches it. `Ok("")` means that it has none; an
+/// error means that the folder could not be searched or the icon not cached.
+pub fn detect_project_favicon(folder: &str, app_home: &Path) -> std::io::Result<String> {
     let span = tracing::info_span!("worker.fs.detect_favicon", found = tracing::field::Empty);
     let _g = span.enter();
     let norm = folder.trim_end_matches('/');
     if norm.is_empty() || norm == "/" {
         span.record("found", false);
-        return String::new();
+        return Ok(String::new());
     }
     let root = Path::new(norm);
-    let Ok(canon_root) = fs::canonicalize(root) else {
-        span.record("found", false);
-        return String::new();
-    };
+    let canon_root = fs::canonicalize(root)?;
 
-    let try_cache_bytes = |bytes: Vec<u8>, ext: &str| -> Option<String> {
+    let try_cache_bytes = |bytes: Vec<u8>, ext: &str| -> Option<std::io::Result<String>> {
         let (final_bytes, final_ext) = if ext == "ico" {
             let png = extract_largest_png_from_ico(&bytes)?;
             (png, "png")
@@ -2968,14 +2967,18 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         let content_hash = fnv1a_32_bytes(&final_bytes);
         let fname = format!("{:x}-v2-{:08x}.{}", fnv1a_32(norm), content_hash, final_ext);
         let dir = app_home.join("keep-favicons");
-        if fs::create_dir_all(&dir).is_ok() && fs::write(dir.join(&fname), &final_bytes).is_ok() {
-            Some(format!("keep-favicons/{}", fname))
+        let path = dir.join(&fname);
+        // The name holds the hash of the content, so a whole file is the same file.
+        let cached = fs::metadata(&path).is_ok_and(|m| m.len() == final_bytes.len() as u64);
+        let written = if cached {
+            Ok(())
         } else {
-            None
-        }
+            fs::create_dir_all(&dir).and_then(|()| fs::write(&path, &final_bytes))
+        };
+        Some(written.map(|()| format!("keep-favicons/{}", fname)))
     };
 
-    let try_rel_path = |rel: &str| -> Option<String> {
+    let try_rel_path = |rel: &str| -> Option<std::io::Result<String>> {
         if has_excluded_icon_segment(rel) {
             return None;
         }
@@ -3104,7 +3107,7 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         }
     }
     span.record("found", false);
-    String::new()
+    Ok(String::new())
 }
 
 pub fn format_dirs_tsv(res: &DirsResult) -> String {
@@ -3161,6 +3164,10 @@ pub fn format_files_tsv(res: &FilesResult) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
+        super::detect_project_favicon(folder, app_home).unwrap()
+    }
 
     #[test]
     fn fs_dirs_files_and_repos_work() {

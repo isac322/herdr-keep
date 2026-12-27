@@ -1909,6 +1909,7 @@ pub async fn reconcile_local_with_coordinator(
                             let app_home_clone = app_home.to_path_buf();
                             let favicon_path = tokio::task::spawn_blocking(move || {
                                 detect_project_favicon(&norm_clone, &app_home_clone)
+                                    .unwrap_or_default()
                             })
                             .await
                             .unwrap_or_default();

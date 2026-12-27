@@ -295,14 +295,17 @@ pub fn apply_project_upsert(
         .clone()
         .or_else(|| prev.and_then(|p| p.color.clone()))
         .unwrap_or_else(|| pick_distinct_color(other_colors, &norm));
-    let resolved_favicon = if spec.refresh_favicon {
+    // A search that began after this one has already saved what it found.
+    let refresh_favicon =
+        spec.refresh_favicon && prev.is_none_or(|p| p.favicon_checked_at <= spec.now_ms);
+    let resolved_favicon = if refresh_favicon {
         spec.favicon_path.clone()
     } else {
         prev.map(|p| p.favicon_path.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| spec.favicon_path.clone())
     };
-    let resolved_favicon_checked_at = if spec.refresh_favicon {
+    let resolved_favicon_checked_at = if refresh_favicon {
         spec.now_ms
     } else {
         prev.map(|p| p.favicon_checked_at).unwrap_or(spec.now_ms)

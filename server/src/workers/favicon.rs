@@ -33,7 +33,7 @@ pub struct FaviconRefresh {
     pub changed: usize,
 }
 
-/// Searches the folders of `projects` again. A project whose folder is not there keeps its icon.
+/// Searches the folders of `projects` again. A project whose folder cannot be searched keeps its icon.
 pub fn refresh_favicons_blocking(
     store: &Store,
     events: Option<&EventBus>,
@@ -47,7 +47,13 @@ pub fn refresh_favicons_blocking(
             continue;
         }
         let started_at = now_ms();
-        let favicon = detect_project_favicon(&project.folder, app_home);
+        let favicon = match detect_project_favicon(&project.folder, app_home) {
+            Ok(favicon) => favicon,
+            Err(error) => {
+                tracing::warn!(%error, key = %project.key, "project icon check failed");
+                continue;
+            }
+        };
         let saved = store.transition_project(
             core_id,
             &project.key,
@@ -235,6 +241,28 @@ mod tests {
             ("acme", Some("server"))
         );
         assert_eq!(saved.updated_at, 1, "the project keeps its place in lists");
+    }
+
+    #[test]
+    fn refresh_keeps_the_icon_when_a_new_one_cannot_be_cached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("acme");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("favicon.svg"), svg(16)).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let key = add_project(&store, &repo, 0);
+        let refresh = |app_home: &Path| {
+            let project = store.get_project(&key).unwrap().unwrap();
+            refresh_favicons_blocking(&store, None, "core", app_home, vec![project])
+        };
+        assert_eq!(refresh(tmp.path()).changed, 1);
+        let saved = store.get_project(&key).unwrap();
+
+        std::fs::write(repo.join("favicon.svg"), svg(32)).unwrap();
+        let not_a_folder = tmp.path().join("file");
+        std::fs::write(&not_a_folder, "").unwrap();
+        assert_eq!(refresh(&not_a_folder), FaviconRefresh::default());
+        assert_eq!(store.get_project(&key).unwrap(), saved);
     }
 
     #[test]
