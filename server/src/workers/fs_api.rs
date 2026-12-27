@@ -2540,8 +2540,8 @@ fn subapp_prefixes(root: &Path, errors: &ReadErrors) -> Vec<String> {
             continue;
         };
         let mut names: Vec<String> = rd
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| errors.ok(e))
+            .filter(|e| errors.ok(e.file_type()).is_some_and(|t| t.is_dir()))
             .filter_map(|e| e.file_name().to_str().map(str::to_string))
             .filter(|n| !is_excluded_icon_dir(n) && !n.starts_with('.'))
             .collect();
@@ -2779,10 +2779,10 @@ fn brand_dir_candidates(root: &Path, errors: &ReadErrors) -> Vec<String> {
             let Some(rd) = errors.ok(fs::read_dir(&cur)) else {
                 continue;
             };
-            let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+            let mut entries: Vec<_> = rd.filter_map(|e| errors.ok(e)).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
-                let Ok(ft) = entry.file_type() else {
+                let Some(ft) = errors.ok(entry.file_type()) else {
                     continue;
                 };
                 let name = entry.file_name().to_string_lossy().into_owned();
