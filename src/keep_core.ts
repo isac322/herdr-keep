@@ -11962,6 +11962,72 @@ export function setUnifiedProjectIcon(keyOrId: string, iconSlugOrNull: string | 
   return anyOk;
 }
 
+/** When a project icon was last looked for, or 0. */
+export function lastProjectIconCheck(st: KeepState = getState()): number {
+  return Object.values(st.projects || {}).reduce((max, p) => Math.max(max, p?.faviconCheckedAt || 0), 0);
+}
+
+/** What a look for project icons came to: counts of projects, and the machines that gave no answer. */
+export type ProjectIconRefresh = {
+  single: boolean;
+  answered: boolean;
+  checked: number;
+  found: number;
+  changed: number;
+  failed: string[];
+};
+
+/** Looks for the repository icon of one project, or of every project, again on each machine that has it. */
+export async function refreshProjectIcons(keyOrId: string | null = null): Promise<ProjectIconRefresh> {
+  const keysByMachine = new Map<string | null, string[] | null>();
+  if (keyOrId) {
+    const bindings = findUnifiedProjectByKey(keyOrId)?.bindings.map((b) => b.persistedKey || b.projectKey);
+    for (const key of bindings || [keyOrId]) {
+      const hit = resolvePersistedProjectTarget(key);
+      if (!hit) continue;
+      const machine = hit.proj.machine ?? null;
+      const wireKey = wireProjectKeyForMachine(hit.pKey, machine);
+      if (wireKey) keysByMachine.set(machine, [...(keysByMachine.get(machine) || []), wireKey]);
+    }
+  } else {
+    for (const p of Object.values(getState().projects || {})) keysByMachine.set(p?.machine ?? null, null);
+  }
+
+  let checked = 0;
+  let found = 0;
+  let changed = 0;
+  const failed: string[] = [];
+  await Promise.all(
+    [...keysByMachine].map(async ([machine, keys]) => {
+      try {
+        if (!isMachineOnline(machine)) throw new Error("offline");
+        const res = await sendDaemonRpc((c) => c.refreshProjectFavicons(keys, resolveDaemonTarget(machine)));
+        if (!res) throw new Error("no answer");
+        checked += Number(res.checked) || 0;
+        found += Number(res.found) || 0;
+        changed += Number(res.changed) || 0;
+      } catch {
+        failed.push(formatHostLabel(machine));
+      }
+    })
+  );
+
+  const answered = failed.length < keysByMachine.size || keysByMachine.size === 0;
+  return { single: Boolean(keyOrId), answered, checked, found, changed, failed: failed.sort() };
+}
+
+export function projectIconRefreshText(res: ProjectIconRefresh): string {
+  const parts: string[] = [];
+  if (res.answered) {
+    if (res.single && res.checked === 0) parts.push(t("icons.noFolder"));
+    else if (res.single && res.found === 0) parts.push(t("icons.notFound"));
+    else if (res.changed > 0) parts.push(t("icons.updated", { n: res.changed }));
+    else parts.push(t("icons.upToDate", { n: res.checked }));
+  }
+  if (res.failed.length > 0) parts.push(t("icons.failed", { hosts: res.failed.join(", ") }));
+  return parts.join(" · ");
+}
+
 export async function removeProjectBinding(
   bindingOrProjectKey: string,
   opts: { closeSpaces?: boolean } = {}

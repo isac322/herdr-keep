@@ -39,6 +39,7 @@
     "project.set_icon",
     "project.read_favicon",
     "project.sync_favicon",
+    "project.refresh_favicons",
     "project.reorder",
     "project.remove",
     "settings.update",

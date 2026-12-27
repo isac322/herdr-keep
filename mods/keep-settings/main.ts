@@ -73,6 +73,10 @@ import {
   getState,
   runStorageCleanup,
   formatSinceAge,
+  lastProjectIconCheck,
+  refreshProjectIcons,
+  projectIconRefreshText,
+  type ProjectIconRefresh,
   formatSnoozePresetItem,
   refreshMachinesList,
   getMachineOptions,
@@ -1048,6 +1052,7 @@ function searchEntries(): SearchEntry[] {
     d(AP, "set-appearance", "appearanceTitle", "appearanceDesc", "aliasAppearance"),
     d(AP, "set-language", "languageTitle", "languageDesc", "aliasLanguage"),
     d(AP, "set-fav", "favTitle", "favDesc", "aliasFav"),
+    d(AP, "set-fav-refresh", "favRefreshTitle", "favRefreshDesc", "aliasFavRefresh"),
     d(AP, "set-subtabs-placement", "subtabsPlacementTitle", "subtabsPlacementDesc", "aliasFileOpen"),
     d(AP, "set-file-open-mode", "fileOpenModeTitle", "fileOpenModeDesc", "aliasFileOpen"),
     d(SO, "set-boring", "boringTitle", "boringDesc", "aliasGrouping"),
@@ -1206,6 +1211,9 @@ export default class KeepSettings extends View {
   _agentProbeGen!: number;
   _agentProbeInFlight!: boolean;
   _agentProbeScope!: string | null;
+  _iconsRefreshing!: boolean;
+  /** What the last "Update now" came to, until the dialog closes. */
+  _iconsResult!: ProjectIconRefresh | null;
   cliAgentSet!: Set<string>;
   agentMachine!: string | null;
   agentEntries!: ResolvedMachineAgent[];
@@ -1297,6 +1305,8 @@ export default class KeepSettings extends View {
     this._rc = null;
     this._agentProbeInFlight = false;
     this._agentProbeScope = null;
+    this._iconsRefreshing = false;
+    this._iconsResult = null;
     this._pendingLocEdits = new Map();
     const p = this.liveProps(_props);
     bindPopupEscapeKey(cx);
@@ -1796,6 +1806,20 @@ export default class KeepSettings extends View {
     inputRef?.set_value(clean);
     this._syncingLocInputs = false;
     this.commitLocation(this._targetScope, key, clean);
+    cx?.notify?.();
+  }
+
+  refreshIcons(cx: Context | null): void {
+    if (this._iconsRefreshing) return;
+    this._iconsRefreshing = true;
+    this._iconsResult = null;
+    this._scope?.spawn(async (c2, isClosed) => {
+      const result = await refreshProjectIcons();
+      if (isClosed()) return;
+      this._iconsRefreshing = false;
+      this._iconsResult = result;
+      c2.notify();
+    });
     cx?.notify?.();
   }
 
@@ -2829,6 +2853,32 @@ export default class KeepSettings extends View {
             }
           )
         )
+        .when(s.showRepoFavicons !== false, (el) => {
+          const checkedAt = lastProjectIconCheck();
+          const status =
+            (this._iconsResult && `${projectIconRefreshText(this._iconsResult)}.`) ||
+            (checkedAt ? t("settings.favRefreshLast", { age: formatSinceAge(checkedAt) }) : null);
+          return el.child(
+            this.row(
+              c,
+              "set-fav-refresh",
+              t("settings.favRefreshTitle"),
+              [t("settings.favRefreshDesc"), status].filter(Boolean).join(" "),
+              flushEnd(
+                c.popover,
+                zedBtn(c, {
+                  id: "set-fav-refresh-now",
+                  label: t(this._iconsRefreshing ? "settings.agentChecking" : "settings.favRefreshNow"),
+                  icon: "refresh-cw",
+                  flush: true,
+                  busy: this._iconsRefreshing,
+                  onClick: (_e, c2) => this.refreshIcons(c2),
+                })
+              ),
+              { highlightNeeds: hl, indent: 12 }
+            )
+          );
+        })
         .child(
           this.row(
             c,

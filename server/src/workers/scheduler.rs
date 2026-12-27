@@ -2141,6 +2141,11 @@ pub fn spawn_background_loop(
         Arc::clone(&core_client),
         shutdown.clone(),
     );
+    super::favicon::spawn_favicon_refresh_loop(
+        coordinator.clone(),
+        app_home.clone(),
+        shutdown.clone(),
+    );
     spawn_orphan_cleanup_loop(
         Arc::clone(&store),
         Arc::clone(&core_client),

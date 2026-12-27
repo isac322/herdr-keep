@@ -381,6 +381,22 @@ pub fn apply_project_set_color(
     Ok(next)
 }
 
+/// Records an icon search. `updated_at` stays, because the sidebar sorts projects by it.
+pub fn apply_project_favicon(
+    key: &str,
+    existing: Option<&ProjectRecord>,
+    favicon_path: &str,
+    now_ms: i64,
+) -> Result<ProjectRecord, DomainError> {
+    let Some(prev) = existing else {
+        return Err(DomainError::ProjectNotFound(key.to_string()));
+    };
+    let mut next = prev.clone();
+    next.favicon_checked_at = now_ms;
+    next.favicon_path = favicon_path.to_string();
+    Ok(next)
+}
+
 pub const ALLOWED_PROJECT_ICONS: &[&str] = &[
     "cpu",
     "server",
