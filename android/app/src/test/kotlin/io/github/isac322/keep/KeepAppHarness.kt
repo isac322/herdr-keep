@@ -259,7 +259,7 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         activity.pause().stop().destroy()
         ShadowLooper.idleMainLooper(minutes, TimeUnit.MINUTES)
         // Otherwise the new screen would live through these minutes too.
-        syncClock()
+        syncClocks()
         launch()
     }
 
@@ -272,15 +272,23 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         repeat(2) {
             rule.waitForIdle()
             ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            // Views time by the main looper, Compose by its own clock.
+            rule.mainClock.advanceTimeBy(500)
             rule.waitForIdle()
             screenshot()
         }
-        // Touches carry the Compose clock; a lag behind the system clock would read as a long press.
-        syncClock()
+        syncClocks()
     }
 
-    private fun syncClock() =
-        rule.mainClock.advanceTimeBy((SystemClock.uptimeMillis() - rule.mainClock.currentTime).coerceAtLeast(0))
+    /**
+     * Touches carry the Compose clock, and views compare them with the system clock: a tap would read as a
+     * long press if Compose is behind, and a long press as a tap if it is ahead. Either clock can be ahead:
+     * drawing moves only the system clock, and waiting for another thread moves only the Compose clock.
+     */
+    fun syncClocks() {
+        val lag = SystemClock.uptimeMillis() - rule.mainClock.currentTime
+        if (lag > 0) rule.mainClock.advanceTimeBy(lag) else ShadowLooper.idleMainLooper(-lag, TimeUnit.MILLISECONDS)
+    }
 
     fun back() {
         activity.get().onBackPressedDispatcher.onBackPressed()
