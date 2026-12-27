@@ -34,14 +34,27 @@ interface LeafState extends Leaf {
   inherits: boolean;
 }
 
-/** A machine's own value that equals a new shared value: the daemon drops it, so undo has to write it again. */
-interface DroppedOverride extends Leaf {
+/** A machine's own value of a setting. */
+interface MachineValue extends Leaf {
   scope: string;
   value: unknown;
 }
 
+interface ScopeChange {
+  kind: "scope";
+  scope: string | null;
+  edit: ScopeEdit;
+  before: LeafState[];
+  /**
+   * The daemon drops a machine's own value once it equals the shared one. What the edit made it drop is
+   * given back on undo, and what the undo made it drop on redo.
+   */
+  droppedByEdit: MachineValue[];
+  droppedByUndo: MachineValue[];
+}
+
 type Change =
-  | { kind: "scope"; scope: string | null; edit: ScopeEdit; before: LeafState[]; dropped: DroppedOverride[] }
+  | ScopeChange
   | { kind: "prefs"; before: Values; after: Values }
   | { kind: "appearance"; before: string; after: string };
 
@@ -63,6 +76,8 @@ export interface HistoryEntry extends HistoryMeta {
 const isProjectMap = (key: string): boolean => (PROJECT_OVERRIDE_MAP_KEYS as readonly string[]).includes(key);
 const isObject = (v: unknown): v is Values => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const leafName = ({ key, sub }: Leaf): string => (key === "worktreeCleanup" ? `${key}.${sub}` : key);
+
+const sameLeaf = (a: Leaf, b: Leaf): boolean => a.key === b.key && a.sub === b.sub;
 
 function same(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -124,21 +139,27 @@ function restoringEdit(before: LeafState[]): ScopeEdit {
 }
 
 /** The edit again, without the values it did not change: those may have changed elsewhere since. */
-function repeatingEdit(scope: string | null, edit: ScopeEdit, before: LeafState[]): ScopeEdit {
-  if (!("patch" in edit) && before.length === 1 && !isProjectMap(before[0].key)) {
-    return { reset: leafName(before[0]) };
+function repeatingEdit({ scope, edit, before }: ScopeChange): ScopeEdit {
+  if ("patch" in edit) {
+    const { patch } = edit;
+    return { patch: patchOf(before.map((leaf) => ({ ...leaf, value: valueIn(patch, leaf) }))) };
   }
-  const values: Values = "patch" in edit ? edit.patch : scope === null ? DEFAULT_SETTINGS : getFleetSettings();
-  const leaves = before.map((leaf) => {
-    const removed = !("patch" in edit) && isProjectMap(leaf.key);
-    return { ...leaf, value: removed ? null : valueIn(values, leaf) };
-  });
-  return { patch: patchOf(leaves) };
+  const base = scope === null ? DEFAULT_SETTINGS : getFleetSettings();
+  const cleared = (leaf: Leaf): unknown => (isProjectMap(leaf.key) ? null : valueIn(base, leaf));
+  const reachesOthers = readLeaves(scope, leavesOf(scope, edit)).some(
+    (leaf) => !same(leaf.value, cleared(leaf)) && !before.some((b) => sameLeaf(b, leaf))
+  );
+  if (!reachesOthers) return edit;
+  return { patch: patchOf(before.map((leaf) => ({ ...leaf, value: cleared(leaf) }))) };
 }
 
-/** The machine was given another value of its own since, which stays. */
-function hasNewerValue(d: DroppedOverride): boolean {
-  return hasScopeOverride(d.scope, leafName(d)) && !same(valueIn(getScopeSettings(d.scope), d), d.value);
+/** The own values that machines have of the shared settings a change writes. */
+function ownValues({ scope, before }: ScopeChange): MachineValue[] {
+  if (scope !== null) return [];
+  const own = getKeyScopeOverridesMap(before.map(leafName));
+  return before.flatMap(({ key, sub }) =>
+    own[leafName({ key, sub })].map((o) => ({ key, sub, scope: o.scope, value: o.value }))
+  );
 }
 
 /** ‘Always remove’ is never written without a question, even where no rule uses it yet. */
@@ -178,13 +199,16 @@ export class SettingsHistory {
   private past: HistoryEntry[] = [];
   private future: HistoryEntry[] = [];
   private sealed = false;
-  /** Machine values that the last undo has to give back, or the last redo to drop again. */
-  private followUp: { direction: Direction; dropped: DroppedOverride[] } | null = null;
+  /** Machine values to write once that is possible. */
+  private returns: MachineValue[] = [];
   private waits: {
     direction: Direction;
-    entry: HistoryEntry & { change: Change & { kind: "scope" } };
+    entry: HistoryEntry & { change: ScopeChange };
     from: LeafState[];
-    overrides: DroppedOverride[];
+    /** What machines had of their own right before the write. */
+    own: MachineValue[];
+    /** Machine values that this step gives back. */
+    gives: MachineValue[];
     /** Names the question about this change. */
     ask: string;
   } | null = null;
@@ -218,8 +242,10 @@ export class SettingsHistory {
     meta: HistoryMeta = {}
   ): boolean {
     this.settle();
-    const before = readLeaves(scope, leavesOf(scope, edit));
-    return this.write("edit", { ...meta, change: { kind: "scope", scope, edit, before, dropped: [] } }, edit, how);
+    // Typing on past a machine's own value gives it back.
+    const { undoEntry: last } = this;
+    const typedPast = last?.change.kind === "scope" && this.continues(meta) ? last.change.droppedByEdit : [];
+    return this.writeEdit(scope, edit, how, meta, typedPast);
   }
 
   /** Runs `write`, which changes settings of this computer at once. */
@@ -262,34 +288,33 @@ export class SettingsHistory {
     const before = change.before.filter(({ key }) => include(key));
     if (before.length === 0) return;
     const edit = restoringEdit(before);
-    this.edit(change.scope, edit, { always: removesAlways(edit) }, { title });
+    this.settle();
+    const gives = change.droppedByEdit.filter(({ key }) => include(key));
+    this.writeEdit(change.scope, edit, { always: removesAlways(edit) }, { title }, gives);
   }
 
   /** Records the change that waited for an answer, once the user confirmed it. */
   settle(): void {
-    if (this.waits && isEditConfirmed(this.waits.ask)) this.finish();
+    const { waits } = this;
+    if (!waits) return;
+    if (isEditConfirmed(waits.ask)) {
+      this.finish();
+      return;
+    }
+    // Another device may change these until the answer.
+    waits.from = readLeaves(waits.entry.change.scope, waits.from);
+    waits.own = ownValues(waits.entry.change);
   }
 
   /**
-   * After an undo of shared values, gives machines back their own values that the edit had replaced; after
-   * a redo they follow the shared ones again. Apart from `undo` and `redo`, because a step that asked first
-   * is completed by `settle` in a render, which must not write.
+   * Gives machines back their own values that the daemon had dropped. Apart from `settle`, which completes
+   * a step that asked first: it runs in a render, which must not write.
    */
   updateMachines(): void {
-    if (!this.followUp) return;
-    const { direction } = this.followUp;
-    const dropped = this.followUp.dropped.filter((d) => !hasNewerValue(d));
-    this.followUp = null;
-    if (direction === "redo") {
-      for (const d of dropped) {
-        // The daemon drops a value that equals the shared one by itself.
-        if (!same(valueIn(getFleetSettings(), d), d.value)) changeScopeSettings(d.scope, { reset: leafName(d) });
-      }
-      return;
-    }
-    for (const scope of new Set(dropped.map((d) => d.scope))) {
-      // Not asked about: these machines keep the value they have now.
-      updateScopeSettings(scope, patchOf(dropped.filter((d) => d.scope === scope)));
+    const { returns } = this;
+    this.returns = [];
+    for (const scope of new Set(returns.map((v) => v.scope))) {
+      updateScopeSettings(scope, patchOf(returns.filter((v) => v.scope === scope)));
     }
   }
 
@@ -299,8 +324,15 @@ export class SettingsHistory {
     this.past = this.past.filter(keep);
     this.future = this.future.filter(keep);
     for (const { change } of [...this.past, ...this.future]) {
-      if (change.kind === "scope") change.dropped = change.dropped.filter((d) => d.scope !== scope);
+      if (change.kind !== "scope") continue;
+      change.droppedByEdit = change.droppedByEdit.filter((v) => v.scope !== scope);
+      change.droppedByUndo = change.droppedByUndo.filter((v) => v.scope !== scope);
     }
+  }
+
+  /** Whether an edit belongs to the same step as the last one. */
+  private continues({ merge }: HistoryMeta): boolean {
+    return !this.sealed && Boolean(merge) && this.undoEntry?.merge === merge;
   }
 
   private step(direction: "undo" | "redo"): void {
@@ -310,9 +342,11 @@ export class SettingsHistory {
     if (!entry) return;
     const { change } = entry;
     if (change.kind === "scope") {
-      const edit =
-        direction === "undo" ? restoringEdit(change.before) : repeatingEdit(change.scope, change.edit, change.before);
-      this.write(direction, { ...entry, change }, edit, { always: removesAlways(edit) });
+      const [edit, gives] =
+        direction === "undo"
+          ? [restoringEdit(change.before), change.droppedByEdit]
+          : [repeatingEdit(change), change.droppedByUndo];
+      this.write(direction, { ...entry, change }, edit, { always: removesAlways(edit) }, gives);
       return;
     }
     const [from, to] = direction === "undo" ? [change.after, change.before] : [change.before, change.after];
@@ -321,43 +355,60 @@ export class SettingsHistory {
     this.move(direction, entry);
   }
 
+  private writeEdit(
+    scope: string | null,
+    edit: ScopeEdit,
+    how: Parameters<typeof changeScopeSettings>[2],
+    meta: HistoryMeta,
+    gives: MachineValue[]
+  ): boolean {
+    const before = readLeaves(scope, leavesOf(scope, edit));
+    const change: ScopeChange = { kind: "scope", scope, edit, before, droppedByEdit: [], droppedByUndo: [] };
+    return this.write("edit", { ...meta, change }, edit, how, gives);
+  }
+
   private write(
     direction: Direction,
-    entry: HistoryEntry & { change: Change & { kind: "scope" } },
+    entry: HistoryEntry & { change: ScopeChange },
     edit: ScopeEdit,
-    how?: Parameters<typeof changeScopeSettings>[2]
+    how: Parameters<typeof changeScopeSettings>[2],
+    gives: MachineValue[]
   ): boolean {
-    const { scope, before } = entry.change;
-    // Read before the write: after it, the daemon drops a newer value that equals the shared one.
-    const overrides = entry.change.dropped.filter((d) => !hasNewerValue(d));
-    if (scope === null && direction === "edit") {
-      const own = getKeyScopeOverridesMap(before.map(leafName));
-      for (const { key, sub } of before) {
-        for (const o of own[leafName({ key, sub })]) overrides.push({ key, sub, scope: o.scope, value: o.value });
-      }
-    }
+    const { change } = entry;
     const ask = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    this.waits = { direction, entry, from: readLeaves(scope, before), overrides, ask };
-    const written = changeScopeSettings(scope, edit, { ...how, ask });
-    if (written) this.finish();
-    return written;
+    this.waits = {
+      direction,
+      entry,
+      from: readLeaves(change.scope, change.before),
+      own: ownValues(change),
+      gives,
+      ask,
+    };
+    if (!changeScopeSettings(change.scope, edit, { ...how, ask })) return false;
+    this.finish();
+    this.updateMachines();
+    return true;
   }
 
   private finish(): void {
-    const { direction, entry, from, overrides } = this.waits!;
+    const { direction, entry, from, own, gives } = this.waits!;
     this.waits = null;
     const { change } = entry;
-    if (direction === "edit") {
-      const now = readLeaves(change.scope, change.before);
-      change.dropped = overrides.filter(
-        (o) => o.scope !== change.scope && now.some((l) => l.key === o.key && l.sub === o.sub && same(l.value, o.value))
-      );
-      change.before = from.filter((leaf, i) => !same(leaf.value, now[i].value));
-      if (change.before.length > 0) this.record(entry);
-    } else {
-      this.followUp = { direction, dropped: overrides };
+    const now = readLeaves(change.scope, from);
+    const isShared = (v: MachineValue): boolean => now.some((leaf) => sameLeaf(leaf, v) && same(leaf.value, v.value));
+    // A machine that was given another value of its own since keeps that one.
+    const isReplaced = (v: MachineValue): boolean =>
+      own.some((o) => o.scope === v.scope && sameLeaf(o, v) && !same(o.value, v.value));
+    this.returns.push(...gives.filter((v) => !isShared(v) && !isReplaced(v)));
+    const dropped = own.filter(isShared);
+    if (direction === "undo") change.droppedByUndo = dropped;
+    else change.droppedByEdit = dropped;
+    if (direction !== "edit") {
       this.move(direction, entry);
+      return;
     }
+    change.before = from.filter((leaf, i) => !same(leaf.value, now[i].value));
+    if (change.before.length > 0) this.record(entry);
   }
 
   private move(direction: "undo" | "redo", entry: HistoryEntry): void {
@@ -370,21 +421,13 @@ export class SettingsHistory {
 
   private record(entry: HistoryEntry): void {
     const last = this.undoEntry;
-    if (
-      !this.sealed &&
-      entry.merge &&
-      last?.merge === entry.merge &&
-      last.change.kind === "scope" &&
-      entry.change.kind === "scope"
-    ) {
-      last.change.edit = entry.change.edit;
-      last.change.dropped.push(...entry.change.dropped);
-      const { scope, before } = last.change;
-      const now = readLeaves(scope, before);
-      // Back at the start there is nothing to undo, unless a machine lost its own value on the way.
-      if (last.change.dropped.length === 0 && now.every((leaf, i) => same(leaf.value, before[i].value))) {
-        this.past.pop();
-      }
+    if (last?.change.kind === "scope" && entry.change.kind === "scope" && this.continues(entry)) {
+      const { change } = last;
+      change.edit = entry.change.edit;
+      change.droppedByEdit = entry.change.droppedByEdit;
+      const now = readLeaves(change.scope, change.before);
+      // Back at the start there is nothing to undo.
+      if (now.every((leaf, i) => same(leaf.value, change.before[i].value))) this.past.pop();
     } else {
       this.past.push(entry);
     }

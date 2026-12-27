@@ -1743,12 +1743,12 @@ export default class KeepSettings extends View {
     this.flushPendingLocEdits();
     // A folder that was just typed may ask a question of its own.
     if (!typed || !this.history.waiting) this.history[direction]();
-    this.history.updateMachines();
     cx?.notify?.();
   }
 
   onHistory(direction: "edit" | "undo" | "redo", entry: HistoryEntry): void {
     if (direction === "edit") {
+      this._scope?.spawn(async () => this.history.updateMachines());
       if (entry.preset) this.showToast(direction, entry);
       else if (this._toast?.direction !== "edit") this._toast = null;
       return;
