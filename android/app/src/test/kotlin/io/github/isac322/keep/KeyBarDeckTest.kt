@@ -208,6 +208,16 @@ class KeyBarDeckTest(qualifiers: String) : KeepAppTest(qualifiers) {
         field().assertIsFocused()
     }
 
+    /** Waiting for a background write can push the Compose clock far ahead of the system clock. */
+    @Test
+    fun timeoutsPassWhileTheComposeClockIsAhead() {
+        openedThread()
+        key(R.string.deck_open_pad).tap()
+        rule.mainClock.advanceTimeBy(10_000)
+        key(R.string.deck_open_keyboard).tap()
+        assertFalse(padIsOpen())
+    }
+
     @Test
     fun openingThePadDropsAnArmedModifierAndKeepsALock() {
         val terminal = openedThread()

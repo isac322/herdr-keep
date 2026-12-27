@@ -1,7 +1,6 @@
 package io.github.isac322.keep
 
 import android.graphics.Bitmap
-import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -68,7 +67,8 @@ class PreviewTest(private val variant: String?) {
         checkNotNull(REQUEST).readLines().drop(1).forEachIndexed { index, step ->
             val action = step.substringBefore(' ')
             val argument = step.substringAfter(' ', "")
-            syncClocks()
+            // Saving a screenshot moved the system clock.
+            keep.syncClocks()
             when (action) {
                 "tap" -> find(argument).performTouchInput { click() }
                 "hold" -> find(argument).let { node ->
@@ -89,12 +89,6 @@ class PreviewTest(private val variant: String?) {
             keep.settle()
             save(dir, "%02d-%s".format(index + 1, step.replace(Regex("[^\\p{L}\\p{N}]+"), "-").trim('-').take(40)))
         }
-    }
-
-    /** Saving a screenshot moves only the system clock, and the app would then read a tap as a long press. */
-    private fun syncClocks() {
-        val lag = SystemClock.uptimeMillis() - rule.mainClock.currentTime
-        if (lag > 0) rule.mainClock.advanceTimeBy(lag) else ShadowLooper.idleMainLooper(-lag, TimeUnit.MILLISECONDS)
     }
 
     private fun window(node: SemanticsNode): View = (node.root as ViewRootForTest).view.rootView
