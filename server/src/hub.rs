@@ -11,9 +11,9 @@ use crate::domain::session::{
     SessionEffect, SessionEvent, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
 };
 use crate::domain::settings::{
-    main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
-    validate_fleet_setting_entry, validate_fleet_settings_patch, validate_settings_patch,
-    FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS,
+    fleet_entries_for_wire, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
+    resolve_project_cleanup_rule, validate_fleet_setting_entry, validate_fleet_settings_patch,
+    validate_settings_patch, FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS,
 };
 use crate::domain::terminal_tree::{
     detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot, LiveTerminalForest,
@@ -1084,25 +1084,13 @@ impl Hub {
         entries: &BTreeMap<String, FleetSettingEntry>,
         wait_timeout: Duration,
     ) -> Result<BTreeMap<String, FleetSettingEntry>, RpcErr> {
-        let send = |entries| {
-            let id_seq = self.next_fwd_id.fetch_add(1, Ordering::Relaxed);
-            let req = DomainRequest::SettingsSyncFleet {
-                target: TargetSpec::default(),
-                entries,
-            };
-            exchange_peer_request(req_tx, format!("fleet-sync-{id_seq}"), req, wait_timeout)
+        let id_seq = self.next_fwd_id.fetch_add(1, Ordering::Relaxed);
+        let req = DomainRequest::SettingsSyncFleet {
+            target: TargetSpec::default(),
+            entries: fleet_entries_for_wire(entries.clone()),
         };
-        let is_null = |entry: &FleetSettingEntry| entry.value == Some(Value::Null);
-        let mut reply = send(entries.clone()).await;
-        if matches!(&reply, Err(err) if err.code == "invalid_params")
-            && entries.values().any(is_null)
+        match exchange_peer_request(req_tx, format!("fleet-sync-{id_seq}"), req, wait_timeout).await
         {
-            // Up to v0.20 a daemon refuses all entries when one of them is null.
-            let mut accepted = entries.clone();
-            accepted.retain(|_, entry| !is_null(entry));
-            reply = send(accepted).await;
-        }
-        match reply {
             Ok(val) => Ok(val
                 .get("entries")
                 .and_then(|entries| serde_json::from_value(entries.clone()).ok())
@@ -3371,7 +3359,9 @@ impl Hub {
                     .store
                     .list_fleet_setting_entries()
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                Ok(json!({ "changed": changed, "entries": current_entries }))
+                Ok(
+                    json!({ "changed": changed, "entries": fleet_entries_for_wire(current_entries) }),
+                )
             }
             DomainRequest::FsDirs {
                 path,
@@ -8126,49 +8116,6 @@ mod tests {
             settings.fleet_settings.get("sidebarAutoSettleAfterDays"),
             Some(&Value::Null)
         );
-    }
-
-    #[tokio::test]
-    async fn fleet_sync_leaves_null_values_out_for_a_peer_that_refuses_them() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        let patch = json!({ "sidebarAutoSettleAfterDays": null, "unloadGraceSeconds": 45 });
-        store
-            .update_fleet_settings_patch_with_bus("core-a", patch.as_object().unwrap(), None)
-            .unwrap();
-        let hub = make_test_hub(
-            Arc::clone(&store),
-            CoreClient::new(tmp.path().join("no.sock")),
-            EventBus::new(32),
-            tmp.path(),
-        );
-        let (req_tx, mut rx) = mpsc::channel::<PeerRpcRequest>(16);
-        let old_peer = async {
-            let mut accepted = Vec::new();
-            while let Some(PeerRpcRequest { req, reply, .. }) = rx.recv().await {
-                let DomainRequest::SettingsSyncFleet { entries, .. } = req else {
-                    unreachable!()
-                };
-                if entries.values().any(|e| e.value == Some(Value::Null)) {
-                    let _ = reply.send(Err(RpcErr::new("invalid_params", "missing value")));
-                } else {
-                    accepted.extend(entries.into_keys());
-                    let _ = reply.send(Ok(json!({ "entries": {} })));
-                }
-            }
-            accepted
-        };
-        let entries = store.list_fleet_setting_entries().unwrap();
-        let sync = async {
-            let done = hub
-                .exchange_fleet_entries(&req_tx, &entries, Duration::from_secs(5))
-                .await;
-            drop(req_tx);
-            done
-        };
-        let (done, accepted) = tokio::join!(sync, old_peer);
-        assert!(done.unwrap().is_empty());
-        assert_eq!(accepted, ["unloadGraceSeconds"]);
     }
 
     #[tokio::test]

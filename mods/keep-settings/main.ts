@@ -406,7 +406,7 @@ interface LcVals {
 function lcVals(ms: Record<string, any>, snoozeCount: number): LcVals {
   const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
   return {
-    settleDays: ms.sidebarAutoSettleAfterDays ?? null,
+    settleDays: ms.sidebarAutoSettleAfterDays || null,
     settleOnMerge: Boolean(ms.sidebarAutoSettleOnMerge),
     keepPr: Boolean(ms.sidebarAutoSettleKeepPullRequests),
     unloadSettled: Boolean(ms.unloadSettledWhenIdle),
