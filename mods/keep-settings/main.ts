@@ -2762,6 +2762,10 @@ export default class KeepSettings extends View {
         ),
     });
 
+    const iconsCheckedAt = lastProjectIconCheck();
+    const iconsStatus =
+      (this._iconsResult && `${projectIconRefreshText(this._iconsResult)}.`) ||
+      (iconsCheckedAt ? t("settings.favRefreshLast", { age: formatSinceAge(iconsCheckedAt) }) : null);
     const appearanceCard = this.section(c, {
       id: "set-card-appearance",
       icon: "palette",
@@ -2853,32 +2857,27 @@ export default class KeepSettings extends View {
             }
           )
         )
-        .when(s.showRepoFavicons !== false, (el) => {
-          const checkedAt = lastProjectIconCheck();
-          const status =
-            (this._iconsResult && `${projectIconRefreshText(this._iconsResult)}.`) ||
-            (checkedAt ? t("settings.favRefreshLast", { age: formatSinceAge(checkedAt) }) : null);
-          return el.child(
-            this.row(
-              c,
-              "set-fav-refresh",
-              t("settings.favRefreshTitle"),
-              [t("settings.favRefreshDesc"), status].filter(Boolean).join(" "),
-              flushEnd(
-                c.popover,
-                zedBtn(c, {
-                  id: "set-fav-refresh-now",
-                  label: t(this._iconsRefreshing ? "settings.agentChecking" : "settings.favRefreshNow"),
-                  icon: "refresh-cw",
-                  flush: true,
-                  busy: this._iconsRefreshing,
-                  onClick: (_e, c2) => this.refreshIcons(c2),
-                })
-              ),
-              { highlightNeeds: hl, indent: 12 }
-            )
-          );
-        })
+        .child(
+          this.row(
+            c,
+            "set-fav-refresh",
+            t("settings.favRefreshTitle"),
+            [t("settings.favRefreshDesc"), iconsStatus].filter(Boolean).join(" "),
+            flushEnd(
+              c.popover,
+              zedBtn(c, {
+                id: "set-fav-refresh-now",
+                label: t(this._iconsRefreshing ? "settings.agentChecking" : "settings.favRefreshNow"),
+                icon: "refresh-cw",
+                flush: true,
+                busy: this._iconsRefreshing,
+                disabled: s.showRepoFavicons === false,
+                onClick: (_e, c2) => this.refreshIcons(c2),
+              })
+            ),
+            { highlightNeeds: hl, indent: 12, dimOff: s.showRepoFavicons === false }
+          )
+        )
         .child(
           this.row(
             c,

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, test } from "bun:test";
-import { collectText, createUiDriver, findById } from "./driver.mjs";
+import { collectText, createUiDriver, findById, nodeHandler } from "./driver.mjs";
 
 const GPU = "gpu-box";
 const LOCAL_KEY = "local::/work/acme";
@@ -55,8 +58,10 @@ function mount(mod, props, answer) {
     core,
     calls,
     has: (id) => Boolean(findById(tree(), id).node),
+    enabled: (id) => typeof nodeHandler(findById(tree(), id).node, "click") === "function",
     text: (id) => collectText(findById(tree(), id).node).join(" "),
     click: (id) => drv.clickElement(tree(), id),
+    draws: (icon) => JSON.stringify(tree()).includes(icon),
     async settle() {
       for (let i = 0; i < 200 && (view._iconsRefreshing || view._iconRefreshing); i++) await Bun.sleep(5);
       assert.ok(!view._iconsRefreshing && !view._iconRefreshing, "the refresh ends");
@@ -93,11 +98,48 @@ describe("Project icon refresh", () => {
     assert.ok(row.includes(m.core.t("icons.upToDate", { n: 1 })) && row.includes(GPU), row);
   });
 
-  test("the row is there only while repository icons are shown", () => {
+  test("Settings names an offline machine whose projects are not known yet", async () => {
+    const m = mount("keep-settings", { tab: "display" }, () => ({ checked: 1, found: 1, changed: 0 }));
+    drv.host.shared.set("keep.daemonPeers", [
+      { name: "laptop", core_id: "core-laptop", state: "unreachable" },
+      { name: "bare", core_id: "core-bare", state: "not_installed" },
+    ]);
+    m.core.mutateState((d) => {
+      delete d.projects[GPU_KEY];
+    });
+    m.click("set-fav-refresh-now");
+    await m.settle();
+    const row = m.text("set-fav-refresh-row");
+    assert.ok(row.includes("laptop") && !row.includes("bare"), row);
+  });
+
+  test("Settings turns the button off while repository icons are not shown", () => {
     const m = mount("keep-settings", { tab: "display" }, () => ({}));
-    assert.ok(m.has("set-fav-refresh-now"));
+    assert.ok(m.enabled("set-fav-refresh-now"));
     m.click("set-fav");
-    assert.ok(!m.has("set-fav-refresh-now"));
+    assert.ok(!m.enabled("set-fav-refresh-now"));
+  });
+
+  test("the project menu drops the icon it was opened with once the repository has none", async () => {
+    const opened = "keep-favicons/opened.svg";
+    const appHome = fs.mkdtempSync(path.join(os.tmpdir(), "keep-icons-"));
+    try {
+      fs.mkdirSync(path.join(appHome, "keep-favicons"));
+      fs.writeFileSync(path.join(appHome, opened), "<svg/>");
+      const m = mount("keep-context-menu", { ...menuProps, faviconPath: opened }, () => ({}));
+      drv.host.appHome = appHome;
+      m.core.clearFaviconCache();
+      const drawn = () => JSON.stringify(m.core.renderProjectIcon("acme", { faviconPath: opened })).includes(opened);
+      for (let i = 0; i < 200 && !drawn(); i++) await Bun.sleep(5);
+      assert.ok(drawn(), "the old file can still be drawn");
+      assert.ok(!m.draws(opened));
+      m.core.mutateState((d) => {
+        d.projects[LOCAL_KEY].faviconPath = opened;
+      });
+      assert.ok(m.draws(opened), "the menu draws the icon of the live project");
+    } finally {
+      fs.rmSync(appHome, { recursive: true, force: true });
+    }
   });
 
   test("the project menu checks its own project and says when there is no icon", async () => {

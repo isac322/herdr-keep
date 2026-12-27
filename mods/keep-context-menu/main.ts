@@ -483,7 +483,8 @@ export default class KeepContextMenu extends View {
     const curName = uProj?.name || persisted?.name || p.projectName || t("common.project");
     const curColor = uProj?.color || persisted?.color || p.color || null;
     const isCustomColor = Boolean(uProj?.customColor || persisted?.customColor);
-    const curFav = uProj?.faviconPath || persisted?.faviconPath || p.faviconPath || "";
+    // Empty in the live project means that it has no icon now, whatever the menu was opened with.
+    const curFav = uProj?.faviconPath ?? persisted?.faviconPath ?? p.faviconPath ?? "";
     const curFavMachine = uProj?.faviconMachine ?? (curFav ? targetMachine : null);
     const curIcon = uProj?.icon ?? persisted?.icon ?? p.icon ?? null;
     const curSeed = uProj?.repoIdentity || uProj?.projectId || targetProjectKey || curName;

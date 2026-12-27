@@ -381,18 +381,18 @@ pub fn apply_project_set_color(
     Ok(next)
 }
 
-/// Records an icon search. `updated_at` stays, because the sidebar sorts projects by it.
+/// Records an icon search by when it began. `updated_at` stays, because the sidebar sorts projects by it.
 pub fn apply_project_favicon(
     key: &str,
     existing: Option<&ProjectRecord>,
     favicon_path: &str,
-    now_ms: i64,
+    started_at: i64,
 ) -> Result<ProjectRecord, DomainError> {
     let Some(prev) = existing else {
         return Err(DomainError::ProjectNotFound(key.to_string()));
     };
     let mut next = prev.clone();
-    next.favicon_checked_at = now_ms;
+    next.favicon_checked_at = started_at;
     next.favicon_path = favicon_path.to_string();
     Ok(next)
 }

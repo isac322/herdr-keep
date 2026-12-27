@@ -46,6 +46,7 @@ pub fn refresh_favicons_blocking(
         if !Path::new(&project.folder).is_dir() {
             continue;
         }
+        let started_at = now_ms();
         let favicon = detect_project_favicon(&project.folder, app_home);
         let saved = store.transition_project(
             core_id,
@@ -53,23 +54,34 @@ pub fn refresh_favicons_blocking(
             MutationPolicy::ExistingOnly,
             events,
             |pctx| {
+                // Another search that began later has already saved what it found.
+                if pctx.existing.as_ref().is_some_and(|current| {
+                    current.favicon_checked_at != project.favicon_checked_at
+                        && current.favicon_checked_at > started_at
+                }) {
+                    return Ok(None);
+                }
                 let next = apply_project_favicon(
                     &project.key,
                     pctx.existing.as_ref(),
                     &favicon,
-                    now_ms(),
+                    started_at,
                 )?;
                 Ok(Some((next, true)))
             },
         );
-        if let Err(error) = saved {
-            // Removed while its folder was being searched, or the database is unavailable.
-            tracing::debug!(?error, key = %project.key, "project icon not saved");
-            continue;
-        }
+        let current = match saved {
+            Ok((Some(current), _)) => current,
+            Ok((None, _)) => continue,
+            Err(error) => {
+                // Removed while its folder was being searched, or the database is unavailable.
+                tracing::debug!(?error, key = %project.key, "project icon not saved");
+                continue;
+            }
+        };
         out.checked += 1;
-        out.found += usize::from(!favicon.is_empty());
-        out.changed += usize::from(favicon != project.favicon_path);
+        out.found += usize::from(!current.favicon_path.is_empty());
+        out.changed += usize::from(current.favicon_path != project.favicon_path);
     }
     out
 }
@@ -223,6 +235,28 @@ mod tests {
             ("acme", Some("server"))
         );
         assert_eq!(saved.updated_at, 1, "the project keeps its place in lists");
+    }
+
+    #[test]
+    fn a_search_does_not_replace_the_result_of_a_later_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("acme");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("favicon.svg"), svg(16)).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let key = add_project(&store, &repo, 0);
+        let read_first = store.get_project(&key).unwrap().unwrap();
+        let mut later = read_first.clone();
+        later.favicon_path = "keep-favicons/later.svg".into();
+        later.favicon_checked_at = now_ms() + 60_000;
+        store.upsert_project(&later).unwrap();
+
+        refresh_favicons_blocking(&store, None, "core", tmp.path(), vec![read_first]);
+        assert_eq!(store.get_project(&key).unwrap().unwrap(), later);
+
+        // The same date with no search in between is a clock that was set back.
+        refresh_favicons_blocking(&store, None, "core", tmp.path(), vec![later.clone()]);
+        assert_ne!(store.get_project(&key).unwrap().unwrap(), later);
     }
 
     #[test]

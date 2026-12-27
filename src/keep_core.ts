@@ -11990,7 +11990,12 @@ export async function refreshProjectIcons(keyOrId: string | null = null): Promis
       if (wireKey) keysByMachine.set(machine, [...(keysByMachine.get(machine) || []), wireKey]);
     }
   } else {
+    keysByMachine.set(null, null);
     for (const p of Object.values(getState().projects || {})) keysByMachine.set(p?.machine ?? null, null);
+    // The projects of a machine that has not connected since the start are not known here.
+    for (const peer of getDaemonPeers()) {
+      if (peer?.name && getMachineHealth(peer.name).state !== "not_installed") keysByMachine.set(peer.name, null);
+    }
   }
 
   let checked = 0;
@@ -12012,6 +12017,7 @@ export async function refreshProjectIcons(keyOrId: string | null = null): Promis
     })
   );
 
+  // Without a machine to ask, the project is not registered: its folder cannot be searched.
   const answered = failed.length < keysByMachine.size || keysByMachine.size === 0;
   return { single: Boolean(keyOrId), answered, checked, found, changed, failed: failed.sort() };
 }
