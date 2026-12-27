@@ -1051,11 +1051,10 @@ mod tests {
     async fn disconnect_during_connect_leaves_no_ssh_connection() {
         let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
         let pinned = host_key.fingerprint(HashAlg::Sha256).to_string();
-        let config = Arc::new(server::Config {
-            keys: vec![host_key],
-            auth_rejection_time: Duration::ZERO,
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.keys = vec![host_key];
+        config.auth_rejection_time = Duration::ZERO;
+        let config = Arc::new(config);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (opened, mut command) = mpsc::unbounded_channel();

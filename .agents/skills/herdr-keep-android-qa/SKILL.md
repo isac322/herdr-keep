@@ -38,7 +38,7 @@ Start with `preview.sh`. Go to the emulator when the question is in its column, 
 
 | | `preview.sh` | Emulator (Tier 2) | Real phone |
 |---|---|---|---|
-| Runs | The real Kotlin UI and the core's rules on the JVM (Robolectric, Android 16) over a fake connection | The APK on Android 17, over real SSH to an isolated stack | The APK |
+| Runs | The real Kotlin UI and the core's rules on the JVM (Robolectric, Android 17) over a fake connection | The APK on Android 17, over real SSH to an isolated stack | The APK |
 | Cost | About 10 seconds a run, no device | About 5 GB of memory, minutes to boot | Owner's hardware |
 | Layout, themes, languages, font scale, both postures | Yes | Yes | Yes |
 | Taps, long presses, swipes, typing, back, menus, sheets, settings | Yes | Yes | Yes |

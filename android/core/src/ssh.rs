@@ -80,13 +80,12 @@ impl Signer for ExternalSigner {
 }
 
 async fn dial(t: &Target<'_>) -> Result<(SshHandle, String), CoreError> {
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(10)),
-        keepalive_max: 2,
-        nodelay: true,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    config.keepalive_interval = Some(Duration::from_secs(10));
+    config.keepalive_max = 2;
+    config.nodelay = true;
+    let config = Arc::new(config);
     let seen = Arc::new(Mutex::new(None));
     let handler = Client {
         pinned: t.pinned_host_key.map(str::to_owned),
@@ -463,10 +462,9 @@ mod tests {
     async fn only_the_pinned_host_key_is_trusted() {
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
         let actual = key.fingerprint(HashAlg::Sha256).to_string();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![key],
-            ..Default::default()
-        });
+        let mut config = russh::server::Config::default();
+        config.keys = vec![key];
+        let config = Arc::new(config);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {

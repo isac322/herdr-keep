@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use jiff::civil::{Date, Time, Weekday};
 use jiff::tz::{Disambiguation, Offset, TimeZone};
-use jiff::{Timestamp, ToSpan, Zoned};
+use jiff::{Timestamp, ToSpan, ZonedDateTime};
 use regex::Regex;
 use serde_json::Value;
 
@@ -37,14 +37,14 @@ fn fixed_zone(name: &str) -> Option<TimeZone> {
     Some(TimeZone::fixed(offset))
 }
 
-fn at(ms: i64, zone: &str) -> Zoned {
+fn at(ms: i64, zone: &str) -> ZonedDateTime {
     let zone = TimeZone::get(zone)
         .ok()
         .or_else(|| fixed_zone(zone))
         .unwrap_or(TimeZone::UTC);
     Timestamp::from_millisecond(ms)
         .unwrap_or_default()
-        .to_zoned(zone)
+        .to_zoned_datetime(zone)
 }
 
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d\z").unwrap());
@@ -71,7 +71,7 @@ fn parse_clock(text: &str) -> Option<Time> {
 
 /// A time that the clocks skip moves forward; one that occurs twice is the first.
 fn local_ms(date: Date, time: Time, zone: &TimeZone, pick: Disambiguation) -> Option<i64> {
-    let ambiguous = zone.to_ambiguous_zoned(date.to_datetime(time));
+    let ambiguous = zone.to_ambiguous_zoned_datetime(date.to_datetime(time));
     Some(
         ambiguous
             .disambiguate(pick)
@@ -94,7 +94,7 @@ fn weekday(day: &str) -> Weekday {
     }
 }
 
-fn on_day(day: &str, time: Time, now: &Zoned) -> Option<SnoozePreset> {
+fn on_day(day: &str, time: Time, now: &ZonedDateTime) -> Option<SnoozePreset> {
     let today = now.date();
     let date = match day {
         "today" => today,
