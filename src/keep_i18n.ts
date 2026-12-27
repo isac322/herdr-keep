@@ -763,7 +763,7 @@ const EN = {
   "icons.upToDate": "Icons are up to date",
   "icons.upToDate.one": "Icon is up to date",
   "icons.notFound": "No icon found in the repository",
-  "icons.notChecked": "Couldn't look for an icon",
+  "icons.notChecked": "Icon check failed",
   "icons.failed": "Couldn't check {hosts}",
   "settings.fileLinksTitle": "Open file links in the Files panel",
   "settings.fileLinksDesc":

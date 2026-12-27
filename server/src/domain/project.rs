@@ -302,7 +302,7 @@ pub fn apply_project_upsert(
         spec.favicon_path.clone()
     } else {
         prev.map(|p| p.favicon_path.clone())
-            .filter(|s| !s.is_empty())
+            .filter(|s| spec.refresh_favicon || !s.is_empty())
             .unwrap_or_else(|| spec.favicon_path.clone())
     };
     let resolved_favicon_checked_at = if refresh_favicon {
@@ -488,6 +488,42 @@ mod tests {
             let res = apply_project_upsert(None, false, &spec, &settings, &[]).unwrap();
             assert!(res.is_none(), "managed worktree path must be skipped");
         }
+    }
+
+    #[test]
+    fn upsert_keeps_what_a_later_icon_search_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = |favicon: &str, now_ms| ProjectUpsertSpec {
+            folder: tmp.path().to_string_lossy().into_owned(),
+            name: None,
+            custom_name: None,
+            color: None,
+            custom_color: None,
+            allow_home_git: false,
+            is_home_git: false,
+            favicon_path: favicon.into(),
+            refresh_favicon: true,
+            default_sort_order: 0,
+            is_auto_reconcile: false,
+            now_ms,
+        };
+        let upsert = |prev: Option<&ProjectRecord>, spec| {
+            apply_project_upsert(prev, false, &spec, &Map::new(), &[])
+                .unwrap()
+                .unwrap()
+        };
+        let created = upsert(None, spec("a.svg", 1_000));
+        let gone = apply_project_favicon(&created.key, Some(&created), "", 3_000).unwrap();
+        let late = upsert(Some(&gone), spec("a.svg", 2_000));
+        assert_eq!(
+            (late.favicon_path.as_str(), late.favicon_checked_at),
+            ("", 3_000)
+        );
+        let newer = upsert(Some(&gone), spec("b.svg", 4_000));
+        assert_eq!(
+            (newer.favicon_path.as_str(), newer.favicon_checked_at),
+            ("b.svg", 4_000)
+        );
     }
 
     #[test]

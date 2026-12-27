@@ -50,7 +50,8 @@ pub fn refresh_favicons_blocking(
         let favicon = match detect_project_favicon(&project.folder, app_home) {
             Ok(favicon) => favicon,
             Err(error) => {
-                tracing::warn!(%error, key = %project.key, "project icon check failed");
+                // The project stays due, so the next tick tries again.
+                tracing::debug!(%error, key = %project.key, "project icon check failed");
                 continue;
             }
         };
@@ -263,6 +264,37 @@ mod tests {
         std::fs::write(&not_a_folder, "").unwrap();
         assert_eq!(refresh(&not_a_folder), FaviconRefresh::default());
         assert_eq!(store.get_project(&key).unwrap(), saved);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_keeps_the_icon_while_its_file_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("acme");
+        std::fs::create_dir_all(&repo).unwrap();
+        let icon = repo.join("favicon.svg");
+        std::fs::write(&icon, svg(16)).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let key = add_project(&store, &repo, 0);
+        let refresh = || {
+            let project = store.get_project(&key).unwrap().unwrap();
+            refresh_favicons_blocking(&store, None, "core", tmp.path(), vec![project])
+        };
+        assert_eq!(refresh().changed, 1);
+        let saved = store.get_project(&key).unwrap();
+
+        std::fs::set_permissions(&icon, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&icon).is_ok() {
+            return; // Root reads every file.
+        }
+        assert_eq!(refresh(), FaviconRefresh::default());
+        assert_eq!(store.get_project(&key).unwrap(), saved);
+
+        // Another icon that can be read is still used.
+        std::fs::write(repo.join("logo.svg"), svg(32)).unwrap();
+        assert_eq!(refresh().changed, 1);
     }
 
     #[test]

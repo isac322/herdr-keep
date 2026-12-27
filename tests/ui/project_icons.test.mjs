@@ -113,6 +113,13 @@ describe("Project icon refresh", () => {
     assert.ok(row.includes("laptop") && !row.includes("bare"), row);
   });
 
+  test("Settings does not call icons up to date when no project could be checked", async () => {
+    const m = mount("keep-settings", { tab: "display" }, () => ({ checked: 0, found: 0, changed: 0 }));
+    m.click("set-fav-refresh-now");
+    await m.settle();
+    assert.ok(m.text("set-fav-refresh-row").includes(m.core.t("icons.notChecked")));
+  });
+
   test("Settings turns the button off while repository icons are not shown", () => {
     const m = mount("keep-settings", { tab: "display" }, () => ({}));
     assert.ok(m.enabled("set-fav-refresh-now"));
