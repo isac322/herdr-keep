@@ -350,6 +350,30 @@ impl SessionCoordinator {
         tab_id: &str,
         force_tombstone: bool,
     ) -> Result<Option<i64>, StoreError> {
+        self.delete_session_inner(guard, tab_id, force_tombstone, None)
+            .await
+    }
+
+    /// Deletes the session of a tab whose last terminal lives on elsewhere, so herdr-app may open
+    /// the same tab id for it again. `doc_version` is the first document without the tab: only
+    /// older documents are kept from recreating the session.
+    pub async fn delete_moved_session_locked(
+        &self,
+        guard: &TabLockGuard,
+        tab_id: &str,
+        doc_version: u64,
+    ) -> Result<Option<i64>, StoreError> {
+        self.delete_session_inner(guard, tab_id, false, Some(doc_version))
+            .await
+    }
+
+    async fn delete_session_inner(
+        &self,
+        guard: &TabLockGuard,
+        tab_id: &str,
+        force_tombstone: bool,
+        removed_in_doc: Option<u64>,
+    ) -> Result<Option<i64>, StoreError> {
         if guard.tab_id() != tab_id {
             return Err(StoreError::Integrity(format!(
                 "tab lock guard mismatch: held '{}', requested '{}'",
@@ -359,7 +383,7 @@ impl SessionCoordinator {
         }
         let mut ev_opt = self
             .store
-            .delete_session_tx_and_log(tab_id, force_tombstone)?
+            .delete_session_tx_and_log(tab_id, force_tombstone, removed_in_doc)?
             .map(|(entry, mut ticket)| {
                 if let Some(bus) = &self.events {
                     ticket.arm_cancel_reset(bus.clone(), self.current_core_id());

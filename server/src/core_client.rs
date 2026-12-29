@@ -1370,8 +1370,22 @@ impl CoreClient {
     pub async fn update_herdr_app_doc_detailed_for_core<F, R>(
         &self,
         expected_core_id: Option<&str>,
-        mut mutator: F,
+        mutator: F,
     ) -> Result<R, DocUpdateError>
+    where
+        F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
+    {
+        self.update_herdr_app_doc_versioned(expected_core_id, mutator)
+            .await
+            .map(|(res, _)| res)
+    }
+
+    /// Also returns the version of the document that holds the result of `mutator`.
+    pub async fn update_herdr_app_doc_versioned<F, R>(
+        &self,
+        expected_core_id: Option<&str>,
+        mut mutator: F,
+    ) -> Result<(R, u64), DocUpdateError>
     where
         F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
     {
@@ -1401,7 +1415,7 @@ impl CoreClient {
                         self.send_update(CoreUpdate::DocChanged);
                     }
                 }
-                return Ok(res);
+                return Ok((res, version));
             }
             self.send_update(CoreUpdate::DocWriteStarting);
             tokio::task::yield_now().await;
@@ -1421,7 +1435,7 @@ impl CoreClient {
                     }
                     self.send_update(CoreUpdate::DocChanged);
                     self.send_update(CoreUpdate::DocWriteCompleted { version: new_ver });
-                    return Ok(res);
+                    return Ok((res, new_ver));
                 }
                 Err(DocSetError::Conflict(_)) if attempt < 7 => continue,
                 Err(DocSetError::Uncertain(msg)) => {
@@ -1444,7 +1458,7 @@ impl CoreClient {
                             self.send_update(CoreUpdate::DocWriteCompleted {
                                 version: actual_ver,
                             });
-                            return Ok(res);
+                            return Ok((res, actual_ver));
                         }
                         return Err(DocUpdateError::Definitive(msg));
                     }

@@ -1972,7 +1972,14 @@ pub async fn reconcile_local_with_coordinator(
                     // Preserve Frozen Viewport & live backing PTY while an active handoff owns this tab.
                     continue;
                 }
-                if !cur_sessions.contains_key(&tab.id) && deleted_tabs.contains(&tab.id) {
+                if !cur_sessions.contains_key(&tab.id)
+                    && deleted_tabs.contains(&tab.id)
+                    && !snap.doc_version.is_some_and(|v| {
+                        store
+                            .clear_reopened_tab_tombstone(&tab.id, v)
+                            .unwrap_or(false)
+                    })
+                {
                     continue;
                 }
                 total_tabs += 1;

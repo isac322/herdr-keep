@@ -2,6 +2,7 @@ use crate::config::DaemonPaths;
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
 use crate::domain::DomainError;
+use crate::domain::doc_canonical::{PaneRemoval, remove_terminal_from_tab};
 use crate::domain::path::canonical_worktree_key;
 use crate::domain::project::{
     ProjectUpsertSpec, apply_project_rename, apply_project_set_color, apply_project_set_icon,
@@ -17,7 +18,7 @@ use crate::domain::settings::{
     validate_fleet_setting_entry, validate_fleet_settings_patch, validate_settings_patch,
 };
 use crate::domain::terminal_tree::{
-    LiveTerminalForest, detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot,
+    LiveTerminalForest, detached_child_in_snapshot, has_live_descendants_in_snapshot,
 };
 use crate::protocol::domain::{
     AgentRuntimeInfo, DomainEvent, DomainRequest, EventLogEntry, GitInfoRecord,
@@ -1530,7 +1531,8 @@ impl Hub {
         None
     }
 
-    /// Rejects tombstoned threads (`thread_deleted`) and, when a thread is not yet in SQLite,
+    /// Rejects tombstoned threads (`session_deleted`) unless herdr-app opened the tab again after
+    /// a reattach (`Store::clear_reopened_tab_tombstone`) and, when a thread is not yet in SQLite,
     /// checks whether it exists in `herdr-core`'s live `docs.json` (`F-07`).
     async fn verify_tab_exists_for_upsert(
         &self,
@@ -1542,7 +1544,20 @@ impl Hub {
             .unwrap_or_default()
             .contains(tab_id)
         {
-            return Err(RpcErr::new("session_deleted", "Session was deleted"));
+            let cs = self.ensure_fresh_core_snapshot_for_tab(tab_id).await;
+            let is_open = cs
+                .spaces
+                .iter()
+                .any(|sp| sp.machine.is_none() && sp.tabs.iter().any(|t| t.id == tab_id));
+            let reopened = is_open
+                && cs.doc_version.is_some_and(|v| {
+                    self.store
+                        .clear_reopened_tab_tombstone(tab_id, v)
+                        .unwrap_or(false)
+                });
+            if !reopened {
+                return Err(RpcErr::new("session_deleted", "Session was deleted"));
+            }
         }
         if let Ok(Some((ex, _))) = self.store.get_session(tab_id) {
             return Ok(Some((ex.space_id().to_string(), ex.title().to_string())));
@@ -1905,31 +1920,21 @@ impl Hub {
                         "herdr-core is disconnected; cannot reattach child terminal",
                     ));
                 }
-                let lead_term_id = cs
-                    .panes
-                    .iter()
-                    .find(|p| p.tab == tab_id && p.terminal.is_some())
-                    .and_then(|p| p.terminal.clone())
-                    .ok_or_else(|| {
-                        RpcErr::new(
-                            "invalid_params",
-                            format!("Session {} has no live terminal to reattach", tab_id),
-                        )
-                    })?;
-                let parent_tab = detached_parent_tab_in_snapshot(&cs, &tab_id, &lead_term_id)
+                let (parent_tab, child_term_id) = detached_child_in_snapshot(&cs, &tab_id)
                     .ok_or_else(|| {
                         RpcErr::new(
                             "invalid_params",
                             format!(
-                                "Session {} has no live parent session to reattach to",
+                                "Session {} shows no child terminal of another open session",
                                 tab_id
                             ),
                         )
                     })?;
                 let tid_bare = normalize_tab_id(&tab_id);
                 let parent_bare = normalize_tab_id(&parent_tab);
-                self.core_client
-                    .update_herdr_app_doc(|existed, val| {
+                let (tab_kept, doc_version) = self
+                    .core_client
+                    .update_herdr_app_doc_versioned(None, |existed, val| {
                         if !existed {
                             return Err(format!(
                                 "Cannot reattach session {}: herdr-app layout document is absent",
@@ -1961,6 +1966,7 @@ impl Hub {
                             ));
                         }
                         let mut changed = false;
+                        let mut tab_kept = false;
                         let mut removed_space_id: Option<String> = None;
                         spaces.retain_mut(|sp| {
                             let sp_id = sp
@@ -1972,46 +1978,65 @@ impl Hub {
                             else {
                                 return true;
                             };
-                            let mut sp_changed = false;
                             let before = tabs.len();
-                            tabs.retain(|tb| {
-                                !tb.get("id")
+                            tabs.retain_mut(|tb| {
+                                if !tb
+                                    .get("id")
                                     .and_then(|v| v.as_str())
                                     .is_some_and(|s| s == tab_id || normalize_tab_id(s) == tid_bare)
+                                {
+                                    return true;
+                                }
+                                let removal = remove_terminal_from_tab(tb, &child_term_id);
+                                changed |= removal != PaneRemoval::NotFound;
+                                let keep = removal != PaneRemoval::LastPane;
+                                tab_kept |= keep;
+                                keep
                             });
-                            if tabs.len() != before {
-                                sp_changed = true;
-                                changed = true;
-                            }
-                            if sp_changed && tabs.is_empty() {
+                            if tabs.len() != before && tabs.is_empty() {
                                 removed_space_id = Some(sp_id);
                                 return false;
                             }
                             true
                         });
-                        if changed {
+                        if !changed {
+                            return Err(format!(
+                                "Terminal {} is no longer open in session {}; cannot reattach it",
+                                child_term_id, tab_id
+                            ));
+                        }
+                        if !tab_kept {
                             crate::workers::reconciler::scrub_doc_after_tab_removed(
                                 val,
                                 &tab_id,
                                 removed_space_id.as_deref(),
                             );
                         }
-                        Ok(((), changed))
+                        Ok((tab_kept, true))
                     })
                     .await
-                    .map_err(|e| RpcErr::new("internal_error", e))?;
+                    .map_err(|e| RpcErr::new("internal_error", e.into_message()))?;
+                // The other panes of a kept tab still belong to it, so only the child's
+                // placement is cleared.
                 let mut clear_labels = BTreeMap::new();
                 clear_labels.insert("herdr.space".into(), String::new());
                 clear_labels.insert("herdr.tab".into(), String::new());
                 let _ = self
                     .core_client
-                    .label_terminal(&lead_term_id, clear_labels)
+                    .label_terminal(&child_term_id, clear_labels)
                     .await;
-                let _ = self.core_client.terminal_keep(&lead_term_id, false).await;
-                self.coordinator
-                    .delete_session_locked(&_tab_guard, &tab_id, false)
-                    .await
-                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                let _ = self.core_client.terminal_keep(&child_term_id, false).await;
+                if tab_kept {
+                    let updated = self.refresh_live_sessions().await;
+                    if let Some(view) = updated.get(&tab_id) {
+                        self.coordinator.emit_upserted(None, view.clone());
+                    }
+                } else {
+                    self.coordinator
+                        .delete_moved_session_locked(&_tab_guard, &tab_id, doc_version)
+                        .await
+                        .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                }
                 drop(_tab_guard);
                 {
                     let _parent_guard = self.tab_locks.lock(&parent_tab).await;
@@ -2021,7 +2046,7 @@ impl Hub {
                     }
                 }
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "reattached": true, "terminal": lead_term_id }))
+                Ok(json!({ "reattached": true, "terminal": child_term_id }))
             }
             DomainRequest::SessionSnooze {
                 tab_id,
@@ -8636,6 +8661,255 @@ mod tests {
             .filter_map(|t| t["id"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         assert!(!doc_tabs.iter().any(|t| t == "tb-det"));
+    }
+
+    async fn reattach(hub: &Arc<Hub>, tab_id: &str) -> Result<Value, RpcErr> {
+        hub.execute_local_json(
+            codec_for(3).expect("v3").as_ref(),
+            "core-local".into(),
+            DomainRequest::SessionReattachChild {
+                target: TargetSpec::default(),
+                tab_id: tab_id.into(),
+            },
+        )
+        .await
+    }
+
+    async fn pin(hub: &Arc<Hub>, tab_id: &str) -> Result<Value, RpcErr> {
+        hub.execute_local_json(
+            codec_for(3).expect("v3").as_ref(),
+            "core-local".into(),
+            DomainRequest::SessionPin {
+                target: TargetSpec::default(),
+                tab_id: tab_id.into(),
+                pinned: true,
+                resume_if_unloaded: None,
+            },
+        )
+        .await
+    }
+
+    async fn reconcile(hub: &Arc<Hub>, state: &mut crate::workers::reconciler::ReconcileState) {
+        crate::workers::reconciler::reconcile_local_with_coordinator(
+            &hub.coordinator,
+            &hub.core_client,
+            &hub.git_pr,
+            &hub.paths.app_home,
+            false,
+            state,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reattach_from_split_tab_moves_only_the_child_pane() {
+        // The child is the first pane in one tab and a nested, later pane in the other.
+        let block = |id: &str, term: &str, weight: f64| {
+            json!({
+                "id": id, "type": "block", "size": { "weight": weight },
+                "content": { "terminal": term }
+            })
+        };
+        let child_first = json!({
+            "id": "root", "type": "row",
+            "children": [block("p-child", "t-child", 0.4), block("p-other", "t-other", 0.6)]
+        });
+        let child_nested = json!({
+            "id": "root", "type": "row",
+            "children": [
+                block("p-other", "t-other", 0.6),
+                {
+                    "id": "col", "type": "column", "size": { "weight": 0.4 },
+                    "children": [block("p-child", "t-child", 0.5), block("p-third", "t-third", 0.5)]
+                }
+            ]
+        });
+        let cases = [
+            (child_first, json!([block("p-other", "t-other", 1.0)])),
+            (
+                child_nested,
+                json!([
+                    block("p-other", "t-other", 0.6),
+                    block("p-third", "t-third", 0.4)
+                ]),
+            ),
+        ];
+        for (root, expected_children) in cases {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = tmp.path().to_string_lossy();
+            let labels = json!({ "herdr.space": "sp1", "herdr.tab": "tb-det", "herdr.seen": "1" });
+            let term = |address: &str, parent: Option<&str>| {
+                json!({
+                    "address": address, "parent": parent, "status": "idle", "state": "live",
+                    "keep": true, "cwd": folder, "labels": labels
+                })
+            };
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                tmp.path(),
+                json!({ "spaces": [{
+                    "id": "sp1", "name": "repo", "folder": folder,
+                    "tabs": [
+                        { "id": "tb-parent", "name": "Parent", "root": {
+                            "id": "p1", "type": "block", "content": { "terminal": "t-parent" }
+                        } },
+                        { "id": "tb-det", "name": "Split", "root": root, "focused_pane": "p-child" }
+                    ]
+                }] }),
+                vec![
+                    json!({ "address": "t-parent", "status": "idle", "state": "live", "cwd": folder }),
+                    term("t-child", Some("t-parent")),
+                    term("t-other", None),
+                    term("t-third", None),
+                ],
+            );
+            core_client.refresh_all().await.unwrap();
+            let hub = make_test_hub(
+                Arc::clone(&store),
+                core_client,
+                EventBus::new(64),
+                tmp.path(),
+            );
+            for (id, title) in [("tb-parent", "Parent"), ("tb-det", "Split")] {
+                let mut row = SessionAggregate::new_default(id, 1000).to_persisted_row();
+                row.space_id = "sp1".into();
+                row.title = title.into();
+                row.title_source = "manual".into();
+                store
+                    .upsert_session(&SessionAggregate::from_persisted_row(row))
+                    .unwrap();
+            }
+            pin(&hub, "tb-det").await.expect("pin split tab");
+            let before = store.get_session("tb-det").unwrap().unwrap().0;
+            let views = hub.refresh_live_sessions().await;
+            assert_eq!(
+                views["tb-det"].detached_terminal.as_deref(),
+                Some("t-child")
+            );
+
+            let res = reattach(&hub, "tb-det").await.expect("reattach");
+            assert_eq!(res["terminal"], json!("t-child"));
+
+            {
+                let st = mock.state.lock().unwrap();
+                let tab = &st.doc["spaces"][0]["tabs"][1];
+                assert_eq!(tab["id"], json!("tb-det"));
+                assert_eq!(tab["root"]["children"], expected_children);
+                assert_eq!(tab["focused_pane"], json!("p-other"));
+                assert_eq!(st.terminals["t-child"]["keep"], json!(false));
+                assert_eq!(
+                    st.terminals["t-child"]["labels"],
+                    json!({ "herdr.seen": "1" })
+                );
+                assert_eq!(st.terminals["t-other"]["keep"], json!(true));
+                assert_eq!(st.terminals["t-other"]["labels"], labels);
+            }
+
+            reconcile(&hub, &mut Default::default()).await;
+            let after = store
+                .get_session("tb-det")
+                .unwrap()
+                .expect("session stays")
+                .0;
+            assert_eq!(after.title(), "Split");
+            assert_eq!(after.shelf_wire(), "pinned");
+            assert_eq!(
+                after.to_persisted_row().pinned_at,
+                before.to_persisted_row().pinned_at
+            );
+            assert!(store.list_deleted_tabs().unwrap().is_empty());
+            let views = hub.refresh_live_sessions().await;
+            assert_eq!(views["tb-det"].detached_from_tab, None);
+            assert_eq!(views["tb-parent"].children.total, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn detach_after_reattach_reopens_the_same_tab_id_with_a_session() {
+        const TAB: &str = "adopt:tb:t-child";
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_string_lossy();
+        let adopted = json!({ "id": TAB, "name": "", "root": {
+            "id": "row", "type": "row", "children": [{
+                "id": "adopt:p:t-child", "type": "block", "content": { "terminal": "t-child" }
+            }]
+        } });
+        // The reconciler or the first RPC can be the one that sees the reopened tab.
+        for reconcile_first in [true, false] {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                tempfile::tempdir_in(tmp.path()).unwrap().keep().as_path(),
+                json!({ "spaces": [{
+                    "id": "sp1", "name": "repo", "folder": folder,
+                    "tabs": [
+                        { "id": "tb-parent", "name": "Parent", "root": {
+                            "id": "p1", "type": "block", "content": { "terminal": "t-parent" }
+                        } },
+                        adopted
+                    ]
+                }] }),
+                vec![
+                    json!({ "address": "t-parent", "status": "idle", "state": "live", "cwd": folder }),
+                    json!({
+                        "address": "t-child", "parent": "t-parent", "status": "idle",
+                        "state": "live", "keep": true, "cwd": folder
+                    }),
+                ],
+            );
+            core_client.refresh_all().await.unwrap();
+            let hub = make_test_hub(
+                Arc::clone(&store),
+                Arc::clone(&core_client),
+                EventBus::new(64),
+                tmp.path(),
+            );
+            let mut state = Default::default();
+            reconcile(&hub, &mut state).await;
+            assert!(store.get_session(TAB).unwrap().is_some());
+
+            let stale = core_client.snapshot().await;
+            reattach(&hub, TAB).await.expect("reattach");
+            assert!(store.get_session(TAB).unwrap().is_none());
+            let reattached = core_client.snapshot().await;
+
+            // A document read before the reattach still lists the tab.
+            core_client.set_snapshot_for_test((*stale).clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert!(store.get_session(TAB).unwrap().is_none());
+            assert_eq!(
+                pin(&hub, TAB).await.expect_err("tab is gone").code,
+                "session_deleted"
+            );
+            assert!(store.get_session(TAB).unwrap().is_none());
+            core_client
+                .set_snapshot_for_test((*reattached).clone())
+                .await;
+
+            // Detach: herdr-app opens a tab for the terminal under the same id.
+            {
+                let mut st = mock.state.lock().unwrap();
+                st.doc["spaces"][0]["tabs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(adopted.clone());
+                st.doc_version += 1;
+            }
+            if reconcile_first {
+                core_client.refresh_all().await.unwrap();
+                reconcile(&hub, &mut state).await;
+                assert!(store.get_session(TAB).unwrap().is_some());
+            }
+            let pinned = pin(&hub, TAB).await.expect("reopened tab can be pinned");
+            assert_eq!(pinned["session"]["shelf"], json!("pinned"));
+            assert!(store.list_deleted_tabs().unwrap().is_empty());
+
+            // A second reattach guards against the documents before it again.
+            let stale = core_client.snapshot().await;
+            reattach(&hub, TAB).await.expect("second reattach");
+            core_client.set_snapshot_for_test((*stale).clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert!(store.get_session(TAB).unwrap().is_none());
+        }
     }
 
     #[tokio::test]

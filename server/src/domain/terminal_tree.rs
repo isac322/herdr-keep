@@ -155,15 +155,27 @@ fn collect_snapshot_maps(snap: &CoreSnapshot) -> SnapshotTabMaps<'_> {
     (live_tab_space, pane_by_term)
 }
 
-pub fn detached_parent_tab_in_snapshot(
+/// The `(parent tab, terminal)` of a pane whose terminal is a child of a thread in another tab.
+fn detached_child_of_pane(
+    pane: &CorePane,
     snap: &CoreSnapshot,
-    tab_id: &str,
-    term_id: &str,
-) -> Option<String> {
+    pane_by_term: &HashMap<String, &CorePane>,
+    live_tab_space: &HashMap<String, (String, String)>,
+) -> Option<(String, String)> {
+    let tid = pane.terminal.as_ref()?;
+    let parent_addr = snap.terminals.get(tid)?.parent.as_deref()?;
+    let (root_tab, _) = resolve_root_tab_static(parent_addr, snap, pane_by_term, live_tab_space)?;
+    (root_tab != pane.tab).then(|| (root_tab, tid.clone()))
+}
+
+/// The detached child `tab_id` shows, as `(parent tab, terminal)`. It can be any pane of a split
+/// tab. With several, the first in layout order, like `LiveTerminalForest::rebuild` reports.
+pub fn detached_child_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> Option<(String, String)> {
     let (live_tab_space, pane_by_term) = collect_snapshot_maps(snap);
-    let parent_addr = snap.terminals.get(term_id)?.parent.as_deref()?;
-    let (root_tab, _) = resolve_root_tab_static(parent_addr, snap, &pane_by_term, &live_tab_space)?;
-    (root_tab != tab_id).then_some(root_tab)
+    snap.panes
+        .iter()
+        .filter(|p| p.tab == tab_id)
+        .find_map(|p| detached_child_of_pane(p, snap, &pane_by_term, &live_tab_space))
 }
 
 pub fn descendant_terminals_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> Vec<String> {
@@ -438,24 +450,12 @@ impl LiveTerminalForest {
             }
         }
 
-        let mut lead_seen: HashSet<&str> = HashSet::new();
         for p in &snap.panes {
-            let Some(ref tid) = p.terminal else {
-                continue;
-            };
-            if !lead_seen.insert(p.tab.as_str()) {
-                continue;
-            }
-            let Some(term) = snap.terminals.get(tid) else {
-                continue;
-            };
-            if let Some(ref parent_addr) = term.parent
-                && let Some((root_tab, _)) =
-                    resolve_root_tab_static(parent_addr, snap, &pane_by_term, &live_tab_space)
-                && root_tab != p.tab
+            if !self.detached_from_tab.contains_key(&p.tab)
+                && let Some(detached) =
+                    detached_child_of_pane(p, snap, &pane_by_term, &live_tab_space)
             {
-                self.detached_from_tab
-                    .insert(p.tab.clone(), (root_tab, tid.clone()));
+                self.detached_from_tab.insert(p.tab.clone(), detached);
             }
         }
 
