@@ -21,8 +21,8 @@ use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::git_pr::PUSH_REFLOG_MAX_AGE_MS;
 use crate::workers::pending_prs::{
-    ObservedPush, PUSH_LABEL_PREFIX, PushRecord, PushTabCandidate, TabPendingSummary,
-    parse_worktree_heads, pick_push_tab, summarize_pending,
+    ObservedPush, PUSH_LABEL_PREFIX, PushRecord, PushTabCandidate, SettleCheckState,
+    TabPendingSummary, parse_worktree_heads, pick_push_tab, summarize_pending,
 };
 use crate::workers::reconciler::{
     CompoundResumeSpec, ORPHAN_CLEANUP_BATCH_LIMIT, OrphanFlushOutcome, ReconcileState,
@@ -31,7 +31,7 @@ use crate::workers::reconciler::{
     session_views_equal_ignoring_epoch, unload_local_session_locked,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1644,6 +1644,8 @@ async fn evaluate_deadlines_inner(
             auto_resume_on_unsettle,
         };
 
+        let settle_checks = coordinator.settle_checks();
+        let mut checked_tabs = BTreeSet::new();
         let mut next_deadline: Option<i64> = None;
         let mut push_dl = |ts: i64| {
             if next_deadline.map(|cur| ts < cur).unwrap_or(true) {
@@ -1726,12 +1728,24 @@ async fn evaluate_deadlines_inner(
                     } else {
                         (None, false)
                     };
-                let pr_settle_reason = if pr_candidate {
+                let mut pr_settle_reason = if pr_candidate {
                     tab_summary.as_ref().and_then(pr_settle_reason_of)
                 } else {
                     None
                 };
+                // A settle on PRs waits for one more lookup of the thread's branches. An inactive thread waits with
+                // it, but still settles as inactive when GitHub cannot be read.
+                let mut check_due = false;
+                if pr_settle_reason.is_some() && cur_m.is_auto_settle_eligible() {
+                    let check = settle_checks.check(&tab.id);
+                    checked_tabs.insert(tab.id.clone());
+                    if check != SettleCheckState::Passed {
+                        pr_settle_reason = None;
+                        check_due = check == SettleCheckState::Due;
+                    }
+                }
                 let days_settle_due = locked_days_due
+                    && !check_due
                     && !(policy.keep_open_prs
                         && (pr_lookup_failed || tab_summary.as_ref().is_some_and(|p| p.open)));
 
@@ -1867,6 +1881,7 @@ async fn evaluate_deadlines_inner(
                 }
             }
         }
+        settle_checks.retain(&checked_tabs);
 
         if woken_count > 0 || unloaded_count > 0 || store.write_epoch() != start_write_epoch {
             let next_live_views = coordinator
@@ -1920,7 +1935,10 @@ async fn evaluate_deadlines_inner(
 
 /// Polls GitHub only for PRs that sessions pushed themselves (`thread_pushes`), every `prPollSeconds`.
 /// With no tracked pushes this is a single `SELECT ... LIMIT 1` per interval and no `gh` calls. A status change
-/// wakes the scheduler, which settles sessions whose tracked PRs all finished.
+/// wakes the scheduler, which settles sessions whose tracked PRs all finished, after asking for one more lookup of
+/// their branches ([`SettleChecks`]) that runs here at once.
+///
+/// [`SettleChecks`]: crate::workers::pending_prs::SettleChecks
 fn spawn_pending_pr_poller(
     coordinator: SessionCoordinator,
     wake_notify: Arc<Notify>,
@@ -1928,31 +1946,37 @@ fn spawn_pending_pr_poller(
 ) {
     tokio::spawn(async move {
         let store = coordinator.store();
-        let tab_locks = coordinator.tab_locks();
         let mut looked_up_at: std::collections::HashMap<(String, String), i64> =
             std::collections::HashMap::new();
+        let mut next_poll = tokio::time::Instant::now();
+        let mut regular = true;
         loop {
-            let settings = store.get_settings_map().unwrap_or_default();
-            let poll_ms = pr_poll_interval_ms(&settings);
             if store.has_pending_prs().unwrap_or(false) {
                 crate::workers::pending_prs::refresh_pending_prs_throttled(
-                    store,
-                    tab_locks,
-                    Some(&coordinator),
+                    &coordinator,
+                    crate::workers::pending_prs::run_gh,
                     &wake_notify,
                     &mut looked_up_at,
                     crate::workers::pending_prs::FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+                    regular,
                 )
                 .await;
             }
-            tokio::select! {
+            if regular {
+                let settings = store.get_settings_map().unwrap_or_default();
+                next_poll = tokio::time::Instant::now()
+                    + Duration::from_millis(pr_poll_interval_ms(&settings) as u64);
+            }
+            regular = tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         break;
                     }
+                    false
                 }
-                _ = tokio::time::sleep(Duration::from_millis(poll_ms as u64)) => {}
-            }
+                _ = tokio::time::sleep_until(next_poll) => true,
+                _ = coordinator.settle_checks().requested() => false,
+            };
         }
     });
 }
@@ -3818,7 +3842,11 @@ mod tests {
             Some(EventBus::new(32)),
         );
 
-        let eval = || evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None);
+        let eval = async || {
+            evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
+            coordinator.settle_checks().pass_all();
+            evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
+        };
         let pending_of = |tab: &str| {
             store
                 .list_pending_prs()
@@ -3904,6 +3932,255 @@ mod tests {
         let (busy_t, _) = store.get_session("tb-busy").unwrap().unwrap();
         assert!(busy_t.is_settled());
         assert_eq!(pending_of("tb-busy"), 0);
+    }
+
+    type GitHubPrs = BTreeMap<&'static str, Vec<(i64, &'static str)>>;
+
+    /// An idle thread `tb` that resumed after #1 of branch `a` was merged, and whose #9 of branch `b` was just
+    /// seen merged.
+    struct SettleFixture {
+        dir: TempDir,
+        mock: Arc<crate::core_client::test_mock::MockCore>,
+        core_client: Arc<CoreClient>,
+        coordinator: SessionCoordinator,
+        /// GitHub's PRs by branch; `None` while it cannot be read.
+        github: std::cell::RefCell<Option<GitHubPrs>>,
+        calls: std::cell::Cell<usize>,
+        looked_up_at: std::cell::RefCell<HashMap<(String, String), i64>>,
+    }
+
+    impl SettleFixture {
+        async fn new(last_activity_at: i64) -> Self {
+            Self::with_a_merged_at(last_activity_at, now_ms()).await
+        }
+
+        async fn with_a_merged_at(last_activity_at: i64, a_merged_at: i64) -> Self {
+            let dir = TempDir::new().unwrap();
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            store
+                .update_settings_patch(&Map::from_iter([
+                    ("unloadSettledWhenIdle".into(), json!(false)),
+                    ("sidebarAutoSettleAfterDays".into(), json!(1)),
+                ]))
+                .unwrap();
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                dir.path(),
+                json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp/demo", "tabs": [
+                    { "id": "tb", "name": "tb", "root": { "id": "p", "type": "block", "content": { "terminal": "t" } } }
+                ] }] }),
+                vec![
+                    json!({ "address": "t", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+                ],
+            );
+            core_client.refresh_all().await.unwrap();
+            store
+                .upsert_session(&SessionAggregate::from_persisted_row(seed_row(
+                    "tb",
+                    last_activity_at,
+                )))
+                .unwrap();
+            let now = now_ms();
+            for (branch, number, at) in [("a", 1, a_merged_at), ("b", 9, now)] {
+                let pushed = store.record_pending_push("tb", "github.com/o/r", branch, "s", at);
+                assert!(pushed.unwrap().is_some());
+                let rows = store.list_pending_prs().unwrap();
+                let row = rows.iter().find(|r| r.branch == branch).unwrap();
+                let merged = crate::store::PrLookup {
+                    number,
+                    state: "MERGED".into(),
+                    ..Default::default()
+                };
+                let seen = store.update_pending_pr_lookup(row, &merged, at);
+                assert!(seen.unwrap().is_some());
+                if branch == "a" {
+                    store.consume_finished_pending_prs("tb", 0).unwrap();
+                }
+            }
+            let looked_up =
+                |branch: &str| (("github.com/o/r".to_string(), branch.to_string()), now);
+            Self {
+                dir,
+                mock,
+                core_client,
+                coordinator: make_coord(store, Some(EventBus::new(32))),
+                github: Some(BTreeMap::from([
+                    ("a", vec![(1, "MERGED")]),
+                    ("b", vec![(9, "MERGED")]),
+                ]))
+                .into(),
+                calls: 0.into(),
+                looked_up_at: HashMap::from([looked_up("a"), looked_up("b")]).into(),
+            }
+        }
+
+        fn open_late_pr(&self) {
+            let mut github = self.github.borrow_mut();
+            let prs = github.as_mut().unwrap().get_mut("a").unwrap();
+            prs.push((2, "OPEN"));
+        }
+
+        async fn eval(&self) {
+            let app = self.dir.path();
+            evaluate_deadlines_with_ctx(&self.coordinator, &self.core_client, app, None).await;
+        }
+
+        /// Runs the poller once and returns how often it called `gh`.
+        async fn poll(&self, regular: bool) -> usize {
+            self.calls.set(0);
+            let gh = |args: Vec<String>| {
+                self.calls.set(self.calls.get() + 1);
+                let branch = args.iter().find_map(|a| a.strip_prefix("head=")).unwrap();
+                let reply = self.github.borrow().as_ref().map(|github| {
+                    let nodes: Vec<Value> = github[branch]
+                        .iter()
+                        .map(|(number, state)| {
+                            json!({ "number": number, "state": state, "headRefOid": "s" })
+                        })
+                        .collect();
+                    json!({ "data": { "repository": { "pullRequests": { "nodes": nodes } } } })
+                });
+                std::future::ready(reply.map(|r| r.to_string().into_bytes()))
+            };
+            let mut looked_up_at = self.looked_up_at.take();
+            crate::workers::pending_prs::refresh_pending_prs_throttled(
+                &self.coordinator,
+                gh,
+                &Notify::new(),
+                &mut looked_up_at,
+                crate::workers::pending_prs::FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+                regular,
+            )
+            .await;
+            self.looked_up_at.replace(looked_up_at);
+            self.calls.get()
+        }
+
+        async fn set_status(&self, status: &str) {
+            self.mock
+                .state
+                .lock()
+                .unwrap()
+                .terminals
+                .get_mut("t")
+                .unwrap()["status"] = json!(status);
+            self.core_client.refresh_all().await.unwrap();
+        }
+
+        fn settled(&self) -> Option<String> {
+            let (session, _) = self.coordinator.store().get_session("tb").unwrap().unwrap();
+            session.to_persisted_row().settled_reason
+        }
+
+        fn shows(&self, number: i64) -> bool {
+            let (_, prs) = self.coordinator.store().get_session("tb").unwrap().unwrap();
+            prs.iter().any(|p| p.number == Some(number))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_thread_settles_only_after_all_its_branches_were_looked_up_again() {
+        // #2 was opened on branch `a` after its last lookup, which is not due again for five minutes.
+        let f = SettleFixture::new(now_ms()).await;
+        f.open_late_pr();
+        f.eval().await;
+        assert_eq!(f.settled(), None);
+        assert_eq!(f.poll(false).await, 2, "one lookup per branch");
+        assert!(f.shows(2));
+        f.eval().await;
+        assert_eq!(f.settled(), None, "#2 is open");
+        assert_eq!(f.poll(false).await, 0, "nothing is about to settle");
+
+        // Without a late PR the same lookups let it settle.
+        let f = SettleFixture::new(now_ms()).await;
+        f.eval().await;
+        assert_eq!(f.poll(false).await, 2);
+        f.eval().await;
+        assert_eq!(f.settled().as_deref(), Some("pr_merged"));
+        assert_eq!(f.poll(false).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_settle_looks_up_branches_too_old_for_regular_polling() {
+        let f = SettleFixture::with_a_merged_at(now_ms(), now_ms() - 3 * 3_600_000).await;
+        f.looked_up_at.take();
+        assert_eq!(f.poll(true).await, 1, "only `b` is polled");
+        f.open_late_pr();
+        f.eval().await;
+        assert_eq!(f.poll(false).await, 2);
+        f.eval().await;
+        assert_eq!(f.settled(), None);
+        assert!(f.shows(2));
+
+        // Without a late PR the old branch is read once, and the thread settles.
+        let f = SettleFixture::with_a_merged_at(now_ms(), now_ms() - 3 * 3_600_000).await;
+        f.eval().await;
+        assert_eq!(f.poll(false).await, 2);
+        f.eval().await;
+        assert_eq!(f.settled().as_deref(), Some("pr_merged"));
+        assert_eq!(f.poll(true).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_worked_after_the_lookup_needs_another_one() {
+        let f = SettleFixture::new(now_ms()).await;
+        f.eval().await;
+        f.poll(false).await;
+        // The agent opens #2 as its last step before it goes idle.
+        f.set_status("working").await;
+        f.eval().await;
+        f.open_late_pr();
+        f.set_status("idle").await;
+        f.eval().await;
+        assert_eq!(f.settled(), None);
+        f.poll(false).await;
+        f.eval().await;
+        assert_eq!(f.settled(), None);
+        assert!(f.shows(2));
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_never_settles_on_prs_but_does_not_stop_the_inactive_settle() {
+        let f = SettleFixture::new(now_ms()).await;
+        let github = f.github.take();
+        f.eval().await;
+        assert_eq!(f.poll(false).await, 2);
+        f.eval().await;
+        assert_eq!(f.settled(), None);
+        assert_eq!(f.poll(false).await, 0, "not retried at once");
+        f.github.replace(github);
+        f.eval().await;
+        assert_eq!(f.settled(), None);
+
+        let f = SettleFixture::new(now_ms() - 2 * 86_400_000).await;
+        f.github.take();
+        f.eval().await;
+        assert_eq!(f.settled(), None, "the lookup comes first");
+        f.poll(false).await;
+        f.eval().await;
+        assert_eq!(f.settled().as_deref(), Some("inactive"));
+    }
+
+    #[tokio::test]
+    async fn a_result_a_busy_tab_could_not_take_is_looked_up_on_the_next_poll() {
+        let f = SettleFixture::new(now_ms()).await;
+        f.open_late_pr();
+        f.coordinator
+            .store()
+            .consume_finished_pending_prs("tb", 0)
+            .unwrap();
+        // Both branches are due by their age.
+        f.looked_up_at.borrow_mut().extend(["a", "b"].map(|b| {
+            (
+                ("github.com/o/r".to_string(), b.to_string()),
+                now_ms() - 600_000,
+            )
+        }));
+        let guard = f.coordinator.tab_locks().lock("tb").await;
+        assert_eq!(f.poll(true).await, 2);
+        assert!(!f.shows(2));
+        drop(guard);
+        assert_eq!(f.poll(true).await, 2);
+        assert!(f.shows(2));
     }
 
     #[tokio::test]
