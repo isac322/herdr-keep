@@ -48,6 +48,7 @@ use rand::Rng;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::Instrument;
@@ -1658,7 +1659,6 @@ pub async fn reconcile_local_with_coordinator(
     let core_id = core_id_owned.as_str();
     let store = coordinator.store();
     let tab_locks = coordinator.tab_locks();
-    let forest = coordinator.forest();
     let fallback_bus = coordinator.events().is_none().then(|| EventBus::new(16));
     let events: &EventBus = coordinator
         .events()
@@ -1673,9 +1673,7 @@ pub async fn reconcile_local_with_coordinator(
     );
     async move {
         let now = now_ms();
-        let start_write_epoch = store.write_epoch();
-        let snap = core_client.snapshot().await;
-        if snap.connected && !state.did_startup_reclaim {
+        if !state.did_startup_reclaim && core_client.snapshot().await.connected {
             state.did_startup_reclaim = true;
             let reclaim_tids = store.take_startup_reclaim_terminals();
             for tid in reclaim_tids {
@@ -1684,27 +1682,57 @@ pub async fn reconcile_local_with_coordinator(
         }
 
         let mut aliases_scanned = force_git || now - state.last_project_alias_scan_at >= 15_000;
-        let mut did_local_mutate = false;
         if aliases_scanned {
             state.last_project_alias_scan_at = now;
-            match store.reconcile_project_aliases(core_id, None, Some(events)) {
-                Ok(changed) => {
-                    if changed {
-                        did_local_mutate = true;
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "project path reconciliation failed");
-                }
+            if let Err(error) = store.reconcile_project_aliases(core_id, None, Some(events)) {
+                tracing::warn!(%error, "project path reconciliation failed");
             }
         }
 
         let settings = store.get_settings_map().unwrap_or_default();
-        let mut cur_sessions = store.list_sessions().unwrap_or_default();
-        let mut cur_projects = store.list_projects().unwrap_or_default();
-        let deleted_tabs = store.list_deleted_tabs().unwrap_or_default();
-        let deleted_projects = store.list_deleted_projects().unwrap_or_default();
-        let git_cache = store.list_git_cache().unwrap_or_default();
+        let live = match coordinator.rebuild_live_forest(core_client).await {
+            Ok(live) => live,
+            Err(error) => {
+                tracing::warn!(%error, "could not read sessions; skipping this reconcile");
+                return ReconcileOutcome {
+                    shared_ctx: None,
+                    evaluated_at_ms: now,
+                    shell_cleanup_due_at: None,
+                    missing_prune_due_at: None,
+                    live_claim_due_at: None,
+                    title_settle_due_at: None,
+                    closed_worktree_candidates: Vec::new(),
+                };
+            }
+        };
+        let snap_ready = live.core.connected && live.core.terminals_loaded;
+        let child_signals_by_tab: HashMap<String, ChildTickSignals> = live
+            .core
+            .spaces
+            .iter()
+            .filter(|sp| sp.machine.is_none())
+            .flat_map(|sp| sp.tabs.iter())
+            .map(|t| {
+                let baseline = live
+                    .tables
+                    .sessions
+                    .get(&t.id)
+                    .and_then(|s| s.child_baseline());
+                (
+                    t.id.clone(),
+                    live.forest
+                        .child_signals_for_tab(&t.id, baseline, snap_ready),
+                )
+            })
+            .collect();
+        let snap = live.core;
+        let tables = live.tables;
+        drop(live.forest);
+        let mut cur_sessions = tables.sessions.clone();
+        let mut cur_projects = tables.projects.clone();
+        let deleted_tabs = &tables.deleted_tabs;
+        let deleted_projects = &tables.deleted_projects;
+        let git_cache = &tables.git_cache;
         let mut local_spaces = 0_i64;
         let mut total_tabs = 0_i64;
         let mut sessions_written = 0_i64;
@@ -1742,7 +1770,6 @@ pub async fn reconcile_local_with_coordinator(
                 .is_ok()
             {
                 cur_projects.remove(&pkey);
-                did_local_mutate = true;
             }
         }
 
@@ -1760,24 +1787,6 @@ pub async fn reconcile_local_with_coordinator(
             }
             now - *o.missing_since.get_or_insert(now) < TURN_OBS_ABSENT_GRACE_MS
         });
-
-        let snap_ready = snap.connected && snap.terminals_loaded;
-        let child_signals_by_tab: HashMap<String, ChildTickSignals> = {
-            let mut f = forest.write().await;
-            f.rebuild(&snap, &cur_sessions, &cur_projects, &git_cache, now);
-            snap.spaces
-                .iter()
-                .filter(|sp| sp.machine.is_none())
-                .flat_map(|sp| sp.tabs.iter())
-                .map(|t| {
-                    let baseline = cur_sessions.get(&t.id).and_then(|s| s.child_baseline());
-                    (
-                        t.id.clone(),
-                        f.child_signals_for_tab(&t.id, baseline, snap_ready),
-                    )
-                })
-                .collect()
-        };
 
         let doc_proj = snap
             .raw_doc
@@ -1857,7 +1866,6 @@ pub async fn reconcile_local_with_coordinator(
                         state.last_project_alias_scan_at = now;
                         match store.reconcile_project_aliases(core_id, None, Some(events)) {
                             Ok(true) => {
-                                did_local_mutate = true;
                                 cur_projects = store.list_projects().unwrap_or(cur_projects);
                             }
                             Ok(false) => {}
@@ -1940,7 +1948,6 @@ pub async fn reconcile_local_with_coordinator(
                             ) {
                                 Ok((Some(rec), Some(_))) => {
                                     cur_projects.insert(pkey, rec);
-                                    did_local_mutate = true;
                                 }
                                 Ok(_) | Err(StoreMutationError::Domain(DomainError::ProjectDeleted(_))) => {}
                                 Err(e) => {
@@ -2040,9 +2047,6 @@ pub async fn reconcile_local_with_coordinator(
                         })
                         .await
                     {
-                        if !doc_tids.is_empty() {
-                            did_local_mutate = true;
-                        }
                         for tid_rm in doc_tids {
                             let _ = core_client.rm_terminal(&tid_rm).await;
                         }
@@ -2160,9 +2164,6 @@ pub async fn reconcile_local_with_coordinator(
                 }
 
                 // Re-read final snapshot if label cleanup mutated labels or detected a concurrent change.
-                if mutated_labels {
-                    did_local_mutate = true;
-                }
                 let final_tab_snap = if eff_snap.connected && (mutated_labels || refresh_tab_snap) {
                     Some(core_client.snapshot().await)
                 } else {
@@ -2692,7 +2693,6 @@ pub async fn reconcile_local_with_coordinator(
                             }
                         }
                         cur_sessions.remove(&tid);
-                        did_local_mutate = true;
                         state.first_missing_at_by_tab.remove(&tid);
                         state.last_live_views.remove(&tid);
                     }
@@ -3466,7 +3466,6 @@ pub async fn reconcile_local_with_coordinator(
                                     )
                                     .await
                                 {
-                                    did_local_mutate = true;
                                     state.pending_sid_first_seen_by_tab.remove(&task.tab_id);
                                     if let Some(root_id) = resolved_root_id {
                                         state
@@ -3626,75 +3625,54 @@ pub async fn reconcile_local_with_coordinator(
             }
         }
 
-        let fresh_snap = core_client.snapshot().await;
-        let need_rebuild = did_local_mutate
-            || sessions_written > 0
-            || did_enrich_io
-            || did_git_pr_io
-            || store.write_epoch() != start_write_epoch
-            || (!Arc::ptr_eq(&fresh_snap, &snap) && *fresh_snap != *snap);
-        let (fresh_sessions, fresh_projects, fresh_git_cache) = if need_rebuild {
-            (
-                store.list_sessions().unwrap_or(cur_sessions),
-                store.list_projects().unwrap_or(cur_projects),
-                store.list_git_cache().unwrap_or(git_cache),
-            )
-        } else {
-            (cur_sessions, cur_projects, git_cache)
+        let fresh = match coordinator.rebuild_live_forest(core_client).await {
+            Ok(live) => {
+                let next_live_views = live.views();
+                let (core, tables) = (live.core, live.tables);
+                drop(live.forest);
+                for (tid, next_view) in &next_live_views {
+                    if store
+                        .cached_tables_for_snapshot()
+                        .ok()
+                        .and_then(|t| t.sessions.get(tid).map(|s| s.revision()))
+                        .is_some_and(|r| r > next_view.revision)
+                    {
+                        continue;
+                    }
+                    let changed = !state
+                        .last_live_views
+                        .get(tid)
+                        .is_some_and(|prev| session_views_equal_ignoring_epoch(prev, next_view));
+                    if changed {
+                        coordinator.emit_upserted(None, next_view.clone());
+                    }
+                }
+                for old_tid in state.last_live_views.keys() {
+                    if !next_live_views.contains_key(old_tid) {
+                        coordinator.emit_removed(None, old_tid);
+                    }
+                }
+                state.last_live_views = next_live_views;
+                Some((core, tables))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read sessions; views are not published");
+                None
+            }
         };
-        let fresh_tracked_prs = store.list_tracked_prs_by_tab().unwrap_or_default();
-        let fresh_now = now_ms();
-        let next_live_views = {
-            let mut f = forest.write().await;
-            if need_rebuild {
-                f.rebuild(
-                    &fresh_snap,
-                    &fresh_sessions,
-                    &fresh_projects,
-                    &fresh_git_cache,
-                    fresh_now,
-                );
-            }
-            f.build_all_views(&fresh_sessions, Some(&fresh_tracked_prs), fresh_now)
-        };
-        for (tid, next_view) in &next_live_views {
-            if store
-                .cached_tables_for_snapshot()
-                .ok()
-                .and_then(|t| t.sessions.get(tid).map(|s| s.revision()))
-                .is_some_and(|r| r > next_view.revision)
-            {
-                continue;
-            }
-            let changed = !state
-                .last_live_views
-                .get(tid)
-                .is_some_and(|prev| session_views_equal_ignoring_epoch(prev, next_view));
-            if changed {
-                coordinator.emit_upserted(None, next_view.clone());
-            }
-        }
-        for old_tid in state.last_live_views.keys() {
-            if !next_live_views.contains_key(old_tid) {
-                coordinator.emit_removed(None, old_tid);
-            }
-        }
-        state.last_live_views = next_live_views;
 
         tracing::Span::current().record("spaces", local_spaces);
         tracing::Span::current().record("tabs", total_tabs);
         tracing::Span::current().record("sessions_written", sessions_written);
         tracing::Span::current().record("finished_tabs", finished_tabs.len() as i64);
-        let shared_ctx = if !did_git_pr_io && !did_enrich_io {
-            Some(DeadlineEvalCtx {
-                snap: fresh_snap,
+        let shared_ctx = fresh
+            .filter(|_| !did_git_pr_io && !did_enrich_io)
+            .map(|(snap, tables)| DeadlineEvalCtx {
+                snap,
                 settings,
-                sessions: fresh_sessions,
+                tables,
                 evaluated_at_ms: now,
-            })
-        } else {
-            None
-        };
+            });
         ReconcileOutcome {
             shared_ctx,
             evaluated_at_ms: now,

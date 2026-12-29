@@ -1845,10 +1845,6 @@ impl Store {
         Ok(self.cached_tables_for_snapshot()?.sessions.clone())
     }
 
-    pub fn list_tracked_prs_by_tab(&self) -> Result<BTreeMap<String, Vec<TrackedPr>>, StoreError> {
-        Ok(self.cached_tables_for_snapshot()?.tracked_prs.clone())
-    }
-
     fn row_to_legacy_session_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSnapshot> {
         let mut snap = Self::row_to_session_snapshot(r)?;
         let sp_json: String = r.get(11)?;
@@ -6406,7 +6402,7 @@ mod tests {
             .unwrap();
         assert_eq!(prs_after.len(), 1);
         assert_eq!(ev.unwrap().payload["trackedPrs"][0]["state"], "MERGED");
-        let listed = store.list_tracked_prs_by_tab().unwrap()["tb-1"].clone();
+        let listed = store.cached_tables_for_snapshot().unwrap().tracked_prs["tb-1"].clone();
         assert_eq!(listed[0].number, Some(7));
 
         // Consuming keeps the finished PR listed, stamped; only pushes that never got a PR are dropped.

@@ -395,6 +395,7 @@ fn child_display_name(term: &CoreTerminal, agent: &str) -> String {
 }
 
 impl LiveTerminalForest {
+    /// Daemon code calls `SessionCoordinator::rebuild_live_forest`, which orders the inputs with the epoch.
     pub fn rebuild(
         &mut self,
         snap: &CoreSnapshot,

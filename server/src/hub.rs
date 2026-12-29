@@ -1,5 +1,5 @@
 use crate::config::DaemonPaths;
-use crate::coordinator::SessionCoordinator;
+use crate::coordinator::{LiveForest, SessionCoordinator};
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
 use crate::domain::DomainError;
 use crate::domain::path::canonical_worktree_key;
@@ -154,6 +154,13 @@ struct AllSnapshotsResp<'a> {
 struct SingleSnapshotResp<'a> {
     local_core_id: &'a str,
     snapshot: LocalSnapshotBorrowed<'a>,
+}
+
+fn children_unreadable() -> RpcErr {
+    RpcErr::new(
+        "core_disconnected",
+        "Could not check which sub-agents are running. Try again.",
+    )
 }
 
 struct LiveRead {
@@ -1437,40 +1444,24 @@ impl Hub {
             .await
             .map_err(|err| {
                 tracing::warn!(%err, tab_id, "could not read live terminals");
-                RpcErr::new(
-                    "core_disconnected",
-                    "Could not check which sub-agents are running. Try again.",
-                )
+                children_unreadable()
             })?;
         Ok(self.core_client.snapshot().await)
     }
 
-    /// Rebuilds the live forest from `cs` and returns the tab's children that are working or waiting for the user.
-    async fn active_children_in(
-        &self,
-        cs: &CoreSnapshot,
-        tab_id: &str,
-        now: i64,
-        clear_recent_failed: bool,
-    ) -> Vec<String> {
-        let tables = self.store.cached_tables_for_snapshot().ok();
-        let mut forest = self.live_forest.write().await;
-        if let Some(ref tbl) = tables {
-            forest.rebuild(cs, &tbl.sessions, &tbl.projects, &tbl.git_cache, now);
+    /// `core_state_for_children`, then the tab's children that are working or waiting for the user.
+    async fn active_children_in_core(&self, tab_id: &str) -> Result<Vec<String>, RpcErr> {
+        self.core_state_for_children(tab_id).await?;
+        let live = self.rebuild_live_forest().await?;
+        // Core can disconnect after the read, and an unloaded terminal map shows no children.
+        if !live.core.connected || !live.core.terminals_loaded {
+            return Err(children_unreadable());
         }
-        if clear_recent_failed {
-            forest.clear_recent_failed(tab_id);
-        }
-        forest.active_child_addresses(tab_id)
+        Ok(live.forest.active_child_addresses(tab_id))
     }
 
     /// Stops `targets` and checks in Core that no child of `tab_id` is still active.
-    async fn stop_children(
-        &self,
-        tab_id: &str,
-        targets: Vec<String>,
-        now: i64,
-    ) -> Result<(), RpcErr> {
+    async fn stop_children(&self, tab_id: &str, targets: Vec<String>) -> Result<(), RpcErr> {
         if targets.is_empty() {
             return Ok(());
         }
@@ -1489,12 +1480,7 @@ impl Hub {
             if attempt > 0 {
                 tokio::time::sleep(STOP_CHILDREN_CHECK_INTERVAL).await;
             }
-            let cs = self.core_state_for_children(tab_id).await?;
-            if self
-                .active_children_in(&cs, tab_id, now, false)
-                .await
-                .is_empty()
-            {
+            if self.active_children_in_core(tab_id).await?.is_empty() {
                 return Ok(());
             }
         }
@@ -1725,19 +1711,14 @@ impl Hub {
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let (live_activity, live_turn, children_active, child_baseline) = if settled {
                     let kill_children = cascade.as_deref() == Some("kill_children");
-                    let cs = if kill_children {
-                        self.core_state_for_children(&tab_id).await?
-                    } else {
-                        self.ensure_fresh_core_snapshot_for_tab(&tab_id).await
-                    };
-                    let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
-                    let active_addrs = self
-                        .active_children_in(&cs, &tab_id, tctx.now_ms, true)
-                        .await;
                     if kill_children {
+                        let targets = self.active_children_in_core(&tab_id).await?;
+                        let cs = self.core_client.snapshot().await;
+                        let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
+                        self.live_forest.write().await.clear_recent_failed(&tab_id);
                         tokio::time::timeout(
                             STOP_CHILDREN_TIMEOUT,
-                            self.stop_children(&tab_id, active_addrs, tctx.now_ms),
+                            self.stop_children(&tab_id, targets),
                         )
                         .await
                         .map_err(|_| {
@@ -1753,11 +1734,13 @@ impl Hub {
                             BTreeMap::new(),
                         )
                     } else {
-                        let baseline = self
-                            .live_forest
-                            .read()
-                            .await
-                            .capture_active_child_baseline(&tab_id);
+                        let cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
+                        let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
+                        let baseline = {
+                            let mut live = self.rebuild_live_forest().await?;
+                            live.forest.clear_recent_failed(&tab_id);
+                            live.forest.capture_active_child_baseline(&tab_id)
+                        };
                         let has_kids = !baseline.is_empty();
                         (Some(sum.activity), Some(sum.max_turn), has_kids, baseline)
                     }
@@ -2023,20 +2006,10 @@ impl Hub {
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
                 let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
-                let tables = self.store.cached_tables_for_snapshot().ok();
                 let child_baseline = {
-                    let mut f = self.live_forest.write().await;
-                    if let Some(ref tbl) = tables {
-                        f.rebuild(
-                            &cs,
-                            &tbl.sessions,
-                            &tbl.projects,
-                            &tbl.git_cache,
-                            tctx.now_ms,
-                        );
-                    }
-                    f.clear_recent_failed(&tab_id);
-                    f.capture_active_child_baseline(&tab_id)
+                    let mut live = self.rebuild_live_forest().await?;
+                    live.forest.clear_recent_failed(&tab_id);
+                    live.forest.capture_active_child_baseline(&tab_id)
                 };
                 let children_active = !child_baseline.is_empty();
                 let unload_snoozed = settings
@@ -2213,20 +2186,11 @@ impl Hub {
                     if awaiting {
                         let cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
                         let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
-                        let tables = self.store.cached_tables_for_snapshot().ok();
-                        let rt = {
-                            let mut f = self.live_forest.write().await;
-                            if let Some(ref tbl) = tables {
-                                f.rebuild(
-                                    &cs,
-                                    &tbl.sessions,
-                                    &tbl.projects,
-                                    &tbl.git_cache,
-                                    tctx.now_ms,
-                                );
-                            }
-                            f.live_runtime_for_tab(&tab_id)
-                        };
+                        let rt = self
+                            .rebuild_live_forest()
+                            .await?
+                            .forest
+                            .live_runtime_for_tab(&tab_id);
                         (
                             Some(sum.activity),
                             rt.children.working > 0,
@@ -3734,28 +3698,20 @@ impl Hub {
         }
     }
 
-    /// Projects every session from the current Core state and tables. Readers drop live events
-    /// whose `live_epoch` is below the one this read gives its views, so both inputs are taken
-    /// under the forest lock: nothing projected before this read can be newer than it.
+    async fn rebuild_live_forest(&self) -> Result<LiveForest<'_>, RpcErr> {
+        self.coordinator
+            .rebuild_live_forest(&self.core_client)
+            .await
+            .map_err(|e| RpcErr::new("internal_error", e.to_string()))
+    }
+
+    /// Projects every session from the current Core state and tables.
     async fn read_live(&self) -> Result<LiveRead, RpcErr> {
-        let mut forest = self.live_forest.write().await;
-        let core = self.core_client.snapshot().await;
-        let tables = self
-            .store
-            .cached_tables_for_snapshot()
-            .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-        let now = now_ms();
-        forest.rebuild(
-            &core,
-            &tables.sessions,
-            &tables.projects,
-            &tables.git_cache,
-            now,
-        );
-        let sessions = forest.build_all_views(&tables.sessions, Some(&tables.tracked_prs), now);
+        let live = self.rebuild_live_forest().await?;
+        let sessions = live.views();
         Ok(LiveRead {
-            core,
-            tables,
+            core: live.core,
+            tables: live.tables,
             sessions,
         })
     }
@@ -6153,6 +6109,7 @@ fn is_safe_ssh_target(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workers::reconciler::{ReconcileState, reconcile_local_with_coordinator};
 
     #[test]
     fn peer_history_names_a_new_history_only_when_the_store_starts_over() {
@@ -9329,11 +9286,19 @@ cat "reply-$n"
         );
     }
 
-    #[tokio::test]
-    async fn state_reads_use_the_core_state_of_their_live_epoch() {
-        let tmp = tempfile::tempdir().unwrap();
+    struct ChildFixture {
+        _mock: Arc<crate::core_client::test_mock::MockCore>,
+        core_client: Arc<CoreClient>,
+        events: EventBus,
+        hub: Arc<Hub>,
+        /// Core states in which the child of `tb1` works, and waits for approval.
+        working: CoreSnapshot,
+        waiting: CoreSnapshot,
+    }
+
+    async fn child_fixture(tmp: &std::path::Path) -> ChildFixture {
         let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
-            tmp.path(),
+            tmp,
             json!({ "spaces": [{
                 "id": "sp1",
                 "name": "repo",
@@ -9349,20 +9314,133 @@ cat "reply-$n"
             ],
         );
         core_client.refresh_all().await.unwrap();
-        let working = core_client.snapshot().await;
-        let mut waiting = (*working).clone();
+        let working = (*core_client.snapshot().await).clone();
+        let mut waiting = working.clone();
         waiting.terminals.get_mut("t-child").unwrap().status = "pending_approval".into();
         let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .upsert_session(&SessionAggregate::new_default("tb1", 1000))
             .unwrap();
-        let head = store.head_seq().unwrap();
-        let hub = make_test_hub(
-            store,
-            Arc::clone(&core_client),
-            EventBus::new(16),
-            tmp.path(),
+        let events = EventBus::new(64);
+        let hub = make_test_hub(store, Arc::clone(&core_client), events.clone(), tmp);
+        ChildFixture {
+            _mock,
+            core_client,
+            events,
+            hub,
+            working,
+            waiting,
+        }
+    }
+
+    fn spawn_state_read(hub: &Arc<Hub>, request: DomainRequest) -> tokio::task::JoinHandle<Value> {
+        let hub = Arc::clone(hub);
+        tokio::spawn(async move {
+            let codec = codec_for(3).unwrap();
+            match hub.execute_local(codec.as_ref(), request).await {
+                Ok(RpcResult::Raw(raw)) => serde_json::from_str(raw.get()).unwrap(),
+                Ok(RpcResult::Json(value)) => value,
+                Err(err) => panic!("{}", err.message),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn reconciler_does_not_publish_an_older_view_than_a_state_read_before_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ChildFixture {
+            _mock,
+            core_client,
+            events,
+            hub,
+            working,
+            waiting,
+        } = child_fixture(tmp.path()).await;
+        let mut idle = working.clone();
+        idle.terminals.get_mut("t-child").unwrap().status = "idle".into();
+        core_client.set_snapshot_for_test(idle).await;
+        let reconcile = |mut state: ReconcileState| {
+            let (hub, home) = (Arc::clone(&hub), tmp.path().to_path_buf());
+            async move {
+                reconcile_local_with_coordinator(
+                    &hub.coordinator,
+                    &hub.core_client,
+                    &hub.git_pr,
+                    &home,
+                    false,
+                    &mut state,
+                )
+                .await;
+                state
+            }
+        };
+        // The tick under test must not write sessions, and must publish every view.
+        let mut state = reconcile(ReconcileState::default()).await;
+        state.last_live_views.clear();
+        let mut rx = events.subscribe();
+        let run_others = || async {
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+
+        // Queue for the forest: the reconciler's first rebuild, this test, the state read. The
+        // reconciler's last rebuild, which publishes, then waits behind the read.
+        let first = hub.live_forest.write().await;
+        let reconciler = tokio::spawn(reconcile(state));
+        run_others().await;
+        core_client.set_snapshot_for_test(working).await;
+        let mut second = Box::pin(hub.live_forest.write());
+        tokio::select! {
+            biased;
+            _ = &mut second => unreachable!("the forest is locked"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let read = spawn_state_read(
+            &hub,
+            DomainRequest::SyncSince {
+                target: TargetSpec::default(),
+                after_seq: hub.store.head_seq().unwrap(),
+            },
         );
+        run_others().await;
+        drop(first);
+        let second = second.await;
+        run_others().await;
+        core_client.set_snapshot_for_test(waiting).await;
+        drop(second);
+
+        let answer = read.await.unwrap();
+        reconciler.await.unwrap();
+        let view = &answer["sessions"]["tb1"];
+        assert_eq!(
+            view["children"]["highestStatus"],
+            json!("pending_approval"),
+            "{answer}"
+        );
+        let mut newer = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            if let DomainEvent::SessionUpserted { session, .. } = &env.event
+                && session.live_epoch > view["liveEpoch"].as_u64().unwrap()
+            {
+                newer.push(session.children.highest_status.clone());
+            }
+        }
+        assert_eq!(newer, ["pending_approval"]);
+    }
+
+    #[tokio::test]
+    async fn state_reads_use_the_core_state_of_their_live_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ChildFixture {
+            _mock,
+            core_client,
+            hub,
+            working,
+            waiting,
+            ..
+        } = child_fixture(tmp.path()).await;
+        let head = hub.store.head_seq().unwrap();
         let since = |after_seq| DomainRequest::SyncSince {
             target: TargetSpec::default(),
             after_seq,
@@ -9372,17 +9450,9 @@ cat "reply-$n"
             (since(head), "/sessions"),
             (since(head + 1), "/snapshot/sessions"),
         ] {
-            core_client.set_snapshot_for_test((*working).clone()).await;
+            core_client.set_snapshot_for_test(working.clone()).await;
             let forest = hub.live_forest.write().await;
-            let reader = Arc::clone(&hub);
-            let read = tokio::spawn(async move {
-                let codec = codec_for(3).unwrap();
-                match reader.execute_local(codec.as_ref(), request).await {
-                    Ok(RpcResult::Raw(raw)) => serde_json::from_str::<Value>(raw.get()).unwrap(),
-                    Ok(RpcResult::Json(value)) => value,
-                    Err(err) => panic!("{}", err.message),
-                }
-            });
+            let read = spawn_state_read(&hub, request);
             // Let the read run until it waits for the forest.
             for _ in 0..50 {
                 tokio::task::yield_now().await;
