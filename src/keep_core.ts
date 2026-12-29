@@ -16763,6 +16763,7 @@ export async function createNewThread({
   worktreeMode,
   branchName,
   baseRef = null,
+  expectedCheckout = null,
   skipWorktreeModeMemory = false,
   agentKind,
   customArgv = null,
@@ -16778,13 +16779,15 @@ export async function createNewThread({
   worktreeMode?: string | null;
   branchName?: string | null;
   baseRef?: string | null;
+  /** The branch the user was shown for the existing checkout in `folder`, and a folder of its repository. */
+  expectedCheckout?: { branch: string; repoFolder: string } | null;
   skipWorktreeModeMemory?: boolean;
   agentKind?: string | null;
   customArgv?: string[] | null;
   promptText?: string | null;
   isScratch?: boolean;
   shouldDispatch?: (() => boolean) | null;
-}): Promise<{ ok: boolean; error?: string; aborted?: boolean }> {
+}): Promise<{ ok: boolean; error?: string; code?: string; aborted?: boolean }> {
   if (shouldDispatch && !shouldDispatch()) return { ok: false, aborted: true };
   const matchedById = projectSpaceId ? (spaces().find((sp) => sp.id === projectSpaceId) as any) : null;
   const targetMachine = machine !== undefined ? machine || null : (matchedById?.machine ?? null);
@@ -16835,6 +16838,9 @@ export async function createNewThread({
             worktree_mode: isScratch ? null : worktreeMode,
             branch_name: branchName,
             ...(baseRef ? { base_ref: baseRef } : {}),
+            ...(expectedCheckout
+              ? { expected_branch: expectedCheckout.branch, expected_repo: expectedCheckout.repoFolder }
+              : {}),
             is_scratch: Boolean(isScratch),
             agent: agentKind,
             name,
@@ -16848,6 +16854,10 @@ export async function createNewThread({
     await nextTimerTurn();
     if (prep && prep.ok === false) {
       return { ok: false, error: prep.error || formatDaemonError(null, targetMachine) };
+    }
+    // An older daemon, or an older hub on the way to it, drops the expectation without an error.
+    if (prep?.ok && expectedCheckout && prep.verifiedBranch !== expectedCheckout.branch) {
+      return { ok: false, error: t("newThread.attachUnsupportedDaemon") };
     }
     if (prep?.ok) {
       daemonPrepared = true;
@@ -16865,6 +16875,13 @@ export async function createNewThread({
     const e = err as MutationRpcError | null;
     if (e?.code === "aborted" && rpcNotWritten(e)) {
       return { ok: false, aborted: true };
+    }
+    if (expectedCheckout && e?.code === "worktree_changed") {
+      return {
+        ok: false,
+        code: e.code,
+        error: t("newThread.worktreeChanged", { branch: expectedCheckout.branch }),
+      };
     }
     // Launch without preparation only when the daemon or peer is confirmed unavailable. Connection
     // errors look the same for a stopped daemon and a reset socket, so an unsent request is followed
@@ -16895,7 +16912,12 @@ export async function createNewThread({
     }
   }
 
-  if (!daemonPrepared && !isScratch && worktreeMode === "worktree" && !(typeof checking === "function" && checking())) {
+  if (
+    !daemonPrepared &&
+    !isScratch &&
+    (worktreeMode === "worktree" || expectedCheckout) &&
+    !(typeof checking === "function" && checking())
+  ) {
     return { ok: false, error: formatDaemonError(daemonErr as any, targetMachine) };
   }
 

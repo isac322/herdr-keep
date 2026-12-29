@@ -894,6 +894,10 @@ const EN = {
   "newThread.baseFrom": "from",
   "newThread.baseRefUnsupportedDaemon":
     "Target herdr-keepd does not support selecting a base branch; upgrade herdr-keepd or reset base branch to default.",
+  "newThread.worktreeChanged":
+    "The worktree no longer has {branch} checked out, so nothing was started. Check the branch and start again.",
+  "newThread.attachUnsupportedDaemon":
+    "herdr-keepd is too old to check the worktree's branch, so nothing was started. Update it on this computer and on the project's machine.",
   "newProject.openHomeAfterAdd": "Open project home after add",
   "newProject.offlineHostFallback":
     "The remembered machine is offline, so This computer is selected. Your preference is kept.",
@@ -2156,6 +2160,10 @@ const KO = {
   "newThread.baseFrom": "기준",
   "newThread.baseRefUnsupportedDaemon":
     "대상 herdr-keepd가 기준 브랜치 선택을 지원하지 않습니다. 데몬을 업데이트하거나 기본값으로 전환하세요.",
+  "newThread.worktreeChanged":
+    "워크트리에 {branch} 브랜치가 더 이상 체크아웃되어 있지 않아 시작하지 않았습니다. 브랜치를 확인한 뒤 다시 시작하세요.",
+  "newThread.attachUnsupportedDaemon":
+    "herdr-keepd가 오래되어 워크트리의 브랜치를 확인할 수 없어 시작하지 않았습니다. 이 컴퓨터와 프로젝트가 있는 머신의 herdr-keepd를 업데이트하세요.",
   "newProject.openHomeAfterAdd": "추가 후 프로젝트 홈 열기",
   "newProject.offlineHostFallback":
     "기억해 둔 머신이 오프라인이라 ‘이 컴퓨터’를 선택했습니다. 기억한 값은 그대로 둡니다.",
