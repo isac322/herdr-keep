@@ -4303,6 +4303,9 @@ let _cancelTransientIdleTimer: (() => void) | null = null;
 let _syncBuffering = false;
 let _bufferedSyncEvents: KeepRpcEvent[] = [];
 let _pendingForceFullResync = false;
+let _cancelSyncRetry: (() => void) | null = null;
+let _syncRetries = 0;
+const SYNC_RETRY_DELAYS_MS = [1000, 5000, 30000];
 let _liveCoalesceCancel: (() => void) | null = null;
 let _liveCoalesceWindowUntil = 0;
 let _livePendingEvents: KeepRpcEvent[] = [];
@@ -7166,6 +7169,61 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
   // Peer entries in this composite can be cached, even when the peer is offline.
 }
 
+function isNewerCleanup(next: any, held: any): boolean {
+  if (!next || typeof next !== "object") return false;
+  return !(Number(held?.lastRun?.finishedAt) > (Number(next.lastRun?.finishedAt) || 0));
+}
+
+function mergeActiveHandoffs(d: KeepState, transfers: unknown): void {
+  if (!Array.isArray(transfers)) return;
+  const next = { ...(d.activeHandoffs || {}) };
+  for (const tr of transfers) {
+    if (tr?.id && !(next[tr.id]?.updatedAtMs > tr.updatedAtMs)) next[tr.id] = tr;
+  }
+  d.activeHandoffs = next;
+}
+
+/** The hub does not relay a peer's cleanup results and handoffs, so its copy of them can be old. */
+async function readUnrelayedPeerState(client: KeepClient, machine: string): Promise<void> {
+  const res = (await client.getSnapshot({ machine })) as Record<string, any> | null;
+  const snapshot = res?.snapshot;
+  if (client !== _daemonClient || !snapshot) return;
+  mutateState((d) => {
+    const mk = normalizeMachineKey(machine);
+    const held = d.cleanupByMachine?.[mk];
+    if (isNewerCleanup(snapshot.cleanup, held)) {
+      d.cleanupByMachine = { ...d.cleanupByMachine, [mk]: { ...held, ...snapshot.cleanup } };
+    }
+    mergeActiveHandoffs(d, snapshot.active_handoffs);
+  });
+}
+
+/**
+ * Applies the hub's copy of a peer. It has every event that the hub sent, but replies and state reads
+ * that came straight from the peer can be ahead of it.
+ */
+function applyHubPeerSnapshot(coreId: string, mSnap: Record<string, any>): void {
+  const mAlias: string = mSnap.machine;
+  const history = snapshotHistory(mSnap);
+  const knownHistory = _settingsHistoryByMachine.get(mAlias);
+  const lastSeq = _lastSeqByCore.get(coreId);
+  // An older hub does not name the history: a lower head can then also be a store that started over.
+  if (history !== undefined && history === knownHistory && lastSeq != null && mSnap.head_seq < lastSeq) return;
+  let snapshot = mSnap;
+  if (mSnap.head_seq === lastSeq && (history === undefined || history === knownHistory)) {
+    // Creating and deleting have a seq, so a session that is not held here was deleted by a reply.
+    const held = rawDomainState().sessions;
+    const deleted = Object.keys(mSnap.sessions).filter((id) => !held[remoteScopedTabKey(mAlias, id)]);
+    if (deleted.length > 0) {
+      const sessions = { ...mSnap.sessions };
+      for (const id of deleted) delete sessions[id];
+      snapshot = { ...mSnap, sessions, deleted_tabs: [...(mSnap.deleted_tabs || []), ...deleted] };
+    }
+  }
+  // Nothing awaits this answer: the copy can predate a mutation whose reply was lost.
+  applySingleMachineSnapshot(coreId, snapshot, new Set());
+}
+
 function applySingleMachineSnapshot(
   coreId: string,
   mSnap: Record<string, any> | null | undefined,
@@ -7186,8 +7244,10 @@ function applySingleMachineSnapshot(
   }
 
   const prevUnloadedMap = snapshotUnloadedMap(rawDomainState().sessions);
-  // Only a sync holds events back. They were applied while the read for `awaiting` was on its way.
-  const heldSessions = awaiting ? { ...rawDomainState().sessions } : {};
+  // An answer for `awaiting` is not ordered with the views held, unless the peer's store started over.
+  const knownHistory = _settingsHistoryByMachine.get(mAlias);
+  const sameHistory = history === undefined || knownHistory === undefined || history === knownHistory;
+  const heldSessions = awaiting && sameHistory ? { ...rawDomainState().sessions } : {};
   const updatedHostSessions: Record<string, SessionView> = {};
   mutateState((d) => {
     for (const [k, v] of Object.entries(d.projects)) {
@@ -7234,21 +7294,15 @@ function applySingleMachineSnapshot(
       d.prCache[prCacheKey(mAlias, prRec.root, prRec.branch)] = { ...prRec, machine: mAlias };
     }
     if (isLocal && Array.isArray(mSnap.machines)) d.machines = mSnap.machines;
-    if (mSnap.cleanup && typeof mSnap.cleanup === "object") {
-      const mk = normalizeMachineKey(mAlias);
+    const mk = normalizeMachineKey(mAlias);
+    if (isNewerCleanup(mSnap.cleanup, isLocal ? null : d.cleanupByMachine?.[mk])) {
       d.cleanupByMachine = {
         ...(d.cleanupByMachine || {}),
         [mk]: { ...(d.cleanupByMachine?.[mk] || {}), ...mSnap.cleanup },
       };
       if (isLocal) d.cleanup = { ...d.cleanup, ...mSnap.cleanup };
     }
-    if (Array.isArray(mSnap.active_handoffs)) {
-      const nextHandoffs = { ...(d.activeHandoffs || {}) };
-      for (const tr of mSnap.active_handoffs) {
-        if (tr?.id) nextHandoffs[tr.id] = tr;
-      }
-      d.activeHandoffs = nextHandoffs;
-    }
+    mergeActiveHandoffs(d, mSnap.active_handoffs);
   });
   retainFocusForUnloadedTransitions(prevUnloadedMap, updatedHostSessions);
 
@@ -7440,13 +7494,27 @@ function applyBufferedSyncEvents(cx: KeepCx | Record<string, any> | null): boole
   return !gapDetected;
 }
 
+/** Repeats a sync whose state read failed, a few times. After that, the next connection reads again. */
+function scheduleSyncRetry(cx: KeepCx | Record<string, any> | null): void {
+  const delay = SYNC_RETRY_DELAYS_MS[_syncRetries];
+  if (delay === undefined) return;
+  _syncRetries++;
+  _cancelSyncRetry = scheduleSafeTimer(delay, () => {
+    _cancelSyncRetry = null;
+    syncSnapshotFromDaemon(cx).catch(() => {});
+  });
+}
+
 async function syncSnapshotFromDaemon(
   cx: KeepCx | Record<string, any> | null = null,
   { forceFull = false }: { forceFull?: boolean } = {}
 ): Promise<void> {
   if (!_daemonClient || !_daemonClient.isConnected()) return;
   if (_daemonSnapshotPromise) return _daemonSnapshotPromise;
+  _cancelSyncRetry?.();
+  _cancelSyncRetry = null;
   _daemonSnapshotPromise = (async () => {
+    let incomplete = false;
     if (_stateBatchDepth > 0 || _stateBatchDraft !== null || _stateBatchCommitPending) {
       _stateBatchDepth = 0;
       _stateBatchDraft = null;
@@ -7522,28 +7590,20 @@ async function syncSnapshotFromDaemon(
       }
 
       if (didDeltaLocal) {
-        const connectedPeers = getDaemonPeers().filter(
-          (p) => p?.name && p.state === "connected" && !p.protocol_mismatch
-        );
-        if (connectedPeers.length > 0 && _daemonClient) {
-          const client = _daemonClient;
-          await Promise.all(
-            connectedPeers.map((peer) =>
-              client
-                .getSnapshot({ machine: peer.name })
-                .then((res: Record<string, any>) => {
-                  if (res?.snapshot) {
-                    applySingleMachineSnapshot(res.core_id || peer.core_id, res.snapshot);
-                  } else if (res?.machines) {
-                    for (const [cid, ms] of Object.entries(res.machines as Record<string, any>)) {
-                      if (ms && ms.machine) applySingleMachineSnapshot(cid, ms);
-                    }
-                  }
-                })
-                .catch(() => {})
-            )
-          );
-        }
+        // The delta covers this machine only. The hub has the last state of every peer, also of one that
+        // came back, or left, while this client was away.
+        const client = _daemonClient;
+        const hub = (await client.getSnapshot(null).catch(() => null)) as Record<string, any> | null;
+        if (hub?.machines) {
+          withStateBatch(() => {
+            for (const [cid, ms] of Object.entries(hub.machines as Record<string, any>)) {
+              if (cid !== localCid && ms?.machine && ms.sessions) applyHubPeerSnapshot(cid, ms);
+            }
+          }, cx);
+          for (const peer of Array.isArray(hub.peers) ? hub.peers : []) {
+            if (peer?.name && peer.state === "connected") readUnrelayedPeerState(client, peer.name).catch(() => {});
+          }
+        } else incomplete = true;
         refreshDaemonPeers().catch(() => {});
       } else {
         const snapRes = (await _daemonClient.getSnapshot(null)) as Record<string, any> | null;
@@ -7557,6 +7617,7 @@ async function syncSnapshotFromDaemon(
         _syncBuffering = true;
         const resyncSnap = (await _daemonClient.getSnapshot(null).catch(() => null)) as Record<string, any> | null;
         if (resyncSnap) applyServerFullSnapshot(resyncSnap);
+        else incomplete = true;
         if (!applyBufferedSyncEvents(cx)) _pendingForceFullResync = true;
       }
 
@@ -7568,14 +7629,17 @@ async function syncSnapshotFromDaemon(
       warmConnectedPeerHomes(cx);
       cx?.notify?.();
     } catch {
+      incomplete = true;
     } finally {
       const rerunFull = _pendingForceFullResync;
       _pendingForceFullResync = false;
       _syncBuffering = false;
       _bufferedSyncEvents = [];
       _daemonSnapshotPromise = null;
-      if (rerunFull && _daemonSyncOwner && _daemonClient?.isConnected()) {
-        syncSnapshotFromDaemon(cx, { forceFull: true }).catch(() => {});
+      if (!incomplete) _syncRetries = 0;
+      if (_daemonSyncOwner && _daemonClient?.isConnected()) {
+        if (rerunFull) syncSnapshotFromDaemon(cx, { forceFull: true }).catch(() => {});
+        else if (incomplete) scheduleSyncRetry(cx);
       }
     }
   })();
@@ -7856,6 +7920,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
     setShared("keep.ui_bridge.enabled", uiBridgeEnabled);
     if (st.status === "connected") {
       setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
+      _syncRetries = 0;
       syncSnapshotFromDaemon(cx);
       scheduleOutboxReconcile();
     } else {
@@ -8010,6 +8075,8 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _livePendingCx = null;
   _liveCoalesceWindowUntil = 0;
   _pendingForceFullResync = false;
+  _cancelSyncRetry?.();
+  _cancelSyncRetry = null;
   _stateBatchDepth = 0;
   _stateBatchDraft = null;
   _stateBatchDirty = false;
