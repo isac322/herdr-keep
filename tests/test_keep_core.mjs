@@ -4452,11 +4452,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(host.runs.at(-1)?.args?.terminal, "remote-a/t5", "remote focus cannot show the colliding local t5");
     assert.equal(remoteChild.wireAddress, "t5");
     assert.equal(thirdCoreChild.machine, core.UNRESOLVED_MACHINE);
-    assert.equal(thirdCoreChild.address, "remote-a/third-core/t6", "names no terminal of a third-core here");
+    assert.equal(thirdCoreChild.address, "?/remote-a/third-core/t6", "names no terminal of a third-core here");
     assert.equal(core.showSubAgent("remote-a/tb-ra1", thirdCoreChild.address), false);
-    host.terminals.push({ address: "remote-a/third-core/t6" });
-    assert.equal(core.showSubAgent("remote-a/tb-ra1", thirdCoreChild.address), true);
-    assert.equal(host.runs.at(-1)?.args?.terminal, "remote-a/third-core/t6");
 
     const parentSpace = {
       id: "remote-a/sp-ra",
@@ -4583,8 +4580,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         ["remote-a", { address: "local-1/t9" }, null, "t9"],
         ["remote-a", { address: "core-rem-b/t9" }, "remote-b", "remote-b/t9"],
         // Another Core's name is no name here, also when a machine here has it.
-        ["remote-a", { address: "remote-b/t7", machine: "remote-b", coreId: "core-x" }, "?", "core-x/t7"],
-        ["remote-a", { address: "remote-b/t8", machine: "remote-b" }, "?", "remote-a/remote-b/t8"],
+        ["remote-a", { address: "remote-b/t7", machine: "remote-b", coreId: "core-x" }, "?", "?/remote-a/remote-b/t7"],
+        ["remote-a", { address: "remote-b/t8", machine: "remote-b" }, "?", "?/remote-a/remote-b/t8"],
         // This machine's own Core gives the name, so it holds without an entry in the peer list.
         [null, { address: "visitor/t9", machine: "visitor", coreId: "core-visitor" }, "visitor", "visitor/t9"],
       ];
@@ -4668,13 +4665,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       );
 
       // An unresolved child is not shown, but its thread's daemon still stops and detaches it.
-      host.terminals.push({ address: "remote-b/t7" });
+      // A machine here can be named like the child's core id, or like the peer's name for it.
+      const unresolvedKey = "?/remote-a/remote-b/t7";
+      host.terminals.push({ address: "remote-b/t7" }, { address: "core-x/t7" });
       host.runs.length = 0;
       detachCalls.length = 0;
       killCalls.length = 0;
-      assert.equal(core.showSubAgent("remote-a/tb-own", "core-x/t7"), false);
-      await core.detachChild("remote-a/tb-own", "core-x/t7");
-      await core.killChild("remote-a/tb-own", "core-x/t7");
+      const unresolvedChild = core.resolveSubtabChildren("remote-a/tb-own").find((c) => c.coreId === "core-x");
+      assert.equal(core.showSubAgent("remote-a/tb-own", unresolvedChild.address), false, "shows no namesake");
+      assert.equal(unresolvedChild.address, unresolvedKey);
+      core.syncAgentOrder(["t1", unresolvedKey]);
+      assert.deepEqual([...(host.agentOrders?.at(-1) ?? [])], ["t1"], "the key stays in this app");
+      await core.detachChild("remote-a/tb-own", unresolvedKey);
+      await core.killChild("remote-a/tb-own", unresolvedKey);
       assert.deepEqual(
         host.runs.filter((r) => r.cmd.startsWith("terminal.")),
         []
@@ -4696,7 +4699,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         const view = core.getSessionView("remote-a/tb-late");
         return [view.children.items[0].machine, view.children.items[0].address, view.primaryAttention.childAddress];
       };
-      assert.deepEqual(where(), ["?", "core-x/t7", "core-x/t7"]);
+      assert.deepEqual(where(), ["?", unresolvedKey, unresolvedKey]);
+      const seen = core.diffSessionNotices(null, { late: core.getSessionView("remote-a/tb-late") }).next;
+      const prevSeen = host.shared.get("keep.sessionNoticeSeen");
+      host.spaces[0].tabs.push({ id: "remote-a/tb-late", name: "Late" });
+      host.shared.set("keep.sessionNoticeSeen", { "remote-a/tb-late": "" });
+      host.notifications.length = 0;
+      core.syncSessionNotices();
+      const lateNotice = host.notifications.find((n) => n.keep?.tabId === "remote-a/tb-late");
+      assert.deepEqual(JSON.parse(JSON.stringify(lateNotice?.action)), {
+        name: "tab.select",
+        args: { id: "remote-a/tb-late" },
+      });
+      host.shared.set("keep.sessionNoticeSeen", prevSeen);
       const localBefore = core.getSessionView("tb-own");
       host.pushWsEvent({
         type: "event",
@@ -4706,6 +4721,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       });
       await waitUntil(() => where()[0] !== "?", { label: "late peer names the child's machine" });
       assert.deepEqual(where(), ["box-x", "box-x/t7", "box-x/t7"]);
+      const renamed = core.diffSessionNotices(seen, { late: core.getSessionView("remote-a/tb-late") });
+      assert.equal(renamed.notices.length, 0, "learning the machine's name raises no second notice");
+      // A stop dialog opened before that still stops the child.
+      killCalls.length = 0;
+      await core.killChild("remote-a/tb-late", unresolvedKey);
+      assert.deepEqual(killCalls, [["remote-a", "tb-late", "remote-b/t7"]]);
       assert.deepEqual(core.getSessionView("tb-own"), localBefore);
       host.rpcHandler = prevRpc;
       host.spaces = [];

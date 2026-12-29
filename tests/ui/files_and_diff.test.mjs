@@ -122,7 +122,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       },
     ];
     host.panes = [{ tab: "peer/tb1", pane: "peer/p1", terminal: "peer/t1", cwd: "/srv/p" }];
-    host.focused = { space: "peer/sp", tab: "peer/tb1", pane: "peer/p1", shown: "core-x/t7" };
+    host.focused = { space: "peer/sp", tab: "peer/tb1", pane: "peer/p1", shown: "?/peer/devbox/t7" };
 
     const show = async (panelTab) => {
       drv.resetLayout({ panelHidden: false, panelTab });
@@ -148,6 +148,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       data: { core_id: "core-x", name: "box-x", state: "connected" },
     });
     await flushAsync();
+    host.focused = { ...host.focused, shown: "box-x/t7" };
     for (const panelTab of ["files", "diff"]) await show(panelTab);
     assert.deepEqual(calls, [
       ["fs.files", "box-x", "/srv/x"],

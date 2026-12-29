@@ -3005,7 +3005,7 @@ export async function refreshLocalHostLabel(): Promise<string> {
 
 export function syncAgentOrder(addresses: string[] | null | undefined): void {
   if (!Array.isArray(addresses)) return;
-  const clean = addresses.filter((a) => typeof a === "string" && a.length > 0);
+  const clean = addresses.filter((a) => typeof a === "string" && a.length > 0 && !isUnresolvedChildKey(a));
   const key = clean.join("\n");
   const g = globalThis as Record<string, any>;
   if (key === g.__keepLastAgentOrder) return;
@@ -6726,7 +6726,19 @@ function locateChild(
     ?.name?.trim();
   const machine = known || (threadMachine ? null : prefix);
   if (machine) return { machine, address: `${machine}/${id}` };
-  return { machine: UNRESOLVED_MACHINE, address: coreId ? `${coreId}/${id}` : `${threadMachine}/${wireAddress}` };
+  return { machine: UNRESOLVED_MACHINE, address: `${unresolvedChildPrefix(threadMachine)}${wireAddress}` };
+}
+
+/**
+ * Key of a child on an unresolved machine, before its wire address. Core allows only `a-z 0-9 - _ .`
+ * in machine names and ids, so the key equals no terminal address. Only this app may see it.
+ */
+function unresolvedChildPrefix(threadMachine: string | null): string {
+  return `${UNRESOLVED_MACHINE}/${threadMachine}/`;
+}
+
+function isUnresolvedChildKey(address: string): boolean {
+  return address.startsWith(`${UNRESOLVED_MACHINE}/`);
 }
 
 function normalizeChildAgentView(child: ChildAgentView, threadMachine: string | null): ChildAgentView {
@@ -9531,7 +9543,10 @@ export function diffSessionNotices(
         (c: ChildAgentView) => c?.status === (attn?.kind || eff) && c?.termState !== "finished"
       );
       const child = ended || live;
-      const childSig = `child:${attn?.kind || eff}:${attn?.childAddress || child?.address || ""}`;
+      const childAddress = attn?.childAddress || child?.address || "";
+      // The address here changes once the child's machine becomes known; that is no news.
+      const childId = findChildInSession(view, childAddress)?.wireAddress || childAddress;
+      const childSig = `child:${attn?.kind || eff}:${childId}`;
       const rememberedSeq = timerWakeSeq ?? (prevState.woke ? prevState.wokeSeq : prevState.snoozed ? 0 : null);
       sig = formatNoticeSig(childSig, rememberedSeq);
       if (known && prevState.baseSig !== childSig) {
@@ -9613,9 +9628,10 @@ export function syncSessionNotices(): number | null {
       title: d.parentTitle ? `${d.title} · ${d.parentTitle}` : d.title,
       body: `${d.phrase} · ${d.place}`,
       level: status === "fail" ? "error" : status === "done" ? "success" : "warning",
-      action: n.terminal
-        ? { name: "terminal.show", args: { terminal: n.terminal } }
-        : { name: "tab.select", args: { id: n.tabId } },
+      action:
+        n.terminal && !isUnresolvedChildKey(n.terminal)
+          ? { name: "terminal.show", args: { terminal: n.terminal } }
+          : { name: "tab.select", args: { id: n.tabId } },
       keep: {
         tabId: n.tabId,
         status,
@@ -13454,8 +13470,7 @@ export function resolveShownTerminalContext(
   if (!shownAddr) return null;
   const term = (typeof terminals === "function" ? terminals() : []).find((t) => t.address === shownAddr) || null;
   const children: ChildAgentView[] = resolveSubtabChildren(tabId, stArg);
-  const child =
-    children.find((c) => c.address === shownAddr) || children.find((c) => childCoreAddress(c) === shownAddr) || null;
+  const child = children.find((c) => c.address === shownAddr) || null;
   const cwd = child?.cwd || term?.cwd || null;
   const branch = child?.branch || term?.branch || null;
   const slash = shownAddr.indexOf("/");
@@ -13465,21 +13480,17 @@ export function resolveShownTerminalContext(
   return { address: shownAddr, tabId, paneId: f?.pane || null, cwd, branch, machine, term, child };
 }
 
-/** The child's address by core id. It names the child also before this app knows the machine's name. */
-function childCoreAddress(child: ChildAgentView): string | null {
-  const wireAddress = child.wireAddress || "";
-  return child.coreId ? `${child.coreId}/${wireAddress.slice(wireAddress.indexOf("/") + 1)}` : null;
-}
-
 /**
  * The child that `address` names: its address here, or else the one its thread's daemon uses. The
  * exact match comes first, as a child on this machine can have the bare id of one on the thread's.
+ * The key of an unresolved child still finds it after its machine became known.
  */
 function findSubtabChild(tabId: string, address: string): ChildAgentRef {
   const children: ChildAgentView[] = resolveSubtabChildren(tabId);
+  const wireAddress = childWireAddress(null, address, resolveChildRpcTarget(tabId).machine);
   return (
     children.find((c) => c.address === address) ||
-    children.find((c) => c.wireAddress === address || childCoreAddress(c) === address)
+    children.find((c) => c.wireAddress === address || (isUnresolvedChildKey(address) && c.wireAddress === wireAddress))
   );
 }
 
@@ -13556,12 +13567,17 @@ export function showSubAgent(tabId: string | null | undefined, terminalAddress: 
     if (!rawAddr) return false;
     const child = findSubtabChild(sTabId, rawAddr);
     const resolvedAddr = child?.address ?? remoteScopedTabKey(tabMachine, rawAddr);
-    const inHost = terminals().some((term) => term.address === resolvedAddr);
-    if (child?.machine === UNRESOLVED_MACHINE && !inHost) {
+    if (isUnresolvedChildKey(resolvedAddr)) {
       showToast(t("common.unresolvedMachineHint"));
       return false;
     }
-    if (child?.wireAddress === resolvedAddr && resolvedAddr.includes("/") && !inHost) return false;
+    if (
+      child?.wireAddress === resolvedAddr &&
+      resolvedAddr.includes("/") &&
+      !terminals().some((term) => term.address === resolvedAddr)
+    ) {
+      return false;
+    }
     run("terminal.show", { terminal: resolvedAddr, pane: paneId });
   } else {
     run("terminal.show", { pane: paneId });
@@ -15115,7 +15131,10 @@ function resolveChildRpcTarget(tabId: string): { machine: string | null; rpcTabI
 /** The child's address for its thread's daemon, which runs on `threadMachine`. */
 function childWireAddress(child: ChildAgentRef, address: string, threadMachine: string | null): string {
   if (child?.wireAddress) return child.wireAddress;
-  return threadMachine && address.startsWith(`${threadMachine}/`) ? address.slice(threadMachine.length + 1) : address;
+  for (const prefix of [unresolvedChildPrefix(threadMachine), `${threadMachine}/`]) {
+    if (threadMachine && address.startsWith(prefix)) return address.slice(prefix.length);
+  }
+  return address;
 }
 
 export async function killChild(
@@ -15175,7 +15194,7 @@ export async function detachChild(
     const childSpace = child ? findProjectSpace(child.cwd, child.machine ?? null, allSpaces) : undefined;
     if (childSpace && childSpace.id !== parentSpace?.id) {
       spaceId = childSpace.id;
-    } else if (child?.machine !== UNRESOLVED_MACHINE) {
+    } else if (!isUnresolvedChildKey(scopedAddress)) {
       run("terminal.keep", { terminal: scopedAddress, place: "tab" });
       return true;
     }
