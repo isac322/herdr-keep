@@ -1929,7 +1929,7 @@ fn spawn_pending_pr_poller(
     tokio::spawn(async move {
         let store = coordinator.store();
         let tab_locks = coordinator.tab_locks();
-        let mut closed_pr_checked_at: std::collections::HashMap<(String, String), i64> =
+        let mut looked_up_at: std::collections::HashMap<(String, String), i64> =
             std::collections::HashMap::new();
         loop {
             let settings = store.get_settings_map().unwrap_or_default();
@@ -1940,8 +1940,8 @@ fn spawn_pending_pr_poller(
                     tab_locks,
                     Some(&coordinator),
                     &wake_notify,
-                    &mut closed_pr_checked_at,
-                    crate::workers::pending_prs::CLOSED_PR_RECHECK_INTERVAL_MS,
+                    &mut looked_up_at,
+                    crate::workers::pending_prs::FINISHED_BRANCH_RECHECK_INTERVAL_MS,
                 )
                 .await;
             }
