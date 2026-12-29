@@ -434,6 +434,26 @@ impl SessionCoordinator {
             .await
     }
 
+    /// Lifts the deletion mark of a tab that herdr-app opened again, see
+    /// [`Store::clear_reopened_tab_tombstone`]. `seen` is the snapshot the caller works from. It
+    /// only decides which Core the caller means: a reattach can have removed the tab from another
+    /// Core since, so the mark is compared with the document that is current under the tab lock.
+    pub async fn reopen_tab_locked(
+        &self,
+        guard: &TabLockGuard,
+        core_client: &CoreClient,
+        seen: &CoreSnapshot,
+    ) -> Result<bool, StoreError> {
+        let current = core_client.snapshot().await;
+        if current.core_id != seen.core_id || current.tab_open(guard.tab_id()) != Some(true) {
+            return Ok(false);
+        }
+        match current.doc_revision() {
+            Some(doc) => self.store.clear_reopened_tab_tombstone(guard.tab_id(), doc),
+            None => Ok(false),
+        }
+    }
+
     async fn delete_session_inner(
         &self,
         guard: &TabLockGuard,

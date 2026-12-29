@@ -1991,11 +1991,10 @@ pub async fn reconcile_local_with_coordinator(
                 }
                 if !cur_sessions.contains_key(&tab.id)
                     && deleted_tabs.contains(&tab.id)
-                    && !snap.doc_revision().is_some_and(|doc| {
-                        store
-                            .clear_reopened_tab_tombstone(&tab.id, doc)
-                            .unwrap_or(false)
-                    })
+                    && !coordinator
+                        .reopen_tab_locked(&_tab_guard, core_client, &snap)
+                        .await
+                        .unwrap_or(false)
                 {
                     continue;
                 }
@@ -2682,6 +2681,9 @@ pub async fn reconcile_local_with_coordinator(
                 };
                 let first_at = *state.first_missing_at_by_tab.entry(tid.clone()).or_insert(now);
                 if now - first_at >= 5_000 {
+                    if core_client.snapshot().await.tab_open(&tid) != Some(false) {
+                        continue;
+                    }
                     let orphan_folder = store
                         .get_session(&tid)
                         .ok()

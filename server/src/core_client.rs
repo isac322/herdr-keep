@@ -321,6 +321,18 @@ impl CoreSnapshot {
             version,
         })
     }
+
+    /// Whether herdr-app has a local tab open, `None` while its document is not known. A write
+    /// that depends on it asks the current snapshot under the tab lock: Core can change, or the
+    /// tab can open or close, after an earlier snapshot was taken.
+    pub fn tab_open(&self, tab_id: &str) -> Option<bool> {
+        let known = self.connected && self.doc_loaded && self.doc_version.is_some_and(|v| v > 0);
+        known.then(|| {
+            self.spaces
+                .iter()
+                .any(|sp| sp.machine.is_none() && sp.tabs.iter().any(|t| t.id == tab_id))
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
