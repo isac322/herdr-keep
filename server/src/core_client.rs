@@ -12,6 +12,8 @@ use tracing::Instrument;
 
 const CORE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CORE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Well below the 15 s a client waits for its request.
+const TERMINALS_READ_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const MAX_CORE_LINE_BYTES: usize = 16 * 1024 * 1024;
 const PUSH_COMMAND_RETENTION_MS: i64 = 15 * 60 * 1000;
 
@@ -942,6 +944,56 @@ impl CoreClient {
         } else {
             Err("incomplete core refresh".into())
         }
+    }
+
+    /// Reads only the terminals, for a request that has to know which of them run right now. Fails instead of
+    /// keeping cached terminals, when Core was replaced, and after [`TERMINALS_READ_TIMEOUT`]. Unlike a resync it
+    /// loses no events, so push commands stay open.
+    pub async fn refresh_terminals_strict(&self) -> Result<(), String> {
+        let core_id = self.snapshot().await.core_id.clone();
+        let read = async {
+            for _ in 0..3 {
+                let seq_before = self.terminal_mutation_seq();
+                let (_, res) = self
+                    .call_rpc_with_core_check(
+                        core_id.as_deref(),
+                        "terminal.list",
+                        json!({ "all": false }),
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        ScopedCallError::CoreMismatch { .. } => {
+                            "herdr-core was replaced during the read".to_string()
+                        }
+                        ScopedCallError::Transport(msg) => msg,
+                        ScopedCallError::Protocol { message, .. } => message,
+                    })?;
+                let items = res
+                    .get("terminals")
+                    .and_then(|v| v.as_array())
+                    .ok_or("terminal.list returned no terminals")?;
+                let terminals = items
+                    .iter()
+                    .filter_map(parse_terminal)
+                    .map(|t| (t.address.clone(), t))
+                    .collect();
+                let mut guard = self.snapshot.write().await;
+                if guard.core_id != core_id || !guard.connected {
+                    return Err("herdr-core reconnected during the read".to_string());
+                }
+                if self.terminal_mutation_seq() == seq_before {
+                    let snap = Arc::make_mut(&mut *guard);
+                    replace_terminals(snap, terminals);
+                    snap.terminals_loaded = true;
+                    self.bump_terminal_epoch();
+                    return Ok(());
+                }
+            }
+            Err("terminals kept changing during the read".to_string())
+        };
+        tokio::time::timeout(TERMINALS_READ_TIMEOUT, read)
+            .await
+            .map_err(|_| "terminal.list timed out".to_string())?
     }
 
     async fn refresh_all_inner(&self) -> Result<(bool, bool), String> {
@@ -3654,6 +3706,8 @@ pub(crate) mod test_mock {
         pub next_term_seq: u64,
         pub fail_on_run_call: Option<usize>,
         pub force_next_doc_set_conflict: bool,
+        pub fail_kill_terminals: bool,
+        pub fail_terminal_list: bool,
         pub fail_rm_terminals: HashMap<String, String>,
         pub fail_label_terminals: HashMap<String, String>,
         pub inject_on_next_terminal_get: Option<(String, Value)>,
@@ -3698,6 +3752,8 @@ pub(crate) mod test_mock {
                 next_term_seq: 1,
                 fail_on_run_call: None,
                 force_next_doc_set_conflict: false,
+                fail_kill_terminals: false,
+                fail_terminal_list: false,
                 fail_rm_terminals: HashMap::new(),
                 fail_label_terminals: HashMap::new(),
                 inject_on_next_terminal_get: None,
@@ -3746,6 +3802,9 @@ pub(crate) mod test_mock {
                                         json!({ "core": { "id": guard.hello_core_id, "name": "qa-mock" } }),
                                     ),
                                     "machine.list" => Ok(json!({ "machines": guard.machines })),
+                                    "terminal.list" if guard.fail_terminal_list => Err(
+                                        json!({ "code": -32000, "message": "mock terminal.list failed" }),
+                                    ),
                                     "terminal.list" => Ok(json!({
                                         "terminals": guard.terminals.values().cloned().collect::<Vec<_>>()
                                     })),
@@ -3851,11 +3910,17 @@ pub(crate) mod test_mock {
                                             .get("terminal")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
-                                        if let Some(t) = guard.terminals.get_mut(addr) {
-                                            t["state"] = json!("finished");
-                                            t["status"] = json!("idle");
+                                        if guard.fail_kill_terminals {
+                                            Err(
+                                                json!({ "code": -32000, "message": "mock terminal.kill failed" }),
+                                            )
+                                        } else {
+                                            if let Some(t) = guard.terminals.get_mut(addr) {
+                                                t["state"] = json!("finished");
+                                                t["status"] = json!("idle");
+                                            }
+                                            Ok(json!({ "ok": true }))
                                         }
-                                        Ok(json!({ "ok": true }))
                                     }
                                     "terminal.rm" => {
                                         let addr = params
