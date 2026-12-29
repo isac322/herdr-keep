@@ -3096,28 +3096,12 @@ impl HandoffManager {
                 .mark_terminal_needs_placement_label(spawn_core_id.clone(), term_addr.clone());
         }
 
-        // Seed PR cache & pending PRs so tracked PR badges follow session to Target B
+        // Seed the PR cache so PR badges follow the session to Target B
         for pr in &pr_cache_records {
             let _ = hub.store.upsert_pr_cache(pr);
         }
-        for mut row in tracked_prs {
-            row.tab_id = target_tab_id.clone();
-            let record = if row.confirmed_at > 0 {
-                Store::record_pending_push
-            } else {
-                Store::record_claimed_push
-            };
-            let _ = record(
-                &hub.store,
-                &row.tab_id,
-                &row.repo,
-                &row.branch,
-                row.shas.first().map(String::as_str).unwrap_or(""),
-                row.last_pushed_at,
-            );
-        }
 
-        // Persist target SessionAggregate with title + lineage + banner (reusing target lock guard)
+        // Persist target SessionAggregate with title + lineage + banner + tracked PRs (reusing target lock guard)
         let now = now_ms();
         let ctx = TransitionCtx {
             now_ms: now,
@@ -3136,7 +3120,7 @@ impl HandoffManager {
         let banner_c = handoff_banner.clone();
 
         hub.coordinator
-            .apply_locked(
+            .apply_locked_with(
                 &guard,
                 &target_tab_id,
                 MutationPolicy::CreateForce,
@@ -3172,6 +3156,17 @@ impl HandoffManager {
                             handoff_banner: Some(banner_c),
                         },
                     ))
+                },
+                |tx, _| {
+                    for mut row in tracked_prs {
+                        row.tab_id = target_tab_id.clone();
+                        // Names a settle of the source session.
+                        for pr in &mut row.prs {
+                            pr.caused_settle_at = 0;
+                        }
+                        Store::write_pending_pr_tx(tx, &row)?;
+                    }
+                    Ok(())
                 },
             )
             .await
@@ -4808,6 +4803,7 @@ mod tests {
     use crate::core_client::CoreClient;
     use crate::protocol::EventBus;
     use crate::store::Store;
+    use crate::store::ThreadPr;
     use crate::workers::git_pr::GitPrWorker;
     use agents::{rewrite_codex_rollout, transform_claude_jsonl};
     use stream::{ArchiveEntrySpec, pack_tar_gz, unpack_tar_gz_safe};
@@ -6808,6 +6804,63 @@ mod tests {
         snap.doc_loaded = true;
         hub.core_client.set_snapshot_for_test(snap).await;
 
+        let open_pr = ThreadPr {
+            number: 7,
+            state: "OPEN".into(),
+            url: Some("https://github.com/o/r/pull/7".into()),
+            title: "Open".into(),
+            is_draft: true,
+            additions: 5,
+            deletions: 6,
+            checked_at: 40,
+            consumed_at: 0,
+            caused_settle_at: 0,
+        };
+        // Already settled the source thread, so it must not settle the target.
+        let settled_pr = ThreadPr {
+            number: 6,
+            state: "MERGED".into(),
+            consumed_at: 50,
+            caused_settle_at: 50,
+            ..open_pr.clone()
+        };
+        let two_prs = PendingPrRow {
+            tab_id: "tb-source".into(),
+            repo: "github.com/o/r".into(),
+            branch: "a-two".into(),
+            shas: vec!["s1".into(), "s2".into()],
+            first_pushed_at: 10,
+            last_pushed_at: 30,
+            confirmed_at: 20,
+            waiting_sha: "s2".into(),
+            prs: vec![settled_pr.clone(), open_pr.clone()],
+        };
+        let old_row = |branch: &str, pr: Value| {
+            let mut row = json!({
+                "tab_id": "tb-source", "repo": "github.com/o/r", "branch": branch, "shas": ["s3", "s4"],
+                "first_pushed_at": 700_000, "last_pushed_at": 700_001, "pr_number": null, "pr_state": null,
+                "pr_url": null, "checked_at": 0, "pr_title": "", "pr_is_draft": false, "pr_additions": 0,
+                "pr_deletions": 0, "consumed_at": 0, "caused_settle_at": 0,
+            });
+            row.as_object_mut()
+                .unwrap()
+                .extend(pr.as_object().unwrap().clone());
+            row
+        };
+        // One PR per branch, as v0.22 sends it, and v0.21 without `confirmed_at`.
+        let tracked = json!([
+            two_prs,
+            old_row(
+                "b-merged",
+                json!({
+                    "pr_number": 5, "pr_state": "MERGED", "pr_url": "https://github.com/o/r/pull/7",
+                    "checked_at": 40, "pr_title": "Open", "pr_is_draft": true, "pr_additions": 5,
+                    "pr_deletions": 6, "consumed_at": 50, "caused_settle_at": 50, "confirmed_at": 700_000,
+                })
+            ),
+            old_row("c-stale", json!({ "confirmed_at": 1 })),
+            old_row("d-claimed", json!({})),
+        ]);
         let payload = json!({
             "destCwd": wt_dir.to_string_lossy(),
             "launchArgv": ["zsh"],
@@ -6815,7 +6868,8 @@ mod tests {
             "title": "Session A",
             "spaceName": "repo",
             "spaceFolder": repo_dir.to_string_lossy(),
-            "branch": "keep/session-a"
+            "branch": "keep/session-a",
+            "trackedPrs": tracked
         });
         let res = hub
             .handoff
@@ -6824,6 +6878,49 @@ mod tests {
             .expect("handle_peer_activate should succeed");
         assert_eq!(res["activated"], true);
         assert_eq!(res["terminal"], "term-new-1");
+
+        let target = res["targetTabId"].as_str().unwrap().to_string();
+        let here = |pr: &ThreadPr| ThreadPr {
+            caused_settle_at: 0,
+            ..pr.clone()
+        };
+        let converted =
+            |branch: &str, confirmed_at: i64, waiting_sha: &str, prs: Vec<ThreadPr>| PendingPrRow {
+                tab_id: target.clone(),
+                repo: "github.com/o/r".into(),
+                branch: branch.into(),
+                shas: vec!["s3".into(), "s4".into()],
+                first_pushed_at: 700_000,
+                last_pushed_at: 700_001,
+                confirmed_at,
+                waiting_sha: waiting_sha.into(),
+                prs,
+            };
+        let merged_before = ThreadPr {
+            number: 5,
+            ..here(&settled_pr)
+        };
+        assert_eq!(
+            hub.store.list_pending_prs().unwrap(),
+            [
+                PendingPrRow {
+                    tab_id: target.clone(),
+                    prs: vec![here(&settled_pr), here(&open_pr)],
+                    ..two_prs
+                },
+                converted("b-merged", 700_000, "", vec![merged_before]),
+                converted("c-stale", 0, "s4", vec![]),
+                converted("d-claimed", 0, "s4", vec![]),
+            ]
+        );
+        // Clients get the pull requests with the event that adds the thread.
+        let crate::store::CachedSyncOutcome::Delta { events, .. } =
+            hub.store.sync_since_cached(0).unwrap()
+        else {
+            panic!("a delta from the event log");
+        };
+        let added = events.iter().find(|e| e.entity_id == target).unwrap();
+        assert_eq!(added.payload["trackedPrs"].as_array().unwrap().len(), 5);
 
         // Verify spawn labels were empty, doc.set happened BEFORE terminal.label, and stub was absorbed
         {
@@ -6892,5 +6989,6 @@ mod tests {
             );
             assert!(g.doc["spaces"].as_array().unwrap().is_empty());
         }
+        assert!(hub.store.list_pending_prs().unwrap().is_empty());
     }
 }
