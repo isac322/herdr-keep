@@ -2027,6 +2027,14 @@ pub fn prepare_thread_workspace(
             .chain(crate::workers::pending_prs::codex_git_hook_args(app_home))
             .collect(),
         ),
+        "omp" => Some(
+            [crate::domain::agents::resolve_agent_executable_or_bin(
+                "omp",
+            )]
+            .into_iter()
+            .chain(crate::workers::pending_prs::omp_git_hook_args(app_home))
+            .collect(),
+        ),
         other => crate::domain::agents::default_launch_args(other),
     };
 

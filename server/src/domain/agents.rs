@@ -537,6 +537,10 @@ mod tests {
         assert_eq!(detect_agent_kind("grok"), "grok");
         assert_eq!(detect_agent_kind("gork"), "grok");
         assert_eq!(detect_agent_kind("/usr/local/bin/omp"), "omp");
+        assert_eq!(
+            detect_agent_kind("omp -e /home/u/.config/herdr-app/git/herdr-keep-omp.ts"),
+            "omp"
+        );
         assert_eq!(detect_agent_kind("oh-my-openagent"), "omo");
         assert_eq!(detect_agent_kind("oh-my-opencode"), "omo");
         assert_eq!(detect_agent_kind("omo"), "omo");

@@ -340,6 +340,7 @@ def main() -> int:
         )
     git_hook_file = ledger.get("gitHookFile") or legacy_include or str(app_home / "git" / "herdr-keep.gitconfig")
     Path(git_hook_file).unlink(missing_ok=True)
+    (app_home / "git" / "herdr-keep-omp.ts").unlink(missing_ok=True)
     git_hook_dir = app_home / "git"
     if git_hook_dir.is_dir() and not any(git_hook_dir.iterdir()):
         git_hook_dir.rmdir()

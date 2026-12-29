@@ -3823,11 +3823,12 @@ pub fn build_resume_command(snapshot: &SessionSnapshot, app_home: &Path) -> Vec<
         }
         "omp" => {
             let bin = crate::domain::agents::resolve_agent_executable_or_bin("omp");
-            Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
-                vec![bin, format!("--resume={}", sfile)]
-            } else {
-                vec![bin]
-            })
+            let mut v = vec![bin];
+            v.extend(crate::workers::pending_prs::omp_git_hook_args(app_home));
+            if snapshot.transcript_file_exists && !sfile.is_empty() {
+                v.push(format!("--resume={}", sfile));
+            }
+            Some(v)
         }
         "omo" => {
             let bin = crate::domain::agents::resolve_agent_executable_or_bin("omo");
@@ -6872,6 +6873,7 @@ mod tests {
         drop(mock);
     }
 
+    #[cfg(unix)]
     #[test]
     fn windows_resume_argv_quotes_single_quotes_safely() {
         let argv = build_windows_resume_argv(

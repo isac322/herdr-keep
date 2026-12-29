@@ -1011,6 +1011,25 @@ def install_agent_hooks(
 
 GIT_HOOK_NAME = "herdr-keep-pending-pr"
 GIT_HOOK_REL = Path("git") / "herdr-keep.gitconfig"
+OMP_GIT_HOOK_REL = Path("git") / "herdr-keep-omp.ts"
+# omp has no option that sets variables for its shell tools, so an extension loaded with `omp -e` sets them in
+# omp's own process. Same rules as Claude's env line: append after includes already set this way, only once.
+OMP_GIT_HOOK_EXTENSION = """\
+// Managed by herdr-keep: lets git in omp's shell tools load herdr-keep.gitconfig (beside this file), so a push
+// is recorded for the thread that made it. Loaded with `omp -e` by Herdr and Keep; your omp config is not touched.
+import { join } from "node:path";
+
+export default function () {
+  const env = process.env;
+  const count = env.GIT_CONFIG_COUNT || "0";
+  if (env.HERDR_KEEP_GIT_HOOK || !/^\\+?\\d+$/.test(count)) return;
+  const n = Number(count);
+  env.HERDR_KEEP_GIT_HOOK = "1";
+  env[`GIT_CONFIG_KEY_${n}`] = "include.path";
+  env[`GIT_CONFIG_VALUE_${n}`] = join(import.meta.dirname, "herdr-keep.gitconfig");
+  env.GIT_CONFIG_COUNT = String(n + 1);
+}
+"""
 
 
 def git_global_config_target() -> Path:
@@ -1040,7 +1059,7 @@ def render_git_hook_config(hook_exe: str) -> str:
     )
     escaped = command.replace("\\", "\\\\").replace('"', '\\"')
     return (
-        "# Managed by herdr-keep: records branches pushed by agents Herdr launches (Claude Code, Codex), which\n"
+        "# Managed by herdr-keep: records branches pushed by agents Herdr launches (Claude Code, Codex, omp), which\n"
         "# include this file through GIT_CONFIG_* in their own environment. Nothing includes it globally.\n"
         f'[hook "{GIT_HOOK_NAME}"]\n'
         "\tevent = pre-push\n"
@@ -1100,6 +1119,7 @@ def install_git_hook(
         rollback.track_dir(include_file.parent)
     include_file.parent.mkdir(parents=True, exist_ok=True)
     write_text_tracked(include_file, render_git_hook_config(hook_exe), rollback)
+    write_text_tracked(app_home / OMP_GIT_HOOK_REL, OMP_GIT_HOOK_EXTENSION, rollback)
     warning = remove_legacy_git_hook_include(ledger, rollback)
     ledger["gitHookFile"] = str(include_file)
     return warning
@@ -1125,11 +1145,11 @@ def remove_legacy_git_hook_include(ledger: dict, rollback: RollbackManager | Non
 
 def uninstall_git_hook(app_home: Path, ledger: dict, rollback: RollbackManager | None = None) -> str | None:
     warning = remove_legacy_git_hook_include(ledger, rollback)
-    path = Path(ledger.get("gitHookFile") or app_home / GIT_HOOK_REL)
-    if path.is_file():
-        if rollback:
-            rollback.snapshot_file(path)
-        path.unlink()
+    for path in (Path(ledger.get("gitHookFile") or app_home / GIT_HOOK_REL), app_home / OMP_GIT_HOOK_REL):
+        if path.is_file():
+            if rollback:
+                rollback.snapshot_file(path)
+            path.unlink()
     ledger.pop("gitHookFile", None)
     return warning
 
@@ -1627,6 +1647,16 @@ def codex_git_hook_args(app_home: Path) -> list[str]:
     ]
 
 
+def omp_git_hook_args(app_home: Path) -> list[str]:
+    """`-e` argument that loads the omp extension. Herdr also uses this entry for omp on other machines, so a path
+    under the home folder is written as `~/…`, which omp expands on the machine it runs on."""
+    path = app_home / OMP_GIT_HOOK_REL
+    try:
+        return ["-e", f"~/{path.relative_to(Path.home()).as_posix()}"]
+    except ValueError:
+        return ["-e", str(path)]
+
+
 def merge_programs(
     app_home: Path,
     root: Path,
@@ -1639,6 +1669,8 @@ def merge_programs(
     keep_programs = src.get("programs", {})
     if git_hooks and isinstance(keep_programs.get("codex"), dict):
         keep_programs["codex"]["run"] = ["codex", "--no-daemon", *codex_git_hook_args(app_home)]
+    if git_hooks and isinstance(keep_programs.get("omp"), dict):
+        keep_programs["omp"]["run"] = ["omp", *omp_git_hook_args(app_home)]
     prog_path = app_home / "programs.json"
     existed = prog_path.is_file()
     if "programsExisted" not in ledger:
@@ -1703,9 +1735,9 @@ def main() -> int:
         "--git-hooks",
         choices=("on", "off"),
         default="on",
-        help="pre-push hook (<app-home>/git/herdr-keep.gitconfig) that Claude Code and Codex started from Herdr include "
+        help="pre-push hook (<app-home>/git/herdr-keep.gitconfig) that Claude Code, Codex and omp started from Herdr include "
         "through their own environment to record pushed PRs exactly: on (default) writes it and adds Codex's -c "
-        "override to programs.json; off removes both. Your git config is never changed; upgrading removes the global "
+        "override and omp's -e extension to programs.json; off removes them. Your git config is never changed; upgrading removes the global "
         "include.path line v0.1.15 added",
     )
     parser.add_argument("--daemon-only", action="store_true", help="Install/configure only herdr-keepd daemon and agent hooks (skip GUI mods, themes, layout, keys, programs)")

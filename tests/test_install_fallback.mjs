@@ -206,6 +206,36 @@ try {
       fs.existsSync(path.join(appHome, "git", "herdr-keep.gitconfig")),
       "Default install writes the pre-push hook file that Herdr-launched agents include"
     );
+    // The omp extension appends the include after existing ones, and only once however often omp reloads it.
+    const ompExtension = path.join(appHome, "git", "herdr-keep-omp.ts");
+    const loadTwice = (count) =>
+      JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            "-e",
+            `const { default: load } = await import(${JSON.stringify(ompExtension)}); load(); load();
+             console.log(JSON.stringify(Object.entries(process.env).filter(([k]) => k.startsWith("GIT_CONFIG_") && k !== "GIT_CONFIG_GLOBAL").sort()));`,
+          ],
+          {
+            encoding: "utf8",
+            env: { PATH: process.env.PATH, ...(count ? { GIT_CONFIG_COUNT: count } : {}) },
+          }
+        )
+      );
+    const hookFile = path.join(appHome, "git", "herdr-keep.gitconfig");
+    for (const [count, index] of [
+      [undefined, 0],
+      ["2", 2],
+      ["+01", 1],
+    ]) {
+      assert.deepEqual(loadTwice(count), [
+        ["GIT_CONFIG_COUNT", String(index + 1)],
+        [`GIT_CONFIG_KEY_${index}`, "include.path"],
+        [`GIT_CONFIG_VALUE_${index}`, hookFile],
+      ]);
+    }
+    assert.deepEqual(loadTwice("x"), [["GIT_CONFIG_COUNT", "x"]], "a count git rejects is left alone");
     assert.equal(
       fs.existsSync(baseTestEnv.GIT_CONFIG_GLOBAL),
       false,
