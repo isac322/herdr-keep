@@ -3897,12 +3897,6 @@ function folderLeaf(folder: string | null | undefined): string {
   return parts[parts.length - 1] || String(folder || "");
 }
 
-/**
- * The machine of a sub-agent on a peer's thread when this app cannot tell which machine it is. It is
- * never a machine name, so a request sent to it fails instead of reaching another machine.
- */
-export const UNRESOLVED_MACHINE = "?";
-
 /** Format a host machine identity consistently without using "Local" (reserved for Git checkout mode). */
 export function formatHostLabel(
   machine: string | null | undefined,
@@ -3919,7 +3913,6 @@ export function formatHostLabel(
     }
     return thisComp;
   }
-  if (raw === UNRESOLVED_MACHINE) return t("common.unresolvedMachine");
   return atPrefix ? `@${raw}` : raw;
 }
 

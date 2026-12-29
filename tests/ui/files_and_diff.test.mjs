@@ -82,25 +82,27 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     core.stopDaemonSync({ disconnect: true });
   });
 
-  test("Files, Changes and Details query no machine for a sub-agent on one that is unknown here", async () => {
+  test("Files and Changes never query a namesake of a sub-agent's machine that is unknown here", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
-    const { host, core, mountView, flushAsync, collectIds, collectText, makeCx } = drv;
+    const { host, core, mountView, flushAsync, makeCx } = drv;
     drv.seedWorkspace();
     // The peer calls the child's machine "devbox", which is another machine here.
     const child = { address: "devbox/t7", machine: "devbox", coreId: "core-x", cwd: "/srv/x", termState: "running" };
     const session = drv.mkSessionView({ id: "tb1", children: { total: 1, items: [child] } });
     const calls = [];
+    const peers = [
+      { core_id: "core-p", name: "peer", state: "connected" },
+      { core_id: "core-dev", name: "devbox", state: "connected" },
+    ];
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
+      if (method === "peer.refresh") return { peers: [...peers] };
       if (method === "state.snapshot") {
         return {
           local_core_id: "local-1",
           machines: { "core-p": { machine: "peer", head_seq: 1, sessions: { tb1: session } } },
-          peers: [
-            { core_id: "core-p", name: "peer", state: "connected" },
-            { core_id: "core-dev", name: "devbox", state: "connected" },
-          ],
+          peers,
         };
       }
       const path = params.path ?? params.cwd;
@@ -122,7 +124,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       },
     ];
     host.panes = [{ tab: "peer/tb1", pane: "peer/p1", terminal: "peer/t1", cwd: "/srv/p" }];
-    host.focused = { space: "peer/sp", tab: "peer/tb1", pane: "peer/p1", shown: "?/peer/devbox/t7" };
+    host.focused = { space: "peer/sp", tab: "peer/tb1", pane: "peer/p1" };
 
     const show = async (panelTab) => {
       drv.resetLayout({ panelHidden: false, panelTab });
@@ -133,28 +135,36 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       view.close();
       return tree;
     };
-    const texts = {};
-    for (const panelTab of ["files", "diff", "details"]) texts[panelTab] = collectText(await show(panelTab));
-    assert.deepEqual(calls, []);
-    for (const [panelTab, text] of Object.entries(texts)) {
-      assert.ok(text.includes(core.t("common.unresolvedMachineHint")), `${panelTab} says why it is empty`);
-      assert.ok(!text.some((s) => s.includes("devbox")), `${panelTab} does not name another machine`);
-    }
+    const queried = async () => {
+      calls.length = 0;
+      for (const panelTab of ["files", "diff"]) await show(panelTab);
+      return calls;
+    };
+    const at = (machine, path) => [
+      ["fs.files", machine, path],
+      ["fs.diff", machine, path],
+    ];
+    const [unresolved] = core.resolveSubtabChildren("peer/tb1");
+    assert.equal(core.showSubAgent("peer/tb1", unresolved.address), false);
+    assert.equal(core.getUi().toast?.message, core.t("common.unresolvedMachineHint"));
+    assert.ok(!host.runs.some((r) => r.cmd === "terminal.show"));
+    assert.deepEqual(await queried(), at("peer", "/srv/p"), "the panels stay on the thread");
 
-    host.pushWsEvent({
-      type: "event",
-      core_id: "local-1",
-      event: "peer.status",
-      data: { core_id: "core-x", name: "box-x", state: "connected" },
-    });
-    await flushAsync();
-    host.focused = { ...host.focused, shown: "box-x/t7" };
-    for (const panelTab of ["files", "diff"]) await show(panelTab);
-    assert.deepEqual(calls, [
-      ["fs.files", "box-x", "/srv/x"],
-      ["fs.diff", "box-x", "/srv/x"],
-    ]);
-    assert.ok(!collectIds(await show("details")).includes("dt-unresolved-notice"));
+    peers.push({ core_id: "core-x", name: "box-x", state: "connected" });
+    await core.refreshDaemonPeers();
+    const [resolved] = core.resolveSubtabChildren("peer/tb1");
+    assert.equal(core.showSubAgent("peer/tb1", resolved.address), true);
+    host.focused = { ...host.focused, shown: host.runs.at(-1).args.terminal };
+    assert.deepEqual(await queried(), at("box-x", "/srv/x"));
+
+    // The machine leaves while its sub-agent is on screen.
+    peers.pop();
+    await core.refreshDaemonPeers();
+    assert.equal(core.resolveSubtabChildren("peer/tb1")[0].machine, core.UNRESOLVED_MACHINE);
+    host.terminals = [{ address: "box-x/t7", machine: "box-x", cwd: "/srv/x" }];
+    assert.deepEqual(await queried(), at("box-x", "/srv/x"), "the host still names the shown terminal's machine");
+    host.terminals = [];
+    assert.deepEqual(await queried(), at("peer", "/srv/p"), "without its record the panels return to the thread");
     core.stopDaemonSync({ disconnect: true });
   });
 

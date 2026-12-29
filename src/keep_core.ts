@@ -193,7 +193,6 @@ import {
   zedRailRow,
   zedPill,
   formatHostLabel,
-  UNRESOLVED_MACHINE,
   formatBindingLabel,
   formatBindingCountLabel,
   renderHostPill,
@@ -383,7 +382,6 @@ export {
   zedRailRow,
   zedPill,
   formatHostLabel,
-  UNRESOLVED_MACHINE,
   formatBindingLabel,
   formatBindingCountLabel,
   renderHostPill,
@@ -6701,6 +6699,12 @@ function compactSessionSnapshot(snap: any): SessionSnapshot | null {
   const { secondaryPanes: _sp, paneLayout: _pl, ...rest } = snap;
   return rest as SessionSnapshot;
 }
+
+/**
+ * The machine of a sub-agent on a peer's thread when this app cannot tell which machine it is. It is
+ * never a machine name, so a request sent to it fails instead of reaching another machine.
+ */
+export const UNRESOLVED_MACHINE = "?";
 
 /**
  * Where a child runs and its address here. Its thread's Core names the machine, so for a thread on

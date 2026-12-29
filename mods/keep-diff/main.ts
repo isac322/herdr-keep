@@ -46,7 +46,6 @@ import {
   setFileViewerSoftWrap,
   getMachineHealth,
   formatHostLabel,
-  UNRESOLVED_MACHINE,
   renderHostPill,
   openSettingsDialog,
   isWindowsDriveRoot,
@@ -676,7 +675,6 @@ export default class KeepDiff extends View {
       spaces().find((x) => x.active);
     const tabPanes = tabId ? panes().filter((x) => x.tab === tabId) : [];
     // A folder belongs to one machine: take both from the shown terminal, or both from the thread.
-    if (shownCtx?.machine === UNRESOLVED_MACHINE) return { cwd: null, on: UNRESOLVED_MACHINE, tabId, tabPanes };
     if (shownCtx?.cwd) return { cwd: shownCtx.cwd, on: shownCtx.machine, tabId, tabPanes };
     const cwd = p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
     const on = sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
@@ -1036,8 +1034,6 @@ export default class KeepDiff extends View {
       const patchW = codeX + Math.ceil(patch.cells * cellW) + UI.inset;
       const busy = Boolean(this._loader.loading);
       const hasTarget = Boolean(targetLocKey);
-      const unresolved = on === UNRESOLVED_MACHINE;
-      const noFolder = unresolved ? formatHostLabel(on) : t("diff.noWorkspace");
       const hasDataForLoc = hasTarget && this.loadedLocKey === targetLocKey;
       const showError = Boolean(this.error) && (!this.loading || !hasDataForLoc);
       const showTruncated = hasDataForLoc && this.truncated;
@@ -1094,11 +1090,11 @@ export default class KeepDiff extends View {
             .gap(8)
             .items_center()
             .when(Boolean(this.cwd), (el) => el.tooltip(this.cwd || ""))
-            .when(Boolean(this.machine) && !unresolved, (el) =>
+            .when(Boolean(this.machine), (el) =>
               el.child(renderHostPill(c, { id: "diff-host-pill", machine: this.machine, health: mHealth }))
             )
             .child(
-              flexTruncateText(this.cwd ? basenameOfPath(this.cwd) || this.cwd : noFolder, {
+              flexTruncateText(this.cwd ? basenameOfPath(this.cwd) || this.cwd : t("diff.noWorkspace"), {
                 size: UI.fsControl,
                 weight: this.cwd ? "medium" : null,
                 color: this.cwd ? c.fg : c.dim,
@@ -1241,15 +1237,6 @@ export default class KeepDiff extends View {
             )
             .when(showTruncated, (el) =>
               el.child(zedNotice(c, { id: "diff-truncated", text: t("diff.truncatedNotice") }))
-            )
-            .when(unresolved, (el) =>
-              el.child(
-                zedEmpty(c, {
-                  id: "diff-unresolved",
-                  title: formatHostLabel(on),
-                  hint: t("common.unresolvedMachineHint"),
-                })
-              )
             )
             .when(showLoading, (el) => el.child(zedEmpty(c, { id: "diff-loading", title: t("diff.loading") })))
             .when(showClean, (el) =>
