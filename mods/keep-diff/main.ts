@@ -688,7 +688,6 @@ export default class KeepDiff extends View {
     this.files = [];
     this.statusLines = [];
     this.truncated = false;
-    this.error = null;
     this.loadedLocKey = null;
     this.repoRoot = null;
     this.repoPrefix = undefined;
@@ -773,7 +772,7 @@ export default class KeepDiff extends View {
     const nextKey = this.diffLocKey(dir, on);
     const prevKey = this.diffLocKey(this.cwd, this.machine);
     if (nextKey === prevKey && (this.machine ?? null) === (on ?? null)) return false;
-    this._loader.cancel();
+    this._loader.reset();
     this.cwd = dir || null;
     this.machine = on ?? null;
     // A file from another workspace or machine must not stay focused here.
@@ -799,7 +798,7 @@ export default class KeepDiff extends View {
     const { cwd: dir, on } = this.activeLoc();
     const targetLocKey = this.diffLocKey(dir, on);
     if (!dir || !targetLocKey) {
-      this._loader.cancel();
+      this._loader.reset();
       this.cwd = null;
       this.machine = on ?? null;
       this.clearDiffData();
@@ -809,22 +808,27 @@ export default class KeepDiff extends View {
       return;
     }
     this.syncTargetLocation(dir, on);
-    let repoRoot: string | null = null;
+    const loaded = this.loadedLocKey === targetLocKey;
     let applied = false;
     const runRes = await this._loader.run(
       async (isStale) => {
         const diffRes = await fetchGitDiff(dir, on);
         const cur = this.activeLoc();
-        if (isStale() || this._closed || this.diffLocKey(cur.cwd, cur.on) !== targetLocKey) return null;
+        // A dropped answer settles nothing, so an error on screen stays.
+        if (isStale() || this._closed || this.diffLocKey(cur.cwd, cur.on) !== targetLocKey) {
+          return { error: this.error };
+        }
         applied = true;
+        const { statusLines, diffLines, repoRoot, error } = diffRes;
+        // A failure that brought no rows says nothing about those on screen.
+        if (error && (!repoRoot || (loaded && statusLines.length === 0 && diffLines.length === 0))) return { error };
         const firstRows = this.statusLines.length === 0;
-        this.statusLines = Array.isArray(diffRes?.statusLines) ? diffRes.statusLines : [];
-        this.files = parsePatch(Array.isArray(diffRes?.diffLines) ? diffRes.diffLines : []);
+        this.statusLines = statusLines;
+        this.files = parsePatch(diffLines);
         this._filesByPath = null;
-        this.truncated = Boolean(diffRes?.truncated);
-        repoRoot = diffRes?.repoRoot || null;
+        this.truncated = diffRes.truncated;
         this.repoRoot = repoRoot;
-        this.repoPrefix = diffRes?.repoPrefix;
+        this.repoPrefix = diffRes.repoPrefix;
         if (firstRows && !this._foldChosen) this.filesFolded = this.listRepeatsPatch(dir);
         // A file that still has a patch keeps its scroll spot.
         for (const [key, handle] of this._patchScrolls) {
@@ -832,14 +836,10 @@ export default class KeepDiff extends View {
           handle.release();
           this._patchScrolls.delete(key);
         }
-        if (diffRes?.error) {
-          this.loadedLocKey = null;
-          return { error: diffRes.error };
-        }
         this.loadedLocKey = targetLocKey;
-        return null;
+        return { error };
       },
-      { cx, showLoadingDelayMs: 0 }
+      { cx, showLoadingDelayMs: 0, keepErrorUntilSettled: loaded }
     );
     if (this._closed || runRes.stale) return;
     if (!applied) {
@@ -857,14 +857,10 @@ export default class KeepDiff extends View {
     ) {
       return;
     }
-    if (runRes.error || this.error) {
-      this.loadedLocKey = null;
-      this.stopWatch();
-    } else if (cx && repoRoot && this.wasVisible) {
-      this.ensureWatch(repoRoot, on, cx);
-    } else if (!repoRoot) {
-      this.stopWatch();
-    }
+    // A failure before git named the repository still retries when the folder itself changes.
+    const watchRoot = this.repoRoot ?? (this.error ? dir : null);
+    if (!watchRoot) this.stopWatch();
+    else if (cx && this.wasVisible) this.ensureWatch(watchRoot, on, cx);
     if (!this._closed) cx?.notify();
     this.resumePendingReload();
   }
@@ -1032,7 +1028,7 @@ export default class KeepDiff extends View {
       const busy = Boolean(this._loader.loading);
       const hasTarget = Boolean(targetLocKey);
       const hasDataForLoc = hasTarget && this.loadedLocKey === targetLocKey;
-      const showError = Boolean(this.error) && (!this.loading || !hasDataForLoc);
+      const showError = Boolean(this.error);
       const showTruncated = hasDataForLoc && this.truncated;
       const showLoading =
         hasTarget &&
@@ -1370,7 +1366,7 @@ export default class KeepDiff extends View {
             )
             .when(hasDataForLoc && (this.files.length > 0 || Boolean(focusPath)), (el) =>
               el
-                .when(Boolean(focusPath) && patch.rows.length === 0, (e2) =>
+                .when(Boolean(focusPath) && patch.rows.length === 0 && !this.error, (e2) =>
                   e2.child(
                     zedEmpty(c, { id: "diff-focus-empty", title: t("diff.noFileDiff"), hint: t("diff.noFileDiffHint") })
                   )
