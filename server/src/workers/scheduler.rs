@@ -1156,6 +1156,7 @@ pub(crate) async fn cleanup_closed_session_worktrees(
 /// A settled or archived session whose cleanup rule is due.
 struct DueSession {
     id: String,
+    settled_at: Option<i64>,
     reason: &'static str,
     keep_when: String,
     ws_root: String,
@@ -1319,6 +1320,7 @@ pub async fn run_storage_cleanup(
             }
             groups[group].push(DueSession {
                 id: tab.id.clone(),
+                settled_at: meta.settled_at(),
                 reason,
                 keep_when: keep_when.to_string(),
                 ws_root,
@@ -1332,14 +1334,29 @@ pub async fn run_storage_cleanup(
         // Tab locks are taken in sorted order and held until the whole group is done, so no member can be
         // resumed or unsettled while its worktree goes away.
         group.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut members = Vec::with_capacity(group.len());
+        // A damaged layout can list one tab twice; its lock is not reentrant.
+        group.dedup_by(|a, b| a.id == b.id);
+        let mut locked = Vec::with_capacity(group.len());
         for due in group {
             let tab_guard = tab_locks.lock(&due.id).await;
+            locked.push((due, tab_guard));
+        }
+        // Judge the members only once every lock is held: any of them may have changed during the wait.
+        let live = core_client.snapshot().await;
+        let mut members = Vec::with_capacity(locked.len());
+        for (due, tab_guard) in locked {
             let Some((cur_meta, _)) = store.get_session(&due.id).ok().flatten() else {
                 continue;
             };
+            let settled_again = cur_meta.settled_at() != due.settled_at;
+            let busy = live
+                .panes
+                .iter()
+                .any(|p| p.tab == due.id && is_pane_busy(p, &live.terminals));
             if !(cur_meta.is_settled() || cur_meta.is_archived())
-                || has_live_descendants_in_snapshot(&*core_client.snapshot().await, &due.id)
+                || settled_again
+                || busy
+                || has_live_descendants_in_snapshot(&live, &due.id)
             {
                 kept += 1;
                 continue;
@@ -2811,7 +2828,7 @@ mod tests {
 
     struct SharedWorktreeFixture {
         _dir: TempDir,
-        _mock: Arc<crate::core_client::test_mock::MockCore>,
+        mock: Arc<crate::core_client::test_mock::MockCore>,
         store: Arc<Store>,
         coordinator: SessionCoordinator,
         core_client: Arc<CoreClient>,
@@ -2934,7 +2951,7 @@ mod tests {
         }
         SharedWorktreeFixture {
             _dir: dir,
-            _mock: mock,
+            mock,
             store,
             coordinator,
             core_client,
@@ -2984,6 +3001,71 @@ mod tests {
             let run = fx.cleanup().await;
             assert_eq!(run["counts"]["removed"], json!(0), "{other:?}: {run}");
             assert_eq!(run["entries"][0]["reason"], json!("in-use-kept"), "{run}");
+            assert!(fx.worktree.exists() && fx.has("tb-a") && fx.has("tb-b"));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_handles_tab_listed_twice_in_layout() {
+        let fx = shared_worktree_fixture(
+            [Some(8), Some(8)],
+            json!({ "worktreeCleanup": after_one_day("never") }),
+        )
+        .await;
+        {
+            let mut st = fx.mock.state.lock().unwrap();
+            let tabs = st.doc["spaces"][0]["tabs"].as_array_mut().unwrap();
+            let twin = tabs[0].clone();
+            tabs.push(twin);
+            st.doc_version += 1;
+        }
+        fx.core_client.refresh_all().await.unwrap();
+        assert_eq!(fx.core_client.snapshot().await.spaces[0].tabs.len(), 3);
+
+        let run = tokio::time::timeout(Duration::from_secs(20), fx.cleanup())
+            .await
+            .expect("cleanup must not wait for a lock it already holds");
+        assert_eq!(run["counts"]["removed"], json!(2), "{run}");
+        assert!(!fx.worktree.exists() && !fx.has("tb-a") && !fx.has("tb-b"));
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_rechecks_shared_threads_after_waiting_for_locks() {
+        for change in ["settled-again", "working"] {
+            let fx = shared_worktree_fixture(
+                [Some(8), Some(8)],
+                json!({ "worktreeCleanup": after_one_day("never") }),
+            )
+            .await;
+            let tab_locks = fx.coordinator.tab_locks();
+            let held = tab_locks.lock("tb-b").await;
+            let change_while_waiting = async {
+                // Cleanup owns `tb-a` and is now waiting for `tb-b`.
+                while tab_locks.try_lock("tb-a").is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if change == "settled-again" {
+                    let (meta, _) = fx.store.get_session("tb-a").unwrap().unwrap();
+                    let mut row = meta.to_persisted_row();
+                    row.settled_at = Some(now_ms());
+                    fx.store
+                        .upsert_session(&SessionAggregate::from_persisted_row(row))
+                        .unwrap();
+                } else {
+                    let mut snap = (*fx.core_client.snapshot().await).clone();
+                    let pane = snap.panes.iter_mut().find(|p| p.tab == "tb-a").unwrap();
+                    pane.status = "working".into();
+                    fx.core_client.set_snapshot_for_test(snap).await;
+                }
+                drop(held);
+            };
+            let (run, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(fx.cleanup(), change_while_waiting)
+            })
+            .await
+            .unwrap();
+            assert_eq!(run["counts"]["removed"], json!(0), "{change}: {run}");
+            assert_eq!(run["counts"]["kept"], json!(2), "{change}: {run}");
             assert!(fx.worktree.exists() && fx.has("tb-a") && fx.has("tb-b"));
         }
     }
