@@ -316,8 +316,10 @@ export default class KeepFiles extends View {
     const sp =
       spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((tb) => tb.id === tabId))) ||
       spaces().find((x) => x.active);
-    const cwd = shownCtx?.cwd || p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
-    const on = shownCtx?.machine ?? sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
+    // A folder belongs to one machine: take both from the shown terminal, or both from the thread.
+    if (shownCtx?.cwd) return { cwd: shownCtx.cwd, on: shownCtx.machine };
+    const cwd = p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
+    const on = sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
     return { cwd, on };
   }
 
@@ -339,14 +341,13 @@ export default class KeepFiles extends View {
     const dir = dirOverride || loc.cwd;
     const on = machineOverride !== undefined ? machineOverride : dirOverride ? this.machine : loc.on;
     if (!dir) {
-      this._loader.cancel();
+      this._loader.reset();
       this.cwd = null;
       this.machine = on;
       this.entries = [];
       this.total = 0;
       this.hasMore = false;
       this.partial = false;
-      this.loadError = null;
       this.stopWatch();
       this.leaveFolder();
       return myGen;
@@ -373,7 +374,7 @@ export default class KeepFiles extends View {
       { cx, showLoadingDelayMs: 0 }
     );
     if (this._closed) return null;
-    if (cx && this.cwd && this.wasVisible && !this.loadError && this._navGen === myGen) {
+    if (cx && this.cwd && this.wasVisible && this._navGen === myGen) {
       this.ensureWatch(this.cwd, this.machine, cx);
     }
     if (this.loadQueued) {

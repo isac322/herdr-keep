@@ -316,17 +316,20 @@ impl ActivityKind {
     }
 
     pub fn is_attention_state(self) -> bool {
+        self == Self::Failed || self.waits_on_user()
+    }
+
+    /// The agent stopped mid-task until the user answers, so ending its terminal loses the request.
+    pub fn waits_on_user(self) -> bool {
         matches!(
             self,
-            Self::PendingApproval | Self::AwaitingInput | Self::Failed | Self::PlanReady
+            Self::PendingApproval | Self::AwaitingInput | Self::PlanReady
         )
     }
 
+    /// A pane in this state keeps its terminal: no unload, archive, auto-settle or cleanup.
     pub fn is_busy_for_archive(self) -> bool {
-        matches!(
-            self,
-            Self::Working | Self::PendingApproval | Self::AwaitingInput
-        )
+        self == Self::Working || self.waits_on_user()
     }
 }
 
@@ -377,6 +380,7 @@ impl BlockedKind {
 pub enum SettledActiveAnchor {
     Working,
     Blocked(BlockedKind),
+    PlanReady,
     Failed,
     ChildWorking,
 }
@@ -389,6 +393,7 @@ impl SettledActiveAnchor {
             Self::Blocked(BlockedKind::Question) => "blocked:question",
             Self::Blocked(BlockedKind::Auth) => "blocked:auth",
             Self::Blocked(BlockedKind::Unknown) => "blocked:unknown",
+            Self::PlanReady => "plan_ready",
             Self::Failed => "failed",
             Self::ChildWorking => "child_working",
         }
@@ -405,6 +410,7 @@ impl SettledActiveAnchor {
             }
             "blocked:auth" | "auth" => Some(Self::Blocked(BlockedKind::Auth)),
             "blocked:unknown" => Some(Self::Blocked(BlockedKind::Unknown)),
+            "plan_ready" => Some(Self::PlanReady),
             "failed" | "error" => Some(Self::Failed),
             "child_working" => Some(Self::ChildWorking),
             _ => None,
@@ -465,25 +471,29 @@ impl ActivityState {
         match self {
             Self::Working { .. } => Some(SettledActiveAnchor::Working),
             Self::Blocked { kind, .. } => Some(SettledActiveAnchor::Blocked(*kind)),
-            _ => None,
+            Self::PlanReady => Some(SettledActiveAnchor::PlanReady),
+            Self::Idle | Self::Done | Self::Failed { .. } => None,
         }
     }
 
     pub fn snooze_anchor(&self) -> Option<SettledActiveAnchor> {
         match self {
-            Self::Working { .. } => Some(SettledActiveAnchor::Working),
-            Self::Blocked { kind, .. } => Some(SettledActiveAnchor::Blocked(*kind)),
             Self::Failed { .. } => Some(SettledActiveAnchor::Failed),
-            _ => None,
+            _ => self.active_anchor(),
         }
     }
 
     pub fn is_busy_for_archive(&self) -> bool {
-        matches!(self, Self::Working { .. } | Self::Blocked { .. })
+        self.kind().is_busy_for_archive()
+    }
+
+    /// The pane itself needs the user: it waits for an answer or it failed.
+    fn is_escalation(&self) -> bool {
+        self.kind().is_attention_state()
     }
 
     fn blocks_awaiting_children(&self) -> bool {
-        self.is_busy_for_archive() || matches!(self, Self::Failed { .. } | Self::PlanReady)
+        self.is_busy_for_archive() || matches!(self, Self::Failed { .. })
     }
 
     pub fn is_working(&self) -> bool {
@@ -1037,13 +1047,7 @@ impl SessionAggregate {
 
         let awaiting_children_since = match (&shelf, &dormancy) {
             (Shelf::Active { .. }, Dormancy::Live)
-                if !matches!(
-                    activity_state,
-                    ActivityState::Working { .. }
-                        | ActivityState::Blocked { .. }
-                        | ActivityState::Failed { .. }
-                        | ActivityState::PlanReady
-                ) && working_left_at.is_none() =>
+                if !activity_state.blocks_awaiting_children() && working_left_at.is_none() =>
             {
                 row.awaiting_children_since
             }
@@ -2006,12 +2010,16 @@ pub enum SessionEvent {
     Archive {
         archived: bool,
         live_activity: Option<ActivityState>,
+        /// Any pane is busy. `live_activity` is only the most severe pane, so a failed pane hides a busy one there.
+        has_busy_pane: bool,
         has_live_children: bool,
     },
     Unload {
         snapshot: SessionSnapshot,
         force: bool,
         live_activity: Option<ActivityState>,
+        /// Any pane is busy, see `Archive`.
+        has_busy_pane: bool,
         has_live_children: bool,
     },
     CompoundResume {
@@ -2378,6 +2386,7 @@ pub fn apply_event(
         SessionEvent::Archive {
             archived,
             live_activity,
+            has_busy_pane,
             has_live_children,
         } => {
             if archived {
@@ -2386,7 +2395,7 @@ pub fn apply_event(
                     next.activity.state = act;
                     next.activity.working_left_at = None;
                 }
-                if next.activity.state.is_busy_for_archive() || has_live_children {
+                if has_busy_pane || next.activity.state.is_busy_for_archive() || has_live_children {
                     return Err(DomainError::SessionBusy);
                 }
                 let preserved_settled = match state.shelf {
@@ -2417,10 +2426,13 @@ pub fn apply_event(
             snapshot,
             force,
             live_activity,
+            has_busy_pane,
             has_live_children,
         } => {
             let eff_activity = live_activity.as_ref().unwrap_or(&state.activity.state);
-            if has_live_children || (!force && eff_activity.is_busy_for_archive()) {
+            if has_live_children
+                || (!force && (has_busy_pane || eff_activity.is_busy_for_archive()))
+            {
                 return Ok(TransitionOutcome {
                     next: state.clone(),
                     changed: false,
@@ -2938,10 +2950,8 @@ pub fn apply_event(
                             child_baseline,
                         } => {
                             let live_snooze_anchor = live_act.snooze_anchor();
-                            let parent_new_escalation = matches!(
-                                live_act,
-                                ActivityState::Blocked { .. } | ActivityState::Failed { .. }
-                            ) && anchor != live_snooze_anchor;
+                            let parent_new_escalation =
+                                live_act.is_escalation() && anchor != live_snooze_anchor;
                             let child_new_escalation =
                                 tick.has_attention_children || tick.child_failed;
                             if ctx.snooze_wake_policy == SnoozeWakePolicy::OnEscalation
@@ -3002,11 +3012,8 @@ pub fn apply_event(
                             if let Some(mut w) = next.attention.wake.take() {
                                 match &w.origin {
                                     WakeOrigin::Escalated { .. } => {
-                                        let trigger_still_active = matches!(
-                                            live_act,
-                                            ActivityState::Blocked { .. }
-                                                | ActivityState::Failed { .. }
-                                        ) || tick.has_attention_children
+                                        let trigger_still_active = live_act.is_escalation()
+                                            || tick.has_attention_children
                                             || tick.child_failed;
                                         // Escalated is strictly ephemeral: clears on trigger resolution or working!
                                         if trigger_still_active
@@ -3645,6 +3652,208 @@ mod tests {
         }
     }
 
+    fn question() -> ActivityState {
+        ActivityState::Blocked {
+            kind: BlockedKind::Question,
+            progress: None,
+            msg: None,
+        }
+    }
+
+    fn live_tick(live: ActivityState) -> SessionEvent {
+        SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+            space_id: "sp1".into(),
+            live_activity: Some(live),
+            has_live_term: true,
+            terminals_ready: true,
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn plan_wait_keeps_its_terminal_like_a_question() {
+        let cfg = SessionAutomationPolicy {
+            unload_settled: true,
+            unload_snoozed: true,
+            unload_grace_ms: 10_000,
+            ..test_auto_policy(Some(1))
+        };
+        let now = 10 * 86_400_000;
+        for (live, idle) in [
+            (ActivityState::PlanReady, false),
+            (question(), false),
+            (ActivityState::Done, true),
+        ] {
+            let rt = LiveRuntime::from_panes_and_children(
+                vec![PaneObservation {
+                    pane_id: "p0".into(),
+                    terminal: Some("t0".into()),
+                    activity: live.clone(),
+                    since_ms: Some(1_000),
+                    turn: 1,
+                    agent: Some("claude".into()),
+                    is_bare_shell: false,
+                }],
+                ChildrenRollup::default(),
+                vec![],
+                false,
+                None,
+                0,
+            );
+            let active = SessionAggregate::new_default("t", 1_000);
+            let guards = active.project(&rt, None, now).guards;
+            assert_eq!(guards.can_archive, idle, "{live:?}");
+            assert_eq!(guards.can_auto_unload, idle, "{live:?}");
+            assert_eq!(guards.can_auto_settle, idle, "{live:?}");
+            assert_eq!(
+                active
+                    .next_deadlines(&rt, false, false, &cfg, None, now)
+                    .days_settle_due,
+                idle,
+                "{live:?}"
+            );
+            let archive = apply_event(
+                &active,
+                SessionEvent::Archive {
+                    archived: true,
+                    live_activity: Some(live.clone()),
+                    has_busy_pane: false,
+                    has_live_children: false,
+                },
+                &ctx(now),
+            );
+            assert_eq!(archive.is_ok(), idle, "{live:?}");
+
+            for shelf in [
+                Shelf::Settled {
+                    settled_at: 2_000,
+                    reason: "manual".into(),
+                    anchor: None,
+                    child_baseline: BTreeMap::new(),
+                },
+                Shelf::Snoozed {
+                    snoozed_at: 2_000,
+                    until_ms: now + 1_000,
+                    anchor: None,
+                    child_baseline: BTreeMap::new(),
+                },
+            ] {
+                let eligibility = active
+                    .clone()
+                    .with_shelf_for_test(shelf.clone())
+                    .unload_eligibility(&rt, &cfg, now);
+                assert_eq!(
+                    matches!(eligibility, UnloadEligibility::Due),
+                    idle,
+                    "{live:?} {shelf:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_plan_unsettles_and_a_plan_waiting_at_settle_stays_settled() {
+        for asks in [ActivityState::PlanReady, question()] {
+            let settle = |live: ActivityState| {
+                apply_event(
+                    &SessionAggregate::new_default("t", 1_000),
+                    SessionEvent::Settle {
+                        settled: true,
+                        reason: Some("manual".into()),
+                        live_activity: Some(live),
+                        live_turn: None,
+                        children_active: false,
+                        child_baseline: BTreeMap::new(),
+                    },
+                    &ctx(2_000),
+                )
+                .unwrap()
+                .next
+            };
+
+            let settled = settle(asks.clone());
+            assert!(settled.is_settled());
+            // The anchor survives a daemon restart.
+            let reloaded = SessionAggregate::from_persisted_row(settled.to_persisted_row());
+            let held = apply_event(&reloaded, live_tick(asks.clone()), &ctx(3_000)).unwrap();
+            assert!(held.next.is_settled(), "{asks:?}");
+
+            let raised = apply_event(
+                &settle(ActivityState::Done),
+                live_tick(asks.clone()),
+                &ctx(3_000),
+            )
+            .unwrap();
+            assert!(!raised.next.is_settled(), "{asks:?}");
+        }
+    }
+
+    #[test]
+    fn new_plan_wakes_a_snoozed_thread_only_on_escalation_policy() {
+        for asks in [ActivityState::PlanReady, question()] {
+            let snooze = |live: ActivityState| {
+                apply_event(
+                    &SessionAggregate::new_default("t", 1_000),
+                    SessionEvent::Snooze {
+                        until_ms: 50_000,
+                        auto_unload_if_idle: false,
+                        live_activity: Some(live),
+                        live_turn: None,
+                        children_active: false,
+                        child_baseline: BTreeMap::new(),
+                    },
+                    &ctx(2_000),
+                )
+                .unwrap()
+                .next
+            };
+            let wake_ctx = |now_ms| TransitionCtx {
+                snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+                ..ctx(now_ms)
+            };
+            let snoozed = snooze(ActivityState::Done);
+
+            let quiet = apply_event(&snoozed, live_tick(asks.clone()), &ctx(3_000)).unwrap();
+            assert!(
+                matches!(quiet.next.shelf, Shelf::Snoozed { .. }),
+                "{asks:?}"
+            );
+
+            let known = apply_event(
+                &snooze(asks.clone()),
+                live_tick(asks.clone()),
+                &wake_ctx(3_000),
+            )
+            .unwrap();
+            assert!(
+                matches!(known.next.shelf, Shelf::Snoozed { .. }),
+                "{asks:?}"
+            );
+
+            let woken = apply_event(&snoozed, live_tick(asks.clone()), &wake_ctx(3_000)).unwrap();
+            assert!(
+                !matches!(woken.next.shelf, Shelf::Snoozed { .. }),
+                "{asks:?}"
+            );
+            let still =
+                apply_event(&woken.next, live_tick(asks.clone()), &wake_ctx(4_000)).unwrap();
+            assert!(
+                matches!(
+                    still.next.wake().map(|w| &w.origin),
+                    Some(WakeOrigin::Escalated { .. })
+                ),
+                "{asks:?}"
+            );
+            let answered = apply_event(
+                &still.next,
+                live_tick(ActivityState::Done),
+                &wake_ctx(5_000),
+            )
+            .unwrap();
+            assert!(answered.next.wake().is_none(), "{asks:?}");
+        }
+    }
+
     #[test]
     fn restore_grace_then_idle_tick_transitions_cleanly() {
         let mut s =
@@ -3774,8 +3983,9 @@ mod tests {
                 &live,
                 SessionEvent::Unload {
                     snapshot,
-                    force: false,
+                    force: true,
                     live_activity: Some(state.clone()),
+                    has_busy_pane: false,
                     has_live_children: false,
                 },
                 &ctx(50_000),
@@ -3893,6 +4103,7 @@ mod tests {
                 "archive" => SessionEvent::Archive {
                     archived: intent["archived"].as_bool().unwrap(),
                     live_activity: None,
+                    has_busy_pane: false,
                     has_live_children: false,
                 },
                 "mark_unread" => SessionEvent::MarkUnread {
@@ -4801,6 +5012,7 @@ mod tests {
             SessionEvent::Archive {
                 archived: false,
                 live_activity: None,
+                has_busy_pane: false,
                 has_live_children: false,
             },
             &ctx_30d,

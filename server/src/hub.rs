@@ -34,10 +34,10 @@ use crate::store::{
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use crate::workers::favicon::{FAVICON_RECHECK_MS, refresh_favicons_blocking};
 use crate::workers::fs_api::{
-    ListDirsOptions, clone_repo, detect_project_favicon, discover_repos_with_settings,
-    git_diff_for_dir_async, git_fetch_prune, list_branches, list_dirs_with_options, list_files,
-    prepare_thread_workspace, probe_agents, read_cached_favicon_hex, read_file_text, stat_path,
-    validate_cached_favicon_rel_path,
+    ListDirsOptions, checkout_mismatch, clone_repo, detect_project_favicon,
+    discover_repos_with_settings, git_diff_for_dir_async, git_fetch_prune, list_branches,
+    list_dirs_with_options, list_files, prepare_thread_workspace, probe_agents,
+    read_cached_favicon_hex, read_file_text, stat_path, validate_cached_favicon_rel_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::handoff::{HandoffManager, StartParamsInput};
@@ -2453,7 +2453,7 @@ impl Hub {
                 }
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
-                let (live_activity, has_live_children) = if archived {
+                let (live_activity, has_busy_pane, has_live_children) = if archived {
                     // Archiving unloads the tab, so a child the cached map has not seen yet must still block it.
                     let cs = if self.core_client.snapshot().await.connected {
                         self.core_state_for_children(&tab_id).await?
@@ -2461,19 +2461,20 @@ impl Hub {
                         self.ensure_fresh_core_snapshot_for_tab(&tab_id).await
                     };
                     let kids_live = cs.connected && has_live_descendants_in_snapshot(&cs, &tab_id);
-                    let act = if cs.connected
+                    let live = if cs.connected
                         && cs
                             .panes
                             .iter()
                             .any(|p| p.tab == tab_id && p.terminal.is_some())
                     {
-                        Some(live_summary_for_tab(&cs, &tab_id, tctx.now_ms).activity)
+                        Some(live_summary_for_tab(&cs, &tab_id, tctx.now_ms))
                     } else {
                         None
                     };
-                    (act, kids_live)
+                    let has_busy_pane = live.as_ref().is_some_and(|sum| sum.has_busy_pane);
+                    (live.map(|sum| sum.activity), has_busy_pane, kids_live)
                 } else {
-                    (None, false)
+                    (None, false, false)
                 };
                 let was_unloaded = self
                     .store
@@ -2499,6 +2500,7 @@ impl Hub {
                                 SessionEvent::Archive {
                                     archived,
                                     live_activity: live_activity.clone(),
+                                    has_busy_pane,
                                     has_live_children,
                                 },
                             ))
@@ -3481,6 +3483,8 @@ impl Hub {
                 worktree_mode,
                 branch_name,
                 base_ref,
+                expected_branch,
+                expected_repo,
                 is_scratch,
                 agent,
                 name,
@@ -3498,6 +3502,16 @@ impl Hub {
                     Some(wt_key) => Some(self.tab_locks.lock(&wt_key).await),
                     None => None,
                 };
+                if let Some(branch) = expected_branch.clone() {
+                    let checkout = folder.clone();
+                    tokio::task::spawn_blocking(move || {
+                        checkout_mismatch(&checkout, &branch, expected_repo.as_deref())
+                    })
+                    .await
+                    .map_err(|e| RpcErr::internal_error(e.to_string()))?
+                    .map_err(|e| RpcErr::internal_error(e.best_message()))?
+                    .map_or(Ok(()), |why| Err(RpcErr::new("worktree_changed", why)))?;
+                }
                 if self
                     .tab_locks
                     .find_removing_worktree_root(&canon_req)
@@ -3513,7 +3527,7 @@ impl Hub {
                 let wt_guard_held = _wt_guard.is_some();
                 let settings = self.store.get_settings_map().unwrap_or_default();
                 let app_home = self.paths.app_home.clone();
-                let res = tokio::task::spawn_blocking(move || {
+                let mut res = tokio::task::spawn_blocking(move || {
                     prepare_thread_workspace(
                         &folder,
                         worktree_mode.as_deref(),
@@ -3530,6 +3544,9 @@ impl Hub {
                 .await
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    if let Some(branch) = expected_branch {
+                        res["verifiedBranch"] = json!(branch);
+                    }
                     let is_wt_out = res
                         .get("isWorktree")
                         .and_then(|v| v.as_bool())
@@ -4092,11 +4109,30 @@ fn stamp_session_view_machine(view: &mut SessionView, alias: &str) {
     if let Some(ref mut sn) = view.snapshot {
         sn.machine = Some(alias.to_string());
     }
-    for c in &mut view.children.items {
+    for c in view
+        .children
+        .items
+        .iter_mut()
+        .chain(&mut view.recent_failed_children)
+        .filter(|c| runs_on_the_threads_machine(&c.address))
+    {
         c.machine = Some(alias.to_string());
     }
-    for c in &mut view.recent_failed_children {
-        c.machine = Some(alias.to_string());
+}
+
+/// Core qualifies the address of a child that runs on another machine than its thread.
+fn runs_on_the_threads_machine(address: &str) -> bool {
+    !address.contains('/')
+}
+
+fn stamp_child_json_obj(child: &mut Value, alias: &str) {
+    if let Some(co) = child.as_object_mut()
+        && co
+            .get("address")
+            .and_then(Value::as_str)
+            .is_some_and(runs_on_the_threads_machine)
+    {
+        co.insert("machine".into(), Value::String(alias.to_string()));
     }
 }
 
@@ -4112,17 +4148,13 @@ fn stamp_session_view_json_obj(view_obj: &mut Map<String, Value>, alias: &str) {
         .and_then(|i| i.as_array_mut())
     {
         for child in items {
-            if let Some(co) = child.as_object_mut() {
-                co.insert("machine".into(), Value::String(alias.to_string()));
-            }
+            stamp_child_json_obj(child, alias);
         }
     }
     for rkey in ["recentFailedChildren", "recent_failed_children"] {
         if let Some(arr) = view_obj.get_mut(rkey).and_then(|v| v.as_array_mut()) {
             for child in arr {
-                if let Some(co) = child.as_object_mut() {
-                    co.insert("machine".into(), Value::String(alias.to_string()));
-                }
+                stamp_child_json_obj(child, alias);
             }
         }
     }
@@ -7064,6 +7096,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_waiting_thread_settles_but_blocks_archive_and_handoff_like_a_question() {
+        for kind in ["plan", "question"] {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                tmp.path(),
+                json!({ "spaces": [{
+                    "id": "sp1", "name": "repo", "folder": tmp.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-ask", "name": "ask",
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t-ask" } }
+                    }]
+                }] }),
+                vec![json!({
+                    "address": "t-ask",
+                    "status": { "app": "claude", "state": "blocked", "kind": kind },
+                    "state": "live",
+                    "cwd": tmp.path().to_string_lossy()
+                })],
+            );
+            core_client.refresh_all().await.unwrap();
+            let hub = make_test_hub(
+                Arc::clone(&store),
+                Arc::clone(&core_client),
+                EventBus::new(64),
+                tmp.path(),
+            );
+            let codec = codec_for(3).unwrap();
+            let call = |req| hub.execute_local_json(codec.as_ref(), "core-local".into(), req);
+
+            let settled = call(DomainRequest::SessionSettle {
+                target: TargetSpec::default(),
+                tab_id: "tb-ask".into(),
+                settled: true,
+                reason: Some("manual".into()),
+                resume_if_unloaded: None,
+                cascade: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(settled["session"]["shelf"], "settled", "{kind}");
+            assert_eq!(settled["session"]["settledWhileWorking"], true, "{kind}");
+
+            let probe = call(DomainRequest::HandoffPeerProbe {
+                target: TargetSpec::default(),
+                payload: json!({ "tabId": "tb-ask", "includeGitignored": false }),
+            })
+            .await
+            .unwrap();
+            assert_eq!(probe["isBusy"], true, "{kind}");
+
+            let err = call(DomainRequest::SessionArchive {
+                target: TargetSpec::default(),
+                tab_id: "tb-ask".into(),
+                archived: true,
+                resume_if_unloaded: None,
+            })
+            .await
+            .expect_err("a waiting thread must not archive");
+            assert_eq!(err.code, "session_busy", "{kind}");
+            assert_eq!(
+                mock.state.lock().unwrap().terminals["t-ask"]["state"],
+                "live",
+                "{kind}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_pane_does_not_hide_a_busy_one_from_archive_and_handoff() {
+        let mut seen = Vec::new();
+        for (busy, status) in [
+            (
+                "plan",
+                json!({ "app": "claude", "state": "blocked", "kind": "plan" }),
+            ),
+            (
+                "question",
+                json!({ "app": "claude", "state": "blocked", "kind": "question" }),
+            ),
+            ("working", json!({ "app": "claude", "state": "working" })),
+        ] {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path().to_string_lossy();
+            let pane = |id: &str| json!({ "id": format!("p-{id}"), "type": "block", "content": { "terminal": id } });
+            let term = |id: &str, status: Value| json!({ "address": id, "status": status, "state": "live", "cwd": cwd });
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                tmp.path(),
+                json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": cwd, "tabs": [{
+                    "id": "tb", "name": "mixed",
+                    "root": { "id": "row", "type": "row", "children": [pane("t-idle"), pane("t-fail"), pane("t-busy")] }
+                }] }] }),
+                vec![
+                    term("t-idle", json!({ "app": "claude", "state": "idle" })),
+                    term("t-fail", json!({ "app": "claude", "state": "error" })),
+                    term("t-busy", status),
+                ],
+            );
+            core_client.refresh_all().await.unwrap();
+            let hub = make_test_hub(
+                Arc::clone(&store),
+                Arc::clone(&core_client),
+                EventBus::new(64),
+                tmp.path(),
+            );
+            let codec = codec_for(3).unwrap();
+            let call = |req| hub.execute_local_json(codec.as_ref(), "core-local".into(), req);
+
+            let probe = call(DomainRequest::HandoffPeerProbe {
+                target: TargetSpec::default(),
+                payload: json!({ "tabId": "tb", "includeGitignored": false }),
+            })
+            .await
+            .unwrap();
+            let archive = call(DomainRequest::SessionArchive {
+                target: TargetSpec::default(),
+                tab_id: "tb".into(),
+                archived: true,
+                resume_if_unloaded: None,
+            })
+            .await;
+            seen.push((
+                busy,
+                probe["isBusy"].as_bool(),
+                archive.err().map(|e| e.code.to_string()),
+                mock.state.lock().unwrap().terminals.contains_key("t-busy"),
+            ));
+        }
+        let kept = |busy| (busy, Some(true), Some("session_busy".to_string()), true);
+        assert_eq!(seen, ["plan", "question", "working"].map(kept));
+    }
+
+    #[tokio::test]
     async fn test_thread_archive_rejects_busy_and_resume_unarchives_dormant() {
         let store = Arc::new(Store::open_in_memory().expect("mem store"));
         let events = EventBus::new(64);
@@ -7763,6 +7929,38 @@ mod tests {
             .await
             .expect("valid settings update succeeds");
         assert_eq!(ok["settings"]["prPollSeconds"], json!(12));
+    }
+
+    #[test]
+    fn relayed_view_keeps_the_machine_of_a_child_that_runs_elsewhere() {
+        let child =
+            |address: &str, machine: Option<&str>| crate::protocol::domain::ChildAgentView {
+                address: address.into(),
+                machine: machine.map(str::to_string),
+                ..Default::default()
+            };
+        let mut view = SessionView::default();
+        view.children.items = vec![child("t5", None), child("gpu/t6", Some("gpu"))];
+        view.recent_failed_children = vec![child("t8", None), child("gpu/t9", Some("gpu"))];
+        let mut forwarded = json!({ "session": view.clone() });
+
+        stamp_session_view_machine(&mut view, "mbp");
+        stamp_forwarded_response(&mut forwarded, "mbp");
+        let forwarded: SessionView =
+            serde_json::from_value(forwarded["session"].take()).expect("view");
+        for v in [&view, &forwarded] {
+            let machines: Vec<_> = v
+                .children
+                .items
+                .iter()
+                .chain(&v.recent_failed_children)
+                .map(|c| c.machine.as_deref())
+                .collect();
+            assert_eq!(
+                machines,
+                [Some("mbp"), Some("gpu"), Some("mbp"), Some("gpu")]
+            );
+        }
     }
 
     #[test]
@@ -10277,6 +10475,8 @@ cat "reply-$n"
                     worktree_mode: Some("local".into()),
                     branch_name: None,
                     base_ref: None,
+                    expected_branch: None,
+                    expected_repo: None,
                     is_scratch: false,
                     agent: Some("claude".into()),
                     name: Some("Reopen".into()),
@@ -10286,9 +10486,106 @@ cat "reply-$n"
             .await
             .unwrap();
         assert_eq!(res["ok"], json!(true));
+        assert!(res.get("verifiedBranch").is_none());
         let canon = canonical_worktree_key(&existing_wt.to_string_lossy());
         assert!(hub.tab_locks.is_worktree_leased(&canon));
         hub.tab_locks.clear_worktree_lease(&canon);
+        assert!(!hub.tab_locks.is_worktree_leased(&canon));
+    }
+
+    #[tokio::test]
+    async fn workspace_prepare_thread_rejects_a_checkout_that_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let other = tmp.path().join("other");
+        // Inside the repository, so Git still finds a repository there once it is a plain folder.
+        let wt = repo.join("wt");
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=QA",
+                    "-c",
+                    "user.email=qa@example.com",
+                ])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        for dir in [&repo, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        }
+        let wt_str = wt.to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "-b", "feat/one", &wt_str]);
+
+        let hub = make_test_hub(
+            Arc::new(Store::open_in_memory().unwrap()),
+            CoreClient::new(tmp.path().join("no-core.sock")),
+            EventBus::new(16),
+            tmp.path(),
+        );
+        let codec = codec_for(3).unwrap();
+        let canon = canonical_worktree_key(&wt_str);
+        let prepare = |branch: &str, expected_repo: &std::path::Path| {
+            hub.execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::WorkspacePrepareThread {
+                    target: TargetSpec::default(),
+                    folder: wt_str.clone(),
+                    worktree_mode: Some("local".into()),
+                    branch_name: None,
+                    base_ref: None,
+                    expected_branch: Some(branch.into()),
+                    expected_repo: Some(expected_repo.to_string_lossy().into_owned()),
+                    is_scratch: false,
+                    agent: None,
+                    name: None,
+                    prompt_text: None,
+                },
+            )
+        };
+
+        let res = prepare("feat/one", &repo).await.unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["verifiedBranch"], json!("feat/one"));
+        assert!(hub.tab_locks.is_worktree_leased(&canon));
+        hub.tab_locks.clear_worktree_lease(&canon);
+
+        // A project folder that is gone cannot tell which repository to expect.
+        let res = prepare("feat/one", &tmp.path().join("gone")).await.unwrap();
+        assert_eq!(res["ok"], json!(true));
+        hub.tab_locks.clear_worktree_lease(&canon);
+
+        let err = prepare("feat/one", &other).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "another repository");
+
+        git(&wt, &["switch", "-q", "-c", "feat/OTHER"]);
+        let err = prepare("feat/one", &repo).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "switched branch");
+
+        git(&wt, &["switch", "-q", "--detach", "feat/one"]);
+        let err = prepare("feat/one", &repo).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "detached at the same commit");
+
+        git(&wt, &["switch", "-q", "--orphan", "feat/unborn"]);
+        let res = prepare("feat/unborn", &repo).await.unwrap();
+        assert_eq!(res["ok"], json!(true), "a branch without commits");
+        hub.tab_locks.clear_worktree_lease(&canon);
+
+        git(&repo, &["worktree", "remove", "--force", &wt_str]);
+        let err = prepare("feat/one", &repo).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "missing folder");
+
+        std::fs::create_dir_all(&wt).unwrap();
+        let err = prepare("main", &repo).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "plain folder in a checkout");
         assert!(!hub.tab_locks.is_worktree_leased(&canon));
     }
 

@@ -2160,6 +2160,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       const origWs = host.wsMockActive;
       const origRpcHandler = host.rpcHandler;
       const phRpcCalls = [];
+      let worktreeBranch = "feat/existing";
+      let prepareReply = null;
 
       try {
         core.stopDaemonSync({ disconnect: true });
@@ -2195,15 +2197,15 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
                   committerDate: 1699999000,
                 },
                 {
-                  name: "feat/existing",
-                  shortName: "feat/existing",
-                  ref: "refs/heads/feat/existing",
+                  name: worktreeBranch,
+                  shortName: worktreeBranch,
+                  ref: `refs/heads/${worktreeBranch}`,
                   kind: "local",
                   checkedOutIn: "/Users/tester/acme/.worktrees/wt-1",
                   committerDate: 1699998000,
                 },
               ],
-              worktrees: [{ path: "/Users/tester/acme/.worktrees/wt-1", branch: "feat/existing" }],
+              worktrees: [{ path: "/Users/tester/acme/.worktrees/wt-1", branch: worktreeBranch }],
             };
           }
           if (method === "protocol.describe") {
@@ -2216,7 +2218,14 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             return { ok: true };
           }
           if (method === "workspace.prepare_thread") {
-            return { ok: true, cwd: "/Users/tester/acme/.worktrees/ph-test", branch: params.name, argv: ["claude"] };
+            if (prepareReply) return prepareReply();
+            return {
+              ok: true,
+              cwd: "/Users/tester/acme/.worktrees/ph-test",
+              branch: params.name,
+              argv: ["claude"],
+              verifiedBranch: params.expected_branch,
+            };
           }
           if (method === "thread.resume_or_new" || method === "space.new") {
             return { ok: true };
@@ -2386,6 +2395,56 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const attachCall = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
         assert.equal(attachCall?.params?.folder, "/Users/tester/acme/.worktrees/wt-1");
         assert.equal(attachCall?.params?.worktree_mode, "local");
+        assert.equal(attachCall?.params?.expected_branch, "feat/existing");
+        assert.equal(attachCall?.params?.expected_repo, "/Users/tester/acme");
+        assert.equal(phView._launchError, null);
+        assert.equal(phView.branchInput.value(), "", "A verified attach starts the thread");
+
+        // The worktree was switched after the list loaded: nothing starts, the list reloads, the input stays
+        const startAttach = async (branch, prepare) => {
+          core.openProjectHome(acmeProj.projectId, { bindingKey: "local::/Users/tester/acme" });
+          phView.render(phCx);
+          await flushAsync();
+          prepareReply = prepare;
+          phRpcCalls.length = 0;
+          host.runs.length = 0;
+          phView.branchInput.set_value(branch);
+          clickElement(phView.render(phCx), "ph-start");
+          await flushAsync();
+          const call = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
+          assert.equal(call?.params?.expected_branch, branch);
+          assert.ok(!host.runs.some((r) => r.cmd === "space.new" || r.cmd === "tab.new"), "Nothing starts");
+          assert.equal(phView.branchInput.value(), branch, "The typed branch stays");
+        };
+        await startAttach("feat/existing", () => {
+          worktreeBranch = "feat/other";
+          throw Object.assign(new Error("changed"), { code: "worktree_changed" });
+        });
+        assert.ok(
+          collectText(phView.render(phCx))
+            .join(" ")
+            .includes(core.t("newThread.worktreeChanged", { branch: "feat/existing" })),
+          "The page says why nothing started"
+        );
+        assert.ok(
+          phRpcCalls.some((c) => c.method === "fs.branches"),
+          "The stale list is reloaded"
+        );
+        assert.deepEqual(
+          phView.branchCache[phBinding.bindingKey].worktrees.map((w) => w.branch),
+          ["feat/other"]
+        );
+
+        // A daemon that does not know the field answers ok without having checked the branch
+        await startAttach("feat/other", () => ({ ok: true, folder: "/Users/tester/acme/.worktrees/wt-1" }));
+        assert.equal(phView._launchError, core.t("newThread.attachUnsupportedDaemon"));
+        // Without an answer the branch is unverified, so there is no launch without preparation
+        await startAttach("feat/other", () => {
+          throw Object.assign(new Error("git timed out"), { code: "internal_error" });
+        });
+        assert.equal(phView._launchError, "git timed out");
+        prepareReply = null;
+        worktreeBranch = "feat/existing";
 
         // Linked worktree threads belong to local::/Users/tester/acme binding (no phantom extra host)
         const buckets = phView.projectThreadBuckets(acmeProj);

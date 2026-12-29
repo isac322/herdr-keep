@@ -275,6 +275,26 @@ impl SessionCoordinator {
             Option<&SessionAggregate>,
         ) -> Result<(Option<SessionAggregate>, SessionEvent), DomainError>,
     {
+        self.apply_locked_with(guard, tab_id, policy, ctx, build_event, |_, _| Ok(()))
+            .await
+    }
+
+    /// [`Self::apply_locked`], plus `after`: see [`Store::transition_session_with`].
+    pub async fn apply_locked_with<F, G>(
+        &self,
+        guard: &TabLockGuard,
+        tab_id: &str,
+        policy: MutationPolicy,
+        ctx: &TransitionCtx,
+        build_event: F,
+        after: G,
+    ) -> Result<AppliedSession, StoreMutationError>
+    where
+        F: FnOnce(
+            Option<&SessionAggregate>,
+        ) -> Result<(Option<SessionAggregate>, SessionEvent), DomainError>,
+        G: FnOnce(&rusqlite::Transaction<'_>, &SessionAggregate) -> Result<(), StoreError>,
+    {
         Self::verify_guard(guard, tab_id)?;
         let mut collected_effects = Vec::new();
         let mut did_change = false;
@@ -296,7 +316,7 @@ impl SessionCoordinator {
                 collected_effects = outcome.effects;
                 Ok((outcome.next, outcome.changed || is_new))
             },
-            |_, _| Ok(()),
+            after,
         )?;
 
         let mut ticket_opt = ev_opt.map(|(ev, mut ticket)| {

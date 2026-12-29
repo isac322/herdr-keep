@@ -19,8 +19,8 @@ use crate::core_client::TerminalRunOpts;
 use crate::domain::DomainError;
 use crate::domain::doc_canonical::{AttachOutcome, rollback_detach_owned_tab};
 use crate::domain::session::{
-    ActivityState, DORMANT_PREVIEW_LINE_CAP, SessionAggregate, SessionEvent, TransitionCtx,
-    sanitize_preview_lines,
+    ActivityKind, ActivityState, DORMANT_PREVIEW_LINE_CAP, SessionAggregate, SessionEvent,
+    TransitionCtx, sanitize_preview_lines,
 };
 use crate::hub::{Hub, RpcErr};
 use crate::protocol::domain::{
@@ -32,7 +32,7 @@ use crate::store::{MutationPolicy, PendingPrRow, Store, StoreMutationError, now_
 use crate::workers::reconciler::{
     attach_tab_into_doc_or_recreate_space, build_keep_dormant_root, build_terminal_spawn_labels,
     cleanup_spawned_after_doc_update_err, collect_doc_terminal_ids, detect_terminal_agent_kind,
-    normalize_tab_id, random_hex_id, scrub_doc_after_tab_removed,
+    is_pane_busy, normalize_tab_id, random_hex_id, scrub_doc_after_tab_removed,
 };
 
 use agents::{
@@ -3096,28 +3096,12 @@ impl HandoffManager {
                 .mark_terminal_needs_placement_label(spawn_core_id.clone(), term_addr.clone());
         }
 
-        // Seed PR cache & pending PRs so tracked PR badges follow session to Target B
+        // Seed the PR cache so PR badges follow the session to Target B
         for pr in &pr_cache_records {
             let _ = hub.store.upsert_pr_cache(pr);
         }
-        for mut row in tracked_prs {
-            row.tab_id = target_tab_id.clone();
-            let record = if row.confirmed_at > 0 {
-                Store::record_pending_push
-            } else {
-                Store::record_claimed_push
-            };
-            let _ = record(
-                &hub.store,
-                &row.tab_id,
-                &row.repo,
-                &row.branch,
-                row.shas.first().map(String::as_str).unwrap_or(""),
-                row.last_pushed_at,
-            );
-        }
 
-        // Persist target SessionAggregate with title + lineage + banner (reusing target lock guard)
+        // Persist target SessionAggregate with title + lineage + banner + tracked PRs (reusing target lock guard)
         let now = now_ms();
         let ctx = TransitionCtx {
             now_ms: now,
@@ -3136,7 +3120,7 @@ impl HandoffManager {
         let banner_c = handoff_banner.clone();
 
         hub.coordinator
-            .apply_locked(
+            .apply_locked_with(
                 &guard,
                 &target_tab_id,
                 MutationPolicy::CreateForce,
@@ -3172,6 +3156,15 @@ impl HandoffManager {
                             handoff_banner: Some(banner_c),
                         },
                     ))
+                },
+                |tx, _| {
+                    for mut row in tracked_prs {
+                        row.tab_id = target_tab_id.clone();
+                        // Names a settle of the source session.
+                        row.caused_settle_at = 0;
+                        Store::write_pending_pr_tx(tx, &row)?;
+                    }
+                    Ok(())
                 },
             )
             .await
@@ -3398,6 +3391,7 @@ impl HandoffManager {
                             SessionEvent::Archive {
                                 archived: true,
                                 live_activity: Some(ActivityState::Idle),
+                                has_busy_pane: false,
                                 has_live_children: false,
                             },
                         ))
@@ -3511,6 +3505,7 @@ impl HandoffManager {
                                 snapshot: snap.clone(),
                                 force: true,
                                 live_activity: Some(ActivityState::Idle),
+                                has_busy_pane: false,
                                 has_live_children: false,
                             },
                         ))
@@ -3928,22 +3923,14 @@ impl HandoffManager {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| tab_id.to_string());
 
-        let mut is_busy = lead_term.is_some_and(|t| {
-            matches!(
-                t.status.as_str(),
-                "working" | "pending_approval" | "awaiting_input"
-            )
-        });
+        let mut is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
         let lead_term_settled = lead_term
             .is_some_and(|t| matches!(t.status.as_str(), "idle" | "done" | "finished" | ""));
         let mut busy_children = 0usize;
         if let Some(ref s) = sess {
             let view = hub.coordinator.project_session(s, None, now_ms()).await;
             if (!lead_term_settled && (view.is_working_effective || view.has_busy_pane))
-                || matches!(
-                    view.own_activity.as_str(),
-                    "working" | "pending_approval" | "awaiting_input"
-                )
+                || ActivityKind::from_wire(&view.own_activity).is_busy_for_archive()
             {
                 is_busy = true;
             }
@@ -6808,6 +6795,45 @@ mod tests {
         snap.doc_loaded = true;
         hub.core_client.set_snapshot_for_test(snap).await;
 
+        let open_pr = PendingPrRow {
+            tab_id: "tb-source".into(),
+            repo: "github.com/o/r".into(),
+            branch: "a-open".into(),
+            shas: vec!["s1".into(), "s2".into()],
+            first_pushed_at: 10,
+            last_pushed_at: 30,
+            pr_number: Some(7),
+            pr_state: Some("OPEN".into()),
+            pr_url: Some("https://github.com/o/r/pull/7".into()),
+            checked_at: 40,
+            pr_title: "Open".into(),
+            pr_is_draft: true,
+            pr_additions: 5,
+            pr_deletions: 6,
+            confirmed_at: 20,
+            ..Default::default()
+        };
+        // Already settled the source thread, so it must not settle the target.
+        let settled_pr = PendingPrRow {
+            branch: "b-merged".into(),
+            pr_number: Some(6),
+            pr_state: Some("MERGED".into()),
+            consumed_at: 50,
+            caused_settle_at: 50,
+            ..open_pr.clone()
+        };
+        let claimed_push = PendingPrRow {
+            tab_id: "tb-source".into(),
+            repo: "github.com/o/r".into(),
+            branch: "c-claimed".into(),
+            shas: vec!["s3".into()],
+            first_pushed_at: 60,
+            last_pushed_at: 60,
+            ..Default::default()
+        };
+        let mut tracked = json!([open_pr, settled_pr, claimed_push]);
+        // v0.21.0 sends no `confirmed_at`.
+        tracked[2].as_object_mut().unwrap().remove("confirmed_at");
         let payload = json!({
             "destCwd": wt_dir.to_string_lossy(),
             "launchArgv": ["zsh"],
@@ -6815,7 +6841,8 @@ mod tests {
             "title": "Session A",
             "spaceName": "repo",
             "spaceFolder": repo_dir.to_string_lossy(),
-            "branch": "keep/session-a"
+            "branch": "keep/session-a",
+            "trackedPrs": tracked
         });
         let res = hub
             .handoff
@@ -6824,6 +6851,25 @@ mod tests {
             .expect("handle_peer_activate should succeed");
         assert_eq!(res["activated"], true);
         assert_eq!(res["terminal"], "term-new-1");
+
+        let target = res["targetTabId"].as_str().unwrap().to_string();
+        let moved = |row: &PendingPrRow| PendingPrRow {
+            tab_id: target.clone(),
+            caused_settle_at: 0,
+            ..row.clone()
+        };
+        assert_eq!(
+            hub.store.list_pending_prs().unwrap(),
+            [moved(&open_pr), moved(&settled_pr), moved(&claimed_push)]
+        );
+        // Clients get the pull requests with the event that adds the thread.
+        let crate::store::CachedSyncOutcome::Delta { events, .. } =
+            hub.store.sync_since_cached(0).unwrap()
+        else {
+            panic!("a delta from the event log");
+        };
+        let added = events.iter().find(|e| e.entity_id == target).unwrap();
+        assert_eq!(added.payload["trackedPrs"].as_array().unwrap().len(), 3);
 
         // Verify spawn labels were empty, doc.set happened BEFORE terminal.label, and stub was absorbed
         {
@@ -6892,5 +6938,6 @@ mod tests {
             );
             assert!(g.doc["spaces"].as_array().unwrap().is_empty());
         }
+        assert!(hub.store.list_pending_prs().unwrap().is_empty());
     }
 }

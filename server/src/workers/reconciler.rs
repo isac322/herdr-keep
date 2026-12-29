@@ -13,9 +13,9 @@ pub use crate::domain::project::{
     ProjectUpsertSpec, apply_project_upsert, canonical_project_identity,
 };
 use crate::domain::session::{
-    ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, RuntimeTickInput, SessionAggregate,
-    SessionEffect, SessionEvent, apply_event, merge_resume_snapshot, pick_lead_pane_index,
-    sanitize_preview_lines, validate_compound_resume_flags,
+    ActivityKind, ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, RuntimeTickInput,
+    SessionAggregate, SessionEffect, SessionEvent, apply_event, merge_resume_snapshot,
+    pick_lead_pane_index, sanitize_preview_lines, validate_compound_resume_flags,
 };
 #[cfg(test)]
 use crate::domain::terminal_tree::LiveTerminalForest;
@@ -205,6 +205,11 @@ pub fn normalize_pane_status(pane: Option<&CorePane>, term: Option<&CoreTerminal
     }
 }
 
+pub(crate) fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> bool {
+    let t = pane.terminal.as_ref().and_then(|a| terminals.get(a));
+    ActivityKind::from_wire(&normalize_pane_status(Some(pane), t)).is_busy_for_archive()
+}
+
 pub fn shell_argv_has_command_flag(argv: &[String]) -> bool {
     let mut i = 1usize;
     while i < argv.len() {
@@ -302,6 +307,8 @@ pub struct TabLiveSummary {
     pub max_turn: i64,
     pub best_agent: Option<String>,
     pub has_working_pane: bool,
+    /// Any pane is busy, even when a more severe (failed) pane decides `activity`.
+    pub has_busy_pane: bool,
 }
 
 pub fn evaluate_tab_live(
@@ -310,13 +317,14 @@ pub fn evaluate_tab_live(
     tab: &CoreTab,
     now: i64,
 ) -> TabLiveSummary {
-    let rank = |s: &str| crate::domain::session::ActivityKind::from_wire(s).severity();
+    let rank = |s: &str| ActivityKind::from_wire(s).severity();
     let mut best = "idle".to_string();
     let mut best_term: Option<&CoreTerminal> = None;
     let mut max_turn: i64 = 0;
     let mut best_agent: Option<String> = None;
     let mut working_since = tab.working_since;
     let mut has_working_pane = false;
+    let mut has_busy_pane = false;
 
     for p in tab_panes {
         let t = p.terminal.as_ref().and_then(|addr| terms.get(addr));
@@ -324,6 +332,7 @@ pub fn evaluate_tab_live(
         if ns == "working" {
             has_working_pane = true;
         }
+        has_busy_pane |= ActivityKind::from_wire(&ns).is_busy_for_archive();
         if rank(&ns) > rank(&best) {
             best = ns;
             best_term = t;
@@ -377,6 +386,7 @@ pub fn evaluate_tab_live(
         max_turn,
         best_agent,
         has_working_pane,
+        has_busy_pane,
     }
 }
 
@@ -4745,17 +4755,8 @@ pub async fn unload_local_session_locked(
         if has_live_children {
             return Ok(None);
         }
-        if !force_allow_active {
-            for p in &term_panes {
-                let t = p.terminal.as_ref().and_then(|a| snap.terminals.get(a));
-                let ns = normalize_pane_status(Some(p), t);
-                if matches!(
-                    ns.as_str(),
-                    "working" | "pending_approval" | "awaiting_input"
-                ) {
-                    return Ok(None);
-                }
-            }
+        if !force_allow_active && term_panes.iter().any(|p| is_pane_busy(p, &snap.terminals)) {
+            return Ok(None);
         }
 
         let pane_meta: Vec<(String, bool)> = term_panes
@@ -5456,7 +5457,7 @@ pub async fn unload_local_session_locked(
                 |opt| {
                     if opt.is_none()
                         && (has_live_children
-                            || (!force_allow_active && live_summary.activity.is_busy_for_archive()))
+                            || (!force_allow_active && live_summary.has_busy_pane))
                     {
                         return Err(DomainError::SessionBusy);
                     }
@@ -5489,6 +5490,7 @@ pub async fn unload_local_session_locked(
                             snapshot: final_snapshot.clone(),
                             force: force_allow_active,
                             live_activity: Some(live_summary.activity.clone()),
+                            has_busy_pane: live_summary.has_busy_pane,
                             has_live_children,
                         },
                     ))
@@ -9689,6 +9691,50 @@ mod tests {
         );
         let (sh_unloaded, _) = store.get_session("tb-sh").unwrap().unwrap();
         assert_eq!(sh_unloaded.snapshot().unwrap().agent, "shell");
+    }
+
+    #[tokio::test]
+    async fn unload_keeps_a_plan_waiting_pane_unless_forced_like_a_question() {
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        for kind in ["plan", "question"] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let _home_guard = crate::workers::sessions::TestHomeGuard::set(dir.path());
+            let cwd = dir.path().to_string_lossy().into_owned();
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let events = EventBus::new(64);
+            let tab_locks = Arc::new(TabLockRegistry::new());
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                dir.path(),
+                json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": cwd, "tabs": [{
+                    "id": "tb1", "name": "ask",
+                    "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } }
+                }] }] }),
+                vec![json!({
+                    "address": "t1",
+                    "program": { "key": "claude", "name": "claude", "shell": false, "agent": true },
+                    "status": { "app": "claude", "state": "blocked", "kind": kind },
+                    "state": "live",
+                    "turn": 1,
+                    "cwd": cwd,
+                })],
+            );
+            core_client.refresh_all().await.unwrap();
+            store
+                .upsert_session(&SessionAggregate::from_persisted_row(seed_row(
+                    "tb1", 1_000,
+                )))
+                .unwrap();
+            let coord = make_coord(&store, &events, &tab_locks);
+            let is_live = || mock.state.lock().unwrap().terminals.contains_key("t1");
+
+            let kept = unload_local_session(&coord, &core_client, "tb1", false).await;
+            assert!(kept.unwrap().is_none(), "{kind}");
+            assert!(is_live(), "{kind}");
+
+            let forced = unload_local_session(&coord, &core_client, "tb1", true).await;
+            assert!(forced.unwrap().is_some(), "{kind}");
+            assert!(!is_live(), "{kind}");
+        }
     }
 
     #[tokio::test]

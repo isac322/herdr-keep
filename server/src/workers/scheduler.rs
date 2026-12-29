@@ -1,5 +1,5 @@
 use crate::coordinator::SessionCoordinator;
-use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal, CoreUpdate};
+use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreUpdate};
 use crate::domain::path::{
     canonical_existing_path_for_compare, canonical_folder_key, canonical_worktree_key,
     is_managed_worktree_folder, normalize_folder,
@@ -26,7 +26,7 @@ use crate::workers::pending_prs::{
 };
 use crate::workers::reconciler::{
     CompoundResumeSpec, ORPHAN_CLEANUP_BATCH_LIMIT, OrphanFlushOutcome, ReconcileState,
-    delete_local_session_locked, flush_deferred_orphan_cleanups_batch, normalize_pane_status,
+    delete_local_session_locked, flush_deferred_orphan_cleanups_batch, is_pane_busy,
     reconcile_local_with_coordinator, resume_local_session_locked,
     session_views_equal_ignoring_epoch, unload_local_session_locked,
 };
@@ -107,15 +107,6 @@ pub(crate) fn resolve_session_workspace_root(
         return g.root.clone();
     }
     thread_cwd.to_string()
-}
-
-fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> bool {
-    let t = pane.terminal.as_ref().and_then(|a| terminals.get(a));
-    let s = normalize_pane_status(Some(pane), t);
-    matches!(
-        s.as_str(),
-        "working" | "pending_approval" | "awaiting_input"
-    )
 }
 
 /// A push not judged this long after it was read (core away, git failing) is dropped rather than credited to
@@ -2609,6 +2600,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evaluate_deadlines_keeps_busy_threads_even_beside_a_failed_pane() {
+        for beside_failed in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            store
+                .update_settings_patch(&Map::from_iter([
+                    ("unloadSettledWhenIdle".into(), json!(true)),
+                    ("unloadSnoozedWhenIdle".into(), json!(true)),
+                    ("unloadGraceSeconds".into(), json!(10)),
+                    ("sidebarAutoSettleAfterDays".into(), json!(1)),
+                ]))
+                .unwrap();
+            let kinds = ["plan", "question", "working", "idle"];
+            let shelves = ["settled", "snoozed", "active"];
+            let ids: Vec<(String, &str, &str)> = kinds
+                .iter()
+                .flat_map(|k| shelves.iter().map(move |s| (format!("{k}-{s}"), *k, *s)))
+                .collect();
+            let tabs: Vec<Value> = ids
+            .iter()
+            .map(|(id, ..)| {
+                let pane = |term: String| json!({ "id": format!("p-{term}"), "type": "block", "content": { "terminal": term } });
+                let mut panes = vec![pane(format!("t-{id}"))];
+                if beside_failed {
+                    panes.push(pane(format!("fail-{id}")));
+                }
+                json!({ "id": id, "name": id, "root": { "id": format!("row-{id}"), "type": "row", "children": panes } })
+            })
+            .collect();
+            let terminals = ids
+            .iter()
+            .flat_map(|(id, kind, _)| {
+                let status = if matches!(*kind, "idle" | "working") {
+                    json!({ "app": "claude", "state": kind })
+                } else {
+                    json!({ "app": "claude", "state": "blocked", "kind": kind })
+                };
+                let term = |address: String, status: Value| json!({ "address": address, "status": status, "state": "live", "cwd": "/tmp/demo" });
+                let mut terms = vec![term(format!("t-{id}"), status)];
+                if beside_failed {
+                    terms.push(term(format!("fail-{id}"), json!({ "app": "claude", "state": "error" })));
+                }
+                terms
+            })
+            .collect();
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                dir.path(),
+                json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp/demo", "tabs": tabs }] }),
+                terminals,
+            );
+            core_client.refresh_all().await.unwrap();
+            let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
+            let now = now_ms();
+            let old = now - 2 * 86_400_000;
+            for (id, _, shelf) in &ids {
+                let mut r = seed_row(id, old);
+                r.shelf_state = (*shelf).into();
+                match *shelf {
+                    "settled" => {
+                        r.settled_at = Some(old);
+                        r.settled_reason = Some("manual".into());
+                    }
+                    "snoozed" => {
+                        r.snoozed_at = Some(old);
+                        r.snoozed_until = Some(now + 86_400_000);
+                    }
+                    _ => {}
+                }
+                store
+                    .upsert_session(&SessionAggregate::from_persisted_row(r))
+                    .unwrap();
+            }
+
+            evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
+
+            for (id, kind, shelf) in &ids {
+                let session = store.get_session(id).unwrap().unwrap().0;
+                let idle = *kind == "idle";
+                if *shelf == "active" {
+                    assert_eq!(
+                        session.is_settled(),
+                        idle,
+                        "{id} auto-settle (beside failed: {beside_failed})"
+                    );
+                } else {
+                    assert_eq!(
+                        session.is_dormant(),
+                        idle,
+                        "{id} auto-unload (beside failed: {beside_failed})"
+                    );
+                    assert_eq!(
+                        mock.state
+                            .lock()
+                            .unwrap()
+                            .terminals
+                            .contains_key(&format!("t-{id}")),
+                        !idle,
+                        "{id} terminal (beside failed: {beside_failed})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn auto_settle_defers_unload_until_idle_child_finishes() {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::open_in_memory().unwrap());
@@ -2999,6 +3095,43 @@ mod tests {
             }
             let again = fx.cleanup().await;
             assert_eq!(again["counts"]["removed"], json!(0), "{action}: {again}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_keeps_a_thread_that_waits_for_a_plan_review() {
+        for kind in ["plan", "question"] {
+            let fx = shared_worktree_fixture(
+                [Some(3), Some(3)],
+                json!({
+                    "worktreeCleanup": after_one_day("never"),
+                    "settledThreadCleanupAction": "delete_thread"
+                }),
+            )
+            .await;
+            {
+                let mut st = fx.mock.state.lock().unwrap();
+                st.doc["spaces"][0]["tabs"][0]["root"]["content"] = json!({ "terminal": "t-ask" });
+                st.terminals.insert(
+                    "t-ask".into(),
+                    json!({
+                        "address": "t-ask",
+                        "status": { "app": "claude", "state": "blocked", "kind": kind },
+                        "state": "live",
+                        "cwd": fx.worktree.to_string_lossy()
+                    }),
+                );
+            }
+            fx.core_client.refresh_all().await.unwrap();
+
+            fx.cleanup().await;
+            assert!(fx.has("tb-a"), "{kind}");
+            assert!(fx.worktree.exists(), "{kind}");
+            assert_eq!(
+                fx.mock.state.lock().unwrap().terminals["t-ask"]["state"],
+                "live",
+                "{kind}"
+            );
         }
     }
 

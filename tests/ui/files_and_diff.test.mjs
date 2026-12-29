@@ -12,6 +12,162 @@ afterEach(() => {
 });
 
 describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
+  test("Files, Changes and Details follow a sub-agent to its own machine", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, mountView, flushAsync, collectIds, collectText, makeCx } = drv;
+    drv.seedWorkspace();
+    const calls = [];
+    const child = (address, extra) => ({ address, cwd: "/srv/x", name: address, termState: "running", ...extra });
+    const session = drv.mkSessionView({
+      ...core.getState().sessions.tb1,
+      children: {
+        total: 2,
+        items: [child("t2", { machine: "host" }), child("devbox/t7", { machine: "devbox", coreId: "core-dev" })],
+      },
+    });
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: { "local-1": { machine: null, head_seq: 1, sessions: { tb1: session } } },
+          peers: [{ core_id: "core-dev", name: "devbox", target: "devbox", state: "connected" }],
+        };
+      }
+      if (method === "fs.files" || method === "fs.diff") {
+        calls.push([method, params.machine ?? null, params.path ?? params.cwd]);
+        return method === "fs.files"
+          ? { cwd: params.path, entries: ["a.txt"], total: 1, hasMore: false, partial: false }
+          : { cwd: params.cwd, repoRoot: params.cwd, statusLines: [], diffLines: [] };
+      }
+      return {};
+    };
+    core.startDaemonSync(makeCx());
+    for (let i = 0; i < 20 && core.getSessionView("tb1")?.children?.items?.length !== 2; i++) await flushAsync();
+    assert.equal(core.getSessionView("tb1")?.children?.items?.length, 2);
+
+    const focus = host.focused;
+    for (const [shown, machine] of [
+      ["devbox/t7", "devbox"],
+      ["t2", null],
+    ]) {
+      host.focused = { ...focus, shown };
+      calls.length = 0;
+      for (const panelTab of ["files", "diff"]) {
+        drv.resetLayout({ panelHidden: false, panelTab });
+        const { view, cx } = mountView(`keep-${panelTab}`);
+        view.render(cx);
+        await flushAsync();
+        view.close();
+      }
+      assert.deepEqual(calls, [
+        ["fs.files", machine, "/srv/x"],
+        ["fs.diff", machine, "/srv/x"],
+      ]);
+    }
+
+    host.focused = { ...focus, shown: "devbox/t7" };
+    core.mutateState((d) => {
+      d.gitCache[core.locKey("devbox", "/srv/x")] = { isGit: true, isWorktree: false, branch: "on-devbox" };
+    });
+    host.shared.set("keep.daemonPeers", [{ core_id: "core-dev", name: "devbox", state: "unreachable" }]);
+    drv.resetLayout({ panelHidden: false, panelTab: "details" });
+    const details = mountView("keep-details");
+    const tree = details.view.render(details.cx);
+    assert.ok(!collectIds(tree).includes("dt-open-ws"), "a folder on another machine does not open here");
+    assert.ok(collectText(tree).some((s) => s.includes("on-devbox")));
+    assert.ok(nodeHandler(drv.findById(tree, "dt-mem").node, "click"), "the thread still unloads while devbox is away");
+    details.view.close();
+    core.stopDaemonSync({ disconnect: true });
+  });
+
+  test("Files and Changes never query a namesake of a sub-agent's machine that is unknown here", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, mountView, flushAsync, makeCx } = drv;
+    drv.seedWorkspace();
+    // The peer calls the child's machine "devbox", which is another machine here.
+    const child = { address: "devbox/t7", machine: "devbox", coreId: "core-x", cwd: "/srv/x", termState: "running" };
+    const session = drv.mkSessionView({ id: "tb1", children: { total: 1, items: [child] } });
+    const calls = [];
+    const peers = [
+      { core_id: "core-p", name: "peer", state: "connected" },
+      { core_id: "core-dev", name: "devbox", state: "connected" },
+    ];
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "peer.refresh") return { peers: [...peers] };
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: { "core-p": { machine: "peer", head_seq: 1, sessions: { tb1: session } } },
+          peers,
+        };
+      }
+      const path = params.path ?? params.cwd;
+      // Every connected peer is asked for its home folder once.
+      if (method.startsWith("fs.") && path !== "~") calls.push([method, params.machine ?? null, path]);
+      if (method === "fs.files") return { cwd: params.path, entries: ["a.txt"], total: 1 };
+      return { cwd: params.cwd, repoRoot: params.cwd, statusLines: [], diffLines: [] };
+    };
+    core.startDaemonSync(makeCx());
+    for (let i = 0; i < 20 && !core.getSessionView("peer/tb1")?.children?.items?.length; i++) await flushAsync();
+    host.spaces = [
+      {
+        id: "peer/sp",
+        name: "p",
+        machine: "peer",
+        folder: "/srv/p",
+        active: true,
+        tabs: [{ id: "peer/tb1", name: "T", active: true }],
+      },
+    ];
+    host.panes = [{ tab: "peer/tb1", pane: "peer/p1", terminal: "peer/t1", cwd: "/srv/p" }];
+    host.focused = { space: "peer/sp", tab: "peer/tb1", pane: "peer/p1" };
+
+    const show = async (panelTab) => {
+      drv.resetLayout({ panelHidden: false, panelTab });
+      const { view, cx } = mountView(`keep-${panelTab}`);
+      view.render(cx);
+      await flushAsync();
+      const tree = view.render(cx);
+      view.close();
+      return tree;
+    };
+    const queried = async () => {
+      calls.length = 0;
+      for (const panelTab of ["files", "diff"]) await show(panelTab);
+      return calls;
+    };
+    const at = (machine, path) => [
+      ["fs.files", machine, path],
+      ["fs.diff", machine, path],
+    ];
+    const [unresolved] = core.resolveSubtabChildren("peer/tb1");
+    assert.equal(core.showSubAgent("peer/tb1", unresolved.address), false);
+    assert.equal(core.getUi().toast?.message, core.t("common.unresolvedMachineHint"));
+    assert.ok(!host.runs.some((r) => r.cmd === "terminal.show"));
+    assert.deepEqual(await queried(), at("peer", "/srv/p"), "the panels stay on the thread");
+
+    peers.push({ core_id: "core-x", name: "box-x", state: "connected" });
+    await core.refreshDaemonPeers();
+    const [resolved] = core.resolveSubtabChildren("peer/tb1");
+    assert.equal(core.showSubAgent("peer/tb1", resolved.address), true);
+    host.focused = { ...host.focused, shown: host.runs.at(-1).args.terminal };
+    assert.deepEqual(await queried(), at("box-x", "/srv/x"));
+
+    // The machine leaves while its sub-agent is on screen.
+    peers.pop();
+    await core.refreshDaemonPeers();
+    assert.equal(core.resolveSubtabChildren("peer/tb1")[0].machine, core.UNRESOLVED_MACHINE);
+    host.terminals = [{ address: "box-x/t7", machine: "box-x", cwd: "/srv/x" }];
+    assert.deepEqual(await queried(), at("box-x", "/srv/x"), "the host still names the shown terminal's machine");
+    host.terminals = [];
+    assert.deepEqual(await queried(), at("peer", "/srv/p"), "without its record the panels return to the thread");
+    core.stopDaemonSync({ disconnect: true });
+  });
+
   test("3-(7): keep-diff & #24 QA-01..QA-08 async state/race invariants", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -397,7 +553,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
             });
             await flushAsync();
 
-            // QA-04b: Loaded rows on Path A -> refresh fails with error -> old rows cleared, retry shows loading
+            // QA-04b: Loaded rows on Path A -> refresh fails with error -> rows stay under the error until a retry succeeds
             const resolveAForErr = setDeferred("local::/tmp/ok-repo");
             clickElement(v24.render(cx24), "diff-refresh");
             await flushAsync();
@@ -412,19 +568,20 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
             const errAfterLoadTxt = collectText(v24.render(cx24)).join("\n");
             assert.ok(
               errAfterLoadTxt.includes("refresh boom") &&
-                !errAfterLoadTxt.includes("ok.ts") &&
+                errAfterLoadTxt.includes("ok.ts") &&
+                errAfterLoadTxt.includes("OK_LINE") &&
                 !errAfterLoadTxt.includes(core.t("diff.clean")),
-              "QA-04b: refresh error clears prior loaded rows and shows error banner"
+              "QA-04b: refresh error keeps prior loaded rows under the error banner"
             );
             const resolveRetryAfterLoad = setDeferred("local::/tmp/ok-repo");
             clickElement(v24.render(cx24), "diff-retry");
             await flushAsync();
             const retryAfterLoadTxt = collectText(v24.render(cx24)).join("\n");
             assert.ok(
-              retryAfterLoadTxt.includes(core.t("diff.loading")) &&
-                !retryAfterLoadTxt.includes("refresh boom") &&
-                !retryAfterLoadTxt.includes("ok.ts"),
-              "QA-04b: retry after refresh error shows diff.loading"
+              !retryAfterLoadTxt.includes(core.t("diff.loading")) &&
+                retryAfterLoadTxt.includes("refresh boom") &&
+                retryAfterLoadTxt.includes("ok.ts"),
+              "QA-04b: a retry keeps the rows and the error until it settles"
             );
             resolveRetryAfterLoad({
               cwd: "/tmp/ok-repo",
@@ -434,6 +591,10 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
               truncated: false,
             });
             await flushAsync();
+            assert.ok(
+              !collectText(v24.render(cx24)).join("\n").includes("refresh boom"),
+              "QA-04b: a successful retry clears the error"
+            );
 
             // QA-05: Out-of-order slow B -> fast C does not overwrite C or cancel C's watcher
             host.spaces = [
@@ -2168,6 +2329,215 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         resetLayout();
       }
     }
+  });
+
+  const mountDiffWithAnswers = async (first) => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { host, clock, core, mountView, collectText, flushAsync, resetLayout, seedWorkspace } = drv;
+    seedWorkspace();
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    const calls = [];
+    const state = { answer: first };
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method !== "fs.diff") return {};
+      calls.push(params.cwd);
+      const answer = await state.answer;
+      if (answer instanceof Error) throw answer;
+      return { cwd: params.cwd, repoRoot: null, statusLines: [], diffLines: [], truncated: false, ...answer };
+    };
+    resetLayout({ panelTab: "diff" });
+    const { view, cx } = mountView("keep-diff");
+    const settle = async () => {
+      await flushAsync();
+      await clock.advance(300);
+      await flushAsync();
+    };
+    const text = () => collectText(view.render(cx)).join("\n");
+    const setCwd = (cwd) => {
+      host.spaces = host.spaces.map((s) => ({ ...s, folder: cwd }));
+      host.panes = host.panes.map((p) => ({ ...p, cwd }));
+    };
+    view.render(cx);
+    await settle();
+    return { drv, host, core, view, cx, calls, state, flushAsync, settle, text, setCwd };
+  };
+  const patchAnswer = (name, line, extra = {}) => ({
+    repoRoot: "/tmp/alpha",
+    repoPrefix: "",
+    statusLines: [` M ${name}`],
+    diffLines: [`diff --git a/${name} b/${name}`, "@@ -1 +1 @@", `+${line}`].map((text) => ({ kind: " ", text })),
+    ...extra,
+  });
+
+  test("keep-diff: an error beside a known repository draws the patch and keeps watching", async () => {
+    const { host, core, view, calls, state, flushAsync, settle, text } = await mountDiffWithAnswers(
+      patchAnswer("part.ts", "PARTIAL_LINE", { statusLines: [], error: "status timed out" })
+    );
+    const partial = text();
+    assert.ok(partial.includes("status timed out"), "the error is shown");
+    assert.ok(partial.includes("PARTIAL_LINE"), "with the patch that arrived");
+    const watch = host.watches.at(-1);
+    assert.ok(watch && !watch.settled, "the repository is watched");
+
+    watch.fire(["/tmp/alpha/a"]);
+    await settle();
+    assert.equal(calls.length, 2, "a change asks again");
+    for (const p of ["b", "c", "d"]) {
+      host.watches.at(-1).fire([`/tmp/alpha/${p}`]);
+      await flushAsync();
+    }
+    await settle();
+    assert.equal(calls.length, 3, "changes during a lasting failure share one debounced request");
+    await settle();
+    assert.equal(calls.length, 3, "a failure alone never asks again");
+
+    state.answer = { repoRoot: "/tmp/alpha", error: "all timed out" };
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    const kept = text();
+    assert.ok(kept.includes("all timed out") && kept.includes("PARTIAL_LINE"), "an empty failure keeps the rows");
+
+    state.answer = patchAnswer("part.ts", "FRESH_LINE");
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    const fresh = text();
+    assert.ok(fresh.includes("FRESH_LINE") && !fresh.includes("timed out"), "success replaces rows and error");
+    assert.ok(!fresh.includes(core.t("diff.loading")));
+    view.close();
+  });
+
+  test("keep-diff: a repository known only by an error never reads as clean", async () => {
+    const { core, view, cx, state, settle, text, drv } = await mountDiffWithAnswers({
+      repoRoot: "/tmp/alpha",
+      error: "all timed out",
+    });
+    const first = text();
+    assert.ok(first.includes("all timed out") && !first.includes(core.t("diff.clean")));
+    drv.resetLayout({ panelHidden: true });
+    view.render(cx);
+    drv.resetLayout({ panelTab: "diff" });
+    state.answer = new Promise(() => {});
+    const reopened = text();
+    assert.ok(reopened.includes("all timed out") && !reopened.includes(core.t("diff.clean")), "nor after reopening");
+    await settle();
+    assert.ok(!text().includes(core.t("diff.clean")), "nor while the next request runs");
+    view.close();
+  });
+
+  test("keep-diff: a failed refresh keeps the loaded rows and the watch, then recovers", async () => {
+    const { drv, host, view, cx, calls, state, settle, text } = await mountDiffWithAnswers(
+      patchAnswer("ok.ts", "LOADED_LINE")
+    );
+    assert.ok(text().includes("LOADED_LINE"));
+    state.answer = new Error("rpc timeout");
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    assert.equal(calls.length, 2);
+    assert.ok(view.error, "the failure is reported");
+    const failed = text();
+    assert.ok(failed.includes(view.error) && failed.includes("LOADED_LINE"), "above the last rows");
+    assert.ok(!host.watches.at(-1).settled, "the watch survives");
+
+    drv.resetLayout({ panelHidden: true });
+    view.render(cx);
+    drv.resetLayout({ panelTab: "diff" });
+    assert.ok(text().includes("LOADED_LINE"), "reopening keeps the rows");
+    await settle();
+    assert.ok(text().includes("LOADED_LINE"), "also when that refresh fails too");
+    assert.ok(!host.watches.at(-1).settled, "and watches again");
+
+    state.answer = patchAnswer("ok.ts", "RECOVERED_LINE");
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    assert.ok(text().includes("RECOVERED_LINE"));
+    assert.equal(view.error, null, "the next success clears the error");
+    view.close();
+  });
+
+  test("keep-diff: a location that never loaded shows only its error and retries on a change", async () => {
+    const { host, view, state, settle, text } = await mountDiffWithAnswers({
+      ...patchAnswer("x.ts", "UNPLACED"),
+      repoRoot: null,
+      error: "rev-parse timed out",
+    });
+    const failed = text();
+    assert.ok(failed.includes("rev-parse timed out") && !failed.includes("UNPLACED") && !failed.includes("+1"));
+    state.answer = patchAnswer("ok.ts", "FIRST_LINE");
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    const loaded = text();
+    assert.ok(loaded.includes("FIRST_LINE") && !loaded.includes("timed out"));
+    view.close();
+  });
+
+  test("keep-diff: an error leaves with its location, and a late answer cannot bring it or its rows back", async () => {
+    const { drv, host, core, view, cx, state, settle, text, setCwd } = await mountDiffWithAnswers({
+      error: "git failed on A",
+    });
+    assert.ok(text().includes("git failed on A"));
+    setCwd("");
+    assert.ok(text().includes(core.t("diff.noWorkspace")));
+    await settle();
+    drv.resetLayout({ panelHidden: true });
+    view.render(cx);
+    drv.resetLayout({ panelTab: "diff" });
+    const reopened = text();
+    assert.ok(
+      reopened.includes(core.t("diff.noWorkspace")) && !reopened.includes("git failed on A"),
+      "reopening without a workspace shows no old error"
+    );
+    await settle();
+
+    let answerA = null;
+    state.answer = new Promise((r) => (answerA = r));
+    setCwd("/tmp/alpha");
+    view.render(cx);
+    await settle();
+    state.answer = patchAnswer("b.ts", "B_LINE", { repoRoot: "/tmp/beta" });
+    setCwd("/tmp/beta");
+    view.render(cx);
+    await settle();
+    const watch = host.watches.at(-1);
+    answerA(patchAnswer("a.ts", "A_LATE", { error: "late failure" }));
+    await settle();
+    assert.equal(view.repoRoot, "/tmp/beta");
+    assert.ok(!watch.settled && host.watches.at(-1) === watch, "B's watch is untouched");
+    const onB = text();
+    assert.ok(onB.includes("B_LINE") && !onB.includes("A_LATE") && !onB.includes("late failure"));
+    view.close();
+  });
+
+  test("keep-files: a folder whose first listing failed is watched and lists again on a change", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { host, clock, core, mountView, flushAsync } = drv;
+    drv.seedWorkspace();
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    let error = "listing timed out";
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) =>
+      method === "fs.files"
+        ? { cwd: params.path, entries: error ? [] : ["back.ts"], total: error ? 0 : 1, hasMore: false, error }
+        : {};
+    drv.resetLayout({ panelTab: "files" });
+    const { view, cx } = mountView("keep-files");
+    view.render(cx);
+    await flushAsync();
+    assert.equal(view.loadError, "listing timed out");
+    error = null;
+    const watch = host.watches.at(-1);
+    assert.ok(watch && !watch.settled, "the folder is watched despite the error");
+    watch.fire(["/tmp/alpha/back.ts"]);
+    await flushAsync();
+    await clock.advance(300);
+    await flushAsync();
+    assert.deepEqual(view.entries, ["back.ts"]);
+    assert.equal(view.loadError, null);
+    view.close();
   });
 
   test("right panel: file diff focus, Show in Files, active-file routes, loading feedback & narrow head", async () => {

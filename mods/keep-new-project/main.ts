@@ -296,9 +296,8 @@ export default class KeepNewProject extends View {
       this.queryInput.focus();
       return;
     }
-    this._loader?.cancel();
+    this._loader?.reset();
     this.machine = next;
-    this.error = null;
     this.selectedIdx = 0;
     this.discoveredRepos = [];
     this.cloneBase = "";
@@ -384,9 +383,8 @@ export default class KeepNewProject extends View {
       await this.finishAdd({ folder: picked, machine: null });
       return;
     }
-    this._loader?.cancel();
+    this._loader?.reset();
     this.browsing = true;
-    this.error = null;
     this.browser.open(this.machine, this.getBrowserStartDir(), cx);
     this.browser.filterInput.focus();
     cx.notify();
