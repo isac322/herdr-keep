@@ -19,8 +19,8 @@ use crate::core_client::TerminalRunOpts;
 use crate::domain::DomainError;
 use crate::domain::doc_canonical::{AttachOutcome, rollback_detach_owned_tab};
 use crate::domain::session::{
-    ActivityState, DORMANT_PREVIEW_LINE_CAP, SessionAggregate, SessionEvent, TransitionCtx,
-    sanitize_preview_lines,
+    ActivityKind, ActivityState, DORMANT_PREVIEW_LINE_CAP, SessionAggregate, SessionEvent,
+    TransitionCtx, sanitize_preview_lines,
 };
 use crate::hub::{Hub, RpcErr};
 use crate::protocol::domain::{
@@ -3928,22 +3928,15 @@ impl HandoffManager {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| tab_id.to_string());
 
-        let mut is_busy = lead_term.is_some_and(|t| {
-            matches!(
-                t.status.as_str(),
-                "working" | "pending_approval" | "awaiting_input"
-            )
-        });
+        let mut is_busy =
+            lead_term.is_some_and(|t| ActivityKind::from_wire(&t.status).is_busy_for_archive());
         let lead_term_settled = lead_term
             .is_some_and(|t| matches!(t.status.as_str(), "idle" | "done" | "finished" | ""));
         let mut busy_children = 0usize;
         if let Some(ref s) = sess {
             let view = hub.coordinator.project_session(s, None, now_ms()).await;
             if (!lead_term_settled && (view.is_working_effective || view.has_busy_pane))
-                || matches!(
-                    view.own_activity.as_str(),
-                    "working" | "pending_approval" | "awaiting_input"
-                )
+                || ActivityKind::from_wire(&view.own_activity).is_busy_for_archive()
             {
                 is_busy = true;
             }

@@ -7017,6 +7017,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_waiting_thread_settles_but_blocks_archive_and_handoff_like_a_question() {
+        for kind in ["plan", "question"] {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                tmp.path(),
+                json!({ "spaces": [{
+                    "id": "sp1", "name": "repo", "folder": tmp.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-ask", "name": "ask",
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t-ask" } }
+                    }]
+                }] }),
+                vec![json!({
+                    "address": "t-ask",
+                    "status": { "app": "claude", "state": "blocked", "kind": kind },
+                    "state": "live",
+                    "cwd": tmp.path().to_string_lossy()
+                })],
+            );
+            core_client.refresh_all().await.unwrap();
+            let hub = make_test_hub(
+                Arc::clone(&store),
+                Arc::clone(&core_client),
+                EventBus::new(64),
+                tmp.path(),
+            );
+            let codec = codec_for(3).unwrap();
+            let call = |req| hub.execute_local_json(codec.as_ref(), "core-local".into(), req);
+
+            let settled = call(DomainRequest::SessionSettle {
+                target: TargetSpec::default(),
+                tab_id: "tb-ask".into(),
+                settled: true,
+                reason: Some("manual".into()),
+                resume_if_unloaded: None,
+                cascade: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(settled["session"]["shelf"], "settled", "{kind}");
+            assert_eq!(settled["session"]["settledWhileWorking"], true, "{kind}");
+
+            let probe = call(DomainRequest::HandoffPeerProbe {
+                target: TargetSpec::default(),
+                payload: json!({ "tabId": "tb-ask", "includeGitignored": false }),
+            })
+            .await
+            .unwrap();
+            assert_eq!(probe["isBusy"], true, "{kind}");
+
+            let err = call(DomainRequest::SessionArchive {
+                target: TargetSpec::default(),
+                tab_id: "tb-ask".into(),
+                archived: true,
+                resume_if_unloaded: None,
+            })
+            .await
+            .expect_err("a waiting thread must not archive");
+            assert_eq!(err.code, "session_busy", "{kind}");
+            assert_eq!(
+                mock.state.lock().unwrap().terminals["t-ask"]["state"],
+                "live",
+                "{kind}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_thread_archive_rejects_busy_and_resume_unarchives_dormant() {
         let store = Arc::new(Store::open_in_memory().expect("mem store"));
         let events = EventBus::new(64);

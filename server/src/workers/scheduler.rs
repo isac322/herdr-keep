@@ -5,7 +5,7 @@ use crate::domain::path::{
     is_managed_worktree_folder, normalize_folder,
 };
 use crate::domain::session::{
-    SessionAggregate, SessionAutomationPolicy, SessionEvent, UnloadEligibility,
+    ActivityKind, SessionAggregate, SessionAutomationPolicy, SessionEvent, UnloadEligibility,
 };
 pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
@@ -109,11 +109,7 @@ pub(crate) fn resolve_session_workspace_root(
 
 fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> bool {
     let t = pane.terminal.as_ref().and_then(|a| terminals.get(a));
-    let s = normalize_pane_status(Some(pane), t);
-    matches!(
-        s.as_str(),
-        "working" | "pending_approval" | "awaiting_input"
-    )
+    ActivityKind::from_wire(&normalize_pane_status(Some(pane), t)).is_busy_for_archive()
 }
 
 /// A push not judged this long after it was read (core away, git failing) is dropped rather than credited to
@@ -2615,6 +2611,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evaluate_deadlines_keeps_threads_that_wait_for_a_plan_review() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .update_settings_patch(&Map::from_iter([
+                ("unloadSettledWhenIdle".into(), json!(true)),
+                ("unloadSnoozedWhenIdle".into(), json!(true)),
+                ("unloadGraceSeconds".into(), json!(10)),
+                ("sidebarAutoSettleAfterDays".into(), json!(1)),
+            ]))
+            .unwrap();
+        let kinds = ["plan", "question", "idle"];
+        let shelves = ["settled", "snoozed", "active"];
+        let ids: Vec<(String, &str, &str)> = kinds
+            .iter()
+            .flat_map(|k| shelves.iter().map(move |s| (format!("{k}-{s}"), *k, *s)))
+            .collect();
+        let tabs: Vec<Value> = ids
+            .iter()
+            .map(|(id, ..)| {
+                json!({ "id": id, "name": id, "root": {
+                    "id": format!("p-{id}"), "type": "block", "content": { "terminal": format!("t-{id}") }
+                } })
+            })
+            .collect();
+        let terminals = ids
+            .iter()
+            .map(|(id, kind, _)| {
+                let status = if *kind == "idle" {
+                    json!({ "app": "claude", "state": "idle" })
+                } else {
+                    json!({ "app": "claude", "state": "blocked", "kind": kind })
+                };
+                json!({ "address": format!("t-{id}"), "status": status, "state": "live", "cwd": "/tmp/demo" })
+            })
+            .collect();
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp/demo", "tabs": tabs }] }),
+            terminals,
+        );
+        core_client.refresh_all().await.unwrap();
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
+        let now = now_ms();
+        let old = now - 2 * 86_400_000;
+        for (id, _, shelf) in &ids {
+            let mut r = seed_row(id, old);
+            r.shelf_state = (*shelf).into();
+            match *shelf {
+                "settled" => {
+                    r.settled_at = Some(old);
+                    r.settled_reason = Some("manual".into());
+                }
+                "snoozed" => {
+                    r.snoozed_at = Some(old);
+                    r.snoozed_until = Some(now + 86_400_000);
+                }
+                _ => {}
+            }
+            store
+                .upsert_session(&SessionAggregate::from_persisted_row(r))
+                .unwrap();
+        }
+
+        evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
+
+        for (id, kind, shelf) in &ids {
+            let session = store.get_session(id).unwrap().unwrap().0;
+            let idle = *kind == "idle";
+            if *shelf == "active" {
+                assert_eq!(session.is_settled(), idle, "{id} auto-settle");
+            } else {
+                assert_eq!(session.is_dormant(), idle, "{id} auto-unload");
+                assert_eq!(
+                    mock.state
+                        .lock()
+                        .unwrap()
+                        .terminals
+                        .contains_key(&format!("t-{id}")),
+                    !idle,
+                    "{id} terminal"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn auto_settle_defers_unload_until_idle_child_finishes() {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::open_in_memory().unwrap());
@@ -3005,6 +3088,43 @@ mod tests {
             }
             let again = fx.cleanup().await;
             assert_eq!(again["counts"]["removed"], json!(0), "{action}: {again}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_keeps_a_thread_that_waits_for_a_plan_review() {
+        for kind in ["plan", "question"] {
+            let fx = shared_worktree_fixture(
+                [Some(3), Some(3)],
+                json!({
+                    "worktreeCleanup": after_one_day("never"),
+                    "settledThreadCleanupAction": "delete_thread"
+                }),
+            )
+            .await;
+            {
+                let mut st = fx.mock.state.lock().unwrap();
+                st.doc["spaces"][0]["tabs"][0]["root"]["content"] = json!({ "terminal": "t-ask" });
+                st.terminals.insert(
+                    "t-ask".into(),
+                    json!({
+                        "address": "t-ask",
+                        "status": { "app": "claude", "state": "blocked", "kind": kind },
+                        "state": "live",
+                        "cwd": fx.worktree.to_string_lossy()
+                    }),
+                );
+            }
+            fx.core_client.refresh_all().await.unwrap();
+
+            fx.cleanup().await;
+            assert!(fx.has("tb-a"), "{kind}");
+            assert!(fx.worktree.exists(), "{kind}");
+            assert_eq!(
+                fx.mock.state.lock().unwrap().terminals["t-ask"]["state"],
+                "live",
+                "{kind}"
+            );
         }
     }
 
