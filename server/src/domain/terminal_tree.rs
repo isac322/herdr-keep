@@ -438,7 +438,8 @@ impl LiveTerminalForest {
         self.children_by_tab.clear();
         self.tab_by_terminal.clear();
         self.detached_from_tab.clear();
-        self.live_epoch = self.live_epoch.saturating_add(1);
+        // Clients compare epochs across daemon restarts, so the count starts from the clock.
+        self.live_epoch = self.live_epoch.saturating_add(1).max(now_ms.max(0) as u64);
 
         let mut live_tab_space: HashMap<String, (String, String)> = HashMap::new();
         for sp in &snap.spaces {
@@ -1185,6 +1186,22 @@ mod tests {
             forest.project_session(&agg, None, 500).working_since,
             Some(400)
         );
+    }
+
+    #[test]
+    fn live_epoch_keeps_rising_across_a_daemon_restart() {
+        let epoch_after = |forest: &mut LiveTerminalForest, now_ms| {
+            let empty = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+            forest.rebuild(&mk_snap(), &empty.0, &empty.1, &empty.2, now_ms);
+            forest.live_runtime_for_tab("tb1").live_epoch
+        };
+        let mut before = LiveTerminalForest::default();
+        let first = epoch_after(&mut before, 1_800_000_000_000);
+        // The clock can stand still or step back while the daemon runs.
+        let second = epoch_after(&mut before, 1_799_999_999_000);
+        assert!(second > first);
+        let mut restarted = LiveTerminalForest::default();
+        assert!(epoch_after(&mut restarted, 1_800_000_001_000) > second);
     }
 
     #[test]
