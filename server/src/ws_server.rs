@@ -48,6 +48,17 @@ impl Drop for SlotGuard {
     }
 }
 
+/// Waits until the local Core's id is no longer the `welcomed` one. A peer and an app name this
+/// machine by the id of their welcome, so their connection ends then: the next welcome has the new id.
+async fn local_core_replaced(rx: &mut Option<watch::Receiver<String>>, welcomed: &str) {
+    if let Some(rx) = rx
+        && rx.wait_for(|id| id != welcomed).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 fn register_slot_if_requested(
     slots: &SlotRegistry,
     replace_slot: bool,
@@ -1541,6 +1552,8 @@ async fn handle_tcp_ndjson_conn(
             is_local_socket: false,
         },
     );
+    let mut local_cid_rx =
+        (client_kind == "herdr-app" && subscribe_events).then(|| hub.subscribe_local_core_id());
     let read_close_reason;
     loop {
         if *shutdown_rx.borrow() {
@@ -1569,6 +1582,10 @@ async fn handle_tcp_ndjson_conn(
                         evict_rx = None;
                     }
                 }
+            }
+            _ = local_core_replaced(&mut local_cid_rx, &local_cid) => {
+                read_close_reason = "local_core_replaced";
+                break;
             }
             sd_res = shutdown_rx.changed() => {
                 match sd_res {
@@ -2088,6 +2105,8 @@ async fn handle_ws_conn(
             is_local_socket: false,
         },
     );
+    let mut local_cid_rx =
+        (client_kind == "herdr-app" && subscribe_events).then(|| hub.subscribe_local_core_id());
     loop {
         if *shutdown_rx.borrow() || evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
@@ -2108,6 +2127,7 @@ async fn handle_ws_conn(
                     }
                 }
             }
+            _ = local_core_replaced(&mut local_cid_rx, &local_cid) => break,
             sd_res = shutdown_rx.changed() => {
                 match sd_res {
                     Ok(()) if *shutdown_rx.borrow() => break,
@@ -2375,9 +2395,6 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
     });
 
     let mut local_cid_rx = (client_kind == "peer").then(|| hub.subscribe_local_core_id());
-    let cid_changed_at_start = local_cid_rx
-        .as_ref()
-        .is_some_and(|rx| *rx.borrow() != local_cid);
 
     let mut dispatcher = ConnRequestDispatcher::new(
         Arc::clone(&hub),
@@ -2391,7 +2408,7 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         },
     );
     loop {
-        if *writer_shutdown_rx.borrow() || cid_changed_at_start {
+        if *writer_shutdown_rx.borrow() {
             break;
         }
         tokio::select! {
@@ -2403,20 +2420,7 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                     Err(_) => break,
                 }
             }
-            cid_res = async {
-                match local_cid_rx.as_mut() {
-                    Some(rx) => rx.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match cid_res {
-                    Ok(()) if *local_cid_rx.as_ref().unwrap().borrow() != local_cid => break,
-                    Ok(()) => {}
-                    Err(_) => {
-                        local_cid_rx = None;
-                    }
-                }
-            }
+            _ = local_core_replaced(&mut local_cid_rx, &local_cid) => break,
             res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
                 match res {
                     Ok(Some(line)) => {
@@ -2629,6 +2633,124 @@ mod tests {
 
         let _ = ws.close(None).await;
         let _ = srv.await;
+    }
+
+    /// Over TCP and WebSocket: a Core with another id ends the connections that receive events, so
+    /// that the app reads everything again. A Core that comes back with its id ends none.
+    #[tokio::test]
+    async fn app_event_connections_end_when_the_local_core_is_replaced() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hub_srv = Arc::clone(&hub);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (h, s) = (Arc::clone(&hub_srv), Arc::clone(&slots));
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 1];
+                    stream.peek(&mut peek).await.unwrap();
+                    if peek[0] == b'{' {
+                        handle_tcp_ndjson_conn(h, stream, "tok".into(), s).await;
+                    } else {
+                        handle_ws_conn(h, stream, "tok".into(), s).await;
+                    }
+                });
+            }
+        });
+        let hello = |kind: &str, events: bool| {
+            json!({
+                "type": "hello", "id": "h", "token": "tok",
+                "client": { "name": "t", "kind": kind, "version": "0.2.0", "schema_version": 3, "subscribe_events": events }
+            })
+            .to_string()
+        };
+        let describe =
+            json!({ "type": "req", "id": "q", "method": "protocol.describe", "params": {} })
+                .to_string();
+        let limit = std::time::Duration::from_secs(3);
+
+        let connect_tcp = |hello: String| async move {
+            let (r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
+            w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+            let mut r = BufReader::new(r);
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            (r, w, serde_json::from_str::<Value>(&line).unwrap())
+        };
+        let connect_ws = |hello: String| async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .unwrap();
+            ws.send(Message::Text(hello.into())).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            ws
+        };
+        let (mut r, mut w, _) = connect_tcp(hello("herdr-app", true)).await;
+        let (mut rpc_r, mut rpc_w, _) = connect_tcp(hello("herdr-mod-rpc", false)).await;
+        let mut ws = connect_ws(hello("herdr-app", true)).await;
+
+        let same = hub.local_core_id().await;
+        hub.set_local_core_id_for_test(same).await;
+        w.write_all(format!("{describe}\n").as_bytes())
+            .await
+            .unwrap();
+        ws.send(Message::Text(describe.clone().into()))
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(limit, r.read_line(&mut line))
+            .await
+            .expect("tcp reply")
+            .unwrap();
+        assert!(line.contains("\"id\":\"q\""), "{line}");
+        let reply = tokio::time::timeout(limit, ws.next())
+            .await
+            .expect("ws reply")
+            .unwrap()
+            .unwrap();
+        assert!(reply.to_text().unwrap().contains("\"id\":\"q\""));
+
+        hub.set_local_core_id_for_test("core-new".into()).await;
+        line.clear();
+        let n = tokio::time::timeout(limit, r.read_line(&mut line))
+            .await
+            .expect("the TCP connection should end")
+            .unwrap();
+        assert_eq!(n, 0, "expected EOF, got {line}");
+        let end = tokio::time::timeout(limit, ws.next())
+            .await
+            .expect("the WebSocket connection should end");
+        assert!(
+            !matches!(end, Some(Ok(Message::Text(_)))),
+            "expected the end, got {end:?}"
+        );
+
+        // A connection for requests only holds no state of the old Core.
+        rpc_w
+            .write_all(format!("{describe}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        tokio::time::timeout(limit, rpc_r.read_line(&mut line))
+            .await
+            .expect("rpc reply")
+            .unwrap();
+        assert!(line.contains("\"id\":\"q\""), "{line}");
+
+        // The next connection knows the new id and stays.
+        let (mut r, mut w, welcome) = connect_tcp(hello("herdr-app", true)).await;
+        assert_eq!(welcome["local_core_id"], json!("core-new"));
+        w.write_all(format!("{describe}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        tokio::time::timeout(limit, r.read_line(&mut line))
+            .await
+            .expect("reply after the reconnect")
+            .unwrap();
+        assert!(line.contains("\"id\":\"q\""), "{line}");
     }
 
     #[tokio::test]
