@@ -2633,7 +2633,7 @@ impl Hub {
                             &self.tab_locks,
                             cwd_path,
                             keep_when,
-                            &tab_id,
+                            &[&tab_id],
                             &excluded_terms,
                         )
                         .await;
