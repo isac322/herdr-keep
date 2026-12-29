@@ -2014,7 +2014,7 @@ class TestGitPushHook(unittest.TestCase):
         proc = run_script(UNINSTALL_PY, ["--app-home", str(self.app_home), "--no-restart-daemon"], home_dir=self.home)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(gitconfig.read_text(encoding="utf-8"), original)
-        self.assertFalse(include_file.exists())
+        self.assertFalse(include_file.parent.exists(), "uninstall leaves no hook file behind")
 
     def test_legacy_global_include_is_removed_exactly(self):
         gitconfig = self.home / ".gitconfig"
@@ -2107,6 +2107,25 @@ class TestGitPushHook(unittest.TestCase):
         self.inst.merge_programs(off_home, REPO_ROOT, {}, git_hooks=False)
         codex = json.loads((off_home / "programs.json").read_text(encoding="utf-8"))["programs"]["codex"]
         self.assertNotIn("run", codex, "hooks off: Herdr's own Codex launch is left as is")
+
+    def test_omp_loads_the_hook_extension_only_when_hooks_are_on(self):
+        def omp_entry(app_home: Path, git_hooks: bool) -> dict:
+            self.inst.merge_programs(app_home, REPO_ROOT, {}, git_hooks=git_hooks)
+            return json.loads((app_home / "programs.json").read_text(encoding="utf-8"))["programs"]["omp"]
+
+        # Herdr starts omp on other machines with this entry too, whose home folder may differ.
+        under_home = Path.home() / ".config" / "herdr-app"
+        self.assertEqual(self.inst.omp_git_hook_args(under_home), ["-e", "~/.config/herdr-app/git/herdr-keep-omp.ts"])
+        outside = self.root / "outside home"
+        self.assertEqual(omp_entry(outside, True)["run"], ["omp", "-e", str(outside / "git" / "herdr-keep-omp.ts")])
+        self.assertNotIn("run", omp_entry(self.root / "off", False), "hooks off: Herdr's own omp launch is left as is")
+
+        ledger: dict = {}
+        extension = self.app_home / "git" / "herdr-keep-omp.ts"
+        self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger)
+        self.assertTrue(extension.is_file())
+        self.inst.uninstall_git_hook(self.app_home, ledger)
+        self.assertFalse(extension.exists())
 
     def test_failed_legacy_include_removal_keeps_the_record_for_a_retry(self):
         gitconfig = self.home / ".gitconfig"

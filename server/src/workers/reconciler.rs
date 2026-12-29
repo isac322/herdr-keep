@@ -3823,11 +3823,12 @@ pub fn build_resume_command(snapshot: &SessionSnapshot, app_home: &Path) -> Vec<
         }
         "omp" => {
             let bin = crate::domain::agents::resolve_agent_executable_or_bin("omp");
-            Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
-                vec![bin, format!("--resume={}", sfile)]
-            } else {
-                vec![bin]
-            })
+            let mut v = vec![bin];
+            v.extend(crate::workers::pending_prs::omp_git_hook_args(app_home));
+            if snapshot.transcript_file_exists && !sfile.is_empty() {
+                v.push(format!("--resume={}", sfile));
+            }
+            Some(v)
         }
         "omo" => {
             let bin = crate::domain::agents::resolve_agent_executable_or_bin("omo");
@@ -6870,6 +6871,36 @@ mod tests {
             );
         }
         drop(mock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omp_resume_loads_the_hook_extension_only_when_installed() {
+        let app_home = tempfile::TempDir::new().unwrap();
+        let mut snap = SessionSnapshot {
+            agent: "omp".into(),
+            cwd: "/tmp".into(),
+            transcript_file: "/s/a.jsonl".into(),
+            transcript_file_exists: true,
+            ..Default::default()
+        };
+        let agent_args = |snap: &SessionSnapshot| {
+            let argv = build_resume_command(snap, app_home.path());
+            let bin = argv
+                .iter()
+                .rposition(|a| a == "omp" || a.ends_with("/omp"))
+                .expect("omp is launched");
+            argv[bin + 1..].to_vec()
+        };
+        assert_eq!(agent_args(&snap), ["--resume=/s/a.jsonl"]);
+
+        let extension = app_home.path().join("git/herdr-keep-omp.ts");
+        std::fs::create_dir(app_home.path().join("git")).unwrap();
+        std::fs::write(&extension, "").unwrap();
+        let extension = extension.to_str().unwrap();
+        assert_eq!(agent_args(&snap), ["-e", extension, "--resume=/s/a.jsonl"]);
+        snap.transcript_file_exists = false;
+        assert_eq!(agent_args(&snap), ["-e", extension]);
     }
 
     #[test]

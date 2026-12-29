@@ -1099,6 +1099,12 @@ pub fn materialize_agent_on_target(
     match manifest.target_agent.as_str() {
         "omp" => {
             let omp_bin = crate::domain::agents::resolve_agent_executable_or_bin("omp");
+            let resume_argv = |file: &str| {
+                let mut v = vec![omp_bin.clone()];
+                v.extend(crate::workers::pending_prs::omp_git_hook_args(app_home));
+                v.push(format!("--resume={}", file));
+                Some(v)
+            };
             let staged_tar = tmp.path().join("omp/session.tar");
             if staged_tar.is_file() {
                 let mut cmd = Command::new(&omp_bin);
@@ -1123,10 +1129,7 @@ pub fn materialize_agent_on_target(
                             used_fallback: false,
                             fallback_reason: None,
                             handoff_md_path: None,
-                            launch_argv: wrap_unix_win(
-                                &dest_cwd_str,
-                                Some(vec![omp_bin.clone(), format!("--resume={}", unpacked)]),
-                            ),
+                            launch_argv: wrap_unix_win(&dest_cwd_str, resume_argv(&unpacked)),
                         });
                     }
                 }
@@ -1155,10 +1158,7 @@ pub fn materialize_agent_on_target(
                     used_fallback: false,
                     fallback_reason: None,
                     handoff_md_path: None,
-                    launch_argv: wrap_unix_win(
-                        &dest_cwd_str,
-                        Some(vec![omp_bin, format!("--resume={}", df_str)]),
-                    ),
+                    launch_argv: wrap_unix_win(&dest_cwd_str, resume_argv(&df_str)),
                 });
             }
         }
@@ -1415,6 +1415,14 @@ fn build_fallback_launch_argv(
             v.extend(crate::workers::pending_prs::codex_git_hook_args(app_home));
             v.push("-C".into());
             v.push(dest_cwd.to_string());
+            v.push(short_ptr);
+            Some(v)
+        }
+        "omp" => {
+            let mut v = vec![crate::domain::agents::resolve_agent_executable_or_bin(
+                "omp",
+            )];
+            v.extend(crate::workers::pending_prs::omp_git_hook_args(app_home));
             v.push(short_ptr);
             Some(v)
         }

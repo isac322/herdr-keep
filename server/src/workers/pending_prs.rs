@@ -8,7 +8,7 @@
 //!   watches those files, and [`pick_push_tab`] ties each push to the tab whose terminal ran the push command,
 //!   else the tab working in the worktree whose `HEAD` is the pushed commit, else the one busy tab in that
 //!   repository.
-//! - **Pre-push hook (Claude Code and Codex started from Herdr or by Keep).** Their shell tools get
+//! - **Pre-push hook (Claude Code, Codex and omp started from Herdr or by Keep).** Their shell tools get
 //!   `GIT_CONFIG_*` variables that include `<app-home>/git/herdr-keep.gitconfig`, a `pre-push` hook
 //!   (`herdr-keepd git-hook pre-push`) that stamps the branch onto the calling terminal (`HC_TERMINAL_ID`) as a
 //!   `keep.push.*` label. This names the tab exactly, even for a worktree no tab is in. A push the hook claimed
@@ -811,6 +811,19 @@ pub fn codex_git_hook_args(app_home: &std::path::Path) -> Vec<String> {
         format!("{prefix}KEY_0=\"include.path\""),
         "-c".into(),
         format!("{prefix}VALUE_0={path}"),
+    ]
+}
+
+/// `-e` argument that loads the installed omp extension, which gives omp's shell tools the same include. Empty
+/// when the extension is not installed, and on Windows, like [`codex_git_hook_args`].
+pub fn omp_git_hook_args(app_home: &std::path::Path) -> Vec<String> {
+    let extension = app_home.join("git").join("herdr-keep-omp.ts");
+    if cfg!(windows) || !extension.is_file() {
+        return Vec::new();
+    }
+    vec![
+        "-e".into(),
+        crate::domain::path::clean_display_path(&extension),
     ]
 }
 

@@ -114,7 +114,7 @@ nix run github:isac322/herdr-keep#install-client -- --use-path-daemon --reset-la
 - `--skip-daemon-schema-check`: Skip daemon client-schema compatibility range verification
 - `--gemini-hooks {auto,on,off}`: Install `~/.gemini/config/hooks.json` integration (`auto` enables only for default `app-home` when Gemini/agy is detected)
 - `--agent-hooks {auto,on,off}`: Install hooks in the Copilot, Grok, Gemini CLI and Cursor configs under your home folder (`auto` covers only the CLIs it finds, and only for the default `app-home`; `on` covers all four; `off` removes them)
-- `--git-hooks {on,off}`: Manage the `pre-push` hook (`<app-home>/git/herdr-keep.gitconfig`) and Codex override (`on` by default; `off` removes both)
+- `--git-hooks {on,off}`: Manage the `pre-push` hook (`<app-home>/git/herdr-keep.gitconfig`), the Codex override, and the omp extension (`<app-home>/git/herdr-keep-omp.ts`) that load it (`on` by default; `off` removes all three)
 - `--daemon-only`: Install/configure only `herdr-keepd` and agent hooks (for headless `herdr-core` servers)
 - `--start-daemon`: Start/restart `herdr-keepd serve --daemon`
 - `--no-restart-daemon`: Do not auto-restart an already-running daemon after installing (for `launchd`/`systemd`-managed daemons)
