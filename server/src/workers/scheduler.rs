@@ -657,6 +657,14 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
     remove_worktree_dir(&main_repo, &top_path).await
 }
 
+/// Whether the tab's own terminal is busy or has live children, wherever those run.
+fn is_tab_active(snap: &CoreSnapshot, tab_id: &str) -> bool {
+    snap.panes
+        .iter()
+        .any(|p| p.tab == tab_id && is_pane_busy(p, &snap.terminals))
+        || has_live_descendants_in_snapshot(snap, tab_id)
+}
+
 async fn verify_worktree_unused_now(
     store: &Store,
     core_client: &CoreClient,
@@ -676,7 +684,10 @@ async fn verify_worktree_unused_now(
         return Err("store-error");
     };
     let wt_canon = canonical_worktree_key(top_path);
+    // Being excluded only means "does not count as another user": a tab still in the layout can start
+    // working at any time before the removal is final.
     if tab_locks.is_worktree_leased(&wt_canon)
+        || excluded_tab_ids.iter().any(|id| is_tab_active(&snap, id))
         || is_worktree_in_use_by_other(
             top_path,
             excluded_tab_ids,
@@ -1349,14 +1360,9 @@ pub async fn run_storage_cleanup(
                 continue;
             };
             let settled_again = cur_meta.settled_at() != due.settled_at;
-            let busy = live
-                .panes
-                .iter()
-                .any(|p| p.tab == due.id && is_pane_busy(p, &live.terminals));
             if !(cur_meta.is_settled() || cur_meta.is_archived())
                 || settled_again
-                || busy
-                || has_live_descendants_in_snapshot(&live, &due.id)
+                || is_tab_active(&live, &due.id)
             {
                 kept += 1;
                 continue;
