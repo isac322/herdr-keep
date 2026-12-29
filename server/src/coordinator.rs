@@ -1,3 +1,4 @@
+use crate::core_client::{CoreClient, CoreSnapshot};
 use crate::domain::DomainError;
 use crate::domain::session::{
     DEFAULT_WORKING_HYSTERESIS_MS, SessionAggregate, SessionEffect, SessionEvent, SnoozeWakePolicy,
@@ -7,17 +8,15 @@ use crate::domain::settings::normalize_child_await_mode;
 use crate::domain::terminal_tree::LiveTerminalForest;
 use crate::protocol::EventBus;
 use crate::protocol::domain::{DomainEvent, SessionView, TrackedPr};
-#[cfg(test)]
-use crate::store::CachedTables;
 use crate::store::{
-    DocRevision, MutationPolicy, PublishTicket, Store, StoreError, StoreMutationError, now_ms,
+    CachedTables, DocRevision, MutationPolicy, PublishTicket, Store, StoreError,
+    StoreMutationError, now_ms,
 };
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use serde_json::{Map, Value};
-#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, RwLockWriteGuard};
 
 #[derive(Clone, Debug)]
 pub struct AppliedSession {
@@ -28,11 +27,31 @@ pub struct AppliedSession {
     pub effects: Vec<SessionEffect>,
 }
 
+/// The live forest, locked, right after a rebuild from `core` and `tables`.
+pub struct LiveForest<'a> {
+    pub forest: RwLockWriteGuard<'a, LiveTerminalForest>,
+    pub core: Arc<CoreSnapshot>,
+    pub tables: Arc<CachedTables>,
+    now_ms: i64,
+}
+
+impl LiveForest<'_> {
+    pub fn views(&self) -> BTreeMap<String, SessionView> {
+        self.forest.build_all_views(
+            &self.tables.sessions,
+            Some(&self.tables.tracked_prs),
+            self.now_ms,
+        )
+    }
+}
+
 /// Single authoritative coordinator serializing all persisted + runtime `Session` mutations.
 ///
 /// Strict unidirectional lock DAG:
 /// `TabLockRegistry` (lexicographic if multiple) -> `Store` (synchronous SQLite TX) -> `LiveTerminalForest::read()`.
-/// `Store` and `LiveTerminalForest` locks are never held simultaneously and never held across `.await` I/O.
+/// `rebuild_live_forest` holds `LiveTerminalForest::write()` while it reads the Core snapshot and the cached
+/// tables, so nothing may wait for the forest while it holds either of those locks. No lock is held across
+/// `.await` I/O.
 #[derive(Clone)]
 pub struct SessionCoordinator {
     core_id: String,
@@ -129,6 +148,32 @@ impl SessionCoordinator {
             )));
         }
         Ok(())
+    }
+
+    /// Rebuilds the forest from the Core state and tables as they are now. Every rebuild goes
+    /// through here: a view with a higher `live_epoch` counts as newer, so the inputs have to be
+    /// read under the lock that numbers the epoch, not passed in by a caller that read them earlier.
+    pub async fn rebuild_live_forest(
+        &self,
+        core_client: &CoreClient,
+    ) -> Result<LiveForest<'_>, StoreError> {
+        let mut forest = self.forest.write().await;
+        let core = core_client.snapshot().await;
+        let tables = self.store.cached_tables_for_snapshot()?;
+        let now_ms = now_ms();
+        forest.rebuild(
+            &core,
+            &tables.sessions,
+            &tables.projects,
+            &tables.git_cache,
+            now_ms,
+        );
+        Ok(LiveForest {
+            forest,
+            core,
+            tables,
+            now_ms,
+        })
     }
 
     pub async fn project_session(
@@ -231,6 +276,26 @@ impl SessionCoordinator {
             Option<&SessionAggregate>,
         ) -> Result<(Option<SessionAggregate>, SessionEvent), DomainError>,
     {
+        self.apply_locked_with(guard, tab_id, policy, ctx, build_event, |_, _| Ok(()))
+            .await
+    }
+
+    /// [`Self::apply_locked`], plus `after`: see [`Store::transition_session_with`].
+    pub async fn apply_locked_with<F, G>(
+        &self,
+        guard: &TabLockGuard,
+        tab_id: &str,
+        policy: MutationPolicy,
+        ctx: &TransitionCtx,
+        build_event: F,
+        after: G,
+    ) -> Result<AppliedSession, StoreMutationError>
+    where
+        F: FnOnce(
+            Option<&SessionAggregate>,
+        ) -> Result<(Option<SessionAggregate>, SessionEvent), DomainError>,
+        G: FnOnce(&rusqlite::Transaction<'_>, &SessionAggregate) -> Result<(), StoreError>,
+    {
         Self::verify_guard(guard, tab_id)?;
         let mut collected_effects = Vec::new();
         let mut did_change = false;
@@ -252,7 +317,7 @@ impl SessionCoordinator {
                 collected_effects = outcome.effects;
                 Ok((outcome.next, outcome.changed || is_new))
             },
-            |_, _| Ok(()),
+            after,
         )?;
 
         let mut ticket_opt = ev_opt.map(|(ev, mut ticket)| {

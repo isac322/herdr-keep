@@ -1,5 +1,5 @@
 use crate::coordinator::SessionCoordinator;
-use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal, CoreUpdate};
+use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreUpdate};
 use crate::domain::path::{
     canonical_existing_path_for_compare, canonical_folder_key, canonical_worktree_key,
     is_managed_worktree_folder, normalize_folder,
@@ -11,9 +11,11 @@ pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
     resolve_project_cleanup_rule, rule_is_active,
 };
-use crate::domain::terminal_tree::{descendant_tabs_in_snapshot, has_live_descendants_in_snapshot};
+use crate::domain::terminal_tree::{
+    LiveTerminalForest, descendant_tabs_in_snapshot, has_live_descendants_in_snapshot,
+};
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, SessionView};
-use crate::store::{MutationPolicy, Store, WorktreeQuarantineRow, now_ms};
+use crate::store::{CachedTables, MutationPolicy, Store, WorktreeQuarantineRow, now_ms};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
@@ -24,7 +26,7 @@ use crate::workers::pending_prs::{
 };
 use crate::workers::reconciler::{
     CompoundResumeSpec, ORPHAN_CLEANUP_BATCH_LIMIT, OrphanFlushOutcome, ReconcileState,
-    delete_local_session_locked, flush_deferred_orphan_cleanups_batch, normalize_pane_status,
+    delete_local_session_locked, flush_deferred_orphan_cleanups_batch, is_pane_busy,
     reconcile_local_with_coordinator, resume_local_session_locked,
     session_views_equal_ignoring_epoch, unload_local_session_locked,
 };
@@ -46,7 +48,7 @@ pub struct ClosedWorktreeCandidate {
 pub struct DeadlineEvalCtx {
     pub snap: Arc<CoreSnapshot>,
     pub settings: Map<String, Value>,
-    pub sessions: BTreeMap<String, SessionAggregate>,
+    pub tables: Arc<CachedTables>,
     pub evaluated_at_ms: i64,
 }
 
@@ -105,15 +107,6 @@ pub(crate) fn resolve_session_workspace_root(
         return g.root.clone();
     }
     thread_cwd.to_string()
-}
-
-fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> bool {
-    let t = pane.terminal.as_ref().and_then(|a| terminals.get(a));
-    let s = normalize_pane_status(Some(pane), t);
-    matches!(
-        s.as_str(),
-        "working" | "pending_approval" | "awaiting_input"
-    )
 }
 
 /// A push not judged this long after it was read (core away, git failing) is dropped rather than credited to
@@ -1561,6 +1554,14 @@ async fn evaluate_deadlines_inner(
     let store = coordinator.store();
     let tab_locks = coordinator.tab_locks();
     let forest = coordinator.forest();
+    let runtimes_in = |forest: &LiveTerminalForest, snap: &CoreSnapshot| {
+        snap.spaces
+            .iter()
+            .filter(|sp| sp.machine.is_none())
+            .flat_map(|sp| sp.tabs.iter())
+            .map(|tab| (tab.id.clone(), forest.live_runtime_for_tab(&tab.id)))
+            .collect::<HashMap<_, _>>()
+    };
     let span = tracing::info_span!(
         "worker.scheduler.evaluate_deadlines",
         woken = tracing::field::Empty,
@@ -1572,20 +1573,34 @@ async fn evaluate_deadlines_inner(
         let mut woken_count = 0_i64;
         let mut unloaded_count = 0_i64;
         let now = now_ms();
-        let needs_forest_rebuild = shared_ctx.is_none();
-        let (settings, snap, sessions, shared_evaluated_at) = match shared_ctx {
-            Some(ctx) => (
-                ctx.settings,
-                ctx.snap,
-                ctx.sessions,
-                reconcile_evaluated_at_ms.or(Some(ctx.evaluated_at_ms)),
-            ),
-            None => (
-                store.get_settings_map().unwrap_or_default(),
-                core_client.snapshot().await,
-                store.list_sessions().unwrap_or_default(),
-                reconcile_evaluated_at_ms,
-            ),
+        let (settings, snap, tables, runtimes, shared_evaluated_at) = match shared_ctx {
+            Some(ctx) => {
+                let runtimes = runtimes_in(&*forest.read().await, &ctx.snap);
+                (
+                    ctx.settings,
+                    ctx.snap,
+                    ctx.tables,
+                    runtimes,
+                    reconcile_evaluated_at_ms.or(Some(ctx.evaluated_at_ms)),
+                )
+            }
+            None => {
+                let live = match coordinator.rebuild_live_forest(core_client).await {
+                    Ok(live) => live,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read sessions; skipping deadlines");
+                        return None;
+                    }
+                };
+                let runtimes = runtimes_in(&live.forest, &live.core);
+                (
+                    store.get_settings_map().unwrap_or_default(),
+                    live.core,
+                    live.tables,
+                    runtimes,
+                    reconcile_evaluated_at_ms,
+                )
+            }
         };
         let pending_prs = if pending_prs_needed(&settings) {
             summarize_pending(&store.list_pending_prs().unwrap_or_default(), now)
@@ -1636,33 +1651,12 @@ async fn evaluate_deadlines_inner(
             }
         };
 
-        let runtimes = if needs_forest_rebuild {
-            let projects = store.list_projects().unwrap_or_default();
-            let git_cache = store.list_git_cache().unwrap_or_default();
-            let mut f = forest.write().await;
-            f.rebuild(&snap, &sessions, &projects, &git_cache, now);
-            snap.spaces
-                .iter()
-                .filter(|sp| sp.machine.is_none())
-                .flat_map(|sp| sp.tabs.iter())
-                .map(|tab| (tab.id.clone(), f.live_runtime_for_tab(&tab.id)))
-                .collect::<std::collections::HashMap<_, _>>()
-        } else {
-            let f = forest.read().await;
-            snap.spaces
-                .iter()
-                .filter(|sp| sp.machine.is_none())
-                .flat_map(|sp| sp.tabs.iter())
-                .map(|tab| (tab.id.clone(), f.live_runtime_for_tab(&tab.id)))
-                .collect::<std::collections::HashMap<_, _>>()
-        };
-
         for sp in &snap.spaces {
             if sp.machine.is_some() {
                 continue;
             }
             for tab in &sp.tabs {
-                let Some(m) = sessions.get(&tab.id).cloned() else {
+                let Some(m) = tables.sessions.get(&tab.id).cloned() else {
                     continue;
                 };
                 let rt = runtimes.get(&tab.id).cloned().unwrap_or_default();
@@ -1875,20 +1869,11 @@ async fn evaluate_deadlines_inner(
         }
 
         if woken_count > 0 || unloaded_count > 0 || store.write_epoch() != start_write_epoch {
-            let fresh_snap = core_client.snapshot().await;
-            let fresh_now = now_ms();
-            if let Ok(tables) = store.cached_tables_for_snapshot() {
-                let next_live_views = {
-                    let mut f = forest.write().await;
-                    f.rebuild(
-                        &fresh_snap,
-                        &tables.sessions,
-                        &tables.projects,
-                        &tables.git_cache,
-                        fresh_now,
-                    );
-                    f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), fresh_now)
-                };
+            let next_live_views = coordinator
+                .rebuild_live_forest(core_client)
+                .await
+                .map(|live| live.views());
+            if let Ok(next_live_views) = next_live_views {
                 let is_stale_rev = |tid: &str, rev: i64| {
                     store
                         .cached_tables_for_snapshot()
@@ -2615,6 +2600,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evaluate_deadlines_keeps_busy_threads_even_beside_a_failed_pane() {
+        for beside_failed in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            store
+                .update_settings_patch(&Map::from_iter([
+                    ("unloadSettledWhenIdle".into(), json!(true)),
+                    ("unloadSnoozedWhenIdle".into(), json!(true)),
+                    ("unloadGraceSeconds".into(), json!(10)),
+                    ("sidebarAutoSettleAfterDays".into(), json!(1)),
+                ]))
+                .unwrap();
+            let kinds = ["plan", "question", "working", "idle"];
+            let shelves = ["settled", "snoozed", "active"];
+            let ids: Vec<(String, &str, &str)> = kinds
+                .iter()
+                .flat_map(|k| shelves.iter().map(move |s| (format!("{k}-{s}"), *k, *s)))
+                .collect();
+            let tabs: Vec<Value> = ids
+            .iter()
+            .map(|(id, ..)| {
+                let pane = |term: String| json!({ "id": format!("p-{term}"), "type": "block", "content": { "terminal": term } });
+                let mut panes = vec![pane(format!("t-{id}"))];
+                if beside_failed {
+                    panes.push(pane(format!("fail-{id}")));
+                }
+                json!({ "id": id, "name": id, "root": { "id": format!("row-{id}"), "type": "row", "children": panes } })
+            })
+            .collect();
+            let terminals = ids
+            .iter()
+            .flat_map(|(id, kind, _)| {
+                let status = if matches!(*kind, "idle" | "working") {
+                    json!({ "app": "claude", "state": kind })
+                } else {
+                    json!({ "app": "claude", "state": "blocked", "kind": kind })
+                };
+                let term = |address: String, status: Value| json!({ "address": address, "status": status, "state": "live", "cwd": "/tmp/demo" });
+                let mut terms = vec![term(format!("t-{id}"), status)];
+                if beside_failed {
+                    terms.push(term(format!("fail-{id}"), json!({ "app": "claude", "state": "error" })));
+                }
+                terms
+            })
+            .collect();
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                dir.path(),
+                json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp/demo", "tabs": tabs }] }),
+                terminals,
+            );
+            core_client.refresh_all().await.unwrap();
+            let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
+            let now = now_ms();
+            let old = now - 2 * 86_400_000;
+            for (id, _, shelf) in &ids {
+                let mut r = seed_row(id, old);
+                r.shelf_state = (*shelf).into();
+                match *shelf {
+                    "settled" => {
+                        r.settled_at = Some(old);
+                        r.settled_reason = Some("manual".into());
+                    }
+                    "snoozed" => {
+                        r.snoozed_at = Some(old);
+                        r.snoozed_until = Some(now + 86_400_000);
+                    }
+                    _ => {}
+                }
+                store
+                    .upsert_session(&SessionAggregate::from_persisted_row(r))
+                    .unwrap();
+            }
+
+            evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
+
+            for (id, kind, shelf) in &ids {
+                let session = store.get_session(id).unwrap().unwrap().0;
+                let idle = *kind == "idle";
+                if *shelf == "active" {
+                    assert_eq!(
+                        session.is_settled(),
+                        idle,
+                        "{id} auto-settle (beside failed: {beside_failed})"
+                    );
+                } else {
+                    assert_eq!(
+                        session.is_dormant(),
+                        idle,
+                        "{id} auto-unload (beside failed: {beside_failed})"
+                    );
+                    assert_eq!(
+                        mock.state
+                            .lock()
+                            .unwrap()
+                            .terminals
+                            .contains_key(&format!("t-{id}")),
+                        !idle,
+                        "{id} terminal (beside failed: {beside_failed})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn auto_settle_defers_unload_until_idle_child_finishes() {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::open_in_memory().unwrap());
@@ -3005,6 +3095,43 @@ mod tests {
             }
             let again = fx.cleanup().await;
             assert_eq!(again["counts"]["removed"], json!(0), "{action}: {again}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_keeps_a_thread_that_waits_for_a_plan_review() {
+        for kind in ["plan", "question"] {
+            let fx = shared_worktree_fixture(
+                [Some(3), Some(3)],
+                json!({
+                    "worktreeCleanup": after_one_day("never"),
+                    "settledThreadCleanupAction": "delete_thread"
+                }),
+            )
+            .await;
+            {
+                let mut st = fx.mock.state.lock().unwrap();
+                st.doc["spaces"][0]["tabs"][0]["root"]["content"] = json!({ "terminal": "t-ask" });
+                st.terminals.insert(
+                    "t-ask".into(),
+                    json!({
+                        "address": "t-ask",
+                        "status": { "app": "claude", "state": "blocked", "kind": kind },
+                        "state": "live",
+                        "cwd": fx.worktree.to_string_lossy()
+                    }),
+                );
+            }
+            fx.core_client.refresh_all().await.unwrap();
+
+            fx.cleanup().await;
+            assert!(fx.has("tb-a"), "{kind}");
+            assert!(fx.worktree.exists(), "{kind}");
+            assert_eq!(
+                fx.mock.state.lock().unwrap().terminals["t-ask"]["state"],
+                "live",
+                "{kind}"
+            );
         }
     }
 
@@ -4993,7 +5120,7 @@ mod tests {
         core_client.refresh_all().await.unwrap();
 
         let snap = core_client.snapshot().await;
-        let sessions = store.list_sessions().unwrap();
+        let tables = store.cached_tables_for_snapshot().unwrap();
         let settings = store.get_settings_map().unwrap();
         let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(16)));
 
@@ -5004,7 +5131,7 @@ mod tests {
             Some(DeadlineEvalCtx {
                 snap,
                 settings,
-                sessions,
+                tables,
                 evaluated_at_ms: now,
             }),
         )

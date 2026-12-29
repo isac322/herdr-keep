@@ -13,9 +13,9 @@ pub use crate::domain::project::{
     ProjectUpsertSpec, apply_project_upsert, canonical_project_identity,
 };
 use crate::domain::session::{
-    ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, RuntimeTickInput, SessionAggregate,
-    SessionEffect, SessionEvent, apply_event, merge_resume_snapshot, pick_lead_pane_index,
-    sanitize_preview_lines, validate_compound_resume_flags,
+    ActivityKind, ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, RuntimeTickInput,
+    SessionAggregate, SessionEffect, SessionEvent, apply_event, merge_resume_snapshot,
+    pick_lead_pane_index, sanitize_preview_lines, validate_compound_resume_flags,
 };
 #[cfg(test)]
 use crate::domain::terminal_tree::LiveTerminalForest;
@@ -48,6 +48,7 @@ use rand::Rng;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::Instrument;
@@ -204,6 +205,11 @@ pub fn normalize_pane_status(pane: Option<&CorePane>, term: Option<&CoreTerminal
     }
 }
 
+pub(crate) fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> bool {
+    let t = pane.terminal.as_ref().and_then(|a| terminals.get(a));
+    ActivityKind::from_wire(&normalize_pane_status(Some(pane), t)).is_busy_for_archive()
+}
+
 pub fn shell_argv_has_command_flag(argv: &[String]) -> bool {
     let mut i = 1usize;
     while i < argv.len() {
@@ -301,6 +307,8 @@ pub struct TabLiveSummary {
     pub max_turn: i64,
     pub best_agent: Option<String>,
     pub has_working_pane: bool,
+    /// Any pane is busy, even when a more severe (failed) pane decides `activity`.
+    pub has_busy_pane: bool,
 }
 
 pub fn evaluate_tab_live(
@@ -309,13 +317,14 @@ pub fn evaluate_tab_live(
     tab: &CoreTab,
     now: i64,
 ) -> TabLiveSummary {
-    let rank = |s: &str| crate::domain::session::ActivityKind::from_wire(s).severity();
+    let rank = |s: &str| ActivityKind::from_wire(s).severity();
     let mut best = "idle".to_string();
     let mut best_term: Option<&CoreTerminal> = None;
     let mut max_turn: i64 = 0;
     let mut best_agent: Option<String> = None;
     let mut working_since = tab.working_since;
     let mut has_working_pane = false;
+    let mut has_busy_pane = false;
 
     for p in tab_panes {
         let t = p.terminal.as_ref().and_then(|addr| terms.get(addr));
@@ -323,6 +332,7 @@ pub fn evaluate_tab_live(
         if ns == "working" {
             has_working_pane = true;
         }
+        has_busy_pane |= ActivityKind::from_wire(&ns).is_busy_for_archive();
         if rank(&ns) > rank(&best) {
             best = ns;
             best_term = t;
@@ -376,6 +386,7 @@ pub fn evaluate_tab_live(
         max_turn,
         best_agent,
         has_working_pane,
+        has_busy_pane,
     }
 }
 
@@ -1658,7 +1669,6 @@ pub async fn reconcile_local_with_coordinator(
     let core_id = core_id_owned.as_str();
     let store = coordinator.store();
     let tab_locks = coordinator.tab_locks();
-    let forest = coordinator.forest();
     let fallback_bus = coordinator.events().is_none().then(|| EventBus::new(16));
     let events: &EventBus = coordinator
         .events()
@@ -1673,9 +1683,7 @@ pub async fn reconcile_local_with_coordinator(
     );
     async move {
         let now = now_ms();
-        let start_write_epoch = store.write_epoch();
-        let snap = core_client.snapshot().await;
-        if snap.connected && !state.did_startup_reclaim {
+        if !state.did_startup_reclaim && core_client.snapshot().await.connected {
             state.did_startup_reclaim = true;
             let reclaim_tids = store.take_startup_reclaim_terminals();
             for tid in reclaim_tids {
@@ -1684,27 +1692,57 @@ pub async fn reconcile_local_with_coordinator(
         }
 
         let mut aliases_scanned = force_git || now - state.last_project_alias_scan_at >= 15_000;
-        let mut did_local_mutate = false;
         if aliases_scanned {
             state.last_project_alias_scan_at = now;
-            match store.reconcile_project_aliases(core_id, None, Some(events)) {
-                Ok(changed) => {
-                    if changed {
-                        did_local_mutate = true;
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "project path reconciliation failed");
-                }
+            if let Err(error) = store.reconcile_project_aliases(core_id, None, Some(events)) {
+                tracing::warn!(%error, "project path reconciliation failed");
             }
         }
 
         let settings = store.get_settings_map().unwrap_or_default();
-        let mut cur_sessions = store.list_sessions().unwrap_or_default();
-        let mut cur_projects = store.list_projects().unwrap_or_default();
-        let deleted_tabs = store.list_deleted_tabs().unwrap_or_default();
-        let deleted_projects = store.list_deleted_projects().unwrap_or_default();
-        let git_cache = store.list_git_cache().unwrap_or_default();
+        let live = match coordinator.rebuild_live_forest(core_client).await {
+            Ok(live) => live,
+            Err(error) => {
+                tracing::warn!(%error, "could not read sessions; skipping this reconcile");
+                return ReconcileOutcome {
+                    shared_ctx: None,
+                    evaluated_at_ms: now,
+                    shell_cleanup_due_at: None,
+                    missing_prune_due_at: None,
+                    live_claim_due_at: None,
+                    title_settle_due_at: None,
+                    closed_worktree_candidates: Vec::new(),
+                };
+            }
+        };
+        let snap_ready = live.core.connected && live.core.terminals_loaded;
+        let child_signals_by_tab: HashMap<String, ChildTickSignals> = live
+            .core
+            .spaces
+            .iter()
+            .filter(|sp| sp.machine.is_none())
+            .flat_map(|sp| sp.tabs.iter())
+            .map(|t| {
+                let baseline = live
+                    .tables
+                    .sessions
+                    .get(&t.id)
+                    .and_then(|s| s.child_baseline());
+                (
+                    t.id.clone(),
+                    live.forest
+                        .child_signals_for_tab(&t.id, baseline, snap_ready),
+                )
+            })
+            .collect();
+        let snap = live.core;
+        let tables = live.tables;
+        drop(live.forest);
+        let mut cur_sessions = tables.sessions.clone();
+        let mut cur_projects = tables.projects.clone();
+        let deleted_tabs = &tables.deleted_tabs;
+        let deleted_projects = &tables.deleted_projects;
+        let git_cache = &tables.git_cache;
         let mut local_spaces = 0_i64;
         let mut total_tabs = 0_i64;
         let mut sessions_written = 0_i64;
@@ -1742,7 +1780,6 @@ pub async fn reconcile_local_with_coordinator(
                 .is_ok()
             {
                 cur_projects.remove(&pkey);
-                did_local_mutate = true;
             }
         }
 
@@ -1760,24 +1797,6 @@ pub async fn reconcile_local_with_coordinator(
             }
             now - *o.missing_since.get_or_insert(now) < TURN_OBS_ABSENT_GRACE_MS
         });
-
-        let snap_ready = snap.connected && snap.terminals_loaded;
-        let child_signals_by_tab: HashMap<String, ChildTickSignals> = {
-            let mut f = forest.write().await;
-            f.rebuild(&snap, &cur_sessions, &cur_projects, &git_cache, now);
-            snap.spaces
-                .iter()
-                .filter(|sp| sp.machine.is_none())
-                .flat_map(|sp| sp.tabs.iter())
-                .map(|t| {
-                    let baseline = cur_sessions.get(&t.id).and_then(|s| s.child_baseline());
-                    (
-                        t.id.clone(),
-                        f.child_signals_for_tab(&t.id, baseline, snap_ready),
-                    )
-                })
-                .collect()
-        };
 
         let doc_proj = snap
             .raw_doc
@@ -1857,7 +1876,6 @@ pub async fn reconcile_local_with_coordinator(
                         state.last_project_alias_scan_at = now;
                         match store.reconcile_project_aliases(core_id, None, Some(events)) {
                             Ok(true) => {
-                                did_local_mutate = true;
                                 cur_projects = store.list_projects().unwrap_or(cur_projects);
                             }
                             Ok(false) => {}
@@ -1940,7 +1958,6 @@ pub async fn reconcile_local_with_coordinator(
                             ) {
                                 Ok((Some(rec), Some(_))) => {
                                     cur_projects.insert(pkey, rec);
-                                    did_local_mutate = true;
                                 }
                                 Ok(_) | Err(StoreMutationError::Domain(DomainError::ProjectDeleted(_))) => {}
                                 Err(e) => {
@@ -2047,9 +2064,6 @@ pub async fn reconcile_local_with_coordinator(
                         })
                         .await
                     {
-                        if !doc_tids.is_empty() {
-                            did_local_mutate = true;
-                        }
                         for tid_rm in doc_tids {
                             let _ = core_client.rm_terminal(&tid_rm).await;
                         }
@@ -2167,9 +2181,6 @@ pub async fn reconcile_local_with_coordinator(
                 }
 
                 // Re-read final snapshot if label cleanup mutated labels or detected a concurrent change.
-                if mutated_labels {
-                    did_local_mutate = true;
-                }
                 let final_tab_snap = if eff_snap.connected && (mutated_labels || refresh_tab_snap) {
                     Some(core_client.snapshot().await)
                 } else {
@@ -2699,7 +2710,6 @@ pub async fn reconcile_local_with_coordinator(
                             }
                         }
                         cur_sessions.remove(&tid);
-                        did_local_mutate = true;
                         state.first_missing_at_by_tab.remove(&tid);
                         state.last_live_views.remove(&tid);
                     }
@@ -3473,7 +3483,6 @@ pub async fn reconcile_local_with_coordinator(
                                     )
                                     .await
                                 {
-                                    did_local_mutate = true;
                                     state.pending_sid_first_seen_by_tab.remove(&task.tab_id);
                                     if let Some(root_id) = resolved_root_id {
                                         state
@@ -3633,75 +3642,54 @@ pub async fn reconcile_local_with_coordinator(
             }
         }
 
-        let fresh_snap = core_client.snapshot().await;
-        let need_rebuild = did_local_mutate
-            || sessions_written > 0
-            || did_enrich_io
-            || did_git_pr_io
-            || store.write_epoch() != start_write_epoch
-            || (!Arc::ptr_eq(&fresh_snap, &snap) && *fresh_snap != *snap);
-        let (fresh_sessions, fresh_projects, fresh_git_cache) = if need_rebuild {
-            (
-                store.list_sessions().unwrap_or(cur_sessions),
-                store.list_projects().unwrap_or(cur_projects),
-                store.list_git_cache().unwrap_or(git_cache),
-            )
-        } else {
-            (cur_sessions, cur_projects, git_cache)
+        let fresh = match coordinator.rebuild_live_forest(core_client).await {
+            Ok(live) => {
+                let next_live_views = live.views();
+                let (core, tables) = (live.core, live.tables);
+                drop(live.forest);
+                for (tid, next_view) in &next_live_views {
+                    if store
+                        .cached_tables_for_snapshot()
+                        .ok()
+                        .and_then(|t| t.sessions.get(tid).map(|s| s.revision()))
+                        .is_some_and(|r| r > next_view.revision)
+                    {
+                        continue;
+                    }
+                    let changed = !state
+                        .last_live_views
+                        .get(tid)
+                        .is_some_and(|prev| session_views_equal_ignoring_epoch(prev, next_view));
+                    if changed {
+                        coordinator.emit_upserted(None, next_view.clone());
+                    }
+                }
+                for old_tid in state.last_live_views.keys() {
+                    if !next_live_views.contains_key(old_tid) {
+                        coordinator.emit_removed(None, old_tid);
+                    }
+                }
+                state.last_live_views = next_live_views;
+                Some((core, tables))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read sessions; views are not published");
+                None
+            }
         };
-        let fresh_tracked_prs = store.list_tracked_prs_by_tab().unwrap_or_default();
-        let fresh_now = now_ms();
-        let next_live_views = {
-            let mut f = forest.write().await;
-            if need_rebuild {
-                f.rebuild(
-                    &fresh_snap,
-                    &fresh_sessions,
-                    &fresh_projects,
-                    &fresh_git_cache,
-                    fresh_now,
-                );
-            }
-            f.build_all_views(&fresh_sessions, Some(&fresh_tracked_prs), fresh_now)
-        };
-        for (tid, next_view) in &next_live_views {
-            if store
-                .cached_tables_for_snapshot()
-                .ok()
-                .and_then(|t| t.sessions.get(tid).map(|s| s.revision()))
-                .is_some_and(|r| r > next_view.revision)
-            {
-                continue;
-            }
-            let changed = !state
-                .last_live_views
-                .get(tid)
-                .is_some_and(|prev| session_views_equal_ignoring_epoch(prev, next_view));
-            if changed {
-                coordinator.emit_upserted(None, next_view.clone());
-            }
-        }
-        for old_tid in state.last_live_views.keys() {
-            if !next_live_views.contains_key(old_tid) {
-                coordinator.emit_removed(None, old_tid);
-            }
-        }
-        state.last_live_views = next_live_views;
 
         tracing::Span::current().record("spaces", local_spaces);
         tracing::Span::current().record("tabs", total_tabs);
         tracing::Span::current().record("sessions_written", sessions_written);
         tracing::Span::current().record("finished_tabs", finished_tabs.len() as i64);
-        let shared_ctx = if !did_git_pr_io && !did_enrich_io {
-            Some(DeadlineEvalCtx {
-                snap: fresh_snap,
+        let shared_ctx = fresh
+            .filter(|_| !did_git_pr_io && !did_enrich_io)
+            .map(|(snap, tables)| DeadlineEvalCtx {
+                snap,
                 settings,
-                sessions: fresh_sessions,
+                tables,
                 evaluated_at_ms: now,
-            })
-        } else {
-            None
-        };
+            });
         ReconcileOutcome {
             shared_ctx,
             evaluated_at_ms: now,
@@ -4774,17 +4762,8 @@ pub async fn unload_local_session_locked(
         if has_live_children {
             return Ok(None);
         }
-        if !force_allow_active {
-            for p in &term_panes {
-                let t = p.terminal.as_ref().and_then(|a| snap.terminals.get(a));
-                let ns = normalize_pane_status(Some(p), t);
-                if matches!(
-                    ns.as_str(),
-                    "working" | "pending_approval" | "awaiting_input"
-                ) {
-                    return Ok(None);
-                }
-            }
+        if !force_allow_active && term_panes.iter().any(|p| is_pane_busy(p, &snap.terminals)) {
+            return Ok(None);
         }
 
         let pane_meta: Vec<(String, bool)> = term_panes
@@ -5485,7 +5464,7 @@ pub async fn unload_local_session_locked(
                 |opt| {
                     if opt.is_none()
                         && (has_live_children
-                            || (!force_allow_active && live_summary.activity.is_busy_for_archive()))
+                            || (!force_allow_active && live_summary.has_busy_pane))
                     {
                         return Err(DomainError::SessionBusy);
                     }
@@ -5518,6 +5497,7 @@ pub async fn unload_local_session_locked(
                             snapshot: final_snapshot.clone(),
                             force: force_allow_active,
                             live_activity: Some(live_summary.activity.clone()),
+                            has_busy_pane: live_summary.has_busy_pane,
                             has_live_children,
                         },
                     ))
@@ -9718,6 +9698,50 @@ mod tests {
         );
         let (sh_unloaded, _) = store.get_session("tb-sh").unwrap().unwrap();
         assert_eq!(sh_unloaded.snapshot().unwrap().agent, "shell");
+    }
+
+    #[tokio::test]
+    async fn unload_keeps_a_plan_waiting_pane_unless_forced_like_a_question() {
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        for kind in ["plan", "question"] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let _home_guard = crate::workers::sessions::TestHomeGuard::set(dir.path());
+            let cwd = dir.path().to_string_lossy().into_owned();
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let events = EventBus::new(64);
+            let tab_locks = Arc::new(TabLockRegistry::new());
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                dir.path(),
+                json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": cwd, "tabs": [{
+                    "id": "tb1", "name": "ask",
+                    "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } }
+                }] }] }),
+                vec![json!({
+                    "address": "t1",
+                    "program": { "key": "claude", "name": "claude", "shell": false, "agent": true },
+                    "status": { "app": "claude", "state": "blocked", "kind": kind },
+                    "state": "live",
+                    "turn": 1,
+                    "cwd": cwd,
+                })],
+            );
+            core_client.refresh_all().await.unwrap();
+            store
+                .upsert_session(&SessionAggregate::from_persisted_row(seed_row(
+                    "tb1", 1_000,
+                )))
+                .unwrap();
+            let coord = make_coord(&store, &events, &tab_locks);
+            let is_live = || mock.state.lock().unwrap().terminals.contains_key("t1");
+
+            let kept = unload_local_session(&coord, &core_client, "tb1", false).await;
+            assert!(kept.unwrap().is_none(), "{kind}");
+            assert!(is_live(), "{kind}");
+
+            let forced = unload_local_session(&coord, &core_client, "tb1", true).await;
+            assert!(forced.unwrap().is_some(), "{kind}");
+            assert!(!is_live(), "{kind}");
+        }
     }
 
     #[tokio::test]

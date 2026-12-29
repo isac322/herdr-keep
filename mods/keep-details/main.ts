@@ -309,10 +309,12 @@ export default class KeepDetails extends View {
     const sess = lookupSessionView(st.sessions, tab.id);
     const info = resolveSessionView(tab, sp, sess, s, st, tabPanes, termMap, agentMap, c);
     const shownCtx = resolveShownTerminalContext(f, st);
-    const effMachine = shownCtx?.machine ?? sp.machine ?? null;
+    const threadMachine = sp.machine ?? null;
+    const effMachine = shownCtx?.cwd ? shownCtx.machine : threadMachine;
     const effCwd = shownCtx?.cwd || info.cwd;
-    const effBranch = shownCtx?.branch || info.branch;
     const gitInfo = shownCtx?.child ? st.gitCache?.[locKey(shownCtx.machine, shownCtx.cwd)] : info.gitInfo;
+    // The thread's branch says nothing about a checkout on another machine.
+    const effBranch = shownCtx?.branch || (effMachine === threadMachine ? info.branch : gitInfo?.branch);
     const effAgentName = shownCtx?.child?.agent || shownCtx?.term?.program?.name || info.agent.name;
     const snap = info.session?.snapshot;
     const liveTerm = tabPanes.find((p) => p.terminal);
@@ -382,6 +384,8 @@ export default class KeepDetails extends View {
     }
     const effHealth = getMachineHealth(effMachine);
     const knownOffline = Boolean(effMachine && effHealth.known && !effHealth.online);
+    const threadHealth = getMachineHealth(threadMachine);
+    const threadOffline = Boolean(threadMachine && threadHealth.known && !threadHealth.online);
     const livePaneCount = tabPanes.filter((p) => p.terminal).length || tabPanes.length;
     stateRows.push(() =>
       this.kv(
@@ -393,10 +397,10 @@ export default class KeepDetails extends View {
             id: "dt-mem",
             label: info.isUnloaded ? t("common.resume") : t("common.unload"),
             size: "xs",
-            disabled: knownOffline,
+            disabled: threadOffline,
             confirmRequired: !info.isUnloaded,
             onClick: () => {
-              if (knownOffline) return;
+              if (threadOffline) return;
               if (info.isUnloaded) resumeThread(tab.id, snap);
               else unloadThread(tab.id, true);
             },

@@ -349,9 +349,8 @@ export class FolderBrowserController {
     this.commitRememberedPath();
     this._closed = false;
     this._navGen++;
-    this._loader?.cancel();
+    this._loader?.reset();
     this.machine = machine || null;
-    this.error = null;
     this.prevCwd = null;
     this.dirs = [];
     this._allDirs = [];
@@ -437,7 +436,7 @@ export class FolderBrowserController {
       const isSameCwd = Boolean(resolvedTarget && normalizeCachePath(resolvedTarget) === normalizeCachePath(this.cwd));
       const hit = !isSameCwd ? this._getCachedEntry(this.machine, this.showHidden, nextTarget) : null;
       if (hit) {
-        this._loader.cancel();
+        this._loader.reset();
         this._applyResultState(hit.result, prev, { isUnfiltered: true });
         cx?.notify?.();
         const age = Date.now() - hit.fetchedAt;
