@@ -4526,8 +4526,8 @@ async fn emit_remote_session_upserted(
 
 /// Applies a `session.upserted` event of a synced connection. The peer can have built its view
 /// before the state that is cached (a sync answer and the events around it are not ordered), and
-/// `(revision, live_epoch)` tells. The cache must come from this connection's sync: a restarted
-/// peer counts epochs from zero, but a restart also ends the connection.
+/// `(revision, live_epoch)` tells. The cache must come from this connection's sync: an older peer
+/// counts epochs from zero after a restart, but a restart also ends the connection.
 async fn emit_remote_live_view(
     hub: &Hub,
     generation: u64,
@@ -4561,9 +4561,11 @@ async fn emit_remote_live_view(
     emit_remote_session_upserted(hub, generation, core_id, local_alias, seq, view).await;
 }
 
-/// Replaces the peer's cached sessions with the ones a delta read returned, and publishes each
-/// difference as a live (unsequenced) event. Live-only view changes have no persisted event, so
-/// the replayed delta events alone do not carry them to subscribers.
+/// Replaces the peer's cached sessions with the ones a delta read returned, and publishes what
+/// the replayed delta events did not carry to subscribers. Live-only view changes have no persisted
+/// event; each goes out as a live (unsequenced) one. Creating and deleting a session always has one,
+/// so a session that appears or disappears without it leaves the event history: subscribers cannot
+/// order such a change, and get the whole state, as after a full read.
 async fn replace_remote_sessions(
     hub: &Hub,
     generation: u64,
@@ -4585,19 +4587,19 @@ async fn replace_remote_sessions(
     };
     let snap = Arc::make_mut(snap_arc);
     let previous = std::mem::replace(&mut snap.sessions, sessions);
-    for tab_id in previous.keys() {
-        if snap.sessions.contains_key(tab_id) {
-            continue;
+    if !previous.keys().eq(snap.sessions.keys()) {
+        snap.deleted_tabs
+            .retain(|id| !snap.sessions.contains_key(id));
+        for tab_id in previous.into_keys() {
+            if !snap.sessions.contains_key(&tab_id) && !snap.deleted_tabs.contains(&tab_id) {
+                snap.deleted_tabs.push(tab_id);
+            }
         }
-        if !snap.deleted_tabs.contains(tab_id) {
-            snap.deleted_tabs.push(tab_id.clone());
-        }
-        let _ = hub.events.send(DomainEvent::SessionRemoved {
+        let _ = hub.events.send(DomainEvent::StateSnapshot {
             core_id: core_id.to_string(),
-            machine: Some(local_alias.to_string()),
-            seq: None,
-            tab_id: tab_id.clone(),
+            snapshot: Box::new(snap.clone()),
         });
+        return;
     }
     for (tab_id, view) in &snap.sessions {
         if previous
@@ -4606,7 +4608,6 @@ async fn replace_remote_sessions(
         {
             continue;
         }
-        snap.deleted_tabs.retain(|id| id != tab_id);
         let _ = hub.events.send(DomainEvent::SessionUpserted {
             core_id: core_id.to_string(),
             machine: Some(local_alias.to_string()),
@@ -10013,15 +10014,8 @@ cat "reply-$n"
             live_epoch,
             ..peer_session("tb-same", 1, "working")
         };
-        let (hub, published) = run_scripted_peer(&[
-            vec![peer_full_read(
-                5,
-                &[
-                    child("working"),
-                    peer_session("tb-gone", 1, "idle"),
-                    same(1),
-                ],
-            )],
+        let (_hub, published) = run_scripted_peer(&[
+            vec![peer_full_read(5, &[child("working"), same(1)])],
             vec![peer_delta(
                 5,
                 json!([]),
@@ -10037,23 +10031,72 @@ cat "reply-$n"
 
         assert_eq!(
             peer_session_events(&published[1]),
-            [
-                (None, "tb-gone", None),
-                (None, "tb-child", Some("pending_approval")),
-            ]
+            [(None, "tb-child", Some("pending_approval"))]
         );
         assert_eq!(
             peer_session_events(&published[2]),
             [],
             "a reconnect without changes publishes no views"
         );
-        let peers = hub.peers_state.read().await;
-        let snap = peers["peer-1"].snapshot.as_ref().unwrap();
+    }
+
+    /// A subscriber ignores a removal without a seq, and a view without one of a deleted session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peer_sessions_that_change_without_an_event_are_published_as_one_snapshot() {
+        let idle = |id| peer_session(id, 1, "idle");
+        let sync = |head_seq, events, sessions: &[SessionView]| {
+            vec![peer_delta(head_seq, events, sessions)]
+        };
+        let after = [idle("tb-back"), peer_session("tb-child", 1, "working")];
+        let (hub, published) = run_scripted_peer(&[
+            vec![peer_full_read(
+                5,
+                &[
+                    idle("tb-back"),
+                    idle("tb-child"),
+                    idle("tb-gone-1"),
+                    idle("tb-gone-2"),
+                ],
+            )],
+            sync(
+                6,
+                json!([{
+                    "seq": 6,
+                    "kind": "remove_session",
+                    "entity_id": "tb-back",
+                    "payload": { "id": "tb-back" },
+                    "created_at": 0,
+                }]),
+                &[idle("tb-child"), idle("tb-gone-1"), idle("tb-gone-2")],
+            ),
+            sync(6, json!([]), &after),
+            sync(6, json!([]), &after),
+        ])
+        .await;
+
         assert_eq!(
-            snap.sessions.keys().collect::<Vec<_>>(),
-            ["tb-child", "tb-same"]
+            peer_session_events(&published[1]),
+            [(Some(6), "tb-back", None)]
         );
-        assert_eq!(snap.deleted_tabs, ["tb-gone"]);
+        let [DomainEvent::StateSnapshot { core_id, snapshot }] = published[2].as_slice() else {
+            panic!("expected one snapshot, got {:?}", published[2]);
+        };
+        assert_eq!(core_id, "peer-1");
+        assert_eq!(snapshot.machine.as_deref(), Some("mbp"));
+        assert_eq!(snapshot.head_seq, 6);
+        assert_eq!(
+            snapshot.sessions.keys().collect::<Vec<_>>(),
+            ["tb-back", "tb-child"]
+        );
+        let child = &snapshot.sessions["tb-child"];
+        assert_eq!(child.children.highest_status, "working");
+        assert_eq!(child.machine.as_deref(), Some("mbp"));
+        assert_eq!(snapshot.deleted_tabs, ["tb-gone-1", "tb-gone-2"]);
+        assert_eq!(peer_session_events(&published[3]), []);
+        let peers = hub.peers_state.read().await;
+        let cached = peers["peer-1"].snapshot.as_ref().unwrap();
+        assert_eq!(cached.sessions, snapshot.sessions);
     }
 
     #[cfg(unix)]

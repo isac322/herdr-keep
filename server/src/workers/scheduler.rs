@@ -241,7 +241,7 @@ async fn attribute_observed_pushes(
             .filter(|r| r.repo == push.repo && r.branch == push.branch)
             .filter(|r| r.shas.contains(&push.sha) && near(r.last_pushed_at))
             .map(|r| {
-                let open = r.confirmed_at == 0 && !r.is_terminal();
+                let open = r.confirmed_at == 0 && r.is_waiting();
                 (r.last_pushed_at, open, r.tab_id.as_str())
             });
         let labelled = hook_claims
@@ -1918,7 +1918,7 @@ async fn evaluate_deadlines_inner(
     .await
 }
 
-/// Polls GitHub only for PRs that sessions pushed themselves (`thread_pending_prs`), every `prPollSeconds`.
+/// Polls GitHub only for PRs that sessions pushed themselves (`thread_pushes`), every `prPollSeconds`.
 /// With no tracked pushes this is a single `SELECT ... LIMIT 1` per interval and no `gh` calls. A status change
 /// wakes the scheduler, which settles sessions whose tracked PRs all finished.
 fn spawn_pending_pr_poller(
@@ -1929,7 +1929,7 @@ fn spawn_pending_pr_poller(
     tokio::spawn(async move {
         let store = coordinator.store();
         let tab_locks = coordinator.tab_locks();
-        let mut closed_pr_checked_at: std::collections::HashMap<(String, String), i64> =
+        let mut looked_up_at: std::collections::HashMap<(String, String), i64> =
             std::collections::HashMap::new();
         loop {
             let settings = store.get_settings_map().unwrap_or_default();
@@ -1940,8 +1940,8 @@ fn spawn_pending_pr_poller(
                     tab_locks,
                     Some(&coordinator),
                     &wake_notify,
-                    &mut closed_pr_checked_at,
-                    crate::workers::pending_prs::CLOSED_PR_RECHECK_INTERVAL_MS,
+                    &mut looked_up_at,
+                    crate::workers::pending_prs::FINISHED_BRANCH_RECHECK_INTERVAL_MS,
                 )
                 .await;
             }
@@ -3824,7 +3824,9 @@ mod tests {
                 .list_pending_prs()
                 .unwrap()
                 .into_iter()
-                .filter(|r| r.tab_id == tab && !r.is_consumed())
+                .filter(|r| {
+                    r.tab_id == tab && (r.is_waiting() || r.prs.iter().any(|p| !p.is_consumed()))
+                })
                 .count()
         };
         eval().await;
@@ -4048,17 +4050,18 @@ mod tests {
                 .is_some()
         );
 
-        // Pushing again after the PR finished starts a new tracking cycle.
+        // Pushing again after the PR finished waits for a PR with the new commit and keeps the old one.
         store
             .record_pending_push("tb-x", "github.com/o/r", "b", "s3", 40)
             .unwrap();
         let rows = store.list_pending_prs().unwrap();
-        assert_eq!(rows[0].shas, vec!["s3"]);
-        assert_eq!(rows[0].pr_number, None);
-        assert_eq!(rows[0].first_pushed_at, 40);
+        assert_eq!(rows[0].waiting_sha, "s3");
+        assert_eq!(rows[0].prs[0].number, 1);
+        assert_eq!(rows[0].confirmed_at, 40);
 
-        // A fresh push survives clearing finished rows; deleting the session drops everything.
-        assert_eq!(store.consume_finished_pending_prs("tb-x", 0).unwrap().0, 0);
+        // A fresh push survives consuming the finished PR; deleting the session drops everything.
+        assert_eq!(store.consume_finished_pending_prs("tb-x", 0).unwrap().0, 1);
+        assert_eq!(store.list_pending_prs().unwrap()[0].waiting_sha, "s3");
         store.delete_session("tb-x").unwrap();
         assert!(store.list_pending_prs().unwrap().is_empty());
     }

@@ -5341,7 +5341,7 @@ function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | 
   mutateState((d) => {
     if (rpcRes.session && typeof rpcRes.session === "object") {
       const norm = normalizeSessionView(rpcRes.session, mAlias == null, mAlias, entry.threadKey);
-      if (norm?.id) {
+      if (norm?.id && !isStaleSessionView(norm.id, norm)) {
         d.sessions[norm.id] = norm;
         if (_pendingDeletedTabs.delete(norm.id)) publishPendingDeletedTabs();
       }
@@ -6871,6 +6871,26 @@ function resolveEventHost(ev: Record<string, any>): { isLocal: boolean; mAlias: 
   return { isLocal, mAlias };
 }
 
+/** A `liveEpoch` below this is from an older daemon, which counts from zero at every start. */
+const CLOCK_LIVE_EPOCH_MIN = 1e12;
+
+/** Negative when `a` was built before `b`; 0 when they are equal or cannot be ordered. */
+function compareSessionViews(a: SessionView, b: SessionView): number {
+  const byRevision = (a.revision || 0) - (b.revision || 0);
+  if (byRevision !== 0) return byRevision;
+  const [epochA, epochB] = [a.liveEpoch || 0, b.liveEpoch || 0];
+  return Math.min(epochA, epochB) < CLOCK_LIVE_EPOCH_MIN ? 0 : epochA - epochB;
+}
+
+/**
+ * Whether what this window holds is newer than `view`. Events, state reads and RPC replies arrive in no
+ * fixed order. Creating a session always has a `seq`, so a view without one cannot bring a deleted tab back.
+ */
+function isStaleSessionView(tabKey: string, view: SessionView, sequenced = false): boolean {
+  const held = rawDomainState().sessions?.[tabKey];
+  return held ? compareSessionViews(view, held) < 0 : !sequenced && _pendingDeletedTabs.has(tabKey);
+}
+
 function applySessionUpsertedEvent(ev: Record<string, any>): void {
   const data = ev?.data || {};
   const { isLocal, mAlias } = resolveEventHost(ev);
@@ -6884,12 +6904,8 @@ function applySessionUpsertedEvent(ev: Record<string, any>): void {
 
   const tabKey = norm.id;
   const prevSession = rawDomainState().sessions?.[tabKey] || getState().sessions?.[tabKey] || null;
-  if (
-    seq == null &&
-    Number.isFinite(prevSession?.revision) &&
-    Number.isFinite(norm.revision) &&
-    norm.revision < prevSession.revision
-  ) {
+  if (isStaleSessionView(tabKey, norm, seq != null)) {
+    reconcileSentUnknown(mAlias, { kind: "session", key: tabKey });
     return;
   }
   if (norm.residency === "unloaded" || norm.shelf === "settled") {
@@ -6926,7 +6942,10 @@ function applySessionRemovedEvent(ev: Record<string, any>): void {
   if (!rawTabId) return;
   const cid = ev?.core_id || data.core_id || null;
   const seq = Number.isFinite(ev?.seq) ? ev.seq : Number.isFinite(data.seq) ? data.seq : null;
-  if (cid && Number.isFinite(seq)) _lastSeqByCore.set(cid, seq);
+  // Every deletion has a seq. The daemon repeats it without one later, when the tab id can be in use again.
+  // A session that a peer lost without a deletion comes as a `state.snapshot`.
+  if (seq == null) return;
+  if (cid) _lastSeqByCore.set(cid, seq);
   _syncedMachines.add(mAlias || "local");
 
   const tabKey = isLocal ? rawTabId : remoteScopedTabKey(mAlias, rawTabId);
@@ -7167,6 +7186,8 @@ function applySingleMachineSnapshot(
   }
 
   const prevUnloadedMap = snapshotUnloadedMap(rawDomainState().sessions);
+  // Only a sync holds events back. They were applied while the read for `awaiting` was on its way.
+  const heldSessions = awaiting ? { ...rawDomainState().sessions } : {};
   const updatedHostSessions: Record<string, SessionView> = {};
   mutateState((d) => {
     for (const [k, v] of Object.entries(d.projects)) {
@@ -7195,8 +7216,10 @@ function applySingleMachineSnapshot(
     }
     const hostSessionKeys = new Set<string>();
     for (const [rawId, rawView] of Object.entries((mSnap.sessions || {}) as Record<string, any>)) {
-      const norm = normalizeSessionView(rawView, isLocal, mAlias, rawId);
+      let norm = normalizeSessionView(rawView, isLocal, mAlias, rawId);
       if (!norm) continue;
+      const held = heldSessions[norm.id];
+      if (held && compareSessionViews(norm, held) < 0) norm = held;
       d.sessions[norm.id] = norm;
       updatedHostSessions[norm.id] = norm;
       hostSessionKeys.add(norm.id);
@@ -7271,19 +7294,20 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
     return;
   }
 
-  const normSession =
+  let normSession =
     kind === "upsert_session" && payload && typeof payload === "object"
       ? normalizeSessionView(payload, isLocal, mAlias, entityId)
       : null;
   const tabKey =
     kind === "upsert_session"
       ? normSession?.id || (mAlias ? remoteScopedTabKey(mAlias, entityId) : entityId)
-      : kind === "delete_session"
+      : kind === "remove_session"
         ? mAlias
           ? remoteScopedTabKey(mAlias, entityId)
           : entityId
         : null;
   const prevSession = tabKey ? rawDomainState().sessions?.[tabKey] || getState().sessions?.[tabKey] : null;
+  if (normSession && isStaleSessionView(normSession.id, normSession, true)) normSession = null;
 
   if (kind === "upsert_git_cache" && payload?.cwd) {
     batchMutateCache({ gitUpdates: { [locKey(mAlias, payload.cwd)]: { ...payload, machine: mAlias } } });
@@ -7303,7 +7327,7 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
       } else if (kind === "upsert_session" && normSession && tabKey) {
         d.sessions[tabKey] = normSession;
         if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
-      } else if (kind === "delete_session" && tabKey) {
+      } else if (kind === "remove_session" && tabKey) {
         delete d.sessions[tabKey];
         _pendingDeletedTabs.add(tabKey);
         publishPendingDeletedTabs();
@@ -7311,7 +7335,7 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
     });
   }
 
-  if (kind === "delete_session" && tabKey) {
+  if (kind === "remove_session" && tabKey) {
     clearFocusRetain(tabKey);
   } else if (kind === "upsert_session" && normSession && tabKey) {
     const wasUnloaded = prevSession?.residency === "unloaded";
@@ -7331,7 +7355,7 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
     }
   }
 
-  if (kind === "delete_session" && tabKey && getUi().viewingSettledTab === tabKey) {
+  if (kind === "remove_session" && tabKey && getUi().viewingSettledTab === tabKey) {
     mutateUi((u) => {
       if (u.viewingSettledTab === tabKey) u.viewingSettledTab = null;
     });
@@ -7342,6 +7366,78 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
   } else if (kind === "remove_project") {
     reconcileSentUnknown(mAlias, { kind: "project", key: normalizeDeletedProjectKey(entityId, mAlias) });
   }
+}
+
+/** Applies the events held back during a sync, in one state batch. False when one is missing. */
+function applyBufferedSyncEvents(cx: KeepCx | Record<string, any> | null): boolean {
+  const pendingEvents = _bufferedSyncEvents;
+  _bufferedSyncEvents = [];
+  _syncBuffering = false;
+  let gapDetected = false;
+  withStateBatch(() => {
+    for (const ev of pendingEvents) {
+      if (ev.event === "sync.reset_required") {
+        gapDetected = true;
+        break;
+      }
+      if (ev.event === "doc.synced") {
+        markKeepDocWrite({ machine: ev.data?.machine ?? null, version: ev.data?.version ?? null });
+        continue;
+      }
+      if (ev.event === "state.snapshot") {
+        applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+        continue;
+      }
+      if (ev.event === "cleanup.status" && ev.data?.cleanup) {
+        mutateState((d) => {
+          const evMachine = ev.data?.machine ?? ev.machine ?? null;
+          const mk = normalizeMachineKey(evMachine);
+          const nextClean = { ...(d.cleanupByMachine?.[mk] || {}), ...ev.data.cleanup };
+          d.cleanupByMachine = { ...(d.cleanupByMachine || {}), [mk]: nextClean };
+          if (!evMachine) d.cleanup = { ...(d.cleanup || {}), ...ev.data.cleanup };
+        });
+        continue;
+      }
+      if (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) {
+        mutateState((d) => {
+          d.machines = ev.data.machines;
+        });
+        continue;
+      }
+      if (ev.event === "handoff.updated" && ev.data?.transfer?.id) {
+        applyHandoffUpdatedEvent(ev.data.transfer);
+        continue;
+      }
+      if (ev.event !== "state.patch" && ev.event !== "session.upserted" && ev.event !== "session.removed") {
+        continue;
+      }
+      if (
+        ev.event === "session.removed" ||
+        (ev.event === "session.upserted" &&
+          (ev.data?.session?.residency === "unloaded" || ev.data?.session?.shelf === "settled")) ||
+        (ev.event === "state.patch" &&
+          (ev.data?.kind === "remove_session" ||
+            (ev.data?.kind === "upsert_session" &&
+              (ev.data?.payload?.residency === "unloaded" || ev.data?.payload?.shelf === "settled"))))
+      ) {
+        markKeepDocWrite({ machine: ev.data?.machine ?? null });
+      }
+      const cid = ev.core_id || ev.data?.core_id || null;
+      const seq = Number.isFinite(ev.seq) ? ev.seq : ev.data?.seq;
+      const prevSeq = cid ? _lastSeqByCore.get(cid) : undefined;
+      if (prevSeq != null && Number.isFinite(seq)) {
+        if (seq <= prevSeq) continue;
+        if (seq > prevSeq + 1) {
+          gapDetected = true;
+          break;
+        }
+      }
+      if (ev.event === "session.upserted") applySessionUpsertedEvent(ev);
+      else if (ev.event === "session.removed") applySessionRemovedEvent(ev);
+      else applyStatePatchEvent(ev);
+    }
+  }, cx);
+  return !gapDetected;
 }
 
 async function syncSnapshotFromDaemon(
@@ -7456,77 +7552,12 @@ async function syncSnapshotFromDaemon(
         _syncedMachines.add("local");
       }
 
-      // Drain buffered live events in sequence order inside one state batch; any gap triggers one bounded full resync.
-      const pendingEvents = _bufferedSyncEvents;
-      _bufferedSyncEvents = [];
-      _syncBuffering = false;
-      let gapDetected = false;
-      withStateBatch(() => {
-        for (const ev of pendingEvents) {
-          if (ev.event === "sync.reset_required") {
-            gapDetected = true;
-            break;
-          }
-          if (ev.event === "doc.synced") {
-            markKeepDocWrite({ machine: ev.data?.machine ?? null, version: ev.data?.version ?? null });
-            continue;
-          }
-          if (ev.event === "state.snapshot") {
-            applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
-            continue;
-          }
-          if (ev.event === "cleanup.status" && ev.data?.cleanup) {
-            mutateState((d) => {
-              const evMachine = ev.data?.machine ?? ev.machine ?? null;
-              const mk = normalizeMachineKey(evMachine);
-              const nextClean = { ...(d.cleanupByMachine?.[mk] || {}), ...ev.data.cleanup };
-              d.cleanupByMachine = { ...(d.cleanupByMachine || {}), [mk]: nextClean };
-              if (!evMachine) d.cleanup = { ...(d.cleanup || {}), ...ev.data.cleanup };
-            });
-            continue;
-          }
-          if (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) {
-            mutateState((d) => {
-              d.machines = ev.data.machines;
-            });
-            continue;
-          }
-          if (ev.event === "handoff.updated" && ev.data?.transfer?.id) {
-            applyHandoffUpdatedEvent(ev.data.transfer);
-            continue;
-          }
-          if (ev.event !== "state.patch" && ev.event !== "session.upserted" && ev.event !== "session.removed") {
-            continue;
-          }
-          if (
-            ev.event === "session.removed" ||
-            (ev.event === "session.upserted" &&
-              (ev.data?.session?.residency === "unloaded" || ev.data?.session?.shelf === "settled")) ||
-            (ev.event === "state.patch" &&
-              (ev.data?.kind === "delete_session" ||
-                (ev.data?.kind === "upsert_session" &&
-                  (ev.data?.payload?.residency === "unloaded" || ev.data?.payload?.shelf === "settled"))))
-          ) {
-            markKeepDocWrite({ machine: ev.data?.machine ?? null });
-          }
-          const cid = ev.core_id || ev.data?.core_id || null;
-          const seq = Number.isFinite(ev.seq) ? ev.seq : ev.data?.seq;
-          const prevSeq = cid ? _lastSeqByCore.get(cid) : undefined;
-          if (prevSeq != null && Number.isFinite(seq)) {
-            if (seq <= prevSeq) continue;
-            if (seq > prevSeq + 1) {
-              gapDetected = true;
-              break;
-            }
-          }
-          if (ev.event === "session.upserted") applySessionUpsertedEvent(ev);
-          else if (ev.event === "session.removed") applySessionRemovedEvent(ev);
-          else applyStatePatchEvent(ev);
-        }
-      }, cx);
-      if (gapDetected && _daemonClient && _daemonClient.isConnected()) {
+      if (!applyBufferedSyncEvents(cx) && _daemonClient?.isConnected()) {
+        // One more read closes the gap. Events are held back again, since they can be newer than its answer.
+        _syncBuffering = true;
         const resyncSnap = (await _daemonClient.getSnapshot(null).catch(() => null)) as Record<string, any> | null;
         if (resyncSnap) applyServerFullSnapshot(resyncSnap);
+        if (!applyBufferedSyncEvents(cx)) _pendingForceFullResync = true;
       }
 
       flushDaemonRpcOutbox(cx).catch(() => {});
@@ -7739,9 +7770,7 @@ function flushLiveCoalesceQueue(): void {
             (prev.data?.machine ?? "") === kMach &&
             (prev.data?.session?.id || "") === kTab
           ) {
-            const prevRev = prev.data?.session?.revision;
-            const nextRev = ev.data?.session?.revision;
-            if (Number.isFinite(prevRev) && Number.isFinite(nextRev) && nextRev < prevRev) {
+            if (compareSessionViews(ev.data.session, prev.data.session) < 0) {
               dropEv = true;
             } else {
               compacted.splice(i, 1);
@@ -7877,7 +7906,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
           (ev.event === "session.upserted" &&
             (ev.data?.session?.residency === "unloaded" || ev.data?.session?.shelf === "settled")) ||
           (ev.event === "state.patch" &&
-            (ev.data?.kind === "delete_session" ||
+            (ev.data?.kind === "remove_session" ||
               (ev.data?.kind === "upsert_session" &&
                 (ev.data?.payload?.residency === "unloaded" || ev.data?.payload?.shelf === "settled"))))
         ) {
@@ -7907,7 +7936,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
         (ev.event === "session.upserted" &&
           (ev.data?.session?.residency === "unloaded" || ev.data?.session?.shelf === "settled")) ||
         (ev.event === "state.patch" &&
-          (ev.data?.kind === "delete_session" ||
+          (ev.data?.kind === "remove_session" ||
             (ev.data?.kind === "upsert_session" &&
               (ev.data?.payload?.residency === "unloaded" || ev.data?.payload?.shelf === "settled"))))
       ) {
@@ -10329,7 +10358,7 @@ export function prCacheKey(
   return `${machine || "local"}::${root || ""}:${branch || ""}`;
 }
 
-/** A branch a thread pushed and the PR it resolved to (`thread_pending_prs`, sent on the thread record). */
+/** One PR of a branch a thread pushed, or a push still waiting for one (sent on the thread record). */
 /** Open PRs first, then pushes still waiting for a PR, then finished ones. */
 function trackedPrRank(pr: TrackedPr): number {
   if (!pr.number) return 2;
@@ -14794,7 +14823,7 @@ function dispatchCompoundShelfTransition({
 
 function applyLifecycleSession(metaKey: string, machine: string | null, session: SessionView): void {
   const norm = normalizeSessionView(session, machine == null, machine, metaKey);
-  if (!norm) return;
+  if (!norm || isStaleSessionView(metaKey, norm)) return;
   mutateState((d) => {
     d.sessions[metaKey] = { ...norm, id: metaKey };
   });

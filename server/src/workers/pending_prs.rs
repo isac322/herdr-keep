@@ -15,12 +15,17 @@
 //!   is not attributed again. Git runs the hook before the update, also for a dry run or a push the remote then
 //!   rejects, so the reflog entry confirms the claim. Without one, only a PR at a claimed commit matches.
 //!
-//! Only threads with pending rows are polled; once every tracked PR is merged or closed the scheduler settles
-//! the idle thread and clears its list, so a later manual unsettle/resume sticks.
+//! A branch can have several PRs (a new one after a merge, one per base), each tracked by number. A PR belongs to
+//! the thread when it contains a commit the thread pushed; an open one also when it appeared after a confirmed
+//! push. Only threads with tracked pushes are polled, and a branch whose PRs all finished only while another PR can
+//! still be expected from it ([`lookup_interval`]). Once every tracked PR is merged or closed and no pushed
+//! commit is still waiting for its PR, the scheduler settles the idle thread and consumes those PRs, so a later
+//! manual unsettle/resume sticks.
 
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot};
-use crate::store::{PendingPrRow, PrLookup, Store, now_ms};
+use crate::protocol::domain::PrInfoRecord;
+use crate::store::{BranchLookup, PendingPrRow, PrLookup, Store, now_ms};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::sessions::{parse_iso_timestamp_ms, write_own_terminal_labels};
 use futures_util::stream::{self, StreamExt};
@@ -35,10 +40,12 @@ use tokio::time::Duration;
 
 /// Terminal label prefix the git hook writes and the reconciler consumes.
 pub const PUSH_LABEL_PREFIX: &str = "keep.push.";
-/// How long a pushed branch without a PR keeps blocking settle (and stays tracked) after its last push.
+/// How long a PR is expected from a branch: after its last push (which blocks settle meanwhile), and after its PRs
+/// were seen to finish.
 pub const UNRESOLVED_GRACE_MS: i64 = 2 * 60 * 60 * 1000;
 /// Tolerated clock skew between the local push time and GitHub's PR `createdAt`.
-const CREATED_AT_SKEW_MS: i64 = 10 * 60 * 1000;
+const GITHUB_SKEW_MS: i64 = 10 * 60 * 1000;
+const PR_GRAPHQL_FIELDS: &str = "number state headRefOid url createdAt isCrossRepository title isDraft additions deletions commits(last:100){nodes{commit{oid}}}";
 const ZERO_SHA_CHARS: &[char] = &['0'];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -170,7 +177,7 @@ pub fn run_git_hook_cli(event: &str, args: &[String]) -> i32 {
     0
 }
 
-/// Moves `keep.push.*` labels from the tab's live terminals into `thread_pending_prs`, then removes the labels.
+/// Moves `keep.push.*` labels from the tab's live terminals into `thread_pushes`, then removes the labels.
 /// Labels stay in place when the thread row does not exist yet, so the next reconcile retries them.
 /// Reads `keep.push.*` labels on panes in `tab_id`, records pending PR pushes, and clears the consumed labels.
 /// Must be called under `TabLock` (or single-owner reconciler per tab) so the push + event commit safely.
@@ -234,158 +241,293 @@ pub struct PrCandidate {
     pub head_oid: String,
     pub url: String,
     pub created_at_ms: Option<i64>,
+    /// The head branch lives in another repository (a fork).
+    pub cross_repository: bool,
+    /// The PR's latest commits.
+    pub commits: Vec<String>,
     pub title: String,
     pub is_draft: bool,
     pub additions: i64,
     pub deletions: i64,
 }
 
-pub fn parse_gh_pr_list(raw: &[u8]) -> Option<Vec<PrCandidate>> {
-    let v: Value = serde_json::from_slice(raw).ok()?;
-    Some(
-        v.as_array()?
-            .iter()
-            .filter_map(|p| {
-                Some(PrCandidate {
-                    number: p.get("number")?.as_i64()?,
-                    state: p.get("state")?.as_str()?.to_string(),
-                    head_oid: p
-                        .get("headRefOid")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    url: p
-                        .get("url")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    created_at_ms: p
-                        .get("createdAt")
-                        .and_then(|x| x.as_str())
-                        .and_then(parse_iso_timestamp_ms),
-                    title: p
-                        .get("title")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    is_draft: p.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
-                    additions: p.get("additions").and_then(|x| x.as_i64()).unwrap_or(0),
-                    deletions: p.get("deletions").and_then(|x| x.as_i64()).unwrap_or(0),
-                })
-            })
-            .collect(),
-    )
+impl PrCandidate {
+    /// The PR holds `sha`: as its head, or among the commits of a same-repository PR whose head moved on.
+    fn contains(&self, sha: &str) -> bool {
+        !sha.is_empty()
+            && (self.head_oid == sha
+                || (!self.cross_repository && self.commits.iter().any(|c| c == sha)))
+    }
 }
 
-/// Picks the PR for a tracked push: the already-resolved number, else a PR whose head is one of the pushed SHAs,
-/// else a PR opened after the first push that is known to have succeeded: a push only the `pre-push` hook
-/// reported may have been a dry run or rejected, and then a newer PR is someone else's. Older PRs that merely reuse the branch name never match. A resolved
-/// number that is missing from the (newest-first, truncated) list is never rebound to another PR.
-pub fn select_pr<'a>(cands: &'a [PrCandidate], row: &PendingPrRow) -> Option<&'a PrCandidate> {
-    if let Some(n) = row.pr_number {
-        return cands.iter().find(|c| c.number == n);
-    }
-    let newest = |it: Vec<&'a PrCandidate>| it.into_iter().max_by_key(|c| c.number);
-    newest(
-        cands
-            .iter()
-            .filter(|c| !c.head_oid.is_empty() && row.shas.iter().any(|s| s == &c.head_oid))
+fn parse_gh_pr(p: &Value) -> Option<PrCandidate> {
+    let text = |key: &str| p.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let count = |key: &str| p.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let flag = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
+    Some(PrCandidate {
+        number: p.get("number")?.as_i64()?,
+        state: p.get("state")?.as_str()?.to_string(),
+        head_oid: text("headRefOid"),
+        url: text("url"),
+        created_at_ms: p
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_timestamp_ms),
+        cross_repository: flag("isCrossRepository"),
+        commits: p
+            .pointer("/commits/nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.pointer("/commit/oid")?.as_str().map(str::to_string))
             .collect(),
-    )
-    .or_else(|| {
-        newest(
-            cands
-                .iter()
-                .filter(|c| {
-                    row.confirmed_at > 0
-                        && c.created_at_ms
-                            .is_some_and(|t| t + CREATED_AT_SKEW_MS >= row.confirmed_at)
-                })
-                .collect(),
-        )
+        title: text("title"),
+        is_draft: flag("isDraft"),
+        additions: count("additions"),
+        deletions: count("deletions"),
     })
 }
 
-async fn gh_pr_list(repo: &str, branch: &str) -> Option<Vec<PrCandidate>> {
+/// Reads the reply to [`branch_query`]. A PR asked for by number that no longer exists is left out; any other
+/// error makes the lookup fail, since a partial reply could hide an open PR.
+fn parse_branch_prs(raw: &[u8]) -> Option<Vec<PrCandidate>> {
+    let v: Value = serde_json::from_slice(raw).ok()?;
+    let errors = v.get("errors").and_then(Value::as_array);
+    if errors.is_some_and(|errors| errors.iter().any(|e| e["type"] != "NOT_FOUND")) {
+        return None;
+    }
+    let repository = v.pointer("/data/repository")?.as_object()?;
+    let listed = repository.get("pullRequests")?.get("nodes")?.as_array()?;
+    let mut out: Vec<PrCandidate> = Vec::new();
+    let by_number = repository
+        .iter()
+        .filter(|(key, _)| *key != "pullRequests")
+        .map(|(_, pr)| pr);
+    for pr in listed.iter().chain(by_number).filter_map(parse_gh_pr) {
+        if !out.iter().any(|c| c.number == pr.number) {
+            out.push(pr);
+        }
+    }
+    Some(out)
+}
+
+/// The PRs of one pushed branch among `cands`, and whether they account for its waiting commit.
+#[derive(Debug, Default, PartialEq)]
+pub struct BranchMatch<'a> {
+    pub prs: Vec<&'a PrCandidate>,
+    pub covered: bool,
+}
+
+/// Matches a branch's PRs: the ones already tracked by number, and every one that contains a commit this thread
+/// pushed. When none holds the waiting commit and no tracked PR is open, also the newest open same-repository PR
+/// opened after a push that is known to have succeeded: a push only the `pre-push` hook reported may have been a
+/// dry run or rejected, and then a newer PR is someone else's. A finished PR or a fork's PR is never matched by
+/// time, so older PRs that merely reuse the branch name never match.
+pub fn match_prs<'a>(cands: &'a [PrCandidate], row: &PendingPrRow) -> BranchMatch<'a> {
+    let tracked = |number: i64| row.prs.iter().any(|p| p.number == number);
+    let mut prs: Vec<&PrCandidate> = cands
+        .iter()
+        .filter(|c| tracked(c.number) || row.shas.iter().any(|s| c.contains(s)))
+        .collect();
+    let mut covered = prs.iter().any(|c| c.contains(&row.waiting_sha));
+    let open_tracked = prs.iter().any(|c| c.state == "OPEN")
+        || row
+            .prs
+            .iter()
+            .any(|p| p.state == "OPEN" && !cands.iter().any(|c| c.number == p.number));
+    if row.is_waiting() && !covered && !open_tracked && row.confirmed_at > 0 {
+        let fresh = cands
+            .iter()
+            .filter(|c| {
+                c.state == "OPEN"
+                    && !c.cross_repository
+                    && c.created_at_ms
+                        .is_some_and(|t| t + GITHUB_SKEW_MS >= row.confirmed_at)
+            })
+            .max_by_key(|c| c.number);
+        if let Some(pr) = fresh {
+            if !prs.iter().any(|c| c.number == pr.number) {
+                prs.push(pr);
+            }
+            covered = true;
+        }
+    }
+    BranchMatch { prs, covered }
+}
+
+/// One query for the branch's newest PRs and, by number, the unfinished tracked ones that may have fallen out of
+/// that list, each with its commits. It costs one rate-limit point however many PRs it returns; `gh pr list
+/// --json commits` costs about twenty, because it also asks for every commit's authors.
+fn branch_query(rows: &[&PendingPrRow]) -> String {
+    let numbers: BTreeSet<i64> = rows
+        .iter()
+        .flat_map(|r| &r.prs)
+        .filter(|p| p.state != "MERGED")
+        .map(|p| p.number)
+        .collect();
+    let by_number: String = numbers
+        .iter()
+        .map(|n| format!(" pr{n}:pullRequest(number:{n}){{{PR_GRAPHQL_FIELDS}}}"))
+        .collect();
+    format!(
+        "query($owner:String!,$name:String!,$head:String!){{repository(owner:$owner,name:$name){{\
+         pullRequests(headRefName:$head,first:20,orderBy:{{field:CREATED_AT,direction:DESC}})\
+         {{nodes{{{PR_GRAPHQL_FIELDS}}}}}{by_number}}}}}"
+    )
+}
+
+/// The host `gh api` needs for a remote's host. `gh --repo` maps `ssh.github.com` (SSH over port 443) and the like
+/// itself, `gh api --hostname` does not.
+fn api_host(host: &str) -> &str {
+    if host.ends_with(".github.com") {
+        "github.com"
+    } else {
+        host
+    }
+}
+
+/// Runs `gh` and returns its output. `gh api` also prints the reply, and fails, when it holds GraphQL errors.
+async fn run_gh(args: Vec<String>) -> Option<Vec<u8>> {
     let mut cmd = tokio::process::Command::new("gh");
-    cmd.args([
-        "pr",
-        "list",
-        "--repo",
-        repo,
-        "--head",
-        branch,
-        "--state",
-        "all",
-        "--limit",
-        "20",
-        "--json",
-        "number,state,headRefOid,url,createdAt,title,isDraft,additions,deletions",
-    ])
-    .stdin(Stdio::null())
-    .kill_on_drop(true);
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     crate::platform::hide_window_async(&mut cmd);
     let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
         .await
         .ok()?
         .ok()?;
-    if !out.status.success() {
-        return None;
+    Some(out.stdout)
+}
+
+/// The PRs that matter for one pushed branch, read with a single `gh` call. `None` if it fails.
+async fn lookup_branch(
+    gh: impl AsyncFn(Vec<String>) -> Option<Vec<u8>>,
+    repo: &str,
+    branch: &str,
+    rows: &[&PendingPrRow],
+) -> Option<Vec<PrCandidate>> {
+    let mut parts = repo.splitn(3, '/');
+    let (host, owner, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let mut args: Vec<String> = ["api", "graphql", "--hostname", api_host(host)]
+        .map(str::to_string)
+        .into();
+    for field in [
+        format!("query={}", branch_query(rows)),
+        format!("owner={owner}"),
+        format!("name={name}"),
+        format!("head={branch}"),
+    ] {
+        args.extend(["-f".to_string(), field]);
     }
-    parse_gh_pr_list(&out.stdout)
+    parse_branch_prs(&gh(args).await?)
 }
 
 /// `gh` lookups running at once; one per distinct (repo, branch), however many threads track it.
 const PR_LOOKUP_CONCURRENCY: usize = 4;
-/// Minimum interval between re-checks of already-`CLOSED` tracked PRs so reopens are caught without
-/// tight polling or extra SQLite writes on unchanged PRs.
-pub const CLOSED_PR_RECHECK_INTERVAL_MS: i64 = 5 * 60 * 1000;
+/// Minimum interval between re-checks of a branch whose PRs all finished, so a reopened or late PR is caught
+/// without tight polling.
+pub const FINISHED_BRANCH_RECHECK_INTERVAL_MS: i64 = 5 * 60 * 1000;
 
 type PartitionedPendingPrs<'a> = (
     BTreeMap<&'a str, Vec<&'a PendingPrRow>>,
     BTreeMap<&'a str, Vec<&'a PendingPrRow>>,
 );
 
+/// The daemon's own check of a checked-out branch reports an open PR of `row`'s branch that is not tracked yet.
+fn has_untracked_open_pr(
+    row: &PendingPrRow,
+    now: i64,
+    branch_prs: &BTreeMap<String, PrInfoRecord>,
+) -> bool {
+    let Some((host, slug)) = row.repo.split_once('/') else {
+        return false;
+    };
+    branch_prs.values().any(|c| {
+        c.state.as_deref() == Some("OPEN")
+            && c.head_ref_name.as_deref() == Some(row.branch.as_str())
+            && c.checked_at + UNRESOLVED_GRACE_MS >= now
+            && c.number
+                .is_some_and(|n| !row.prs.iter().any(|p| p.number == n))
+            && c.url
+                .as_deref()
+                .and_then(|url| {
+                    url.split_once("://")?
+                        .1
+                        .rsplit_once("/pull/")?
+                        .0
+                        .split_once('/')
+                })
+                .is_some_and(|(h, s)| {
+                    h.eq_ignore_ascii_case(api_host(host)) && s.eq_ignore_ascii_case(slug)
+                })
+    })
+}
+
+/// How often a pushed branch is looked up, or `None` once no more PRs are expected from it.
+///
+/// - A commit waits for its PR, or a PR is open: every poll.
+/// - All PRs finished less than [`UNRESOLVED_GRACE_MS`] ago: another one may still be opened without a push (a
+///   second base, a replacement). Every poll while the thread can still settle on them, else `finished_interval`.
+/// - Later on, `finished_interval` only while there is a sign of more: a closed PR, which can be reopened, or an
+///   open PR the daemon saw on a checked-out branch.
+fn lookup_interval(
+    row: &PendingPrRow,
+    now: i64,
+    finished_interval: i64,
+    branch_prs: &BTreeMap<String, PrInfoRecord>,
+) -> Option<i64> {
+    let waiting = row.is_waiting() && row.last_pushed_at + UNRESOLVED_GRACE_MS >= now;
+    if waiting || row.prs.iter().any(|p| !p.is_terminal()) {
+        return Some(0);
+    }
+    // A finished PR's `checked_at` is when it was seen to finish: only changes are written.
+    let finished_at = row.prs.iter().map(|p| p.checked_at).max()?;
+    let recent = finished_at + UNRESOLVED_GRACE_MS >= now;
+    if recent && row.prs.iter().any(|p| !p.is_consumed()) {
+        return Some(0);
+    }
+    (recent
+        || row.prs.iter().any(|p| p.state == "CLOSED")
+        || has_untracked_open_pr(row, now, branch_prs))
+    .then_some(finished_interval)
+}
+
 fn select_pending_pr_rows<'a>(
     rows: &'a [PendingPrRow],
     now: i64,
-    closed_checked_at: &HashMap<(String, String), i64>,
-    closed_recheck_interval_ms: i64,
+    looked_up_at: &HashMap<(String, String), i64>,
+    finished_interval: i64,
+    branch_prs: &BTreeMap<String, PrInfoRecord>,
 ) -> PartitionedPendingPrs<'a> {
     let mut stale: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
     let mut live: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
-    let mut open_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
-
-    for row in rows.iter().filter(|r| !r.is_terminal()) {
-        if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
+    let mut due_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for row in rows {
+        if row.is_waiting() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
             stale.entry(row.tab_id.as_str()).or_default().push(row);
-        } else {
-            open_keys.insert((row.repo.as_str(), row.branch.as_str()));
-            live.entry(row.tab_id.as_str()).or_default().push(row);
         }
-    }
-
-    for row in rows
-        .iter()
-        .filter(|r| r.is_terminal() && r.pr_state.as_deref() == Some("CLOSED"))
-    {
-        let piggybacked = open_keys.contains(&(row.repo.as_str(), row.branch.as_str()));
-        let last_checked = closed_checked_at
+        let Some(interval) = lookup_interval(row, now, finished_interval, branch_prs) else {
+            continue;
+        };
+        let last = looked_up_at
             .get(&(row.repo.clone(), row.branch.clone()))
             .copied()
-            .unwrap_or(row.checked_at);
-        let cooldown_elapsed = closed_recheck_interval_ms <= 0
-            || now.saturating_sub(last_checked) >= closed_recheck_interval_ms;
-        if piggybacked || cooldown_elapsed {
+            .or_else(|| row.prs.iter().map(|p| p.checked_at).max())
+            .unwrap_or(0);
+        if interval == 0 || now.saturating_sub(last) >= interval {
+            due_keys.insert((row.repo.as_str(), row.branch.as_str()));
+        }
+    }
+    // A branch is looked up once for every thread that tracks a PR of it or waits for one.
+    for row in rows {
+        let expired = row.prs.is_empty() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now;
+        if !expired && due_keys.contains(&(row.repo.as_str(), row.branch.as_str())) {
             live.entry(row.tab_id.as_str()).or_default().push(row);
         }
     }
     (stale, live)
 }
 
-/// Re-checks every unfinished tracked push against GitHub, and closed PRs too (including consumed
-/// and older closed PRs at `closed_recheck_interval_ms`), since a closed PR can be reopened without
-/// a new push. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] are dropped without a lookup.
+/// Looks up every branch that is due by [`lookup_interval`]. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] stop waiting without a lookup.
 /// A tab's changes are written together under its tab lock, which the scheduler holds while it re-reads the rows
 /// and records a settle, so it never sees half of them; a busy tab is retried on the next poll. Each tab is
 /// written, re-sent to clients and `wake` notified as soon as its own lookups finish, not after the slowest one.
@@ -395,26 +537,17 @@ pub async fn refresh_pending_prs_throttled(
     tab_locks: &TabLockRegistry,
     coordinator: Option<&SessionCoordinator>,
     wake: &Notify,
-    closed_checked_at: &mut HashMap<(String, String), i64>,
-    closed_recheck_interval_ms: i64,
+    looked_up_at: &mut HashMap<(String, String), i64>,
+    finished_interval: i64,
 ) -> bool {
     let rows = store.list_pending_prs().unwrap_or_default();
     let now = now_ms();
-    let active_closed_keys: BTreeSet<(String, String)> = rows
-        .iter()
-        .filter(|r| r.pr_state.as_deref() == Some("CLOSED"))
-        .map(|r| (r.repo.clone(), r.branch.clone()))
-        .collect();
-    closed_checked_at.retain(|k, _| active_closed_keys.contains(k));
+    let branch_prs = store.list_pr_cache().unwrap_or_default();
+    looked_up_at
+        .retain(|(repo, branch), _| rows.iter().any(|r| r.repo == *repo && r.branch == *branch));
     let mut changed = false;
     let (stale, live) =
-        select_pending_pr_rows(&rows, now, closed_checked_at, closed_recheck_interval_ms);
-    let checked_closed_keys: BTreeSet<(String, String)> = live
-        .values()
-        .flat_map(|tab_rows| tab_rows.iter())
-        .filter(|r| r.pr_state.as_deref() == Some("CLOSED"))
-        .map(|r| (r.repo.clone(), r.branch.clone()))
-        .collect();
+        select_pending_pr_rows(&rows, now, looked_up_at, finished_interval, &branch_prs);
     for (tab, tab_rows) in &stale {
         let Some(_guard) = tab_locks.try_lock(tab) else {
             continue;
@@ -445,16 +578,23 @@ pub async fn refresh_pending_prs_throttled(
         }
     }
     let keys: Vec<(String, String)> = key_tabs.keys().cloned().collect();
+    let live_rows = &live;
     let mut lookups = stream::iter(keys)
         .map(|(repo, branch)| async move {
-            let cands = gh_pr_list(&repo, &branch).await;
+            let tracked: Vec<&PendingPrRow> = live_rows
+                .values()
+                .flatten()
+                .copied()
+                .filter(|r| r.repo == repo && r.branch == branch)
+                .collect();
+            let cands = lookup_branch(run_gh, &repo, &branch, &tracked).await;
             ((repo, branch), cands)
         })
         .buffer_unordered(PR_LOOKUP_CONCURRENCY);
     let mut found: BTreeMap<(String, String), Option<Vec<PrCandidate>>> = BTreeMap::new();
     while let Some((key, cands)) = lookups.next().await {
-        if cands.is_some() && checked_closed_keys.contains(&key) {
-            closed_checked_at.insert(key.clone(), now_ms());
+        if cands.is_some() {
+            looked_up_at.insert(key.clone(), now_ms());
         }
         let tabs = key_tabs.get(&key).cloned().unwrap_or_default();
         found.insert(key, cands);
@@ -483,33 +623,38 @@ async fn apply_tab_lookups(
     found: &BTreeMap<(String, String), Option<Vec<PrCandidate>>>,
     coordinator: Option<&SessionCoordinator>,
 ) -> bool {
-    let updates: Vec<(&PendingPrRow, PrLookup)> = rows
+    let updates: Vec<(&PendingPrRow, BranchLookup)> = rows
         .iter()
         .filter_map(|&row| {
             let cands = found
                 .get(&(row.repo.clone(), row.branch.clone()))?
                 .as_deref()?;
-            let pr = select_pr(cands, row)?;
-            let differs = row.pr_number != Some(pr.number)
-                || row.pr_state.as_deref() != Some(pr.state.as_str())
-                || row.pr_title != pr.title
-                || row.pr_is_draft != pr.is_draft
-                || row.pr_additions != pr.additions
-                || row.pr_deletions != pr.deletions;
-            differs.then(|| {
-                (
-                    row,
-                    PrLookup {
-                        number: pr.number,
-                        state: pr.state.clone(),
-                        url: pr.url.clone(),
-                        title: pr.title.clone(),
-                        is_draft: pr.is_draft,
-                        additions: pr.additions,
-                        deletions: pr.deletions,
-                    },
-                )
-            })
+            let matched = match_prs(cands, row);
+            let prs: Vec<PrLookup> = matched
+                .prs
+                .into_iter()
+                .filter(|pr| {
+                    !row.prs.iter().any(|p| {
+                        p.number == pr.number
+                            && p.state == pr.state
+                            && p.title == pr.title
+                            && p.is_draft == pr.is_draft
+                            && p.additions == pr.additions
+                            && p.deletions == pr.deletions
+                    })
+                })
+                .map(|pr| PrLookup {
+                    number: pr.number,
+                    state: pr.state.clone(),
+                    url: pr.url.clone(),
+                    title: pr.title.clone(),
+                    is_draft: pr.is_draft,
+                    additions: pr.additions,
+                    deletions: pr.deletions,
+                })
+                .collect();
+            let covered = matched.covered && row.is_waiting();
+            (covered || !prs.is_empty()).then_some((row, BranchLookup { prs, covered }))
         })
         .collect();
     if updates.is_empty() {
@@ -518,7 +663,7 @@ async fn apply_tab_lookups(
     let Some(_guard) = tab_locks.try_lock(tab) else {
         return false;
     };
-    let refs: Vec<(&PendingPrRow, &PrLookup)> = updates.iter().map(|(r, l)| (*r, l)).collect();
+    let refs: Vec<(&PendingPrRow, &BranchLookup)> = updates.iter().map(|(r, l)| (*r, l)).collect();
     match store.update_pending_pr_lookups_for_tab(tab, &refs, now_ms()) {
         Ok(Some((agg, prs, _ev, ticket))) => {
             if let Some(coord) = coordinator {
@@ -542,15 +687,17 @@ pub struct TabPendingSummary {
 pub fn summarize_pending(rows: &[PendingPrRow], now: i64) -> BTreeMap<String, TabPendingSummary> {
     let mut acc: BTreeMap<String, (usize, usize, bool)> = BTreeMap::new();
     for row in rows {
-        // Already settled its thread once; it stays listed but never settles it again.
-        if row.is_consumed() {
-            continue;
-        }
         let e = acc.entry(row.tab_id.clone()).or_default();
-        if row.is_terminal() {
-            e.0 += 1;
-            e.2 |= row.pr_state.as_deref() == Some("MERGED");
-        } else if row.pr_number.is_some() || row.last_pushed_at + UNRESOLVED_GRACE_MS >= now {
+        // A consumed PR already settled its thread once; it stays listed but never settles it again.
+        for pr in row.prs.iter().filter(|p| !p.is_consumed()) {
+            if pr.is_terminal() {
+                e.0 += 1;
+                e.2 |= pr.state == "MERGED";
+            } else {
+                e.1 += 1;
+            }
+        }
+        if row.is_waiting() && row.last_pushed_at + UNRESOLVED_GRACE_MS >= now {
             e.1 += 1;
         }
     }
@@ -830,6 +977,8 @@ pub fn omp_git_hook_args(app_home: &std::path::Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ThreadPr;
+    use serde_json::json;
 
     fn row(tab: &str, shas: &[&str], first: i64) -> PendingPrRow {
         PendingPrRow {
@@ -840,8 +989,22 @@ mod tests {
             first_pushed_at: first,
             last_pushed_at: first,
             confirmed_at: first,
+            waiting_sha: shas.last().map(|s| s.to_string()).unwrap_or_default(),
             ..Default::default()
         }
+    }
+
+    fn pr(number: i64, state: &str) -> ThreadPr {
+        ThreadPr {
+            number,
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    fn matched(cands: &[PrCandidate], row: &PendingPrRow) -> (Vec<i64>, bool) {
+        let m = match_prs(cands, row);
+        (m.prs.iter().map(|c| c.number).collect(), m.covered)
     }
 
     fn cand(number: i64, state: &str, head: &str, created: i64) -> PrCandidate {
@@ -896,67 +1059,479 @@ mod tests {
     }
 
     #[test]
-    fn select_pr_ignores_older_merged_pr_reusing_branch_name() {
+    fn older_merged_pr_reusing_the_branch_name_never_matches() {
         // Reported case: the branch already had a merged PR before this thread existed.
         let old = cand(1383, "MERGED", "old-head", 1_000);
         let tracked = row("t", &["new-head"], 50_000_000);
-        assert_eq!(select_pr(std::slice::from_ref(&old), &tracked), None);
+        assert_eq!(
+            matched(std::slice::from_ref(&old), &tracked),
+            (vec![], false)
+        );
 
         let fresh = cand(1400, "OPEN", "other", 50_000_000 + 1_000);
-        assert_eq!(
-            select_pr(&[old.clone(), fresh.clone()], &tracked),
-            Some(&fresh)
-        );
+        assert_eq!(matched(&[old.clone(), fresh], &tracked), (vec![1400], true));
 
         // A PR whose head is one of our pushes matches even if its createdAt predates the push (reused PR).
         let reused = cand(1383, "OPEN", "new-head", 1_000);
-        assert_eq!(
-            select_pr(std::slice::from_ref(&reused), &tracked),
-            Some(&reused)
-        );
+        assert_eq!(matched(&[reused], &tracked), (vec![1383], true));
     }
 
     #[test]
-    fn select_pr_needs_a_confirmed_push_unless_the_commit_matches() {
+    fn a_finished_or_fork_pr_needs_a_pushed_commit() {
+        let tracked = row("t", &["ours"], 50_000_000);
+        // Merged five minutes before the push, so within the clock skew, but with another commit.
+        let mut before = cand(3, "MERGED", "theirs", 50_000_000 - 5 * 60 * 1000);
+        before.commits = vec!["theirs".into()];
+        assert_eq!(
+            matched(std::slice::from_ref(&before), &tracked),
+            (vec![], false)
+        );
+        let after = cand(4, "CLOSED", "theirs", 50_060_000);
+        assert_eq!(matched(&[after], &tracked), (vec![], false));
+
+        let mut fork = cand(5, "OPEN", "theirs", 50_060_000);
+        fork.cross_repository = true;
+        fork.commits = vec!["ours".into()];
+        assert_eq!(
+            matched(std::slice::from_ref(&fork), &tracked),
+            (vec![], false)
+        );
+        fork.head_oid = "ours".into();
+        assert_eq!(matched(&[fork], &tracked), (vec![5], true));
+    }
+
+    #[test]
+    fn matching_by_time_needs_a_confirmed_push() {
         // A dry run or a rejected push, then someone else opens a PR from the same branch.
         let mut claimed = row("t", &["ours"], 50_000_000);
         claimed.confirmed_at = 0;
-        let theirs = cand(9, "MERGED", "theirs", 50_060_000);
-        assert_eq!(select_pr(std::slice::from_ref(&theirs), &claimed), None);
+        let theirs = cand(9, "OPEN", "theirs", 50_060_000);
+        assert_eq!(
+            matched(std::slice::from_ref(&theirs), &claimed),
+            (vec![], false)
+        );
         // No reflog entry (single-branch clone), but the PR is at the pushed commit.
         let ours = cand(10, "OPEN", "ours", 50_060_000);
-        assert_eq!(
-            select_pr(&[ours.clone(), theirs.clone()], &claimed),
-            Some(&ours)
-        );
+        assert_eq!(matched(&[ours, theirs.clone()], &claimed), (vec![10], true));
         // Only a PR opened after the push that succeeded counts, not after the rejected one before it.
-        claimed.confirmed_at = 50_000_000 + CREATED_AT_SKEW_MS + 120_000;
-        assert_eq!(select_pr(std::slice::from_ref(&theirs), &claimed), None);
+        claimed.confirmed_at = 50_000_000 + GITHUB_SKEW_MS + 120_000;
+        assert_eq!(matched(&[theirs], &claimed), (vec![], false));
+    }
+
+    /// One poll that found `cands` for every branch.
+    async fn poll(store: &Store, cands: &[PrCandidate]) {
+        let rows = store.list_pending_prs().unwrap();
+        let found = rows
+            .iter()
+            .map(|r| ((r.repo.clone(), r.branch.clone()), Some(cands.to_vec())))
+            .collect();
+        let refs: Vec<&PendingPrRow> = rows.iter().collect();
+        apply_tab_lookups(store, &TabLockRegistry::new(), "t", &refs, &found, None).await;
+    }
+
+    fn thread_store() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        let session = crate::domain::session::SessionAggregate::new_default("t", 1);
+        store.upsert_session(&session).unwrap();
+        store
+    }
+
+    fn push(store: &Store, sha: &str, at: i64) {
+        let recorded = store.record_pending_push("t", "github.com/o/r", "feat", sha, at);
+        assert!(recorded.unwrap().is_some());
+    }
+
+    fn summary(store: &Store, now: i64) -> (bool, bool) {
+        let s = summarize_pending(&store.list_pending_prs().unwrap(), now)["t"].clone();
+        (s.ready, s.open)
+    }
+
+    fn listed(store: &Store) -> Vec<(Option<i64>, Option<String>)> {
+        let (_, prs) = store.get_session("t").unwrap().unwrap();
+        prs.into_iter().map(|p| (p.number, p.state)).collect()
+    }
+
+    fn shown(number: i64, state: &str) -> (Option<i64>, Option<String>) {
+        (Some(number), Some(state.into()))
+    }
+
+    #[tokio::test]
+    async fn a_later_push_is_followed_to_its_own_pr() {
+        let store = thread_store();
+        let now = 50_000_000;
+        push(&store, "s1", now);
+        poll(&store, &[cand(1, "OPEN", "s1", now)]).await;
+        push(&store, "s2", now + 1);
+        // #1 was merged before the second push reached it: that push still waits for its PR, then #2 opens.
+        let merged = cand(1, "MERGED", "s1", now);
+        poll(&store, std::slice::from_ref(&merged)).await;
+        assert_eq!(summary(&store, now + 3), (false, true));
+        let second = cand(2, "OPEN", "s2", now + 2);
+        poll(&store, &[merged.clone(), second]).await;
+        assert_eq!(summary(&store, now + 3), (false, true));
+        assert_eq!(listed(&store), [shown(1, "MERGED"), shown(2, "OPEN")]);
+
+        poll(&store, &[merged, cand(2, "MERGED", "s2", now + 2)]).await;
+        assert_eq!(summary(&store, now + 3), (true, false));
+    }
+
+    #[tokio::test]
+    async fn a_push_after_the_merge_blocks_until_the_cutoff() {
+        let store = thread_store();
+        let now = 50_000_000;
+        push(&store, "s1", now);
+        poll(&store, &[cand(1, "MERGED", "s1", now)]).await;
+        push(&store, "s2", now + 1);
+        let mut merged = cand(1, "MERGED", "s1", now);
+        merged.commits = vec!["s1".into()];
+        poll(&store, &[merged]).await;
+        assert_eq!(summary(&store, now + 2), (false, true));
+        assert_eq!(listed(&store), [(None, None), shown(1, "MERGED")]);
+        assert_eq!(
+            summary(&store, now + 2 + UNRESOLVED_GRACE_MS),
+            (true, false)
+        );
+
+        let rows = store.list_pending_prs().unwrap();
+        let expired = store.delete_pending_prs_for_tab("t", &[&rows[0]]);
+        assert!(expired.unwrap().is_some());
+        assert_eq!(listed(&store), [shown(1, "MERGED")]);
+    }
+
+    /// The branches due at `now`, with their lookup recorded as the poller does.
+    fn due(
+        rows: &[PendingPrRow],
+        now: i64,
+        looked_up_at: &mut HashMap<(String, String), i64>,
+        branch_prs: &BTreeMap<String, PrInfoRecord>,
+    ) -> usize {
+        let interval = FINISHED_BRANCH_RECHECK_INTERVAL_MS;
+        let (_, live) = select_pending_pr_rows(rows, now, looked_up_at, interval, branch_prs);
+        let live: Vec<_> = live.into_values().flatten().collect();
+        for r in &live {
+            looked_up_at.insert((r.repo.clone(), r.branch.clone()), now);
+        }
+        live.len()
+    }
+
+    /// [`poll`], if the branch is due at `now`.
+    async fn poll_if_due(store: &Store, now: i64, cands: &[PrCandidate]) -> bool {
+        let rows = store.list_pending_prs().unwrap();
+        let due = due(&rows, now, &mut HashMap::new(), &BTreeMap::new()) > 0;
+        if due {
+            poll(store, cands).await;
+        }
+        due
+    }
+
+    fn settle(store: &Store, reason: &str) {
+        let settled = store.settle_session_from_prs("t", 0, |s| {
+            let mut row = s.unwrap().to_persisted_row();
+            row.shelf_state = "settled".into();
+            row.settled_at = Some(25);
+            row.settled_reason = Some(reason.into());
+            let next = crate::domain::session::SessionAggregate::from_persisted_row(row);
+            Ok((next, true))
+        });
+        assert!(settled.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_pr_opened_after_the_merge_without_a_push_keeps_a_busy_thread_open() {
+        let store = thread_store();
+        let now = now_ms();
+        push(&store, "s1", now);
+        let merged = cand(1, "MERGED", "s1", now);
+        poll(&store, std::slice::from_ref(&merged)).await;
+        assert_eq!(summary(&store, now), (true, false));
+        // Still working, the agent opens a second PR against another base: seen on the very next poll.
+        let late = cand(2, "OPEN", "s1", now + 1);
+        assert!(poll_if_due(&store, now + 60_000, &[merged, late]).await);
+        assert_eq!(summary(&store, now + 60_000), (false, true));
+        assert_eq!(listed(&store), [shown(1, "MERGED"), shown(2, "OPEN")]);
+    }
+
+    #[tokio::test]
+    async fn a_late_pr_is_shown_on_a_settled_thread_without_moving_it() {
+        // Settled by the first merge, or by hand.
+        for reason in ["pr_merged", "user"] {
+            let store = thread_store();
+            let now = now_ms();
+            push(&store, "s1", now);
+            let merged = cand(1, "MERGED", "s1", now);
+            poll(&store, std::slice::from_ref(&merged)).await;
+            settle(&store, reason);
+            let late = cand(2, "OPEN", "s1", now + 1);
+            let later = now + 60 * 60 * 1000;
+            assert!(poll_if_due(&store, later, &[merged.clone(), late]).await);
+            assert_eq!(listed(&store), [shown(1, "MERGED"), shown(2, "OPEN")]);
+            // Resumed, the thread has an open PR and the first merge does not settle it again.
+            assert_eq!(summary(&store, later), (false, true));
+
+            let both = [merged, cand(2, "MERGED", "s1", now + 1)];
+            assert!(poll_if_due(&store, later, &both).await);
+            store.consume_finished_pending_prs("t", 0).unwrap();
+            let (session, prs) = store.get_session("t").unwrap().unwrap();
+            assert!(session.is_settled());
+            assert_eq!(session.settled_at(), Some(25));
+            assert!(prs[0].caused_settle_at.is_some());
+            assert_eq!(prs[1].caused_settle_at, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replacement_of_a_closed_pr_is_found_long_after() {
+        let store = thread_store();
+        let now = now_ms();
+        push(&store, "s1", now);
+        let closed = cand(1, "CLOSED", "s1", now);
+        poll(&store, std::slice::from_ref(&closed)).await;
+        settle(&store, "pr_closed");
+        let two_days = now + 48 * 60 * 60 * 1000;
+        let replacement = cand(2, "OPEN", "s1", two_days);
+        assert!(poll_if_due(&store, two_days, &[closed, replacement]).await);
+        assert_eq!(listed(&store), [shown(1, "CLOSED"), shown(2, "OPEN")]);
+    }
+
+    fn merged_row(consumed_at: i64) -> PendingPrRow {
+        let mut r = row("t", &["s1"], 0);
+        r.waiting_sha.clear();
+        r.prs = vec![ThreadPr {
+            checked_at: 1_000,
+            consumed_at,
+            ..pr(1, "MERGED")
+        }];
+        r
     }
 
     #[test]
-    fn select_pr_sticks_to_resolved_number() {
+    fn a_merged_branch_stops_being_polled_within_two_hours() {
+        for (consumed_at, max_lookups) in [(1_000, 24), (0, 120)] {
+            let rows = [merged_row(consumed_at)];
+            let mut looked_up_at = HashMap::new();
+            let mut lookups = |minutes: std::ops::RangeInclusive<i64>| -> usize {
+                minutes
+                    .map(|m| {
+                        due(
+                            &rows,
+                            1_000 + m * 60_000,
+                            &mut looked_up_at,
+                            &BTreeMap::new(),
+                        )
+                    })
+                    .sum()
+            };
+            assert_eq!(lookups(1..=120), max_lookups);
+            assert_eq!(lookups(121..=7 * 24 * 60), 0);
+        }
+    }
+
+    #[test]
+    fn an_open_pr_seen_on_the_checked_out_branch_wakes_a_finished_branch() {
+        let rows = [merged_row(1_000)];
+        let now = 1_000 + 48 * 60 * 60 * 1000;
+        let seen = |number: i64, state: &str, url: &str, checked_at: i64| {
+            let rec = PrInfoRecord {
+                root: "/r".into(),
+                branch: "local-name".into(),
+                machine: None,
+                checked_at,
+                none: false,
+                number: Some(number),
+                title: None,
+                url: Some(url.into()),
+                state: Some(state.into()),
+                is_draft: None,
+                head_ref_name: Some("feat".into()),
+                base_ref_name: None,
+                additions: None,
+                deletions: None,
+            };
+            due(
+                &rows,
+                now,
+                &mut HashMap::new(),
+                &BTreeMap::from([(String::new(), rec)]),
+            )
+        };
+        assert_eq!(seen(2, "OPEN", "https://github.com/O/r/pull/2", now), 1);
+        // Already tracked, finished, in another repository, or from a checkout nobody looks at any more.
+        assert_eq!(seen(1, "OPEN", "https://github.com/o/r/pull/1", now), 0);
+        assert_eq!(seen(2, "MERGED", "https://github.com/o/r/pull/2", now), 0);
+        assert_eq!(seen(2, "OPEN", "https://github.com/up/r/pull/2", now), 0);
+        assert_eq!(seen(2, "OPEN", "https://github.com/o/r/pull/2", 1_000), 0);
+    }
+
+    #[tokio::test]
+    async fn two_bases_from_one_branch_are_both_tracked() {
+        let store = thread_store();
+        let now = 50_000_000;
+        push(&store, "s1", now);
+        let main = cand(1, "OPEN", "s1", now);
+        poll(&store, std::slice::from_ref(&main)).await;
+        // The second base gets its PR later, without another push.
+        poll(&store, &[main, cand(2, "OPEN", "s1", now + 1)]).await;
+        poll(
+            &store,
+            &[cand(1, "MERGED", "s1", now), cand(2, "OPEN", "s1", now + 1)],
+        )
+        .await;
+        assert_eq!(summary(&store, now + 3), (false, true));
+        assert_eq!(listed(&store), [shown(1, "MERGED"), shown(2, "OPEN")]);
+    }
+
+    #[tokio::test]
+    async fn a_merged_pr_whose_head_someone_else_advanced_still_counts() {
+        let store = thread_store();
+        let now = 50_000_000;
+        push(&store, "s1", now);
+        // Opened, updated from the base and merged between two polls: only its commits show the push.
+        let mut advanced = cand(1, "MERGED", "update-branch", now + 1);
+        advanced.commits = vec!["s1".into(), "update-branch".into()];
+        poll(&store, &[advanced]).await;
+        assert_eq!(summary(&store, now + 2), (true, false));
+    }
+
+    #[tokio::test]
+    async fn a_push_to_an_open_pr_someone_else_advanced_is_covered() {
+        let store = thread_store();
+        let now = 50_000_000;
+        push(&store, "s1", now);
+        poll(&store, &[cand(1, "OPEN", "s1", now)]).await;
+        push(&store, "s2", now + 1);
+        // Still one badge while the open PR's new commit is being looked up.
+        assert_eq!(listed(&store), [shown(1, "OPEN")]);
+        let mut updated = cand(1, "OPEN", "update-branch", now);
+        updated.commits = vec!["s1".into(), "s2".into(), "update-branch".into()];
+        poll(&store, &[updated]).await;
+        poll(&store, &[cand(1, "MERGED", "update-branch", now)]).await;
+        assert_eq!(summary(&store, now + 2), (true, false));
+    }
+
+    #[tokio::test]
+    async fn a_force_push_and_a_reopen_stay_on_the_same_pr() {
+        let store = thread_store();
+        let now = 50_000_000;
+        push(&store, "s1", now);
+        poll(&store, &[cand(1, "CLOSED", "s1", now)]).await;
+        assert_eq!(summary(&store, now + 1), (true, false));
+        store.consume_finished_pending_prs("t", 0).unwrap();
+        push(&store, "rebased", now + 1);
+        poll(&store, &[cand(1, "OPEN", "rebased", now)]).await;
+        assert_eq!(listed(&store), [shown(1, "OPEN")]);
+        assert_eq!(summary(&store, now + 2), (false, true));
+        poll(&store, &[cand(1, "MERGED", "rebased", now)]).await;
+        assert_eq!(summary(&store, now + 2), (true, false));
+    }
+
+    #[test]
+    fn a_late_hook_label_does_not_replace_a_newer_push() {
+        let store = thread_store();
+        push(&store, "s2", 20_000);
+        let late = store.record_claimed_push("t", "github.com/o/r", "feat", "s1", 10_000);
+        assert!(late.unwrap().is_some());
+        let row = store.list_pending_prs().unwrap().remove(0);
+        assert_eq!((row.waiting_sha.as_str(), row.confirmed_at), ("s2", 20_000));
+        assert_eq!(row.shas, ["s2", "s1"]);
+    }
+
+    #[tokio::test]
+    async fn a_pr_whose_head_branch_was_renamed_is_listed_once() {
+        let store = thread_store();
+        let now = 50_000_000;
+        push(&store, "s1", now);
+        poll(&store, &[cand(1, "OPEN", "s1", now)]).await;
+        let pushed = store.record_pending_push("t", "github.com/o/r", "renamed", "s2", now + 1);
+        assert!(pushed.unwrap().is_some());
+        let renamed = [cand(1, "OPEN", "s2", now)];
+        poll(&store, &renamed).await;
+        assert_eq!(listed(&store), [shown(1, "OPEN")]);
+        let seq = store.head_seq().unwrap();
+        poll(&store, &renamed).await;
+        assert_eq!(store.head_seq().unwrap(), seq, "nothing left to write");
+    }
+
+    fn reply_pr(number: i64, state: &str, commits: &[&str]) -> Value {
+        let nodes: Vec<Value> = commits
+            .iter()
+            .map(|oid| json!({ "commit": { "oid": oid } }))
+            .collect();
+        json!({
+            "number": number, "state": state, "headRefOid": commits.last(), "url": format!("u{number}"),
+            "createdAt": "2026-12-01T14:09:48Z", "isCrossRepository": false, "title": "T", "isDraft": true,
+            "additions": 88, "deletions": 8, "commits": { "nodes": nodes },
+        })
+    }
+
+    #[tokio::test]
+    async fn a_second_base_opened_after_someone_else_advanced_the_head_is_tracked() {
+        let store = thread_store();
+        let now = 50_000_000;
+        push(&store, "s1", now);
+        poll(&store, &[cand(1, "OPEN", "s1", now)]).await;
+
+        // Nothing waits any more. Someone else advances the branch, then #20 opens against another base, next to
+        // finished PRs from earlier uses of the branch name.
+        let calls = std::cell::Cell::new(0);
+        let lookup = async |first_state: &str| {
+            let mut nodes = vec![
+                reply_pr(20, "OPEN", &["s1", "theirs"]),
+                reply_pr(1, first_state, &["s1", "theirs"]),
+            ];
+            nodes.extend((2..18).map(|n| reply_pr(n, "MERGED", &["old"])));
+            let reply = json!({ "data": { "repository": { "pullRequests": { "nodes": nodes } } } });
+            let gh = async |_: Vec<String>| {
+                calls.set(calls.get() + 1);
+                Some(reply.to_string().into_bytes())
+            };
+            let rows = store.list_pending_prs().unwrap();
+            let refs: Vec<&PendingPrRow> = rows.iter().collect();
+            lookup_branch(gh, "github.com/o/r", "feat", &refs)
+                .await
+                .unwrap()
+        };
+        for polls in 1..=3 {
+            poll(&store, &lookup("OPEN").await).await;
+            assert_eq!(listed(&store), [shown(1, "OPEN"), shown(20, "OPEN")]);
+            assert_eq!(calls.get(), polls, "one call per poll, not one per PR");
+        }
+        poll(&store, &lookup("MERGED").await).await;
+        assert_eq!(summary(&store, now + 1), (false, true));
+    }
+
+    #[test]
+    fn unfinished_tracked_prs_are_also_read_by_number() {
         let mut tracked = row("t", &["s1"], 0);
-        tracked.pr_number = Some(7);
-        let a = cand(7, "MERGED", "s9", 0);
-        let b = cand(8, "OPEN", "s1", 10);
-        assert_eq!(select_pr(&[a.clone(), b], &tracked), Some(&a));
+        tracked.prs = vec![pr(7, "OPEN"), pr(8, "CLOSED"), pr(9, "MERGED")];
+        let query = branch_query(&[&tracked, &tracked]);
+        assert_eq!(query.matches("pullRequest(number:").count(), 2);
+        assert!(query.contains("pr7:pullRequest(number:7)"));
+        assert!(query.contains("pr8:pullRequest(number:8)"));
     }
 
     #[test]
-    fn select_pr_never_rebinds_a_resolved_number_missing_from_the_list() {
-        let mut tracked = row("t", &["s1"], 0);
-        tracked.pr_number = Some(7);
-        assert_eq!(select_pr(&[cand(8, "OPEN", "s1", 10)], &tracked), None);
-    }
-
-    #[test]
-    fn gh_pr_list_json_parses() {
-        let raw = br#"[{"number":1383,"state":"MERGED","headRefOid":"12ca","url":"u","createdAt":"2026-12-01T14:09:48Z","title":"T","isDraft":true,"additions":88,"deletions":8}]"#;
-        let got = parse_gh_pr_list(raw).unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].number, 1383);
+    fn branch_reply_merges_the_list_with_prs_read_by_number() {
+        let reply = |errors: Value| {
+            json!({
+                "data": { "repository": {
+                    "pullRequests": { "nodes": [reply_pr(20, "OPEN", &["a", "b"])] },
+                    "pr7": reply_pr(7, "MERGED", &["c"]),
+                    "pr8": null,
+                    "pr20": reply_pr(20, "OPEN", &["a", "b"]),
+                } },
+                "errors": errors,
+            })
+            .to_string()
+        };
+        let missing = json!({ "type": "NOT_FOUND" });
+        let got = parse_branch_prs(reply(json!([missing])).as_bytes()).unwrap();
+        assert_eq!(
+            got.iter().map(|c| c.number).collect::<Vec<_>>(),
+            [20, 7],
+            "each PR once, without the one that is gone"
+        );
         assert!(got[0].created_at_ms.is_some());
+        assert_eq!((got[0].head_oid.as_str(), got[0].commits.len()), ("b", 2));
         assert_eq!(
             (
                 got[0].title.as_str(),
@@ -966,19 +1541,30 @@ mod tests {
             ),
             ("T", true, 88, 8)
         );
-        assert!(parse_gh_pr_list(b"not json").is_none());
+        // Anything else that went wrong may have hidden a PR.
+        let partial = reply(json!([missing, { "type": "RESOURCE_LIMITS_EXCEEDED" }]));
+        assert!(parse_branch_prs(partial.as_bytes()).is_none());
+        assert!(parse_branch_prs(br#"{"data":{"repository":null}}"#).is_none());
+        assert!(parse_branch_prs(b"not json").is_none());
+    }
+
+    #[test]
+    fn ssh_over_https_host_maps_to_the_api_host() {
+        assert_eq!(api_host("ssh.github.com"), "github.com");
+        assert_eq!(api_host("github.com"), "github.com");
+        assert_eq!(api_host("ghe.corp"), "ghe.corp");
     }
 
     #[test]
     fn summary_requires_every_tracked_pr_finished() {
         let now = 10 * UNRESOLVED_GRACE_MS;
         let mut merged = row("t", &["a"], now);
-        merged.pr_number = Some(1);
-        merged.pr_state = Some("MERGED".into());
+        merged.waiting_sha.clear();
+        merged.prs = vec![pr(1, "MERGED")];
         let mut open = row("t", &["b"], now);
         open.branch = "b".into();
-        open.pr_number = Some(2);
-        open.pr_state = Some("OPEN".into());
+        open.waiting_sha.clear();
+        open.prs = vec![pr(2, "OPEN")];
         let s = summarize_pending(&[merged.clone(), open], now);
         assert_eq!(
             s["t"],
@@ -997,7 +1583,7 @@ mod tests {
         assert!(summarize_pending(&[merged.clone(), waiting], now)["t"].ready);
 
         let mut closed = merged.clone();
-        closed.pr_state = Some("CLOSED".into());
+        closed.prs = vec![pr(1, "CLOSED")];
         let s = summarize_pending(&[closed], now);
         assert!(s["t"].ready && !s["t"].any_merged);
     }
@@ -1234,24 +1820,22 @@ mod tests {
             repo: "github.com/o/r".into(),
             branch: "feat/reopen".into(),
             shas: vec!["sha1".into()],
-            first_pushed_at: 1_000,
-            last_pushed_at: 1_000,
-            pr_number: Some(9),
-            pr_state: Some("CLOSED".into()),
-            pr_url: Some("https://github.com/o/r/pull/9".into()),
-            checked_at: 10_000,
-            pr_title: "Closed PR".into(),
-            pr_is_draft: false,
-            pr_additions: 1,
-            pr_deletions: 0,
-            consumed_at: 10_000,
-            caused_settle_at: 10_000,
-            confirmed_at: 1_000,
+            prs: vec![ThreadPr {
+                checked_at: 10_000,
+                consumed_at: 10_000,
+                ..pr(9, "CLOSED")
+            }],
+            ..Default::default()
         }];
         let t_48h = 10_000 + 48 * 3600 * 1000;
         let mut throttled = HashMap::new();
-        let (_, live_due) =
-            select_pending_pr_rows(&rows, t_48h, &throttled, CLOSED_PR_RECHECK_INTERVAL_MS);
+        let (_, live_due) = select_pending_pr_rows(
+            &rows,
+            t_48h,
+            &throttled,
+            FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+            &BTreeMap::new(),
+        );
         assert_eq!(
             live_due.get("tb-closed").map(|v| v.len()),
             Some(1),
@@ -1262,17 +1846,19 @@ mod tests {
             &rows,
             t_48h + 60_000,
             &throttled,
-            CLOSED_PR_RECHECK_INTERVAL_MS,
+            FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+            &BTreeMap::new(),
         );
         assert!(
             live_skip.is_empty(),
-            "CLOSED PR must be throttled inside CLOSED_PR_RECHECK_INTERVAL_MS"
+            "CLOSED PR must be throttled inside FINISHED_BRANCH_RECHECK_INTERVAL_MS"
         );
         let (_, live_again) = select_pending_pr_rows(
             &rows,
-            t_48h + CLOSED_PR_RECHECK_INTERVAL_MS,
+            t_48h + FINISHED_BRANCH_RECHECK_INTERVAL_MS,
             &throttled,
-            CLOSED_PR_RECHECK_INTERVAL_MS,
+            FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+            &BTreeMap::new(),
         );
         assert_eq!(live_again.get("tb-closed").map(|v| v.len()), Some(1));
 
@@ -1284,25 +1870,15 @@ mod tests {
             repo: "github.com/o/r".into(),
             branch: "feat/reopen".into(),
             shas: vec!["sha2".into()],
-            first_pushed_at: 1_000,
-            last_pushed_at: 1_000,
-            pr_number: Some(10),
-            pr_state: Some("OPEN".into()),
-            pr_url: Some("https://github.com/o/r/pull/10".into()),
-            checked_at: t_48h,
-            pr_title: "Open PR".into(),
-            pr_is_draft: false,
-            pr_additions: 1,
-            pr_deletions: 0,
-            consumed_at: 0,
-            caused_settle_at: 0,
-            confirmed_at: 1_000,
+            prs: vec![pr(10, "OPEN")],
+            ..Default::default()
         });
         let (_, live_piggyback) = select_pending_pr_rows(
             &mixed,
             t_48h + 60_000,
             &throttled,
-            CLOSED_PR_RECHECK_INTERVAL_MS,
+            FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+            &BTreeMap::new(),
         );
         assert_eq!(live_piggyback.get("tb-open").map(|v| v.len()), Some(1));
         assert_eq!(live_piggyback.get("tb-closed").map(|v| v.len()), Some(1));
