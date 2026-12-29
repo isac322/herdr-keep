@@ -4451,11 +4451,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.showSubAgent("remote-a/tb-ra1", remoteChild.address);
     assert.equal(host.runs.at(-1)?.args?.terminal, "remote-a/t5", "remote focus cannot show the colliding local t5");
     assert.equal(remoteChild.wireAddress, "t5");
-    assert.equal(thirdCoreChild.address, "third-core/t6");
+    assert.equal(thirdCoreChild.machine, core.UNRESOLVED_MACHINE);
+    assert.equal(thirdCoreChild.address, "remote-a/third-core/t6", "names no terminal of a third-core here");
     assert.equal(core.showSubAgent("remote-a/tb-ra1", thirdCoreChild.address), false);
-    host.terminals.push({ address: "third-core/t6" });
+    host.terminals.push({ address: "remote-a/third-core/t6" });
     assert.equal(core.showSubAgent("remote-a/tb-ra1", thirdCoreChild.address), true);
-    assert.equal(host.runs.at(-1)?.args?.terminal, "third-core/t6");
+    assert.equal(host.runs.at(-1)?.args?.terminal, "remote-a/third-core/t6");
 
     const parentSpace = {
       id: "remote-a/sp-ra",
@@ -4581,7 +4582,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         // Core uses the id itself for a machine that dialed in and has no name of its own.
         ["remote-a", { address: "local-1/t9" }, null, "t9"],
         ["remote-a", { address: "core-rem-b/t9" }, "remote-b", "remote-b/t9"],
-        ["remote-a", { address: "unknown/t9" }, "unknown", "unknown/t9"],
+        // Another Core's name is no name here, also when a machine here has it.
+        ["remote-a", { address: "remote-b/t7", machine: "remote-b", coreId: "core-x" }, "?", "core-x/t7"],
+        ["remote-a", { address: "remote-b/t8", machine: "remote-b" }, "?", "remote-a/remote-b/t8"],
+        // This machine's own Core gives the name, so it holds without an entry in the peer list.
+        [null, { address: "visitor/t9", machine: "visitor", coreId: "core-visitor" }, "visitor", "visitor/t9"],
       ];
       const wireChildren = (machine) =>
         childCases.filter((row) => row[0] === machine).map((row) => ({ termState: "running", ...row[1] }));
@@ -4661,6 +4666,47 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         [["remote-a", "desk/t5", "sp-desk"]],
         "detach looks for the project on the child's machine"
       );
+
+      // An unresolved child is not shown, but its thread's daemon still stops and detaches it.
+      host.terminals.push({ address: "remote-b/t7" });
+      host.runs.length = 0;
+      detachCalls.length = 0;
+      killCalls.length = 0;
+      assert.equal(core.showSubAgent("remote-a/tb-own", "core-x/t7"), false);
+      await core.detachChild("remote-a/tb-own", "core-x/t7");
+      await core.killChild("remote-a/tb-own", "core-x/t7");
+      assert.deepEqual(
+        host.runs.filter((r) => r.cmd.startsWith("terminal.")),
+        []
+      );
+      assert.deepEqual(
+        detachCalls.map((p) => [p.machine, p.tab_id, p.address]),
+        [["remote-a", "tb-own", "remote-b/t7"]]
+      );
+      assert.deepEqual(killCalls, [["remote-a", "tb-own", "remote-b/t7"]]);
+
+      // The peer list can arrive after the thread: the child resolves without a session update.
+      upsert("remote-a", {
+        id: "tb-late",
+        children: { total: 1, items: [peerItems.find((c) => c.coreId === "core-x")] },
+        primaryAttention: attention("remote-b/t7"),
+      });
+      await waitUntil(() => core.getSessionView("remote-a/tb-late")?.children?.total, { label: "late thread" });
+      const where = () => {
+        const view = core.getSessionView("remote-a/tb-late");
+        return [view.children.items[0].machine, view.children.items[0].address, view.primaryAttention.childAddress];
+      };
+      assert.deepEqual(where(), ["?", "core-x/t7", "core-x/t7"]);
+      const localBefore = core.getSessionView("tb-own");
+      host.pushWsEvent({
+        type: "event",
+        core_id: "local-1",
+        event: "peer.status",
+        data: { core_id: "core-x", name: "box-x", target: "box-x", state: "connected" },
+      });
+      await waitUntil(() => where()[0] !== "?", { label: "late peer names the child's machine" });
+      assert.deepEqual(where(), ["box-x", "box-x/t7", "box-x/t7"]);
+      assert.deepEqual(core.getSessionView("tb-own"), localBefore);
       host.rpcHandler = prevRpc;
       host.spaces = [];
       host.panes = [];

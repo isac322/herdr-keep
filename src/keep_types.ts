@@ -255,7 +255,10 @@ export interface SessionAttention {
 }
 
 export interface ChildAgentView {
-  /** As this app's Core names it: bare on this machine, `machine/id` on another. */
+  /**
+   * As this app's Core names it: bare on this machine, `machine/id` on another. On an unresolved
+   * machine, a key that names no other terminal here.
+   */
   address: string;
   parent?: string | null;
   rootTabId: string;
@@ -266,7 +269,7 @@ export interface ChildAgentView {
   cwd: string;
   projectName?: string | null;
   branch?: string | null;
-  /** The machine that runs the child, which need not be the thread's. */
+  /** The machine that runs the child, which need not be the thread's: null here, or `UNRESOLVED_MACHINE`. */
   machine?: string | null;
   /** Core id of that machine, sent when it is not the thread's. */
   coreId?: string | null;

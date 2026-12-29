@@ -35,6 +35,7 @@ import {
   listMachineFiles,
   getMachineHealth,
   formatHostLabel,
+  UNRESOLVED_MACHINE,
   renderHostPill,
   shortFolder,
   openSettingsDialog,
@@ -317,6 +318,7 @@ export default class KeepFiles extends View {
       spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((tb) => tb.id === tabId))) ||
       spaces().find((x) => x.active);
     // A folder belongs to one machine: take both from the shown terminal, or both from the thread.
+    if (shownCtx?.machine === UNRESOLVED_MACHINE) return { cwd: null, on: UNRESOLVED_MACHINE };
     if (shownCtx?.cwd) return { cwd: shownCtx.cwd, on: shownCtx.machine };
     const cwd = p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
     const on = sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
@@ -621,6 +623,8 @@ export default class KeepFiles extends View {
       const c = C();
       const effectiveMachine = this.machine ?? on ?? null;
       const mHealth = getMachineHealth(effectiveMachine);
+      const unresolved = on === UNRESOLVED_MACHINE;
+      const noFolder = unresolved ? formatHostLabel(on) : t("files.noWorkspace");
       const panelOut = getPanelAnim() !== "open";
 
       const { tabId } = resolveFocusedTab(focused(), spaces());
@@ -698,7 +702,7 @@ export default class KeepFiles extends View {
                     .gap(8)
                     .items_center()
                     .when(Boolean(this.cwd), (el) => el.tooltip(this.cwd || ""))
-                    .when(Boolean(this.machine), (el) =>
+                    .when(Boolean(this.machine) && !unresolved, (el) =>
                       el.child(
                         renderHostPill(c, {
                           id: "files-host-pill",
@@ -724,7 +728,7 @@ export default class KeepFiles extends View {
                                 flex: false,
                               })
                             )
-                        : flexTruncateText(t("files.noWorkspace"), { size: UI.fsControl, color: c.dim })
+                        : flexTruncateText(noFolder, { size: UI.fsControl, color: c.dim })
                     )
                 )
                 .child(
@@ -851,10 +855,11 @@ export default class KeepFiles extends View {
                       title: this.loading
                         ? t("files.loadingFiles")
                         : !this.cwd
-                          ? t("files.noWorkspace")
+                          ? noFolder
                           : q && this.entries.length
                             ? t(this.hasMore ? "files.noLoadedMatches" : "files.noMatches")
                             : t("files.emptyFolder"),
+                      hint: unresolved && !this.cwd ? t("common.unresolvedMachineHint") : null,
                     })
                   )
                 )

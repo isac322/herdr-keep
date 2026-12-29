@@ -82,6 +82,81 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     core.stopDaemonSync({ disconnect: true });
   });
 
+  test("Files, Changes and Details query no machine for a sub-agent on one that is unknown here", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, mountView, flushAsync, collectIds, collectText, makeCx } = drv;
+    drv.seedWorkspace();
+    // The peer calls the child's machine "devbox", which is another machine here.
+    const child = { address: "devbox/t7", machine: "devbox", coreId: "core-x", cwd: "/srv/x", termState: "running" };
+    const session = drv.mkSessionView({ id: "tb1", children: { total: 1, items: [child] } });
+    const calls = [];
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: { "core-p": { machine: "peer", head_seq: 1, sessions: { tb1: session } } },
+          peers: [
+            { core_id: "core-p", name: "peer", state: "connected" },
+            { core_id: "core-dev", name: "devbox", state: "connected" },
+          ],
+        };
+      }
+      const path = params.path ?? params.cwd;
+      // Every connected peer is asked for its home folder once.
+      if (method.startsWith("fs.") && path !== "~") calls.push([method, params.machine ?? null, path]);
+      if (method === "fs.files") return { cwd: params.path, entries: ["a.txt"], total: 1 };
+      return { cwd: params.cwd, repoRoot: params.cwd, statusLines: [], diffLines: [] };
+    };
+    core.startDaemonSync(makeCx());
+    for (let i = 0; i < 20 && !core.getSessionView("peer/tb1")?.children?.items?.length; i++) await flushAsync();
+    host.spaces = [
+      {
+        id: "peer/sp",
+        name: "p",
+        machine: "peer",
+        folder: "/srv/p",
+        active: true,
+        tabs: [{ id: "peer/tb1", name: "T", active: true }],
+      },
+    ];
+    host.panes = [{ tab: "peer/tb1", pane: "peer/p1", terminal: "peer/t1", cwd: "/srv/p" }];
+    host.focused = { space: "peer/sp", tab: "peer/tb1", pane: "peer/p1", shown: "core-x/t7" };
+
+    const show = async (panelTab) => {
+      drv.resetLayout({ panelHidden: false, panelTab });
+      const { view, cx } = mountView(`keep-${panelTab}`);
+      view.render(cx);
+      await flushAsync();
+      const tree = view.render(cx);
+      view.close();
+      return tree;
+    };
+    const texts = {};
+    for (const panelTab of ["files", "diff", "details"]) texts[panelTab] = collectText(await show(panelTab));
+    assert.deepEqual(calls, []);
+    for (const [panelTab, text] of Object.entries(texts)) {
+      assert.ok(text.includes(core.t("common.unresolvedMachineHint")), `${panelTab} says why it is empty`);
+      assert.ok(!text.some((s) => s.includes("devbox")), `${panelTab} does not name another machine`);
+    }
+
+    host.pushWsEvent({
+      type: "event",
+      core_id: "local-1",
+      event: "peer.status",
+      data: { core_id: "core-x", name: "box-x", state: "connected" },
+    });
+    await flushAsync();
+    for (const panelTab of ["files", "diff"]) await show(panelTab);
+    assert.deepEqual(calls, [
+      ["fs.files", "box-x", "/srv/x"],
+      ["fs.diff", "box-x", "/srv/x"],
+    ]);
+    assert.ok(!collectIds(await show("details")).includes("dt-unresolved-notice"));
+    core.stopDaemonSync({ disconnect: true });
+  });
+
   test("3-(7): keep-diff & #24 QA-01..QA-08 async state/race invariants", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

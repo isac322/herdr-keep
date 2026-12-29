@@ -23,6 +23,7 @@ import {
   openProjectHome,
   getMachineHealth,
   formatHostLabel,
+  UNRESOLVED_MACHINE,
   renderHostPill,
   openRightPanel,
   unloadThread,
@@ -310,8 +311,9 @@ export default class KeepDetails extends View {
     const info = resolveSessionView(tab, sp, sess, s, st, tabPanes, termMap, agentMap, c);
     const shownCtx = resolveShownTerminalContext(f, st);
     const threadMachine = sp.machine ?? null;
-    const effMachine = shownCtx?.cwd ? shownCtx.machine : threadMachine;
-    const effCwd = shownCtx?.cwd || info.cwd;
+    const unresolved = shownCtx?.machine === UNRESOLVED_MACHINE;
+    const effMachine = shownCtx?.cwd || unresolved ? (shownCtx?.machine ?? null) : threadMachine;
+    const effCwd = shownCtx?.cwd || (unresolved ? null : info.cwd);
     const gitInfo = shownCtx?.child ? st.gitCache?.[locKey(shownCtx.machine, shownCtx.cwd)] : info.gitInfo;
     // The thread's branch says nothing about a checkout on another machine.
     const effBranch = shownCtx?.branch || (effMachine === threadMachine ? info.branch : gitInfo?.branch);
@@ -444,7 +446,7 @@ export default class KeepDetails extends View {
               icon: ACTION_ICON.showInFiles,
               tip: t("details.browseFiles"),
               size: "tray",
-              disabled: knownOffline,
+              disabled: knownOffline || unresolved,
               onClick: (_e, cx) => this.browseFiles(tab.id, effCwd, effMachine ?? null, cx),
             })
           )
@@ -617,7 +619,7 @@ export default class KeepDetails extends View {
               .gap(8)
               .items_center()
               .child(renderAgentIcon(info.agent, UI.icon, { c }))
-              .when(Boolean(effMachine), (el) =>
+              .when(Boolean(effMachine) && !unresolved, (el) =>
                 el.child(renderHostPill(c, { id: "dt-host-pill", machine: effMachine, health: effHealth }))
               )
               .child(
@@ -627,6 +629,9 @@ export default class KeepDetails extends View {
                   color: c.fg,
                 })
               )
+          )
+          .when(unresolved, (el) =>
+            el.child(zedNotice(c, { id: "dt-unresolved-notice", text: t("common.unresolvedMachineHint") }))
           )
           .when(knownOffline, (el) =>
             el.child(

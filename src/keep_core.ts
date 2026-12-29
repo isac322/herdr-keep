@@ -193,6 +193,7 @@ import {
   zedRailRow,
   zedPill,
   formatHostLabel,
+  UNRESOLVED_MACHINE,
   formatBindingLabel,
   formatBindingCountLabel,
   renderHostPill,
@@ -382,6 +383,7 @@ export {
   zedRailRow,
   zedPill,
   formatHostLabel,
+  UNRESOLVED_MACHINE,
   formatBindingLabel,
   formatBindingCountLabel,
   renderHostPill,
@@ -6701,29 +6703,69 @@ function compactSessionSnapshot(snap: any): SessionSnapshot | null {
 }
 
 /**
- * A child runs where its own address says, not where its thread runs. A bare address is on the
- * thread's machine. A qualified one carries the name that the thread's Core gives the machine; the
- * core id leads from there to this app's name for it, or to this machine.
+ * Where a child runs and its address here. Its thread's Core names the machine, so for a thread on
+ * this machine the name is ours. Another Core's name can belong to a different machine here, so only
+ * the core id leads from it to ours; without a match the machine stays unresolved.
  */
+function locateChild(
+  wireAddress: string,
+  coreId: string | null | undefined,
+  threadMachine: string | null
+): { machine: string | null; address: string } {
+  const slash = wireAddress.indexOf("/");
+  if (slash <= 0) return { machine: threadMachine, address: remoteScopedTabKey(threadMachine, wireAddress) };
+  const prefix = wireAddress.slice(0, slash);
+  const id = wireAddress.slice(slash + 1);
+  // Core uses the id as the name of a machine that has none.
+  const core = coreId || prefix;
+  if (core === _lastSyncedLocalCoreId || core === _daemonClient?.statusInfo?.localCoreId) {
+    return { machine: null, address: id };
+  }
+  const known = getDaemonPeers()
+    .find((p) => p?.core_id === core)
+    ?.name?.trim();
+  const machine = known || (threadMachine ? null : prefix);
+  if (machine) return { machine, address: `${machine}/${id}` };
+  return { machine: UNRESOLVED_MACHINE, address: coreId ? `${coreId}/${id}` : `${threadMachine}/${wireAddress}` };
+}
+
 function normalizeChildAgentView(child: ChildAgentView, threadMachine: string | null): ChildAgentView {
   if (!child) return child;
   const wireAddress = child.wireAddress ?? child.address;
   const rootTabId = remoteScopedTabKey(threadMachine, child.rootTabId);
-  const slash = wireAddress.indexOf("/");
-  if (slash <= 0) {
-    const address = remoteScopedTabKey(threadMachine, wireAddress);
-    return { ...child, machine: threadMachine, address, wireAddress, rootTabId };
+  return { ...child, ...locateChild(wireAddress, child.coreId, threadMachine), wireAddress, rootTabId };
+}
+
+/** Stores the peer list, which also names the machines of children that run on other machines. */
+function publishDaemonPeers(peers: DaemonPeer[]): void {
+  setShared("keep.daemonPeers", peers);
+  const moved: Record<string, SessionView> = {};
+  for (const [key, view] of Object.entries(rawDomainState().sessions || {})) {
+    const slash = key.indexOf("/");
+    const threadMachine = slash > 0 ? key.slice(0, slash) : null;
+    const addresses = new Map<string, string>();
+    const relocate = (child: ChildAgentView): ChildAgentView => {
+      const next = normalizeChildAgentView(child, threadMachine);
+      if (next?.address === child?.address && next?.machine === child?.machine) return child;
+      addresses.set(child.address, next.address);
+      return next;
+    };
+    const items = (view?.children?.items || []).map(relocate);
+    const recentFailedChildren = (view?.recentFailedChildren || []).map(relocate);
+    if (addresses.size === 0) continue;
+    const attn = view.primaryAttention;
+    const childAddress = attn?.childAddress ? addresses.get(attn.childAddress) : null;
+    moved[key] = {
+      ...view,
+      children: { ...view.children, items },
+      recentFailedChildren,
+      primaryAttention: attn && childAddress ? { ...attn, childAddress } : attn,
+    };
   }
-  const prefix = wireAddress.slice(0, slash);
-  const coreId = child.coreId || prefix;
-  const isLocal = coreId === _lastSyncedLocalCoreId || coreId === _daemonClient?.statusInfo?.localCoreId;
-  const machine = isLocal
-    ? null
-    : getDaemonPeers()
-        .find((p) => p?.core_id === coreId)
-        ?.name?.trim() || prefix;
-  const address = remoteScopedTabKey(machine, wireAddress.slice(slash + 1));
-  return { ...child, machine, address, wireAddress, rootTabId };
+  if (Object.keys(moved).length === 0) return;
+  mutateState((d) => {
+    Object.assign(d.sessions, moved);
+  });
 }
 
 function normalizeSessionView(
@@ -6757,7 +6799,7 @@ function normalizeSessionView(
     ? {
         ...rawAttn,
         ...(attnChildAddress
-          ? { childAddress: attnChild?.address ?? remoteScopedTabKey(threadMachine, attnChildAddress) }
+          ? { childAddress: attnChild?.address ?? locateChild(attnChildAddress, null, threadMachine).address }
           : {}),
       }
     : null;
@@ -6893,7 +6935,7 @@ function applySessionRemovedEvent(ev: Record<string, any>): void {
 function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined): void {
   if (!snapRes || typeof snapRes !== "object") return;
   if (Array.isArray(snapRes.peers)) {
-    setShared("keep.daemonPeers", snapRes.peers);
+    publishDaemonPeers(snapRes.peers);
   }
   if (!snapRes.machines || typeof snapRes.machines !== "object") return;
   const localCoreId = snapRes.local_core_id || _daemonClient?.statusInfo?.localCoreId || null;
@@ -7875,7 +7917,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       const idx = peers.findIndex((p) => p.core_id === ev.data.core_id || p.name === ev.data.name);
       if (idx >= 0) peers[idx] = ev.data;
       else peers.push(ev.data);
-      setShared("keep.daemonPeers", peers);
+      publishDaemonPeers(peers);
       syncRemoteV2PeersFromList(peers);
       if (ev.data.state !== "connected") _settingsAckSeqByMachine.delete(ev.data.name);
       if (ev.data.state === "connected") {
@@ -8030,7 +8072,7 @@ export async function refreshDaemonPeers(): Promise<DaemonPeer[]> {
   if (typeof checking === "function" && checking()) return [];
   const res = (await sendDaemonRpc((c) => c.refreshPeers()).catch(() => null)) as Record<string, any> | null;
   if (Array.isArray(res?.peers)) {
-    setShared("keep.daemonPeers", res.peers);
+    publishDaemonPeers(res.peers);
     syncRemoteV2PeersFromList(res.peers);
     return res.peers;
   }
@@ -9394,7 +9436,8 @@ export function describeSessionToast({
         childIdentity.child?.isCrossProject && childIdentity.child?.projectName
           ? childIdentity.child.projectName
           : projectName;
-      const machine = childIdentity.child ? childIdentity.child.machine : info.machine;
+      const childMachine = childIdentity.child ? childIdentity.child.machine : info.machine;
+      const machine = childMachine === UNRESOLVED_MACHINE ? t("common.unresolvedMachine") : childMachine;
       return {
         tabId: id,
         title: childIdentity.name,
@@ -13410,14 +13453,22 @@ export function resolveShownTerminalContext(
   const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
   if (!shownAddr) return null;
   const term = (typeof terminals === "function" ? terminals() : []).find((t) => t.address === shownAddr) || null;
-  const child = resolveSubtabChildren(tabId, stArg).find((c: any) => c.address === shownAddr) || null;
+  const children: ChildAgentView[] = resolveSubtabChildren(tabId, stArg);
+  const child =
+    children.find((c) => c.address === shownAddr) || children.find((c) => childCoreAddress(c) === shownAddr) || null;
   const cwd = child?.cwd || term?.cwd || null;
   const branch = child?.branch || term?.branch || null;
   const slash = shownAddr.indexOf("/");
   const machine = child
-    ? child.machine
+    ? (child.machine ?? null)
     : (term?.machine ?? (slash > 0 ? shownAddr.slice(0, slash) : getTabMachine(tabId)));
   return { address: shownAddr, tabId, paneId: f?.pane || null, cwd, branch, machine, term, child };
+}
+
+/** The child's address by core id. It names the child also before this app knows the machine's name. */
+function childCoreAddress(child: ChildAgentView): string | null {
+  const wireAddress = child.wireAddress || "";
+  return child.coreId ? `${child.coreId}/${wireAddress.slice(wireAddress.indexOf("/") + 1)}` : null;
 }
 
 /**
@@ -13426,7 +13477,10 @@ export function resolveShownTerminalContext(
  */
 function findSubtabChild(tabId: string, address: string): ChildAgentRef {
   const children: ChildAgentView[] = resolveSubtabChildren(tabId);
-  return children.find((c) => c.address === address) || children.find((c) => c.wireAddress === address);
+  return (
+    children.find((c) => c.address === address) ||
+    children.find((c) => c.wireAddress === address || childCoreAddress(c) === address)
+  );
 }
 
 export function showSubAgent(tabId: string | null | undefined, terminalAddress: string | null = null): boolean {
@@ -13502,13 +13556,12 @@ export function showSubAgent(tabId: string | null | undefined, terminalAddress: 
     if (!rawAddr) return false;
     const child = findSubtabChild(sTabId, rawAddr);
     const resolvedAddr = child?.address ?? remoteScopedTabKey(tabMachine, rawAddr);
-    if (
-      child?.wireAddress === resolvedAddr &&
-      resolvedAddr.includes("/") &&
-      !terminals().some((term) => term.address === resolvedAddr)
-    ) {
+    const inHost = terminals().some((term) => term.address === resolvedAddr);
+    if (child?.machine === UNRESOLVED_MACHINE && !inHost) {
+      showToast(t("common.unresolvedMachineHint"));
       return false;
     }
+    if (child?.wireAddress === resolvedAddr && resolvedAddr.includes("/") && !inHost) return false;
     run("terminal.show", { terminal: resolvedAddr, pane: paneId });
   } else {
     run("terminal.show", { pane: paneId });
@@ -15120,11 +15173,12 @@ export async function detachChild(
     const allSpaces = spaces();
     const parentSpace = allSpaces.find((sp) => sp.tabs?.some((tab) => tab.id === tabId));
     const childSpace = child ? findProjectSpace(child.cwd, child.machine ?? null, allSpaces) : undefined;
-    if (!childSpace || childSpace.id === parentSpace?.id) {
+    if (childSpace && childSpace.id !== parentSpace?.id) {
+      spaceId = childSpace.id;
+    } else if (child?.machine !== UNRESOLVED_MACHINE) {
       run("terminal.keep", { terminal: scopedAddress, place: "tab" });
       return true;
     }
-    spaceId = childSpace.id;
   }
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
