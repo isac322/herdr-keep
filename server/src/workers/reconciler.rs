@@ -204,6 +204,11 @@ pub fn normalize_pane_status(pane: Option<&CorePane>, term: Option<&CoreTerminal
     }
 }
 
+pub(crate) fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> bool {
+    let t = pane.terminal.as_ref().and_then(|a| terminals.get(a));
+    ActivityKind::from_wire(&normalize_pane_status(Some(pane), t)).is_busy_for_archive()
+}
+
 pub fn shell_argv_has_command_flag(argv: &[String]) -> bool {
     let mut i = 1usize;
     while i < argv.len() {
@@ -301,6 +306,8 @@ pub struct TabLiveSummary {
     pub max_turn: i64,
     pub best_agent: Option<String>,
     pub has_working_pane: bool,
+    /// Any pane is busy, even when a more severe (failed) pane decides `activity`.
+    pub has_busy_pane: bool,
 }
 
 pub fn evaluate_tab_live(
@@ -316,6 +323,7 @@ pub fn evaluate_tab_live(
     let mut best_agent: Option<String> = None;
     let mut working_since = tab.working_since;
     let mut has_working_pane = false;
+    let mut has_busy_pane = false;
 
     for p in tab_panes {
         let t = p.terminal.as_ref().and_then(|addr| terms.get(addr));
@@ -323,6 +331,7 @@ pub fn evaluate_tab_live(
         if ns == "working" {
             has_working_pane = true;
         }
+        has_busy_pane |= ActivityKind::from_wire(&ns).is_busy_for_archive();
         if rank(&ns) > rank(&best) {
             best = ns;
             best_term = t;
@@ -376,6 +385,7 @@ pub fn evaluate_tab_live(
         max_turn,
         best_agent,
         has_working_pane,
+        has_busy_pane,
     }
 }
 
@@ -4767,14 +4777,8 @@ pub async fn unload_local_session_locked(
         if has_live_children {
             return Ok(None);
         }
-        if !force_allow_active {
-            for p in &term_panes {
-                let t = p.terminal.as_ref().and_then(|a| snap.terminals.get(a));
-                let ns = normalize_pane_status(Some(p), t);
-                if ActivityKind::from_wire(&ns).is_busy_for_archive() {
-                    return Ok(None);
-                }
-            }
+        if !force_allow_active && term_panes.iter().any(|p| is_pane_busy(p, &snap.terminals)) {
+            return Ok(None);
         }
 
         let pane_meta: Vec<(String, bool)> = term_panes
@@ -5475,7 +5479,7 @@ pub async fn unload_local_session_locked(
                 |opt| {
                     if opt.is_none()
                         && (has_live_children
-                            || (!force_allow_active && live_summary.activity.is_busy_for_archive()))
+                            || (!force_allow_active && live_summary.has_busy_pane))
                     {
                         return Err(DomainError::SessionBusy);
                     }
@@ -5508,6 +5512,7 @@ pub async fn unload_local_session_locked(
                             snapshot: final_snapshot.clone(),
                             force: force_allow_active,
                             live_activity: Some(live_summary.activity.clone()),
+                            has_busy_pane: live_summary.has_busy_pane,
                             has_live_children,
                         },
                     ))

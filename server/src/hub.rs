@@ -2502,7 +2502,7 @@ impl Hub {
                 }
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
-                let (live_activity, has_live_children) = if archived {
+                let (live_activity, has_busy_pane, has_live_children) = if archived {
                     // Archiving unloads the tab, so a child the cached map has not seen yet must still block it.
                     let cs = if self.core_client.snapshot().await.connected {
                         self.core_state_for_children(&tab_id).await?
@@ -2510,19 +2510,20 @@ impl Hub {
                         self.ensure_fresh_core_snapshot_for_tab(&tab_id).await
                     };
                     let kids_live = cs.connected && has_live_descendants_in_snapshot(&cs, &tab_id);
-                    let act = if cs.connected
+                    let live = if cs.connected
                         && cs
                             .panes
                             .iter()
                             .any(|p| p.tab == tab_id && p.terminal.is_some())
                     {
-                        Some(live_summary_for_tab(&cs, &tab_id, tctx.now_ms).activity)
+                        Some(live_summary_for_tab(&cs, &tab_id, tctx.now_ms))
                     } else {
                         None
                     };
-                    (act, kids_live)
+                    let has_busy_pane = live.as_ref().is_some_and(|sum| sum.has_busy_pane);
+                    (live.map(|sum| sum.activity), has_busy_pane, kids_live)
                 } else {
-                    (None, false)
+                    (None, false, false)
                 };
                 let was_unloaded = self
                     .store
@@ -2548,6 +2549,7 @@ impl Hub {
                                 SessionEvent::Archive {
                                     archived,
                                     live_activity: live_activity.clone(),
+                                    has_busy_pane,
                                     has_live_children,
                                 },
                             ))
@@ -7083,6 +7085,71 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn failed_pane_does_not_hide_a_busy_one_from_archive_and_handoff() {
+        let mut seen = Vec::new();
+        for (busy, status) in [
+            (
+                "plan",
+                json!({ "app": "claude", "state": "blocked", "kind": "plan" }),
+            ),
+            (
+                "question",
+                json!({ "app": "claude", "state": "blocked", "kind": "question" }),
+            ),
+            ("working", json!({ "app": "claude", "state": "working" })),
+        ] {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path().to_string_lossy();
+            let pane = |id: &str| json!({ "id": format!("p-{id}"), "type": "block", "content": { "terminal": id } });
+            let term = |id: &str, status: Value| json!({ "address": id, "status": status, "state": "live", "cwd": cwd });
+            let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                tmp.path(),
+                json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": cwd, "tabs": [{
+                    "id": "tb", "name": "mixed",
+                    "root": { "id": "row", "type": "row", "children": [pane("t-idle"), pane("t-fail"), pane("t-busy")] }
+                }] }] }),
+                vec![
+                    term("t-idle", json!({ "app": "claude", "state": "idle" })),
+                    term("t-fail", json!({ "app": "claude", "state": "error" })),
+                    term("t-busy", status),
+                ],
+            );
+            core_client.refresh_all().await.unwrap();
+            let hub = make_test_hub(
+                Arc::clone(&store),
+                Arc::clone(&core_client),
+                EventBus::new(64),
+                tmp.path(),
+            );
+            let codec = codec_for(3).unwrap();
+            let call = |req| hub.execute_local_json(codec.as_ref(), "core-local".into(), req);
+
+            let probe = call(DomainRequest::HandoffPeerProbe {
+                target: TargetSpec::default(),
+                payload: json!({ "tabId": "tb", "includeGitignored": false }),
+            })
+            .await
+            .unwrap();
+            let archive = call(DomainRequest::SessionArchive {
+                target: TargetSpec::default(),
+                tab_id: "tb".into(),
+                archived: true,
+                resume_if_unloaded: None,
+            })
+            .await;
+            seen.push((
+                busy,
+                probe["isBusy"].as_bool(),
+                archive.err().map(|e| e.code.to_string()),
+                mock.state.lock().unwrap().terminals.contains_key("t-busy"),
+            ));
+        }
+        let kept = |busy| (busy, Some(true), Some("session_busy".to_string()), true);
+        assert_eq!(seen, ["plan", "question", "working"].map(kept));
     }
 
     #[tokio::test]

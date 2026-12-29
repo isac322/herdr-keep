@@ -32,7 +32,7 @@ use crate::store::{MutationPolicy, PendingPrRow, Store, StoreMutationError, now_
 use crate::workers::reconciler::{
     attach_tab_into_doc_or_recreate_space, build_keep_dormant_root, build_terminal_spawn_labels,
     cleanup_spawned_after_doc_update_err, collect_doc_terminal_ids, detect_terminal_agent_kind,
-    normalize_tab_id, random_hex_id, scrub_doc_after_tab_removed,
+    is_pane_busy, normalize_tab_id, random_hex_id, scrub_doc_after_tab_removed,
 };
 
 use agents::{
@@ -3398,6 +3398,7 @@ impl HandoffManager {
                             SessionEvent::Archive {
                                 archived: true,
                                 live_activity: Some(ActivityState::Idle),
+                                has_busy_pane: false,
                                 has_live_children: false,
                             },
                         ))
@@ -3511,6 +3512,7 @@ impl HandoffManager {
                                 snapshot: snap.clone(),
                                 force: true,
                                 live_activity: Some(ActivityState::Idle),
+                                has_busy_pane: false,
                                 has_live_children: false,
                             },
                         ))
@@ -3928,8 +3930,7 @@ impl HandoffManager {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| tab_id.to_string());
 
-        let mut is_busy =
-            lead_term.is_some_and(|t| ActivityKind::from_wire(&t.status).is_busy_for_archive());
+        let mut is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
         let lead_term_settled = lead_term
             .is_some_and(|t| matches!(t.status.as_str(), "idle" | "done" | "finished" | ""));
         let mut busy_children = 0usize;

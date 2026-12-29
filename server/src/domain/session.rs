@@ -2010,12 +2010,16 @@ pub enum SessionEvent {
     Archive {
         archived: bool,
         live_activity: Option<ActivityState>,
+        /// Any pane is busy. `live_activity` is only the most severe pane, so a failed pane hides a busy one there.
+        has_busy_pane: bool,
         has_live_children: bool,
     },
     Unload {
         snapshot: SessionSnapshot,
         force: bool,
         live_activity: Option<ActivityState>,
+        /// Any pane is busy, see `Archive`.
+        has_busy_pane: bool,
         has_live_children: bool,
     },
     CompoundResume {
@@ -2382,6 +2386,7 @@ pub fn apply_event(
         SessionEvent::Archive {
             archived,
             live_activity,
+            has_busy_pane,
             has_live_children,
         } => {
             if archived {
@@ -2390,7 +2395,7 @@ pub fn apply_event(
                     next.activity.state = act;
                     next.activity.working_left_at = None;
                 }
-                if next.activity.state.is_busy_for_archive() || has_live_children {
+                if has_busy_pane || next.activity.state.is_busy_for_archive() || has_live_children {
                     return Err(DomainError::SessionBusy);
                 }
                 let preserved_settled = match state.shelf {
@@ -2421,10 +2426,13 @@ pub fn apply_event(
             snapshot,
             force,
             live_activity,
+            has_busy_pane,
             has_live_children,
         } => {
             let eff_activity = live_activity.as_ref().unwrap_or(&state.activity.state);
-            if has_live_children || (!force && eff_activity.is_busy_for_archive()) {
+            if has_live_children
+                || (!force && (has_busy_pane || eff_activity.is_busy_for_archive()))
+            {
                 return Ok(TransitionOutcome {
                     next: state.clone(),
                     changed: false,
@@ -3709,6 +3717,7 @@ mod tests {
                 SessionEvent::Archive {
                     archived: true,
                     live_activity: Some(live.clone()),
+                    has_busy_pane: false,
                     has_live_children: false,
                 },
                 &ctx(now),
@@ -3976,6 +3985,7 @@ mod tests {
                     snapshot,
                     force: true,
                     live_activity: Some(state.clone()),
+                    has_busy_pane: false,
                     has_live_children: false,
                 },
                 &ctx(50_000),
@@ -4093,6 +4103,7 @@ mod tests {
                 "archive" => SessionEvent::Archive {
                     archived: intent["archived"].as_bool().unwrap(),
                     live_activity: None,
+                    has_busy_pane: false,
                     has_live_children: false,
                 },
                 "mark_unread" => SessionEvent::MarkUnread {
@@ -5001,6 +5012,7 @@ mod tests {
             SessionEvent::Archive {
                 archived: false,
                 live_activity: None,
+                has_busy_pane: false,
                 has_live_children: false,
             },
             &ctx_30d,
