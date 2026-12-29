@@ -28,7 +28,7 @@ use crate::protocol::domain::{
     HandoffLineage, HandoffLogEntry, HandoffPreflightReport, HandoffTransferView, PeerStatusInfo,
     PrInfoRecord, SessionSnapshot, TargetSpec,
 };
-use crate::store::{MutationPolicy, PendingPrRow, StoreMutationError, now_ms};
+use crate::store::{MutationPolicy, PendingPrRow, Store, StoreMutationError, now_ms};
 use crate::workers::reconciler::{
     attach_tab_into_doc_or_recreate_space, build_keep_dormant_root, build_terminal_spawn_labels,
     cleanup_spawned_after_doc_update_err, collect_doc_terminal_ids, detect_terminal_agent_kind,
@@ -3102,7 +3102,13 @@ impl HandoffManager {
         }
         for mut row in tracked_prs {
             row.tab_id = target_tab_id.clone();
-            let _ = hub.store.record_pending_push(
+            let record = if row.confirmed_at > 0 {
+                Store::record_pending_push
+            } else {
+                Store::record_claimed_push
+            };
+            let _ = record(
+                &hub.store,
                 &row.tab_id,
                 &row.repo,
                 &row.branch,
