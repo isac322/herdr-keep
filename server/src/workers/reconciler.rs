@@ -28,8 +28,8 @@ use crate::protocol::domain::{
     DomainEvent, PaneLayoutNode, SecondaryPaneSnapshot, SessionSnapshot, SessionView,
 };
 use crate::store::{
-    DeferredOrphanCleanup, DocRevision, LayoutSurvey, MutationPolicy, Store, StoreMutationError,
-    now_ms,
+    ADOPTED_TAB_PREFIX, DeferredOrphanCleanup, DocRevision, LayoutSurvey, MutationPolicy, Store,
+    StoreError, StoreMutationError, now_ms,
 };
 use crate::tab_locks::TabLockGuard;
 #[cfg(test)]
@@ -1856,16 +1856,17 @@ pub async fn reconcile_local_with_coordinator(
         if let Some(survey) = &mut earlier_layout {
             // Before the tabs are reconciled: one of them can have this id for a new terminal.
             for tid in std::mem::take(&mut survey.foreign_terminal_ids) {
-                let Some(guard) = tab_locks.try_lock(&tid) else {
+                let guard = tab_locks.try_lock(&tid).filter(|_| snap.terminals_loaded);
+                let Some(guard) = guard else {
+                    survey.foreign_terminal_ids.push(tid);
                     continue;
                 };
-                let new_id = format!("tb{}", hex::encode(rand::random::<[u8; 16]>()));
-                match coordinator.rename_session_locked(&guard, &new_id).await {
+                match give_new_id_locked(&guard, coordinator).await {
                     Ok(Some(renamed)) => {
                         cur_sessions.remove(&tid);
-                        cur_sessions.insert(new_id.clone(), renamed);
                         survey.earlier.remove(&tid);
-                        survey.earlier.insert(new_id);
+                        survey.earlier.insert(renamed.id().to_string());
+                        cur_sessions.insert(renamed.id().to_string(), renamed);
                         state.last_live_views.remove(&tid);
                     }
                     Ok(None) => {}
@@ -2118,6 +2119,13 @@ pub async fn reconcile_local_with_coordinator(
                 };
                 if active_handoff_tabs.contains(&normalize_tab_id(&tab.id)) {
                     // Preserve Frozen Viewport & live backing PTY while an active handoff owns this tab.
+                    continue;
+                }
+                if earlier_layout
+                    .as_ref()
+                    .is_some_and(|s| s.foreign_terminal_ids.contains(&tab.id))
+                {
+                    // It is not known yet whether this is the tab of the stored session.
                     continue;
                 }
                 if !cur_sessions.contains_key(&tab.id)
@@ -2835,20 +2843,19 @@ pub async fn reconcile_local_with_coordinator(
                     };
                     if lost {
                         // herdr-app lists a tab again while its terminal runs.
-                        let still_runs = current.terminals.values().any(|t| {
-                            t.term_state != "finished"
-                                && t.labels.get("herdr.tab").is_some_and(|l| l == &tid)
-                        });
-                        if still_runs || !current.terminals_loaded {
+                        let runs = cur_sessions
+                            .get(&tid)
+                            .is_some_and(|s| session_still_runs(&current, &tid, s.created_at()));
+                        if runs || !current.terminals_loaded {
                             continue;
                         }
                         match archive_lost_session_locked(&guard, coordinator, closed_in).await {
                             Ok(archived) => {
                                 sessions_written += 1;
-                                match archived {
-                                    Some(sess) => cur_sessions.insert(tid.clone(), sess),
-                                    None => cur_sessions.remove(&tid),
-                                };
+                                cur_sessions.remove(&tid);
+                                if let Some(sess) = archived {
+                                    cur_sessions.insert(sess.id().to_string(), sess);
+                                }
                                 state.first_missing_at_by_tab.remove(&tid);
                                 state.last_live_views.remove(&tid);
                             }
@@ -6469,6 +6476,20 @@ pub async fn resume_local_session_locked(
     })
 }
 
+/// Whether a terminal of the session `tab_id` runs, listed in the layout or not. An adopted terminal
+/// is older than its session; a newer one with the same address belongs to another Core.
+fn session_still_runs(snap: &CoreSnapshot, tab_id: &str, created_at: i64) -> bool {
+    let adopted = tab_id.strip_prefix(ADOPTED_TAB_PREFIX);
+    snap.terminals.values().any(|t| {
+        t.term_state != "finished"
+            && if adopted == Some(t.address.as_str()) {
+                t.created_ms.is_some_and(|ms| ms <= created_at)
+            } else {
+                t.labels.get("herdr.tab").is_some_and(|l| l == tab_id)
+            }
+    })
+}
+
 /// [`Store::observe_layout`] for the document of `snap`, `None` while it is not known.
 fn observe_layout(store: &Store, snap: &CoreSnapshot) -> Option<LayoutSurvey> {
     let doc = snap
@@ -6494,7 +6515,9 @@ fn observe_layout(store: &Store, snap: &CoreSnapshot) -> Option<LayoutSurvey> {
         .map(|t| (t.id.as_str(), known_to_core.contains(t.id.as_str())))
         .collect();
     store
-        .observe_layout(doc, &listed)
+        .observe_layout(doc, &listed, |tab_id, created_at| {
+            session_still_runs(snap, tab_id, created_at)
+        })
         .inspect_err(|error| tracing::warn!(%error, "could not record the layout"))
         .ok()
 }
@@ -6575,7 +6598,19 @@ async fn archive_lost_session_locked(
             ))
         })
         .await?;
+    if tab_id.starts_with(ADOPTED_TAB_PREFIX) {
+        return Ok(give_new_id_locked(guard, coordinator).await?);
+    }
     Ok(Some(applied.aggregate))
+}
+
+/// Frees the tab id of a session for another terminal with the same address.
+async fn give_new_id_locked(
+    guard: &TabLockGuard,
+    coordinator: &SessionCoordinator,
+) -> Result<Option<SessionAggregate>, StoreError> {
+    let new_id = format!("tb{}", hex::encode(rand::random::<[u8; 16]>()));
+    coordinator.rename_session_locked(guard, &new_id).await
 }
 
 pub async fn restore_closed_tab_dormant_locked(

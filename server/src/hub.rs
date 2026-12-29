@@ -9824,6 +9824,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adopted_thread_stays_while_its_terminal_runs_under_a_new_core_id() {
+        for core_id in ["core-test", "core-new"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_mock, hub) = hub_with_shell_tab_first(tmp.path()).await;
+            let mut state = Default::default();
+            let mut open = (*hub.core_client.snapshot().await).clone();
+            open.doc_version = Some(50);
+            open.terminals.get_mut("t-child").unwrap().created_ms = Some(now_ms());
+            open.terminals.get_mut("t-child").unwrap().labels.clear();
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            pin(&hub, REOPENED_TAB).await.expect("pin");
+            let is_pinned = || {
+                let sess = hub.store.get_session(REOPENED_TAB).unwrap();
+                sess.is_some_and(|(s, _)| s.is_pinned())
+            };
+
+            // Core lost the document but not the terminals. herdr-app lists the tab again later.
+            open.core_id = Some(core_id.into());
+            let mut empty = open.clone();
+            empty.spaces.clear();
+            empty.panes.clear();
+            empty.raw_doc = None;
+            empty.doc_version = Some(0);
+            hub.core_client.set_snapshot_for_test(empty).await;
+            reconcile_past_missing_grace(&hub, &mut state).await;
+            assert!(is_pinned(), "{core_id}");
+            open.doc_version = Some(1);
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert!(is_pinned(), "{core_id}");
+
+            // It belongs to the new layout now, also when the terminal ends.
+            open.terminals.get_mut("t-child").unwrap().term_state = "finished".into();
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert!(is_pinned(), "{core_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn threads_missing_from_the_first_layout_after_the_upgrade_are_archived() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Rows without a layout, as an older version leaves them.
+        let (mock, hub) = hub_with_threads(tmp.path()).await;
+        for id in AGENT_TABS {
+            let mut row = hub
+                .store
+                .get_session(id)
+                .unwrap()
+                .unwrap()
+                .0
+                .to_persisted_row();
+            row.live_agent = Some("claude".into());
+            row.transcript_id = Some(format!("sid-{id}"));
+            hub.store
+                .upsert_session(&SessionAggregate::from_persisted_row(row))
+                .unwrap();
+        }
+        {
+            // Core lost its terminals, and herdr-app dropped their tabs but not the sleeping one.
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.clear();
+            st.doc = json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": "/tmp",
+                "tabs": [dormant_tab("tb-asleep", "/tmp")] }] });
+            st.doc_version += 1;
+        }
+        reconnect(&hub).await;
+        let mut row = SessionAggregate::new_default(REOPENED_TAB, 1).to_persisted_row();
+        row.title = "Adopted".into();
+        row.transcript_id = Some("sid-adopted".into());
+        hub.store
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
+            .unwrap();
+        let removed = reconcile_past_missing_grace(&hub, &mut Default::default()).await;
+        assert!(removed.is_empty(), "{removed:?}");
+        for id in AGENT_TABS {
+            let (sess, _) = hub.store.get_session(id).unwrap().expect(id);
+            assert!(sess.is_archived(), "{id}");
+            assert_eq!(sess.snapshot().unwrap().transcript_id, format!("sid-{id}"));
+        }
+        assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_none());
+        let sessions = hub.store.list_sessions().unwrap();
+        let adopted = sessions.values().find(|s| s.title() == "Adopted");
+        assert!(adopted.unwrap().is_archived());
+        let (asleep, _) = hub.store.get_session("tb-asleep").unwrap().unwrap();
+        assert!(!asleep.is_archived());
+    }
+
+    #[tokio::test]
     async fn terminal_tab_id_of_another_core_is_a_new_thread() {
         for archived in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -9866,6 +9956,13 @@ mod tests {
             // This Core lost everything, and already has a new child with the same address.
             open.core_id = Some("core-new".into());
             open.doc_version = Some(2);
+            open.terminals.get_mut("t-child").unwrap().created_ms = Some(now_ms() + 1);
+            // Its terminals are not read yet, so the tab cannot be told from the old one.
+            open.terminals_loaded = false;
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert_eq!(old_threads()[0].id(), REOPENED_TAB);
+            open.terminals_loaded = true;
             hub.core_client.set_snapshot_for_test(open.clone()).await;
             for _ in 0..2 {
                 reconcile_past_missing_grace(&hub, &mut state).await;

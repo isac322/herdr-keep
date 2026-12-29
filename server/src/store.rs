@@ -666,13 +666,16 @@ pub struct DocRevision<'a> {
     pub version: u64,
 }
 
+/// herdr-app makes the id of a tab from this and the address of the terminal that it adopted.
+pub const ADOPTED_TAB_PREFIX: &str = "adopt:tb:";
+
 /// What [`Store::observe_layout`] found out about the stored sessions.
 #[derive(Debug, Default)]
 pub struct LayoutSurvey {
     /// Sessions last seen in another layout: if their tab is missing now, nobody closed it.
     pub earlier: HashSet<String>,
-    /// The `earlier` ones whose tab id names a terminal of another Core. The same id can mean a new
-    /// terminal now.
+    /// The `earlier` ones whose tab id names a terminal that is gone, of another Core. The same id can
+    /// mean a new terminal now.
     pub foreign_terminal_ids: Vec<String>,
 }
 
@@ -1580,12 +1583,6 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {col} {ty};"))?;
             }
         }
-        // Until the first layout is observed, 0 tells sessions of an older version from new ones.
-        conn.execute(
-            "UPDATE sessions SET layout_doc = 0 WHERE layout_doc IS NULL
-             AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'layout_doc')",
-            [],
-        )?;
         Self::migrate_legacy_project_colors(&conn)?;
         Ok(())
     }
@@ -3210,13 +3207,17 @@ impl Store {
     /// Core counts from 0 again after it lost the document. `listed` has the local tabs of `doc`, and
     /// whether Core knows a terminal of the tab or the tab is asleep. Only those sessions move to the
     /// current layout: a Core that lost its terminals can keep the document, and herdr-app then drops
-    /// the dead tabs from it.
+    /// the dead tabs from it. `still_runs` tells whether a terminal of the session with this tab id and
+    /// creation time runs: Core can also keep the terminals and lose its id.
+    ///
+    /// Sessions of a daemon that did not record layouts count as seen in another one, because it
+    /// cannot be known whether a tab that is missing now was closed.
     pub fn observe_layout(
         &self,
         doc: DocRevision<'_>,
         listed: &HashMap<&str, bool>,
+        still_runs: impl Fn(&str, i64) -> bool,
     ) -> Result<LayoutSurvey, StoreError> {
-        let is_terminal_id = |tab_id: &str| tab_id.starts_with("adopt:tb:");
         let core_id = doc.core_id.unwrap_or("");
         let version = doc.version as i64;
 
@@ -3253,33 +3254,24 @@ impl Store {
             )?;
         }
 
-        let rows: Vec<(String, Option<i64>, Option<String>)> = tx
+        let rows: Vec<(String, Option<i64>, Option<String>, i64)> = tx
             .prepare_cached(
-                "SELECT tab_id, layout_doc, layout_core_id FROM sessions
+                "SELECT tab_id, layout_doc, layout_core_id, created_at FROM sessions
                  WHERE layout_doc IS NOT ?1 OR layout_core_id IS NOT ?2",
             )?
             .query_map(params![doc_no, core_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
-        // An older version did not record layouts. If the first one still lists a tab of its
-        // sessions, it is the document they were in, and the missing tabs were closed.
-        let continues_unrecorded = stored.is_none()
-            && rows.iter().any(|(id, row_doc, _)| {
-                *row_doc == Some(0) && !is_terminal_id(id) && listed.contains_key(id.as_str())
-            });
 
         let mut survey = LayoutSurvey::default();
-        for (id, row_doc, row_core) in rows {
+        for (id, row_doc, row_core, created_at) in rows {
             let known_to_core = listed.get(id.as_str()).copied();
-            let foreign = is_terminal_id(&id)
+            let foreign = id.starts_with(ADOPTED_TAB_PREFIX)
                 && row_core.as_deref().is_some_and(|c| c != core_id)
-                && (row_doc != Some(doc_no) || known_to_core.is_none());
-            let current = match known_to_core {
-                Some(known) => known && !foreign,
-                None => continues_unrecorded && row_doc == Some(0),
-            };
-            if current {
+                && (row_doc != Some(doc_no) || known_to_core.is_none())
+                && !still_runs(&id, created_at);
+            if known_to_core == Some(true) && !foreign {
                 tx.prepare_cached(
                     "UPDATE sessions SET layout_doc = ?2, layout_core_id = ?3 WHERE tab_id = ?1",
                 )?
@@ -7777,47 +7769,41 @@ mod tests {
     }
 
     #[test]
-    fn first_layout_after_the_upgrade_tells_closed_tabs_from_a_lost_document() {
-        // (tabs of the first document, threads whose tab counts as lost)
-        for (tabs, lost) in [
-            // The document goes on: a missing tab was closed while the daemon was down.
-            (vec![("tb-a", true)], vec![]),
-            // Core kept the document but not the terminals, so herdr-app will drop these tabs.
-            (vec![("tb-a", false), ("tb-b", false)], vec!["tb-a", "tb-b"]),
-            // No earlier tab is left. A terminal id can be there by chance, a new thread proves nothing.
-            (vec![], vec!["adopt:tb:t1", "tb-a", "tb-b"]),
-            (vec![("adopt:tb:t1", true)], vec!["tb-a", "tb-b"]),
-            (vec![("tb-new", true)], vec!["adopt:tb:t1", "tb-a", "tb-b"]),
-        ] {
-            let dir = TempDir::new().unwrap();
-            let db_path = dir.path().join("state.db");
-            {
-                let store = Store::open(&db_path).unwrap();
-                for id in ["tb-a", "tb-b", "adopt:tb:t1"] {
-                    store.upsert_session(&mk_session(id, id)).unwrap();
-                }
-                store
-                    .conn_lock()
-                    .execute_batch(
-                        "ALTER TABLE sessions DROP COLUMN layout_doc;
-                         ALTER TABLE sessions DROP COLUMN layout_core_id;",
-                    )
-                    .unwrap();
-            }
+    fn first_layout_after_the_upgrade_proves_no_tab_closed() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.db");
+        let terminal_tabs = ["adopt:tb:gone", "adopt:tb:asleep"];
+        {
             let store = Store::open(&db_path).unwrap();
-            store.upsert_session(&mk_session("tb-new", "new")).unwrap();
-            let doc = DocRevision {
-                core_id: Some("core-a"),
-                version: 7,
-            };
-            let listed: HashMap<&str, bool> = tabs.into_iter().collect();
-            let survey = store.observe_layout(doc, &listed).unwrap();
-            let mut earlier: Vec<_> = survey.earlier.into_iter().collect();
-            earlier.retain(|id| id != "tb-new");
-            earlier.sort();
-            assert_eq!(earlier, lost, "{listed:?}");
-            assert!(survey.foreign_terminal_ids.is_empty());
+            for id in ["tb-kept", "tb-dead", "tb-gone"]
+                .iter()
+                .chain(&terminal_tabs)
+            {
+                store.upsert_session(&mk_session(id, id)).unwrap();
+            }
+            store
+                .conn_lock()
+                .execute_batch(
+                    "ALTER TABLE sessions DROP COLUMN layout_doc;
+                     ALTER TABLE sessions DROP COLUMN layout_core_id;",
+                )
+                .unwrap();
         }
+        let store = Store::open(&db_path).unwrap();
+        let doc = DocRevision {
+            core_id: Some("core-a"),
+            version: 7,
+        };
+        let listed = HashMap::from([
+            ("tb-kept", true),
+            ("tb-dead", false),
+            ("adopt:tb:asleep", true),
+        ]);
+        let survey = store.observe_layout(doc, &listed, |_, _| false).unwrap();
+        let mut earlier: Vec<_> = survey.earlier.into_iter().collect();
+        earlier.sort();
+        assert_eq!(earlier, ["adopt:tb:gone", "tb-dead", "tb-gone"]);
+        assert!(survey.foreign_terminal_ids.is_empty());
     }
 
     #[test]
