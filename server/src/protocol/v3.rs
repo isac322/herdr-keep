@@ -374,6 +374,8 @@ impl WireCodec for V3Codec {
                 worktree_mode: opt_str(&params, &["worktree_mode", "worktreeMode"]),
                 branch_name: opt_str(&params, &["branch_name", "branchName"]),
                 base_ref: opt_str(&params, &["base_ref", "baseRef"]),
+                expected_branch: opt_str(&params, &["expected_branch", "expectedBranch"]),
+                expected_repo: opt_str(&params, &["expected_repo", "expectedRepo"]),
                 is_scratch: opt_bool(&params, &["is_scratch", "isScratch"]).unwrap_or(false),
                 agent: opt_str(&params, &["agent", "agentKind"]),
                 name: opt_str(&params, &["name"]),
@@ -964,6 +966,8 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
             worktree_mode,
             branch_name,
             base_ref,
+            expected_branch,
+            expected_repo,
             is_scratch,
             agent,
             name,
@@ -973,6 +977,12 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
             let mut p = json!({ "folder": folder, "worktree_mode": worktree_mode, "branch_name": branch_name, "is_scratch": is_scratch, "agent": agent, "name": name, "prompt_text": prompt_text });
             if let Some(br) = base_ref {
                 p["base_ref"] = json!(br);
+            }
+            if let Some(branch) = expected_branch {
+                p["expected_branch"] = json!(branch);
+            }
+            if let Some(repo) = expected_repo {
+                p["expected_repo"] = json!(repo);
             }
             ("workspace.prepare_thread".into(), p)
         }

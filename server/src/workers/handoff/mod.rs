@@ -19,8 +19,8 @@ use crate::core_client::TerminalRunOpts;
 use crate::domain::DomainError;
 use crate::domain::doc_canonical::{AttachOutcome, rollback_detach_owned_tab};
 use crate::domain::session::{
-    ActivityState, DORMANT_PREVIEW_LINE_CAP, SessionAggregate, SessionEvent, TransitionCtx,
-    sanitize_preview_lines,
+    ActivityKind, ActivityState, DORMANT_PREVIEW_LINE_CAP, SessionAggregate, SessionEvent,
+    TransitionCtx, sanitize_preview_lines,
 };
 use crate::hub::{Hub, RpcErr};
 use crate::protocol::domain::{
@@ -32,7 +32,7 @@ use crate::store::{MutationPolicy, PendingPrRow, Store, StoreMutationError, now_
 use crate::workers::reconciler::{
     attach_tab_into_doc_or_recreate_space, build_keep_dormant_root, build_terminal_spawn_labels,
     cleanup_spawned_after_doc_update_err, collect_doc_terminal_ids, detect_terminal_agent_kind,
-    normalize_tab_id, random_hex_id, scrub_doc_after_tab_removed,
+    is_pane_busy, normalize_tab_id, random_hex_id, scrub_doc_after_tab_removed,
 };
 
 use agents::{
@@ -3393,6 +3393,7 @@ impl HandoffManager {
                             SessionEvent::Archive {
                                 archived: true,
                                 live_activity: Some(ActivityState::Idle),
+                                has_busy_pane: false,
                                 has_live_children: false,
                             },
                         ))
@@ -3506,6 +3507,7 @@ impl HandoffManager {
                                 snapshot: snap.clone(),
                                 force: true,
                                 live_activity: Some(ActivityState::Idle),
+                                has_busy_pane: false,
                                 has_live_children: false,
                             },
                         ))
@@ -3923,22 +3925,14 @@ impl HandoffManager {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| tab_id.to_string());
 
-        let mut is_busy = lead_term.is_some_and(|t| {
-            matches!(
-                t.status.as_str(),
-                "working" | "pending_approval" | "awaiting_input"
-            )
-        });
+        let mut is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
         let lead_term_settled = lead_term
             .is_some_and(|t| matches!(t.status.as_str(), "idle" | "done" | "finished" | ""));
         let mut busy_children = 0usize;
         if let Some(ref s) = sess {
             let view = hub.coordinator.project_session(s, None, now_ms()).await;
             if (!lead_term_settled && (view.is_working_effective || view.has_busy_pane))
-                || matches!(
-                    view.own_activity.as_str(),
-                    "working" | "pending_approval" | "awaiting_input"
-                )
+                || ActivityKind::from_wire(&view.own_activity).is_busy_for_archive()
             {
                 is_busy = true;
             }

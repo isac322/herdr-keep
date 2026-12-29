@@ -96,6 +96,7 @@
     "session_deleted",
     "project_deleted",
     "worktree_unavailable",
+    "worktree_changed",
     "target_offline",
     "write_outcome_unknown",
     "core_disconnected",
