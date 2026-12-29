@@ -6642,6 +6642,14 @@ mod tests {
                         .unwrap();
                 }
                 conn.execute_batch(V0_21_PUSH).unwrap();
+                let stale: i64 = conn
+                    .query_row(
+                        "SELECT confirmed_at FROM thread_pending_prs WHERE branch = 'feat'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(stale, if has_trigger { 0 } else { 10_000_000 });
             }
             let store = Store::open(&db).unwrap();
             assert_eq!(confirmed(&store, "feat"), 0, "trigger: {has_trigger}");
