@@ -1486,6 +1486,45 @@ try {
       const snap = await cLock.getSnapshot(null);
       assert.equal(snap.local_core_id, "core-lock");
       console.log("PASS E2E-13: Single-instance daemon.lock prevents duplicate serve instances");
+
+      // A Core that comes back with another id: the app's connection ends, and the next one has the new id.
+      await cLock.disconnect();
+      cLock = new KeepClient({
+        clientKind: "herdr-app",
+        subscribeEvents: true,
+        autoReconnect: true,
+        readWsConfig: async () => JSON.parse(await fsp.readFile(lockWsPath, "utf8")),
+      });
+      const welcomes = [];
+      const machineEvents = [];
+      cLock.onStatus((st) => {
+        if (st.status === "connected") welcomes.push(st.localCoreId);
+      });
+      cLock.onEvent((ev) => {
+        if (ev.event === "machines.updated") machineEvents.push(ev.core_id);
+      });
+      await cLock.connect();
+      const restartCore = async (coreId) => {
+        await lockCore.close();
+        machineEvents.length = 0;
+        lockCore = await startMockCore(lockEnv.HERDR_CORE_SOCK, { coreId });
+      };
+      const until = async (cond, label) => {
+        const deadline = Date.now() + 10000;
+        while (!cond()) {
+          assert.ok(Date.now() < deadline, `timed out: ${label}`);
+          await sleep(25);
+        }
+      };
+      await restartCore("core-lock");
+      await until(() => machineEvents.includes("core-lock"), "the daemon is back on the same Core");
+      await sleep(300);
+      assert.deepEqual(welcomes, ["core-lock"], "a Core restart with the same id keeps the connection");
+      await restartCore("core-other");
+      await until(() => welcomes.length > 1, "reconnect after the id changed");
+      await sleep(1500);
+      assert.deepEqual(welcomes, ["core-lock", "core-other"], "one reconnect");
+      console.log("PASS E2E-13b: Another local Core id ends the app's connection once");
     } finally {
       try {
         await cLock?.disconnect();
