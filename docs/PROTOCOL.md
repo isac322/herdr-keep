@@ -51,6 +51,7 @@ For daemon-to-daemon SSH pipes (`ssh <target> herdr-keepd connect`), peers excha
 
 1. **Unified Session Aggregate (`SessionAggregate` / `SessionView`)**:
    - Server-owned projection `sessions: Record<tabId, SessionView>` on `MachineStateSnapshot`, updated atomically via `session.upserted` / `session.removed` push events and `sync.since` deltas (`upsert_session` / `remove_session`).
+   - Live-only view changes (for example a child's status) are pushed without a `seq` and never appear in the `sync.since` event list. The delta therefore also carries every current view in `sessions`, which replaces what the reader held. After an SSH peer catch-up the hub publishes the differences to its own clients as `session.upserted` / `session.removed` without a `seq`.
    - First-class lifecycle & attention state: orthogonal `shelf` (`active | pinned | snoozed | settled | archived`), `residency` (`live | unloaded`), `activity`, `wake` (`WakeOrigin::TimerExpired | WakeOrigin::Escalated`, preserving `TimerExpired` across `blocked`/`failed` masks), `primaryAttention`, `children`, and `guards`.
    - Agent CLI log identifiers are named **`AgentTranscript`** (`transcriptId`, `transcriptFile`, `transcriptFileExists`, `pendingTranscriptId`) on `SessionSnapshot`, reserving `Session` exclusively for the workspace tab/thread aggregate.
 2. **Session, Handoff & Peer RPCs**:

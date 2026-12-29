@@ -44,7 +44,7 @@ use crate::workers::reconciler::{
     CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
     delete_local_session_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
     is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
-    resume_local_session_locked, unload_local_session_locked,
+    resume_local_session_locked, session_views_equal_ignoring_epoch, unload_local_session_locked,
 };
 use crate::workers::scheduler::{
     remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
@@ -4412,6 +4412,15 @@ async fn emit_remote_session_upserted(
             && entry.generation <= generation
         {
             if let Some(snap_arc) = entry.snapshot.as_mut() {
+                // A live view held back during a sync can predate the revision that sync read.
+                if seq.is_none()
+                    && snap_arc
+                        .sessions
+                        .get(&view.id)
+                        .is_some_and(|known| known.revision > view.revision)
+                {
+                    return;
+                }
                 let snap = Arc::make_mut(snap_arc);
                 if let Some(s) = seq
                     && s > snap.head_seq
@@ -4432,6 +4441,61 @@ async fn emit_remote_session_upserted(
         seq,
         session: Box::new(view),
     });
+}
+
+/// Replaces the peer's cached sessions with the ones a delta read returned, and publishes each
+/// difference as a live (unsequenced) event. Live-only view changes have no persisted event, so
+/// the replayed delta events alone do not carry them to subscribers.
+async fn replace_remote_sessions(
+    hub: &Hub,
+    generation: u64,
+    core_id: &str,
+    local_alias: &str,
+    mut sessions: BTreeMap<String, SessionView>,
+) {
+    for view in sessions.values_mut() {
+        stamp_session_view_machine(view, local_alias);
+    }
+    // Compare, cache and publish under one generation check, like a full snapshot.
+    let mut pstate = hub.peers_state.write().await;
+    let Some(snap_arc) = pstate
+        .get_mut(core_id)
+        .filter(|entry| entry.generation <= generation)
+        .and_then(|entry| entry.snapshot.as_mut())
+    else {
+        return;
+    };
+    let snap = Arc::make_mut(snap_arc);
+    let previous = std::mem::replace(&mut snap.sessions, sessions);
+    for tab_id in previous.keys() {
+        if snap.sessions.contains_key(tab_id) {
+            continue;
+        }
+        if !snap.deleted_tabs.contains(tab_id) {
+            snap.deleted_tabs.push(tab_id.clone());
+        }
+        let _ = hub.events.send(DomainEvent::SessionRemoved {
+            core_id: core_id.to_string(),
+            machine: Some(local_alias.to_string()),
+            seq: None,
+            tab_id: tab_id.clone(),
+        });
+    }
+    for (tab_id, view) in &snap.sessions {
+        if previous
+            .get(tab_id)
+            .is_some_and(|prev| session_views_equal_ignoring_epoch(prev, view))
+        {
+            continue;
+        }
+        snap.deleted_tabs.retain(|id| id != tab_id);
+        let _ = hub.events.send(DomainEvent::SessionUpserted {
+            core_id: core_id.to_string(),
+            machine: Some(local_alias.to_string()),
+            seq: None,
+            session: Box::new(view.clone()),
+        });
+    }
 }
 
 async fn emit_remote_session_removed(
@@ -5383,21 +5447,21 @@ async fn run_ssh_peer_loop(
                 entity_id: String,
                 payload: Value,
             },
+            // `seq: None` is a live-only change. The sync answer can predate it.
             SessionUpserted {
-                seq: i64,
+                seq: Option<i64>,
                 view: Box<SessionView>,
             },
             SessionRemoved {
-                seq: i64,
+                seq: Option<i64>,
                 tab_id: String,
             },
         }
         impl BufferedPeerEvent {
-            fn seq(&self) -> i64 {
+            fn seq(&self) -> Option<i64> {
                 match self {
-                    Self::Patch { seq, .. }
-                    | Self::SessionUpserted { seq, .. }
-                    | Self::SessionRemoved { seq, .. } => *seq,
+                    Self::Patch { seq, .. } => Some(*seq),
+                    Self::SessionUpserted { seq, .. } | Self::SessionRemoved { seq, .. } => *seq,
                 }
             }
         }
@@ -5517,20 +5581,12 @@ async fn run_ssh_peer_loop(
                                         }
                                     }
                                     if let Some(sess_val) = res.get("sessions")
-                                        && let Ok(mut parsed_sessions) =
+                                        && let Ok(sessions) =
                                             serde_json::from_value::<BTreeMap<String, SessionView>>(
                                                 sess_val.clone(),
                                             )
                                         {
-                                            for view in parsed_sessions.values_mut() {
-                                                stamp_session_view_machine(view, &local_alias);
-                                            }
-                                            let mut pstate = hub.peers_state.write().await;
-                                            if let Some(entry) = pstate.get_mut(&core_id)
-                                                && entry.generation <= generation
-                                                    && let Some(snap_arc) = entry.snapshot.as_mut() {
-                                                        Arc::make_mut(snap_arc).sessions = parsed_sessions;
-                                                    }
+                                            replace_remote_sessions(&hub, generation, &core_id, &local_alias, sessions).await;
                                         }
                                 } else if snap_opt.is_none() {
                                     tracing::warn!(peer = %core_id, "peer sync returned neither snapshot nor delta; reconnecting");
@@ -5540,49 +5596,52 @@ async fn run_ssh_peer_loop(
                                 }
                                 synced_initial = true;
                                 for bev in buffered_events.drain(..) {
-                                    if bev.seq() > last_seq {
-                                        last_seq = bev.seq();
-                                        match bev {
-                                            BufferedPeerEvent::Patch {
+                                    if let Some(seq) = bev.seq() {
+                                        if seq <= last_seq {
+                                            continue;
+                                        }
+                                        last_seq = seq;
+                                    }
+                                    match bev {
+                                        BufferedPeerEvent::Patch {
+                                            seq,
+                                            kind,
+                                            entity_id,
+                                            payload,
+                                        } => {
+                                            emit_remote_patch(
+                                                &hub,
+                                                generation,
+                                                &core_id,
+                                                &local_alias,
                                                 seq,
                                                 kind,
                                                 entity_id,
                                                 payload,
-                                            } => {
-                                                emit_remote_patch(
-                                                    &hub,
-                                                    generation,
-                                                    &core_id,
-                                                    &local_alias,
-                                                    seq,
-                                                    kind,
-                                                    entity_id,
-                                                    payload,
-                                                )
-                                                .await;
-                                            }
-                                            BufferedPeerEvent::SessionUpserted { seq, view } => {
-                                                emit_remote_session_upserted(
-                                                    &hub,
-                                                    generation,
-                                                    &core_id,
-                                                    &local_alias,
-                                                    Some(seq),
-                                                    *view,
-                                                )
-                                                .await;
-                                            }
-                                            BufferedPeerEvent::SessionRemoved { seq, tab_id } => {
-                                                emit_remote_session_removed(
-                                                    &hub,
-                                                    generation,
-                                                    &core_id,
-                                                    &local_alias,
-                                                    Some(seq),
-                                                    tab_id,
-                                                )
-                                                .await;
-                                            }
+                                            )
+                                            .await;
+                                        }
+                                        BufferedPeerEvent::SessionUpserted { seq, view } => {
+                                            emit_remote_session_upserted(
+                                                &hub,
+                                                generation,
+                                                &core_id,
+                                                &local_alias,
+                                                seq,
+                                                *view,
+                                            )
+                                            .await;
+                                        }
+                                        BufferedPeerEvent::SessionRemoved { seq, tab_id } => {
+                                            emit_remote_session_removed(
+                                                &hub,
+                                                generation,
+                                                &core_id,
+                                                &local_alias,
+                                                seq,
+                                                tab_id,
+                                            )
+                                            .await;
                                         }
                                     }
                                 }
@@ -5709,24 +5768,24 @@ async fn run_ssh_peer_loop(
                                         .get("seq")
                                         .and_then(|x| x.as_i64())
                                         .or_else(|| v.pointer("/data/seq").and_then(|x| x.as_i64()));
-                                    if let Some(seq) = seq_opt {
-                                        if !synced_initial {
-                                            if buffered_events.len() >= MAX_BUFFERED_PATCHES {
-                                                tracing::warn!(peer = %core_id, "buffered_events limit reached during sync; resetting");
-                                                history.note_cursor(last_seq);
-                                                last_seq = 0;
-                                                break;
-                                            }
-                                            buffered_events.push(BufferedPeerEvent::SessionUpserted {
-                                                seq,
-                                                view: Box::new(view),
-                                            });
-                                        } else if seq <= last_seq {
+                                    if !synced_initial {
+                                        if buffered_events.len() >= MAX_BUFFERED_PATCHES {
+                                            tracing::warn!(peer = %core_id, "buffered_events limit reached during sync; resetting");
+                                            history.note_cursor(last_seq);
+                                            last_seq = 0;
+                                            break;
+                                        }
+                                        buffered_events.push(BufferedPeerEvent::SessionUpserted {
+                                            seq: seq_opt,
+                                            view: Box::new(view),
+                                        });
+                                    } else if let Some(seq) = seq_opt {
+                                        if seq <= last_seq {
                                             continue;
                                         } else if seq > last_seq + 1 {
                                             tracing::debug!(peer = %core_id, expected = last_seq + 1, got = seq, "peer seq gap on session.upserted; requesting sync.since catch-up");
                                             buffered_events.push(BufferedPeerEvent::SessionUpserted {
-                                                seq,
+                                                seq: seq_opt,
                                                 view: Box::new(view),
                                             });
                                             synced_initial = false;
@@ -5750,7 +5809,7 @@ async fn run_ssh_peer_loop(
                                             last_seq = seq;
                                             emit_remote_session_upserted(&hub, generation, &core_id, &local_alias, Some(seq), view).await;
                                         }
-                                    } else if synced_initial {
+                                    } else {
                                         emit_remote_session_upserted(&hub, generation, &core_id, &local_alias, None, view).await;
                                     }
                                 }
@@ -5765,20 +5824,20 @@ async fn run_ssh_peer_loop(
                                     .get("seq")
                                     .and_then(|x| x.as_i64())
                                     .or_else(|| v.pointer("/data/seq").and_then(|x| x.as_i64()));
-                                if let Some(seq) = seq_opt {
-                                    if !synced_initial {
-                                        if buffered_events.len() >= MAX_BUFFERED_PATCHES {
-                                            tracing::warn!(peer = %core_id, "buffered_events limit reached during sync; resetting");
-                                            history.note_cursor(last_seq);
-                                            last_seq = 0;
-                                            break;
-                                        }
-                                        buffered_events.push(BufferedPeerEvent::SessionRemoved { seq, tab_id });
-                                    } else if seq <= last_seq {
+                                if !synced_initial {
+                                    if buffered_events.len() >= MAX_BUFFERED_PATCHES {
+                                        tracing::warn!(peer = %core_id, "buffered_events limit reached during sync; resetting");
+                                        history.note_cursor(last_seq);
+                                        last_seq = 0;
+                                        break;
+                                    }
+                                    buffered_events.push(BufferedPeerEvent::SessionRemoved { seq: seq_opt, tab_id });
+                                } else if let Some(seq) = seq_opt {
+                                    if seq <= last_seq {
                                         continue;
                                     } else if seq > last_seq + 1 {
                                         tracing::debug!(peer = %core_id, expected = last_seq + 1, got = seq, "peer seq gap on session.removed; requesting sync.since catch-up");
-                                        buffered_events.push(BufferedPeerEvent::SessionRemoved { seq, tab_id });
+                                        buffered_events.push(BufferedPeerEvent::SessionRemoved { seq: seq_opt, tab_id });
                                         synced_initial = false;
                                         sync_req_seq = sync_req_seq.wrapping_add(1);
                                         active_sync_req_id = format!("sync-init-{}", sync_req_seq);
@@ -5800,7 +5859,7 @@ async fn run_ssh_peer_loop(
                                         last_seq = seq;
                                         emit_remote_session_removed(&hub, generation, &core_id, &local_alias, Some(seq), tab_id).await;
                                     }
-                                } else if synced_initial {
+                                } else {
                                     emit_remote_session_removed(&hub, generation, &core_id, &local_alias, None, tab_id).await;
                                 }
                             }
@@ -8939,6 +8998,274 @@ mod tests {
         assert_eq!(res_off["session"]["ownActivity"], json!("completed"));
         assert_eq!(res_off["session"]["effectiveActivity"], json!("working"));
         drop(mock);
+    }
+
+    #[cfg(unix)]
+    fn peer_session(id: &str, revision: i64, child_status: &str) -> SessionView {
+        SessionView {
+            id: id.into(),
+            revision,
+            children: crate::protocol::domain::ChildrenRollup {
+                total: 1,
+                highest_status: child_status.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    fn peer_sync_result(result: Value) -> Value {
+        json!({ "type": "res", "id": "sync-init-1", "ok": true, "result": result })
+    }
+
+    #[cfg(unix)]
+    fn peer_full_read(head_seq: i64, sessions: &[SessionView]) -> Value {
+        peer_sync_result(json!({
+            "snapshot": MachineStateSnapshot {
+                core_id: "peer-1".into(),
+                head_seq,
+                sessions: sessions.iter().map(|v| (v.id.clone(), v.clone())).collect(),
+                ..Default::default()
+            }
+        }))
+    }
+
+    #[cfg(unix)]
+    fn peer_delta(head_seq: i64, events: Value, sessions: &[SessionView]) -> Value {
+        let sessions: BTreeMap<_, _> = sessions.iter().map(|v| (&v.id, v)).collect();
+        peer_sync_result(json!({
+            "mode": "delta",
+            "core_id": "peer-1",
+            "head_seq": head_seq,
+            "events": events,
+            "sessions": sessions,
+        }))
+    }
+
+    /// Runs the SSH peer worker against a peer that answers the sync request of its n-th
+    /// connection with the lines `connections[n]`, then drops every connection but the last.
+    /// Returns the hub and, per connection, what was published until the peer was `connected`.
+    #[cfg(unix)]
+    async fn run_scripted_peer(connections: &[Vec<Value>]) -> (Arc<Hub>, Vec<Vec<DomainEvent>>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("peer.sh");
+        std::fs::write(
+            &script,
+            r#"cd "$(dirname "$0")" || exit 1
+n=0
+while [ -e "seen-$n" ]; do n=$((n + 1)); done
+: > "seen-$n"
+read -r hello
+echo '{"type":"peer_welcome","ok":true,"schema_range":{"min":3,"max":3}}'
+read -r sync_request
+cat "reply-$n"
+[ -e "reply-$((n + 1))" ] || exec cat > /dev/null
+"#,
+        )
+        .unwrap();
+        for (n, lines) in connections.iter().enumerate() {
+            let reply: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(tmp.path().join(format!("reply-{n}")), reply).unwrap();
+        }
+
+        let events = EventBus::new(256);
+        let hub = make_test_hub(
+            Arc::new(Store::open_in_memory().unwrap()),
+            CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock")),
+            events.clone(),
+            tmp.path(),
+        );
+        let mut rx = events.subscribe();
+        let (_req_tx, req_rx) = mpsc::channel(1);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let retry = Arc::new(Notify::new());
+        let worker = tokio::spawn(run_ssh_peer_loop(
+            Arc::clone(&hub),
+            "peer-1".into(),
+            "mbp".into(),
+            format!("/bin/sh {}", script.display()),
+            true,
+            None,
+            1,
+            req_rx,
+            stop_rx,
+            Arc::clone(&retry),
+        ));
+
+        let mut published = vec![Vec::new()];
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match &rx.recv().await.unwrap().event {
+                    DomainEvent::PeerStatusChanged(status) => match status.state.as_str() {
+                        "connected" if published.len() == connections.len() => break,
+                        "connected" => published.push(Vec::new()),
+                        "reconnecting" => retry.notify_one(),
+                        _ => {}
+                    },
+                    event => published.last_mut().unwrap().push(event.clone()),
+                }
+            }
+        })
+        .await
+        .expect("peer must connect once per scripted connection");
+        stop_tx.send(true).unwrap();
+        worker.await.unwrap();
+        (hub, published)
+    }
+
+    /// `(seq, tab id, child status)` of each session event; the status is `None` for a removal.
+    #[cfg(unix)]
+    fn peer_session_events(events: &[DomainEvent]) -> Vec<(Option<i64>, &str, Option<&str>)> {
+        events
+            .iter()
+            .map(|event| match event {
+                DomainEvent::SessionUpserted {
+                    machine,
+                    seq,
+                    session,
+                    ..
+                } => {
+                    assert_eq!(machine.as_deref(), Some("mbp"));
+                    assert_eq!(session.machine.as_deref(), Some("mbp"));
+                    let status = session.children.highest_status.as_str();
+                    (*seq, session.id.as_str(), Some(status))
+                }
+                DomainEvent::SessionRemoved {
+                    machine,
+                    seq,
+                    tab_id,
+                    ..
+                } => {
+                    assert_eq!(machine.as_deref(), Some("mbp"));
+                    (*seq, tab_id.as_str(), None)
+                }
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peer_reconnect_publishes_views_that_changed_during_the_outage() {
+        let child = |status| peer_session("tb-child", 1, status);
+        let same = |live_epoch| SessionView {
+            live_epoch,
+            ..peer_session("tb-same", 1, "working")
+        };
+        let (hub, published) = run_scripted_peer(&[
+            vec![peer_full_read(
+                5,
+                &[
+                    child("working"),
+                    peer_session("tb-gone", 1, "idle"),
+                    same(1),
+                ],
+            )],
+            vec![peer_delta(
+                5,
+                json!([]),
+                &[child("pending_approval"), same(2)],
+            )],
+            vec![peer_delta(
+                5,
+                json!([]),
+                &[child("pending_approval"), same(3)],
+            )],
+        ])
+        .await;
+
+        assert_eq!(
+            peer_session_events(&published[1]),
+            [
+                (None, "tb-gone", None),
+                (None, "tb-child", Some("pending_approval")),
+            ]
+        );
+        assert_eq!(
+            peer_session_events(&published[2]),
+            [],
+            "a reconnect without changes publishes no views"
+        );
+        let peers = hub.peers_state.read().await;
+        let snap = peers["peer-1"].snapshot.as_ref().unwrap();
+        assert_eq!(
+            snap.sessions.keys().collect::<Vec<_>>(),
+            ["tb-child", "tb-same"]
+        );
+        assert_eq!(snap.deleted_tabs, ["tb-gone"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_views_that_arrive_during_a_peer_sync_are_applied_after_it() {
+        let upserted = |seq: Option<i64>, session: SessionView| {
+            json!({
+                "type": "event",
+                "event": "session.upserted",
+                "core_id": "peer-1",
+                "seq": seq,
+                "data": { "session": session },
+            })
+        };
+        let (hub, published) = run_scripted_peer(&[
+            vec![peer_full_read(
+                5,
+                &[
+                    peer_session("tb-child", 1, "idle"),
+                    peer_session("tb-gone", 1, "idle"),
+                    peer_session("tb-other", 1, "idle"),
+                ],
+            )],
+            vec![
+                // Older than the revision 2 that the sync answer below holds.
+                upserted(None, peer_session("tb-other", 1, "working")),
+                upserted(Some(7), peer_session("tb-child", 3, "working")),
+                upserted(None, peer_session("tb-child", 3, "pending_approval")),
+                json!({
+                    "type": "event",
+                    "event": "session.removed",
+                    "core_id": "peer-1",
+                    "data": { "tab_id": "tb-gone" },
+                }),
+                peer_delta(
+                    6,
+                    json!([{
+                        "seq": 6,
+                        "kind": "upsert_session",
+                        "entity_id": "tb-other",
+                        "payload": peer_session("tb-other", 2, "done"),
+                        "created_at": 0,
+                    }]),
+                    &[
+                        peer_session("tb-child", 2, "idle"),
+                        peer_session("tb-gone", 1, "idle"),
+                        peer_session("tb-other", 2, "done"),
+                    ],
+                ),
+            ],
+        ])
+        .await;
+
+        assert_eq!(
+            peer_session_events(&published[1]),
+            [
+                (Some(6), "tb-other", Some("done")),
+                (None, "tb-child", Some("idle")),
+                (Some(7), "tb-child", Some("working")),
+                (None, "tb-child", Some("pending_approval")),
+                (None, "tb-gone", None),
+            ]
+        );
+        let peers = hub.peers_state.read().await;
+        let snap = peers["peer-1"].snapshot.as_ref().unwrap();
+        assert_eq!(snap.head_seq, 7);
+        assert_eq!(
+            snap.sessions["tb-child"].children.highest_status,
+            "pending_approval"
+        );
+        assert_eq!(snap.sessions["tb-other"].children.highest_status, "done");
+        assert!(!snap.sessions.contains_key("tb-gone"));
     }
 
     #[tokio::test]
