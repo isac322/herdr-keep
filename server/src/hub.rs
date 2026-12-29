@@ -33,10 +33,10 @@ use crate::store::{
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use crate::workers::favicon::{FAVICON_RECHECK_MS, refresh_favicons_blocking};
 use crate::workers::fs_api::{
-    ListDirsOptions, clone_repo, detect_project_favicon, discover_repos_with_settings,
-    git_diff_for_dir_async, git_fetch_prune, list_branches, list_dirs_with_options, list_files,
-    prepare_thread_workspace, probe_agents, read_cached_favicon_hex, read_file_text, stat_path,
-    validate_cached_favicon_rel_path,
+    ListDirsOptions, checkout_mismatch, clone_repo, detect_project_favicon,
+    discover_repos_with_settings, git_diff_for_dir_async, git_fetch_prune, list_branches,
+    list_dirs_with_options, list_files, prepare_thread_workspace, probe_agents,
+    read_cached_favicon_hex, read_file_text, stat_path, validate_cached_favicon_rel_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::handoff::{HandoffManager, StartParamsInput};
@@ -3530,6 +3530,8 @@ impl Hub {
                 worktree_mode,
                 branch_name,
                 base_ref,
+                expected_branch,
+                expected_repo,
                 is_scratch,
                 agent,
                 name,
@@ -3547,6 +3549,16 @@ impl Hub {
                     Some(wt_key) => Some(self.tab_locks.lock(&wt_key).await),
                     None => None,
                 };
+                if let Some(branch) = expected_branch.clone() {
+                    let checkout = folder.clone();
+                    tokio::task::spawn_blocking(move || {
+                        checkout_mismatch(&checkout, &branch, expected_repo.as_deref())
+                    })
+                    .await
+                    .map_err(|e| RpcErr::internal_error(e.to_string()))?
+                    .map_err(|e| RpcErr::internal_error(e.best_message()))?
+                    .map_or(Ok(()), |why| Err(RpcErr::new("worktree_changed", why)))?;
+                }
                 if self
                     .tab_locks
                     .find_removing_worktree_root(&canon_req)
@@ -3562,7 +3574,7 @@ impl Hub {
                 let wt_guard_held = _wt_guard.is_some();
                 let settings = self.store.get_settings_map().unwrap_or_default();
                 let app_home = self.paths.app_home.clone();
-                let res = tokio::task::spawn_blocking(move || {
+                let mut res = tokio::task::spawn_blocking(move || {
                     prepare_thread_workspace(
                         &folder,
                         worktree_mode.as_deref(),
@@ -3579,6 +3591,9 @@ impl Hub {
                 .await
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    if let Some(branch) = expected_branch {
+                        res["verifiedBranch"] = json!(branch);
+                    }
                     let is_wt_out = res
                         .get("isWorktree")
                         .and_then(|v| v.as_bool())
@@ -9692,6 +9707,8 @@ mod tests {
                     worktree_mode: Some("local".into()),
                     branch_name: None,
                     base_ref: None,
+                    expected_branch: None,
+                    expected_repo: None,
                     is_scratch: false,
                     agent: Some("claude".into()),
                     name: Some("Reopen".into()),
@@ -9701,9 +9718,106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res["ok"], json!(true));
+        assert!(res.get("verifiedBranch").is_none());
         let canon = canonical_worktree_key(&existing_wt.to_string_lossy());
         assert!(hub.tab_locks.is_worktree_leased(&canon));
         hub.tab_locks.clear_worktree_lease(&canon);
+        assert!(!hub.tab_locks.is_worktree_leased(&canon));
+    }
+
+    #[tokio::test]
+    async fn workspace_prepare_thread_rejects_a_checkout_that_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let other = tmp.path().join("other");
+        // Inside the repository, so Git still finds a repository there once it is a plain folder.
+        let wt = repo.join("wt");
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=QA",
+                    "-c",
+                    "user.email=qa@example.com",
+                ])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        for dir in [&repo, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        }
+        let wt_str = wt.to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "-b", "feat/one", &wt_str]);
+
+        let hub = make_test_hub(
+            Arc::new(Store::open_in_memory().unwrap()),
+            CoreClient::new(tmp.path().join("no-core.sock")),
+            EventBus::new(16),
+            tmp.path(),
+        );
+        let codec = codec_for(3).unwrap();
+        let canon = canonical_worktree_key(&wt_str);
+        let prepare = |branch: &str, expected_repo: &std::path::Path| {
+            hub.execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::WorkspacePrepareThread {
+                    target: TargetSpec::default(),
+                    folder: wt_str.clone(),
+                    worktree_mode: Some("local".into()),
+                    branch_name: None,
+                    base_ref: None,
+                    expected_branch: Some(branch.into()),
+                    expected_repo: Some(expected_repo.to_string_lossy().into_owned()),
+                    is_scratch: false,
+                    agent: None,
+                    name: None,
+                    prompt_text: None,
+                },
+            )
+        };
+
+        let res = prepare("feat/one", &repo).await.unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["verifiedBranch"], json!("feat/one"));
+        assert!(hub.tab_locks.is_worktree_leased(&canon));
+        hub.tab_locks.clear_worktree_lease(&canon);
+
+        // A project folder that is gone cannot tell which repository to expect.
+        let res = prepare("feat/one", &tmp.path().join("gone")).await.unwrap();
+        assert_eq!(res["ok"], json!(true));
+        hub.tab_locks.clear_worktree_lease(&canon);
+
+        let err = prepare("feat/one", &other).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "another repository");
+
+        git(&wt, &["switch", "-q", "-c", "feat/OTHER"]);
+        let err = prepare("feat/one", &repo).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "switched branch");
+
+        git(&wt, &["switch", "-q", "--detach", "feat/one"]);
+        let err = prepare("feat/one", &repo).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "detached at the same commit");
+
+        git(&wt, &["switch", "-q", "--orphan", "feat/unborn"]);
+        let res = prepare("feat/unborn", &repo).await.unwrap();
+        assert_eq!(res["ok"], json!(true), "a branch without commits");
+        hub.tab_locks.clear_worktree_lease(&canon);
+
+        git(&repo, &["worktree", "remove", "--force", &wt_str]);
+        let err = prepare("feat/one", &repo).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "missing folder");
+
+        std::fs::create_dir_all(&wt).unwrap();
+        let err = prepare("main", &repo).await.unwrap_err();
+        assert_eq!(err.code, "worktree_changed", "plain folder in a checkout");
         assert!(!hub.tab_locks.is_worktree_leased(&canon));
     }
 
