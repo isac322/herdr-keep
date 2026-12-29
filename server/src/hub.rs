@@ -439,6 +439,10 @@ struct PeerConnection {
     retry_notify: Arc<Notify>,
 }
 
+/// How often `Stop & settle` looks in Core for the children it stopped, and how long it waits in between.
+const STOP_CHILDREN_CHECKS: u32 = 5;
+const STOP_CHILDREN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub struct Hub {
     pub paths: DaemonPaths,
     pub store: Arc<Store>,
@@ -1434,6 +1438,83 @@ impl Hub {
         cs
     }
 
+    /// The terminals as Core has them now, for decisions that stop or unload a thread's children.
+    /// The cached terminal map can still show a finished child as working and miss one that just started, so
+    /// an incomplete read is an error the user can retry, never a fallback to the cache.
+    async fn core_state_for_children(&self, tab_id: &str) -> Result<Arc<CoreSnapshot>, RpcErr> {
+        self.ensure_fresh_core_snapshot_for_tab(tab_id).await;
+        self.core_client
+            .refresh_terminals_strict()
+            .await
+            .map_err(|err| {
+                tracing::warn!(%err, tab_id, "could not read live terminals");
+                RpcErr::new(
+                    "core_disconnected",
+                    "Could not check which sub-agents are running. Try again.",
+                )
+            })?;
+        Ok(self.core_client.snapshot().await)
+    }
+
+    /// Rebuilds the live forest from `cs` and returns the tab's children that are working or waiting for the user.
+    async fn active_children_in(
+        &self,
+        cs: &CoreSnapshot,
+        tab_id: &str,
+        now: i64,
+        clear_recent_failed: bool,
+    ) -> Vec<String> {
+        let tables = self.store.cached_tables_for_snapshot().ok();
+        let mut forest = self.live_forest.write().await;
+        if let Some(ref tbl) = tables {
+            forest.rebuild(cs, &tbl.sessions, &tbl.projects, &tbl.git_cache, now);
+        }
+        if clear_recent_failed {
+            forest.clear_recent_failed(tab_id);
+        }
+        forest.active_child_addresses(tab_id)
+    }
+
+    /// Stops `targets` and checks in Core that no child of `tab_id` is still active.
+    async fn stop_children(
+        &self,
+        tab_id: &str,
+        targets: Vec<String>,
+        now: i64,
+    ) -> Result<(), RpcErr> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        for addr in &targets {
+            // A child that ended by itself makes this fail; the check below decides.
+            match self.core_client.kill_terminal(addr).await {
+                Ok(()) => {
+                    let _ = self.core_client.rm_terminal(addr).await;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, terminal = %addr, "failed to stop sub-agent")
+                }
+            }
+        }
+        for attempt in 0..STOP_CHILDREN_CHECKS {
+            if attempt > 0 {
+                tokio::time::sleep(STOP_CHILDREN_CHECK_INTERVAL).await;
+            }
+            let cs = self.core_state_for_children(tab_id).await?;
+            if self
+                .active_children_in(&cs, tab_id, now, false)
+                .await
+                .is_empty()
+            {
+                return Ok(());
+            }
+        }
+        Err(RpcErr::new(
+            "session_busy",
+            "Some sub-agents are still running",
+        ))
+    }
+
     async fn lookup_tab_in_core_doc(&self, tab_id: &str) -> Option<(String, String)> {
         let cs = self.ensure_fresh_core_snapshot_for_tab(tab_id).await;
         for sp in &cs.spaces {
@@ -1653,60 +1734,20 @@ impl Hub {
                 }
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
-                let mut cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
                 let (live_activity, live_turn, children_active, child_baseline) = if settled {
-                    let mut sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
-                    let tables = self.store.cached_tables_for_snapshot().ok();
-                    let mut active_addrs = {
-                        let mut f = self.live_forest.write().await;
-                        if let Some(ref tbl) = tables {
-                            f.rebuild(
-                                &cs,
-                                &tbl.sessions,
-                                &tbl.projects,
-                                &tbl.git_cache,
-                                tctx.now_ms,
-                            );
-                        }
-                        f.clear_recent_failed(&tab_id);
-                        f.active_child_addresses(&tab_id)
+                    let kill_children = cascade.as_deref() == Some("kill_children");
+                    let cs = if kill_children {
+                        self.core_state_for_children(&tab_id).await?
+                    } else {
+                        self.ensure_fresh_core_snapshot_for_tab(&tab_id).await
                     };
-                    if cascade.as_deref() == Some("kill_children")
-                        && active_addrs.is_empty()
-                        && cs.connected
-                        && self.core_client.refresh_all().await.is_ok()
-                    {
-                        cs = self.core_client.snapshot().await;
-                        sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
-                        let mut f = self.live_forest.write().await;
-                        if let Some(ref tbl) = tables {
-                            f.rebuild(
-                                &cs,
-                                &tbl.sessions,
-                                &tbl.projects,
-                                &tbl.git_cache,
-                                tctx.now_ms,
-                            );
-                        }
-                        active_addrs = f.active_child_addresses(&tab_id);
-                    }
-                    if cascade.as_deref() == Some("kill_children") {
-                        for addr in active_addrs {
-                            let _ = self.core_client.kill_terminal(&addr).await;
-                            let _ = self.core_client.rm_terminal(&addr).await;
-                        }
-                        let _ = self.core_client.refresh_all().await;
-                        let fresh_cs = self.core_client.snapshot().await;
-                        let mut f = self.live_forest.write().await;
-                        if let Some(ref tbl) = tables {
-                            f.rebuild(
-                                &fresh_cs,
-                                &tbl.sessions,
-                                &tbl.projects,
-                                &tbl.git_cache,
-                                tctx.now_ms,
-                            );
-                        }
+                    let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
+                    let active_addrs = self
+                        .active_children_in(&cs, &tab_id, tctx.now_ms, true)
+                        .await;
+                    if kill_children {
+                        self.stop_children(&tab_id, active_addrs, tctx.now_ms)
+                            .await?;
                         (
                             Some(sum.activity),
                             Some(sum.max_turn),
@@ -2451,7 +2492,12 @@ impl Hub {
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let (live_activity, has_live_children) = if archived {
-                    let cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
+                    // Archiving unloads the tab, so a child the cached map has not seen yet must still block it.
+                    let cs = if self.core_client.snapshot().await.connected {
+                        self.core_state_for_children(&tab_id).await?
+                    } else {
+                        self.ensure_fresh_core_snapshot_for_tab(&tab_id).await
+                    };
                     let kids_live = cs.connected && has_live_descendants_in_snapshot(&cs, &tab_id);
                     let act = if cs.connected
                         && cs
@@ -9188,6 +9234,122 @@ mod tests {
                 .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-busy-child-2")),
             "secondary kill_children branch must refresh stale terminals even when doc_loaded=true"
         );
+    }
+
+    /// A populated but stale terminal map: Keep still believes `t-old` works while Core already reports it idle,
+    /// and has not heard of `t-new`, which works now.
+    #[tokio::test]
+    async fn settle_cascade_and_archive_judge_children_by_live_core_state() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let term = |addr: &str, status: &str| json!({ "address": addr, "parent": "t-parent", "status": status, "state": "live", "cwd": cwd });
+        let doc = json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": cwd, "tabs": [{
+            "id": "tb1", "name": "Parent",
+            "root": { "id": "p1", "type": "block", "content": { "terminal": "t-parent" } }
+        }] }] });
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            doc,
+            vec![
+                json!({ "address": "t-parent", "status": "idle", "state": "live", "cwd": cwd }),
+                term("t-old", "working"),
+            ],
+        );
+        core_client.refresh_all().await.expect("refresh");
+        let hub = make_test_hub(
+            store.clone(),
+            core_client.clone(),
+            EventBus::new(64),
+            tmp.path(),
+        );
+        let stale = (*core_client.snapshot().await).clone();
+        assert_eq!(stale.terminals["t-old"].status, "working");
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.insert("t-old".into(), term("t-old", "idle"));
+            st.terminals
+                .insert("t-new".into(), term("t-new", "working"));
+            st.calls.clear();
+        }
+        let codec3 = codec_for(3).expect("v3");
+        let settle = || DomainRequest::SessionSettle {
+            target: TargetSpec::default(),
+            tab_id: "tb1".into(),
+            settled: true,
+            reason: Some("manual".into()),
+            resume_if_unloaded: None,
+            cascade: Some("kill_children".into()),
+        };
+
+        core_client.set_snapshot_for_test(stale.clone()).await;
+        hub.execute_local_json(codec3.as_ref(), "core-test".into(), settle())
+            .await
+            .expect("cascade settle");
+        {
+            let st = mock.state.lock().unwrap();
+            let killed: Vec<&str> = st
+                .calls
+                .iter()
+                .filter(|(m, _)| m == "terminal.kill")
+                .filter_map(|(_, p)| p["terminal"].as_str())
+                .collect();
+            assert_eq!(
+                killed,
+                vec!["t-new"],
+                "only the child working now is stopped"
+            );
+        }
+
+        // Core refuses to stop the child: the thread must not settle as if it had stopped.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.terminals
+                .insert("t-new".into(), term("t-new", "working"));
+            st.fail_kill_terminals = true;
+        }
+        let err = hub
+            .execute_local_json(codec3.as_ref(), "core-test".into(), settle())
+            .await
+            .expect_err("a child that keeps running must fail the settle");
+        assert_eq!(err.code, "session_busy");
+        mock.state.lock().unwrap().fail_kill_terminals = false;
+
+        // Core cannot tell which children run: nothing is stopped or settled on cached state.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.fail_terminal_list = true;
+            st.calls.clear();
+        }
+        let err = hub
+            .execute_local_json(codec3.as_ref(), "core-test".into(), settle())
+            .await
+            .expect_err("an unreadable terminal list must fail the settle");
+        assert_eq!(err.code, "core_disconnected");
+        {
+            let mut st = mock.state.lock().unwrap();
+            assert!(!st.calls.iter().any(|(m, _)| m == "terminal.kill"));
+            st.fail_terminal_list = false;
+        }
+
+        // Archive guard: the cached map has no child at all, Core has a live one.
+        let mut childless = stale.clone();
+        childless.terminals.remove("t-old");
+        core_client.set_snapshot_for_test(childless).await;
+        let err = hub
+            .execute_local_json(
+                codec3.as_ref(),
+                "core-test".into(),
+                DomainRequest::SessionArchive {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    archived: true,
+                    resume_if_unloaded: None,
+                },
+            )
+            .await
+            .expect_err("archive must see the live child");
+        assert_eq!(err.code, "session_busy");
     }
 
     #[tokio::test]
