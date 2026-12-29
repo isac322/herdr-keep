@@ -181,8 +181,13 @@ pub struct ChildAgentView {
     pub project_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The machine that runs the child when it is not the thread's, as the thread's Core names it.
+    /// A daemon that relays a peer's view fills in its own name for the peer on the other children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// The core id of a machine other than the thread's. Names differ between Cores; this does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_kind: Option<String>,

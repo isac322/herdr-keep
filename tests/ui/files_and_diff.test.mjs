@@ -12,6 +12,76 @@ afterEach(() => {
 });
 
 describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
+  test("Files, Changes and Details follow a sub-agent to its own machine", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, mountView, flushAsync, collectIds, collectText, makeCx } = drv;
+    drv.seedWorkspace();
+    const calls = [];
+    const child = (address, extra) => ({ address, cwd: "/srv/x", name: address, termState: "running", ...extra });
+    const session = drv.mkSessionView({
+      ...core.getState().sessions.tb1,
+      children: {
+        total: 2,
+        items: [child("t2", { machine: "host" }), child("devbox/t7", { machine: "devbox", coreId: "core-dev" })],
+      },
+    });
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: { "local-1": { machine: null, head_seq: 1, sessions: { tb1: session } } },
+          peers: [{ core_id: "core-dev", name: "devbox", target: "devbox", state: "connected" }],
+        };
+      }
+      if (method === "fs.files" || method === "fs.diff") {
+        calls.push([method, params.machine ?? null, params.path ?? params.cwd]);
+        return method === "fs.files"
+          ? { cwd: params.path, entries: ["a.txt"], total: 1, hasMore: false, partial: false }
+          : { cwd: params.cwd, repoRoot: params.cwd, statusLines: [], diffLines: [] };
+      }
+      return {};
+    };
+    core.startDaemonSync(makeCx());
+    for (let i = 0; i < 20 && core.getSessionView("tb1")?.children?.items?.length !== 2; i++) await flushAsync();
+    assert.equal(core.getSessionView("tb1")?.children?.items?.length, 2);
+
+    const focus = host.focused;
+    for (const [shown, machine] of [
+      ["devbox/t7", "devbox"],
+      ["t2", null],
+    ]) {
+      host.focused = { ...focus, shown };
+      calls.length = 0;
+      for (const panelTab of ["files", "diff"]) {
+        drv.resetLayout({ panelHidden: false, panelTab });
+        const { view, cx } = mountView(`keep-${panelTab}`);
+        view.render(cx);
+        await flushAsync();
+        view.close();
+      }
+      assert.deepEqual(calls, [
+        ["fs.files", machine, "/srv/x"],
+        ["fs.diff", machine, "/srv/x"],
+      ]);
+    }
+
+    host.focused = { ...focus, shown: "devbox/t7" };
+    core.mutateState((d) => {
+      d.gitCache[core.locKey("devbox", "/srv/x")] = { isGit: true, isWorktree: false, branch: "on-devbox" };
+    });
+    host.shared.set("keep.daemonPeers", [{ core_id: "core-dev", name: "devbox", state: "unreachable" }]);
+    drv.resetLayout({ panelHidden: false, panelTab: "details" });
+    const details = mountView("keep-details");
+    const tree = details.view.render(details.cx);
+    assert.ok(!collectIds(tree).includes("dt-open-ws"), "a folder on another machine does not open here");
+    assert.ok(collectText(tree).some((s) => s.includes("on-devbox")));
+    assert.ok(nodeHandler(drv.findById(tree, "dt-mem").node, "click"), "the thread still unloads while devbox is away");
+    details.view.close();
+    core.stopDaemonSync({ disconnect: true });
+  });
+
   test("3-(7): keep-diff & #24 QA-01..QA-08 async state/race invariants", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

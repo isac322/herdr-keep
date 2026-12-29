@@ -316,8 +316,10 @@ export default class KeepFiles extends View {
     const sp =
       spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((tb) => tb.id === tabId))) ||
       spaces().find((x) => x.active);
-    const cwd = shownCtx?.cwd || p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
-    const on = shownCtx?.machine ?? sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
+    // A folder belongs to one machine: take both from the shown terminal, or both from the thread.
+    if (shownCtx?.cwd) return { cwd: shownCtx.cwd, on: shownCtx.machine };
+    const cwd = p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
+    const on = sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
     return { cwd, on };
   }
 

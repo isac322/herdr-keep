@@ -255,16 +255,21 @@ export interface SessionAttention {
 }
 
 export interface ChildAgentView {
+  /** As this app's Core names it: bare on this machine, `machine/id` on another. */
   address: string;
   parent?: string | null;
   rootTabId: string;
+  /** As the thread's own daemon names it: child RPCs to that daemon take this one. */
   wireAddress?: string | null;
   name: string;
   agent: string;
   cwd: string;
   projectName?: string | null;
   branch?: string | null;
+  /** The machine that runs the child, which need not be the thread's. */
   machine?: string | null;
+  /** Core id of that machine, sent when it is not the thread's. */
+  coreId?: string | null;
   isCrossProject?: boolean;
   isCrossWorktree?: boolean;
   status: string;

@@ -4567,6 +4567,106 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.panes = [];
     host.terminals = [];
 
+    // A child runs where its own address says, whatever machine its thread is on.
+    {
+      const childCases = [
+        // [thread machine, child on the wire, machine, address]
+        [null, { address: "t1", machine: "local-hostname" }, null, "t1"],
+        [null, { address: "remote-a/t7", machine: "remote-a", coreId: "core-rem-a" }, "remote-a", "remote-a/t7"],
+        [null, { address: "remote-a/t8", machine: "local-hostname" }, "remote-a", "remote-a/t8"],
+        ["remote-a", { address: "t5", machine: "remote-a" }, "remote-a", "remote-a/t5"],
+        // remote-a names machines its own way: "gpu" is remote-b here, "desk" is this machine.
+        ["remote-a", { address: "gpu/t6", machine: "gpu", coreId: "core-rem-b" }, "remote-b", "remote-b/t6"],
+        ["remote-a", { address: "desk/t5", machine: "desk", coreId: "local-1" }, null, "t5"],
+        // Core uses the id itself for a machine that dialed in and has no name of its own.
+        ["remote-a", { address: "local-1/t9" }, null, "t9"],
+        ["remote-a", { address: "core-rem-b/t9" }, "remote-b", "remote-b/t9"],
+        ["remote-a", { address: "unknown/t9" }, "unknown", "unknown/t9"],
+      ];
+      const wireChildren = (machine) =>
+        childCases.filter((row) => row[0] === machine).map((row) => ({ termState: "running", ...row[1] }));
+      const upsert = (machine, session) =>
+        host.pushWsEvent({
+          type: "event",
+          core_id: machine ? "core-rem-a" : "local-1",
+          event: "session.upserted",
+          data: { machine, session: mkSessionView(session) },
+        });
+      const localItems = wireChildren(null);
+      const peerItems = wireChildren("remote-a");
+      peerItems[2].cwd = "/tmp/on-desk";
+      const attention = (childAddress) => ({ kind: "pending_approval", source: "child", urgencyRank: 6, childAddress });
+      upsert(null, {
+        id: "tb-own",
+        children: { total: localItems.length, items: localItems },
+        recentFailedChildren: [localItems[1]],
+        primaryAttention: attention("remote-a/t7"),
+      });
+      upsert("remote-a", {
+        id: "tb-own",
+        children: { total: peerItems.length, items: peerItems },
+        recentFailedChildren: [peerItems[1]],
+        primaryAttention: attention("desk/t5"),
+      });
+      await waitUntil(
+        () => core.getSessionView("tb-own")?.children?.total && core.getSessionView("remote-a/tb-own")?.children?.total,
+        { label: "threads with children on several machines" }
+      );
+      for (const machine of [null, "remote-a"]) {
+        const view = core.getSessionView(machine ? "remote-a/tb-own" : "tb-own");
+        assert.deepEqual(
+          JSON.parse(JSON.stringify(view.children.items.map((c) => [c.machine, c.address, c.wireAddress]))),
+          childCases.filter((row) => row[0] === machine).map((row) => [row[2], row[3], row[1].address])
+        );
+      }
+      const peerView = core.getSessionView("remote-a/tb-own");
+      assert.equal(core.getSessionView("tb-own").recentFailedChildren[0].machine, "remote-a");
+      assert.equal(core.getSessionView("tb-own").primaryAttention.childAddress, "remote-a/t7");
+      assert.equal(peerView.recentFailedChildren[0].address, "remote-b/t6");
+      assert.equal(peerView.primaryAttention.childAddress, "t5", "attention names the child as this app does");
+
+      assert.equal(core.resolveShownTerminalContext({ tab: "tb-own", shown: "remote-a/t7" })?.machine, "remote-a");
+      assert.equal(core.resolveShownTerminalContext({ tab: "remote-a/tb-own", shown: "t5" })?.machine, null);
+
+      // RPCs go to the thread's daemon, with the address that daemon sent.
+      const killCalls = [];
+      host.rpcHandler = async (method, params) => {
+        if (method === "session.kill_child") killCalls.push([params.machine ?? null, params.tab_id, params.address]);
+        return prevRpc(method, params);
+      };
+      await core.killChild("tb-own", "remote-a/t7");
+      await core.killChild("remote-a/tb-own", "remote-b/t6");
+      await core.killChild("remote-a/tb-own", "t5");
+      await core.killChild("remote-a/tb-own", "remote-a/t5");
+      assert.deepEqual(killCalls, [
+        [null, "tb-own", "remote-a/t7"],
+        ["remote-a", "tb-own", "gpu/t6"],
+        ["remote-a", "tb-own", "desk/t5"],
+        ["remote-a", "tb-own", "t5"],
+      ]);
+
+      host.spaces = [
+        { id: "remote-a/sp-a", machine: "remote-a", folder: "/tmp/parent", tabs: [{ id: "remote-a/tb-own" }] },
+        { id: "remote-a/sp-decoy", machine: "remote-a", folder: "/tmp/on-desk", tabs: [] },
+        { id: "sp-desk", machine: null, folder: "/tmp/on-desk", tabs: [] },
+      ];
+      host.panes = [{ tab: "remote-a/tb-own", pane: "remote-a/p1", terminal: "remote-a/t1" }];
+      host.terminals = [{ address: "t5" }, { address: "remote-a/t5" }];
+      core.showSubAgent("remote-a/tb-own", "t5");
+      assert.equal(host.runs.at(-1)?.args?.terminal, "t5", "shows the child on this machine, not its namesake");
+      detachCalls.length = 0;
+      await core.detachChild("remote-a/tb-own", "t5");
+      assert.deepEqual(
+        detachCalls.map((p) => [p.machine, p.address, p.space_id]),
+        [["remote-a", "desk/t5", "sp-desk"]],
+        "detach looks for the project on the child's machine"
+      );
+      host.rpcHandler = prevRpc;
+      host.spaces = [];
+      host.panes = [];
+      host.terminals = [];
+    }
+
     // Local state.snapshot event replaces local sessions WITHOUT wiping remote sessions
     host.pushWsEvent({
       type: "event",

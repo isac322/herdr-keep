@@ -673,9 +673,12 @@ export default class KeepDiff extends View {
     const sp =
       spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((t) => t.id === tabId))) ||
       spaces().find((x) => x.active);
-    const cwd = shownCtx?.cwd || p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
-    const on = shownCtx?.machine ?? sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
-    return { cwd, on, tabId, tabPanes: tabId ? panes().filter((x) => x.tab === tabId) : [] };
+    const tabPanes = tabId ? panes().filter((x) => x.tab === tabId) : [];
+    // A folder belongs to one machine: take both from the shown terminal, or both from the thread.
+    if (shownCtx?.cwd) return { cwd: shownCtx.cwd, on: shownCtx.machine, tabId, tabPanes };
+    const cwd = p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
+    const on = sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
+    return { cwd, on, tabId, tabPanes };
   }
 
   diffLocKey(cwd: string | null | undefined, on: string | null | undefined): string | null {
