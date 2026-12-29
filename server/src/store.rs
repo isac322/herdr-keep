@@ -666,6 +666,19 @@ pub struct DocRevision<'a> {
     pub version: u64,
 }
 
+/// herdr-app makes the id of a tab from this and the address of the terminal that it adopted.
+pub const ADOPTED_TAB_PREFIX: &str = "adopt:tb:";
+
+/// What [`Store::observe_layout`] found out about the stored sessions.
+#[derive(Debug, Default)]
+pub struct LayoutSurvey {
+    /// Sessions last seen in another layout: if their tab is missing now, nobody closed it.
+    pub earlier: HashSet<String>,
+    /// The `earlier` ones whose tab id names a terminal that is gone, of another Core. The same id can
+    /// mean a new terminal now.
+    pub foreign_terminal_ids: Vec<String>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     cache: RwLock<StoreReadCache>,
@@ -1243,6 +1256,8 @@ impl Store {
                 revision                      INTEGER NOT NULL DEFAULT 0,
                 workspace_folder              TEXT NOT NULL DEFAULT '',
                 activated_at                  INTEGER,
+                layout_doc                    INTEGER,
+                layout_core_id                TEXT,
                 CHECK (
                     (shelf_state = 'active'   AND pinned_at IS NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL) OR
                     (shelf_state = 'pinned'   AND pinned_at IS NOT NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL AND wake_seq IS NULL) OR
@@ -1561,6 +1576,11 @@ impl Store {
         for (col, ty) in [("doc_version", "INTEGER"), ("doc_core_id", "TEXT")] {
             if !Self::table_has_column(&conn, "deleted_tabs", col)? {
                 conn.execute_batch(&format!("ALTER TABLE deleted_tabs ADD COLUMN {col} {ty};"))?;
+            }
+        }
+        for (col, ty) in [("layout_doc", "INTEGER"), ("layout_core_id", "TEXT")] {
+            if !Self::table_has_column(&conn, "sessions", col)? {
+                conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {col} {ty};"))?;
             }
         }
         Self::migrate_legacy_project_colors(&conn)?;
@@ -3181,6 +3201,145 @@ impl Store {
         Ok(cleared)
     }
 
+    /// Records `doc` as the current layout and tells which sessions were last seen in another one.
+    ///
+    /// A layout is a Core id plus a document number. The number goes up when the version goes back:
+    /// Core counts from 0 again after it lost the document. `listed` has the local tabs of `doc`, and
+    /// whether Core knows a terminal of the tab or the tab is asleep. Only those sessions move to the
+    /// current layout: a Core that lost its terminals can keep the document, and herdr-app then drops
+    /// the dead tabs from it. `still_runs` tells whether a terminal of the session with this tab id and
+    /// creation time runs: Core can also keep the terminals and lose its id.
+    ///
+    /// Sessions of a daemon that did not record layouts count as seen in another one, because it
+    /// cannot be known whether a tab that is missing now was closed.
+    pub fn observe_layout(
+        &self,
+        doc: DocRevision<'_>,
+        listed: &HashMap<&str, bool>,
+        still_runs: impl Fn(&str, i64) -> bool,
+    ) -> Result<LayoutSurvey, StoreError> {
+        let core_id = doc.core_id.unwrap_or("");
+        let version = doc.version as i64;
+
+        let (mut conn, _wait_us) = self.lock_timed();
+        let tx = conn.transaction()?;
+        let stored: Option<(i64, String, i64)> = tx
+            .prepare_cached(
+                "SELECT CAST(d.value AS INTEGER), c.value, CAST(v.value AS INTEGER)
+                 FROM meta d, meta c, meta v
+                 WHERE d.key = 'layout_doc' AND c.key = 'layout_core_id' AND v.key = 'layout_version'",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let restarted = stored.as_ref().is_some_and(|(_, _, v)| version < *v);
+        let doc_no = stored
+            .as_ref()
+            .map_or(1, |(n, _, _)| n + i64::from(restarted));
+        if stored
+            .as_ref()
+            .is_none_or(|(n, c, v)| (*n, c.as_str(), *v) != (doc_no, core_id, version))
+        {
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO meta(key, value)
+                 VALUES ('layout_doc', ?1), ('layout_core_id', ?2), ('layout_version', ?3)",
+            )?
+            .execute(params![doc_no.to_string(), core_id, version.to_string()])?;
+        }
+        if restarted {
+            // Versions of the lost document say nothing about the new one.
+            tx.execute(
+                "UPDATE deleted_tabs SET doc_version = 0
+                 WHERE doc_version IS NOT NULL AND doc_core_id IS ?1",
+                params![doc.core_id],
+            )?;
+        }
+
+        let rows: Vec<(String, Option<i64>, Option<String>, i64)> = tx
+            .prepare_cached(
+                "SELECT tab_id, layout_doc, layout_core_id, created_at FROM sessions
+                 WHERE layout_doc IS NOT ?1 OR layout_core_id IS NOT ?2",
+            )?
+            .query_map(params![doc_no, core_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let mut survey = LayoutSurvey::default();
+        for (id, row_doc, row_core, created_at) in rows {
+            let known_to_core = listed.get(id.as_str()).copied();
+            let foreign = id.starts_with(ADOPTED_TAB_PREFIX)
+                && row_core.as_deref().is_some_and(|c| c != core_id)
+                && (row_doc != Some(doc_no) || known_to_core.is_none())
+                && !still_runs(&id, created_at);
+            if known_to_core == Some(true) && !foreign {
+                tx.prepare_cached(
+                    "UPDATE sessions SET layout_doc = ?2, layout_core_id = ?3 WHERE tab_id = ?1",
+                )?
+                .execute(params![id, doc_no, core_id])?;
+                continue;
+            }
+            if foreign {
+                survey.foreign_terminal_ids.push(id.clone());
+            }
+            survey.earlier.insert(id);
+        }
+        tx.commit()?;
+        Ok(survey)
+    }
+
+    /// Gives a session another tab id, with everything stored for it. Returns the events that remove
+    /// the old id and add the new one.
+    #[allow(clippy::type_complexity)]
+    pub fn rename_session(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<
+        Option<(
+            (EventLogEntry, PublishTicket),
+            (SessionAggregate, Vec<TrackedPr>, PublishTicket),
+        )>,
+        StoreError,
+    > {
+        let (mut conn, _wait_us) = self.lock_timed();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+        for table in [
+            "sessions",
+            "session_snapshots",
+            "thread_pushes",
+            "thread_prs",
+        ] {
+            tx.execute(
+                &format!("UPDATE {table} SET tab_id = ?2 WHERE tab_id = ?1"),
+                params![from, to],
+            )?;
+        }
+        let ts = now_ms();
+        let payload = json!({ "id": from });
+        let seq = Self::append_event_tx(&tx, "remove_session", from, &payload, ts)?;
+        let Some((agg, tracked_prs, added)) = Self::session_refresh_event_tx(&tx, to)? else {
+            return Ok(None);
+        };
+        tx.commit()?;
+        let removed = EventLogEntry {
+            seq,
+            kind: "remove_session".to_string(),
+            entity_id: from.to_string(),
+            payload,
+            created_at: ts,
+        };
+        let removed_ticket = self.reserve_publish_ticket(removed.seq);
+        let added_ticket = self.reserve_publish_ticket(added.seq);
+        let mut cache = self.cache_write();
+        cache.push_event(removed.clone());
+        cache.push_event(added);
+        Ok(Some((
+            (removed, removed_ticket),
+            (agg, tracked_prs, added_ticket),
+        )))
+    }
+
     #[cfg(test)]
     pub fn prune_deleted_tabs(&self, still_present: &HashSet<String>) -> Result<usize, StoreError> {
         self.prune_deleted_tabs_with_grace(still_present, 0)
@@ -3964,7 +4123,8 @@ impl Store {
                 wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                 unread, seen_turn, last_turn, turn_starts,
                 last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder,
-                awaiting_children_since, handoff_lineage_json, handoff_banner_json, activated_at
+                awaiting_children_since, handoff_lineage_json, handoff_banner_json, activated_at,
+                layout_doc, layout_core_id
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
@@ -3975,7 +4135,9 @@ impl Store {
                 ?29, ?30, ?31, ?32, ?33, ?34,
                 ?35, ?36, ?37, ?38,
                 ?39, ?40, ?41, ?42, ?43, ?44, ?45,
-                ?46, ?47, ?48, ?49
+                ?46, ?47, ?48, ?49,
+                (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'layout_doc'),
+                (SELECT value FROM meta WHERE key = 'layout_core_id')
              )
              ON CONFLICT(tab_id) DO UPDATE SET
                 space_id = excluded.space_id,
@@ -7604,5 +7766,84 @@ mod tests {
         assert_eq!(reloaded.awaiting_children_since(), Some(2500));
         assert_eq!(reloaded.to_persisted_row().activated_at, Some(2400));
         assert_eq!(reloaded.last_activity_at(), 500);
+    }
+
+    #[test]
+    fn first_layout_after_the_upgrade_proves_no_tab_closed() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.db");
+        let terminal_tabs = ["adopt:tb:gone", "adopt:tb:asleep"];
+        {
+            let store = Store::open(&db_path).unwrap();
+            for id in ["tb-kept", "tb-dead", "tb-gone"]
+                .iter()
+                .chain(&terminal_tabs)
+            {
+                store.upsert_session(&mk_session(id, id)).unwrap();
+            }
+            store
+                .conn_lock()
+                .execute_batch(
+                    "ALTER TABLE sessions DROP COLUMN layout_doc;
+                     ALTER TABLE sessions DROP COLUMN layout_core_id;",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let doc = DocRevision {
+            core_id: Some("core-a"),
+            version: 7,
+        };
+        let listed = HashMap::from([
+            ("tb-kept", true),
+            ("tb-dead", false),
+            ("adopt:tb:asleep", true),
+        ]);
+        let survey = store.observe_layout(doc, &listed, |_, _| false).unwrap();
+        let mut earlier: Vec<_> = survey.earlier.into_iter().collect();
+        earlier.sort();
+        assert_eq!(earlier, ["adopt:tb:gone", "tb-dead", "tb-gone"]);
+        assert!(survey.foreign_terminal_ids.is_empty());
+    }
+
+    #[test]
+    fn renamed_session_keeps_what_is_stored_for_it() {
+        let store = Store::open_in_memory().unwrap();
+        let mut row = mk_session("adopt:tb:t1", "Old").to_persisted_row();
+        row.snapshot = Some(SessionSnapshot {
+            tab_id: "adopt:tb:t1".into(),
+            transcript_id: "sid".into(),
+            ..Default::default()
+        });
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
+            .unwrap();
+        store
+            .conn_lock()
+            .execute_batch(
+                "INSERT INTO thread_pushes(tab_id, repo, branch, first_pushed_at, last_pushed_at)
+                 VALUES ('adopt:tb:t1', 'o/r', 'b', 1, 1);
+                 INSERT INTO thread_prs(tab_id, repo, branch, number, state)
+                 VALUES ('adopt:tb:t1', 'o/r', 'b', 5, 'OPEN');",
+            )
+            .unwrap();
+        let (_, (renamed, prs, _)) = store
+            .rename_session("adopt:tb:t1", "tb-new")
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.id(), "tb-new");
+        assert_eq!(renamed.snapshot().unwrap().transcript_id, "sid");
+        assert_eq!(prs.len(), 1);
+        assert!(store.get_session("adopt:tb:t1").unwrap().is_none());
+        let pushes: i64 = store
+            .conn_lock()
+            .query_row(
+                "SELECT count(*) FROM thread_pushes WHERE tab_id = 'tb-new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pushes, 1);
+        assert!(store.rename_session("tb-gone", "tb-x").unwrap().is_none());
     }
 }

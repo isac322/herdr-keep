@@ -13,9 +13,10 @@ pub use crate::domain::project::{
     ProjectUpsertSpec, apply_project_upsert, canonical_project_identity,
 };
 use crate::domain::session::{
-    ActivityKind, ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, RuntimeTickInput,
-    SessionAggregate, SessionEffect, SessionEvent, apply_event, merge_resume_snapshot,
-    pick_lead_pane_index, sanitize_preview_lines, validate_compound_resume_flags,
+    ActivityKind, ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, LiveTranscriptClaim,
+    RuntimeTickInput, SessionAggregate, SessionEffect, SessionEvent, apply_event,
+    merge_resume_snapshot, pick_lead_pane_index, sanitize_preview_lines,
+    validate_compound_resume_flags,
 };
 #[cfg(test)]
 use crate::domain::terminal_tree::LiveTerminalForest;
@@ -26,7 +27,10 @@ use crate::protocol::EventBus;
 use crate::protocol::domain::{
     DomainEvent, PaneLayoutNode, SecondaryPaneSnapshot, SessionSnapshot, SessionView,
 };
-use crate::store::{DeferredOrphanCleanup, MutationPolicy, Store, StoreMutationError, now_ms};
+use crate::store::{
+    ADOPTED_TAB_PREFIX, DeferredOrphanCleanup, DocRevision, LayoutSurvey, MutationPolicy, Store,
+    StoreError, StoreMutationError, now_ms,
+};
 use crate::tab_locks::TabLockGuard;
 #[cfg(test)]
 use crate::tab_locks::TabLockRegistry;
@@ -41,7 +45,7 @@ use crate::workers::sessions::{
     clean_display_path, clean_harness_title, detect_agent_from_argv, detect_agent_kind,
     discover_session_filtered, extract_first_message_title, is_auto_placeholder_title,
     probe_agy_conversation, read_agy_conversation_meta_filtered, read_session_jsonl_title,
-    resolve_agy_conversation_default,
+    read_transcript_cwd, resolve_agy_conversation_default,
 };
 use futures_util::future::join_all;
 use rand::Rng;
@@ -842,6 +846,59 @@ fn resolve_lead_agent_info<'a, 'b>(
     Some((ag_kind, lead_term, sid, sfile))
 }
 
+/// The conversation that the agent hook wrote to the labels of a tab's lead terminal.
+struct LabelledConversation {
+    terminal: String,
+    agent: String,
+    id: String,
+    file: Option<String>,
+}
+
+impl LabelledConversation {
+    /// What the row of `sess` keeps of it, so the conversation is known when the terminal is gone.
+    fn claim_for(&self, sess: &SessionAggregate) -> LiveTranscriptClaim {
+        let same_agent = sess.live_agent() == Some(self.agent.as_str());
+        let known_file = sess
+            .transcript_file()
+            .filter(|_| same_agent && sess.transcript_id() == Some(self.id.as_str()));
+        LiveTranscriptClaim {
+            agent: Some(self.agent.clone()),
+            transcript_id: Some(self.id.clone()),
+            transcript_file: self.file.clone().or_else(|| known_file.map(str::to_string)),
+            started_at_ms: sess.agent_started_at_ms().filter(|_| same_agent),
+        }
+    }
+}
+
+/// `None` for agy: its label can name a sub-agent, so the probe stores the resolved conversation.
+fn labelled_conversation(
+    tab_panes: &[&CorePane],
+    terminals: &BTreeMap<String, CoreTerminal>,
+    best_agent: Option<&str>,
+) -> Option<LabelledConversation> {
+    let agent = best_agent.filter(|a| !matches!(*a, "" | "shell" | "agy"))?;
+    let lead = tab_panes.iter().find_map(|p| {
+        let t = terminals.get(p.terminal.as_ref()?)?;
+        (detect_terminal_agent_kind(t, Some(p)) == agent).then_some(t)
+    })?;
+    let label = |keys: [&str; 2]| {
+        keys.iter()
+            .find_map(|k| {
+                lead.labels
+                    .get(*k)
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+            })
+            .map(str::to_string)
+    };
+    Some(LabelledConversation {
+        terminal: lead.address.clone(),
+        agent: agent.to_string(),
+        id: label(["keep.session_id", "t3.session_id"])?,
+        file: label(["keep.session_file", "t3.session_file"]),
+    })
+}
+
 /// Whether the title and transcript of a session come from `terminal`, a pane of its tab: it is
 /// the first agent of the tab, no pane runs an agent now, or the session names its conversation.
 pub(crate) fn session_describes_terminal(
@@ -1108,7 +1165,10 @@ fn enqueue_tab_probes(
         Some((ts, s)) => (*ts, s.clone()),
         None => (
             jsonl_title_checked_at,
-            sess.filter(|s| s.transcript().agent.as_deref() == Some(ag_kind))
+            // From before this tick, which can have stored a new label already.
+            sessions_for_claims
+                .get(tab_id)
+                .filter(|s| s.transcript().agent.as_deref() == Some(ag_kind))
                 .and_then(|s| s.transcript_id().map(str::to_string))
                 .unwrap_or_default(),
         ),
@@ -1791,6 +1851,30 @@ pub async fn reconcile_local_with_coordinator(
         let deleted_tabs = &tables.deleted_tabs;
         let deleted_projects = &tables.deleted_projects;
         let git_cache = &tables.git_cache;
+
+        let mut earlier_layout = observe_layout(store, &snap);
+        if let Some(survey) = &mut earlier_layout {
+            // Before the tabs are reconciled: one of them can have this id for a new terminal.
+            for tid in std::mem::take(&mut survey.foreign_terminal_ids) {
+                let guard = tab_locks.try_lock(&tid).filter(|_| snap.terminals_loaded);
+                let Some(guard) = guard else {
+                    survey.foreign_terminal_ids.push(tid);
+                    continue;
+                };
+                match give_new_id_locked(&guard, coordinator).await {
+                    Ok(Some(renamed)) => {
+                        cur_sessions.remove(&tid);
+                        survey.earlier.remove(&tid);
+                        survey.earlier.insert(renamed.id().to_string());
+                        cur_sessions.insert(renamed.id().to_string(), renamed);
+                        state.last_live_views.remove(&tid);
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, tab = %tid, "could not rename a session"),
+                }
+            }
+        }
+
         let mut local_spaces = 0_i64;
         let mut total_tabs = 0_i64;
         let mut sessions_written = 0_i64;
@@ -2035,6 +2119,13 @@ pub async fn reconcile_local_with_coordinator(
                 };
                 if active_handoff_tabs.contains(&normalize_tab_id(&tab.id)) {
                     // Preserve Frozen Viewport & live backing PTY while an active handoff owns this tab.
+                    continue;
+                }
+                if earlier_layout
+                    .as_ref()
+                    .is_some_and(|s| s.foreign_terminal_ids.contains(&tab.id))
+                {
+                    // It is not known yet whether this is the tab of the stored session.
                     continue;
                 }
                 if !cur_sessions.contains_key(&tab.id)
@@ -2321,6 +2412,19 @@ pub async fn reconcile_local_with_coordinator(
                     .cloned()
                     .unwrap_or_default();
 
+                // A reattach can have moved the terminal out of the tab after `tab_snap` was read.
+                let panes_now = core_client.snapshot().await;
+                let labelled = labelled_conversation(
+                    &cur_panes,
+                    &tab_snap.terminals,
+                    live_sum.best_agent.as_deref(),
+                )
+                .filter(|c| {
+                    panes_now.panes.iter().any(|p| {
+                        p.tab == tab.id && p.terminal.as_deref() == Some(c.terminal.as_str())
+                    })
+                });
+
                 let compute_raw_desired_title =
                     |base_state: &SessionAggregate,
                      is_new: bool,
@@ -2479,7 +2583,7 @@ pub async fn reconcile_local_with_coordinator(
                             last_seen_tab_name: last_seen_opt,
                             clear_jsonl_title,
                             last_known_agent: live_sum.best_agent.clone(),
-                            live_claim: None,
+                            live_claim: labelled.as_ref().map(|c| c.claim_for(base_state)),
                             clear_live_claim,
                             has_active_children: child_sig.has_active_children,
                             terminals_ready: snap_ready,
@@ -2642,9 +2746,7 @@ pub async fn reconcile_local_with_coordinator(
                     if post_did_finish {
                         finished_tabs.push((tab.id.clone(), sp.folder.clone()));
                     }
-                    if sess.transcript_id().is_some()
-                        || matches!(live_sum.best_agent.as_deref(), None | Some("shell"))
-                    {
+                    if matches!(live_sum.best_agent.as_deref(), None | Some("shell")) {
                         state.live_claim_checked_at.remove(&tab.id);
                     }
                     let probe_best_agent = live_sum.best_agent.as_deref().or_else(|| {
@@ -2711,31 +2813,58 @@ pub async fn reconcile_local_with_coordinator(
         }
 
         let mut closed_worktree_candidates: Vec<ClosedWorktreeCandidate> = Vec::new();
-        // F-09: Safe orphan DB pruning ONLY when doc_loaded && doc_version > 0.
-        if !(snap.connected && snap.doc_loaded && snap.doc_version.unwrap_or(0) > 0) {
-            state.first_missing_at_by_tab.clear();
-        } else {
-            state
-                .first_missing_at_by_tab
-                .retain(|tid, _| !active_tab_ids.contains(tid) && cur_sessions.contains_key(tid));
-            let orphan_candidates: Vec<(String, i64)> = cur_sessions
+        // F-09: a tab missing from the layout that listed it was closed, so its session goes, but only
+        // when doc_version > 0. A tab of an earlier layout was not closed: its session is archived.
+        if let Some(survey) = &earlier_layout {
+            let missing: Vec<(String, bool)> = cur_sessions
                 .iter()
                 .filter(|(tid, sess)| !sess.is_archived() && !active_tab_ids.contains(*tid))
-                .map(|(tid, sess)| (tid.clone(), sess.created_at()))
+                .map(|(tid, _)| (tid.clone(), survey.earlier.contains(tid)))
+                .filter(|(_, lost)| *lost || snap.doc_version.unwrap_or(0) > 0)
                 .collect();
-            for (tid, _created_at) in orphan_candidates {
+            state
+                .first_missing_at_by_tab
+                .retain(|tid, _| missing.iter().any(|(m, _)| m == tid));
+            for (tid, lost) in missing {
                 let Some(guard) = tab_locks.try_lock(&tid) else {
                     continue;
                 };
                 let first_at = *state.first_missing_at_by_tab.entry(tid.clone()).or_insert(now);
                 if now - first_at >= 5_000 {
                     let current = core_client.snapshot().await;
-                    let Some(closed_in) = current
-                        .doc_revision()
-                        .filter(|_| current.tab_open(&tid) == Some(false))
-                    else {
+                    // `lost` was found out for the layout of `snap`.
+                    let Some(closed_in) = current.doc_revision().filter(|doc| {
+                        current.connected
+                            && doc.core_id == snap.core_id.as_deref()
+                            && Some(doc.version) >= snap.doc_version
+                            && !current.lists_tab(&tid)
+                    }) else {
                         continue;
                     };
+                    if lost {
+                        // herdr-app lists a tab again while its terminal runs.
+                        let runs = cur_sessions
+                            .get(&tid)
+                            .is_some_and(|s| session_still_runs(&current, &tid, s.created_at()));
+                        if runs || !current.terminals_loaded {
+                            continue;
+                        }
+                        match archive_lost_session_locked(&guard, coordinator, closed_in).await {
+                            Ok(archived) => {
+                                sessions_written += 1;
+                                cur_sessions.remove(&tid);
+                                if let Some(sess) = archived {
+                                    cur_sessions.insert(sess.id().to_string(), sess);
+                                }
+                                state.first_missing_at_by_tab.remove(&tid);
+                                state.last_live_views.remove(&tid);
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, tab = %tid, "could not archive a session");
+                            }
+                        }
+                        continue;
+                    }
                     let orphan_folder = store
                         .get_session(&tid)
                         .ok()
@@ -2773,6 +2902,8 @@ pub async fn reconcile_local_with_coordinator(
                         Some(missing_prune_due_at.map(|c| c.min(due)).unwrap_or(due));
                 }
             }
+        } else {
+            state.first_missing_at_by_tab.clear();
         }
 
         // Level-triggered conservative self-heal & placement label drift reconciliation
@@ -3129,7 +3260,12 @@ pub async fn reconcile_local_with_coordinator(
                     .or(o.agy_sid.as_deref())
                     .unwrap_or("");
                 let disc_file = o.discovered.as_ref().map(|d| d.4.as_str()).unwrap_or("");
+                // The label names the conversation; a search by folder can find another one.
+                let is_other = t.ag_kind != "agy"
+                    && !t.raw_label_sid.is_empty()
+                    && t.raw_label_sid != disc_sid;
                 let need_claim = (t.want_live_claim
+                    && !is_other
                     && (!disc_sid.is_empty() || !disc_file.is_empty()))
                     || (t.ag_kind == "agy"
                         && agy_root.is_some_and(|root_id| {
@@ -6338,6 +6474,143 @@ pub async fn resume_local_session_locked(
         session: applied.aggregate,
         view: applied.view,
     })
+}
+
+/// Whether a terminal of the session `tab_id` runs, listed in the layout or not. An adopted terminal
+/// is older than its session; a newer one with the same address belongs to another Core.
+fn session_still_runs(snap: &CoreSnapshot, tab_id: &str, created_at: i64) -> bool {
+    let adopted = tab_id.strip_prefix(ADOPTED_TAB_PREFIX);
+    snap.terminals.values().any(|t| {
+        t.term_state != "finished"
+            && if adopted == Some(t.address.as_str()) {
+                t.created_ms.is_some_and(|ms| ms <= created_at)
+            } else {
+                t.labels.get("herdr.tab").is_some_and(|l| l == tab_id)
+            }
+    })
+}
+
+/// [`Store::observe_layout`] for the document of `snap`, `None` while it is not known.
+fn observe_layout(store: &Store, snap: &CoreSnapshot) -> Option<LayoutSurvey> {
+    let doc = snap
+        .doc_revision()
+        .filter(|_| snap.connected && snap.doc_loaded)?;
+    let known_to_core: HashSet<&str> = snap
+        .panes
+        .iter()
+        .filter(|p| {
+            matches!(p.mod_name.as_deref(), Some("keep-dormant" | "t3-dormant"))
+                || (snap.terminals_loaded
+                    && p.terminal
+                        .as_ref()
+                        .is_some_and(|t| snap.terminals.contains_key(t)))
+        })
+        .map(|p| p.tab.as_str())
+        .collect();
+    let listed = snap
+        .spaces
+        .iter()
+        .filter(|sp| sp.machine.is_none())
+        .flat_map(|sp| &sp.tabs)
+        .map(|t| (t.id.as_str(), known_to_core.contains(t.id.as_str())))
+        .collect();
+    store
+        .observe_layout(doc, &listed, |tab_id, created_at| {
+            session_still_runs(snap, tab_id, created_at)
+        })
+        .inspect_err(|error| tracing::warn!(%error, "could not record the layout"))
+        .ok()
+}
+
+/// Archives the session of a tab whose layout is gone, so it can be restored into the current one.
+/// The terminals are gone too, so an awake session gets a snapshot of what its row says. A session
+/// without a conversation or a snapshot has nothing to restore and is removed; this returns `None`.
+async fn archive_lost_session_locked(
+    guard: &TabLockGuard,
+    coordinator: &SessionCoordinator,
+    doc: DocRevision<'_>,
+) -> Result<Option<SessionAggregate>, StoreMutationError> {
+    let tab_id = guard.tab_id();
+    let Some((sess, _)) = coordinator.store().get_session(tab_id)? else {
+        return Ok(None);
+    };
+    let has_conversation = sess.transcript_id().is_some() || sess.transcript_file().is_some();
+    if !has_conversation && sess.snapshot().is_none() {
+        coordinator
+            .delete_closed_session_locked(guard, tab_id, doc)
+            .await?;
+        return Ok(None);
+    }
+    let tctx = coordinator.transition_ctx(now_ms());
+    if !sess.is_dormant() {
+        // A stored snapshot is from an earlier sleep, possibly of another conversation.
+        let mut snapshot = sess
+            .snapshot()
+            .filter(|_| !has_conversation)
+            .cloned()
+            .unwrap_or_default();
+        if has_conversation {
+            let transcript_file = sess.transcript_file().unwrap_or("").to_string();
+            let probed = transcript_file.clone();
+            let transcript_cwd = tokio::task::spawn_blocking(move || read_transcript_cwd(&probed))
+                .await
+                .ok()
+                .flatten();
+            snapshot = SessionSnapshot {
+                tab_id: tab_id.to_string(),
+                agent: sess
+                    .live_agent()
+                    .or(sess.last_known_agent())
+                    .unwrap_or("shell")
+                    .to_string(),
+                transcript_id: sess.transcript_id().unwrap_or("").to_string(),
+                transcript_file,
+                cwd: transcript_cwd.unwrap_or_else(|| sess.workspace_folder().to_string()),
+                title: sess.title().to_string(),
+                captured_at: tctx.now_ms,
+                ..Default::default()
+            };
+        }
+        coordinator
+            .apply_locked(guard, tab_id, MutationPolicy::ExistingOnly, &tctx, |_| {
+                Ok((
+                    None,
+                    SessionEvent::RestoreDormant {
+                        space_id: None,
+                        unarchive: false,
+                        snapshot,
+                        ensure_dormant: false,
+                    },
+                ))
+            })
+            .await?;
+    }
+    let applied = coordinator
+        .apply_locked(guard, tab_id, MutationPolicy::ExistingOnly, &tctx, |_| {
+            Ok((
+                None,
+                SessionEvent::Archive {
+                    archived: true,
+                    live_activity: Some(ActivityState::Idle),
+                    has_busy_pane: false,
+                    has_live_children: false,
+                },
+            ))
+        })
+        .await?;
+    if tab_id.starts_with(ADOPTED_TAB_PREFIX) {
+        return Ok(give_new_id_locked(guard, coordinator).await?);
+    }
+    Ok(Some(applied.aggregate))
+}
+
+/// Frees the tab id of a session for another terminal with the same address.
+async fn give_new_id_locked(
+    guard: &TabLockGuard,
+    coordinator: &SessionCoordinator,
+) -> Result<Option<SessionAggregate>, StoreError> {
+    let new_id = format!("tb{}", hex::encode(rand::random::<[u8; 16]>()));
+    coordinator.rename_session_locked(guard, &new_id).await
 }
 
 pub async fn restore_closed_tab_dormant_locked(
@@ -12153,6 +12426,116 @@ mod tests {
         assert!(!rstate.prior_agent_by_term.contains_key("t-race"));
         drop(st);
         drop(mock);
+    }
+
+    #[tokio::test]
+    async fn worktree_of_a_lost_layout_survives_cleanup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wt_base = dir.path().join("managed-wts");
+        let repo = dir.path().join("repo");
+        let wt = wt_base.join("repo/wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.email=qa@example.com",
+                "-c",
+                "user.name=QA",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init",
+            ],
+            &["worktree", "add", "-q", "-b", "br", &wt.to_string_lossy()],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output();
+            assert!(out.unwrap().status.success(), "{args:?}");
+        }
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        // The rules that remove most: every clean worktree of a settled or archived thread.
+        let settings = json!({
+            "worktreeBaseDir": wt_base.to_string_lossy(),
+            "worktreeCleanup": {
+                "mode": "custom", "worktreeOnClose": true, "worktreeOnDelete": true,
+                "worktreeUnchanged": true, "worktreeKeepWhen": "uncommitted-changes"
+            }
+        });
+        store
+            .update_settings_patch(settings.as_object().unwrap())
+            .unwrap();
+        let events = EventBus::new(64);
+        let tab_locks = Arc::new(TabLockRegistry::new());
+        let git_pr = Arc::new(GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-test".to_string()),
+        ));
+        let dormant = json!({ "tabId": "tb-wt", "agent": "claude", "transcriptId": "sid",
+            "cwd": wt.to_string_lossy() });
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": wt.to_string_lossy(),
+                "tabs": [{ "id": "tb-wt", "name": "wt", "root": { "id": "p1", "type": "block",
+                    "content": { "mod": "keep-dormant", "props": { "tabId": "tb-wt", "snapshot": dormant } }
+                } }] }] }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+        let mut row = seed_row("tb-wt", now_ms());
+        row.workspace_folder = wt.to_string_lossy().into_owned();
+        row.dormant = true;
+        row.unloaded_at = Some(now_ms());
+        row.snapshot = Some(serde_json::from_value(dormant).unwrap());
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
+            .unwrap();
+
+        let mut rstate = ReconcileState::default();
+        let mut candidates = Vec::new();
+        for lost in [false, true, true] {
+            if lost {
+                let mut st = mock.state.lock().unwrap();
+                st.hello_core_id = "core-new".into();
+                st.doc = json!({ "spaces": [] });
+                st.doc_version = 1;
+            }
+            core_client.refresh_all().await.unwrap();
+            for first_missing in rstate.first_missing_at_by_tab.values_mut() {
+                *first_missing -= 6_000;
+            }
+            let out = reconcile_local_once(
+                &store,
+                &core_client,
+                &git_pr,
+                &events,
+                "core-test",
+                dir.path(),
+                true,
+                &tab_locks,
+                &mut rstate,
+            )
+            .await;
+            candidates.extend(out.closed_worktree_candidates);
+        }
+        crate::workers::scheduler::cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &candidates,
+        )
+        .await;
+        let coord = make_coord(&store, &events, &tab_locks);
+        crate::workers::scheduler::run_storage_cleanup(&coord, &core_client, true).await;
+        assert!(wt.exists());
+        assert!(store.get_session("tb-wt").unwrap().unwrap().0.is_archived());
     }
 
     #[tokio::test]

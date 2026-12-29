@@ -1382,6 +1382,9 @@ impl SessionAggregate {
     pub fn transcript(&self) -> &AgentTranscript {
         &self.transcript
     }
+    pub fn last_known_agent(&self) -> Option<&str> {
+        self.last_known_agent.as_deref()
+    }
     pub fn transcript_id(&self) -> Option<&str> {
         self.transcript.transcript_id.as_deref()
     }
@@ -2874,15 +2877,15 @@ pub fn apply_event(
                         next.last_known_agent = Some(clean.to_string());
                     }
                 }
-                if tick.clear_live_claim {
-                    next.transcript = AgentTranscript::default();
-                } else if let Some(claim) = tick.live_claim {
+                if let Some(claim) = tick.live_claim {
                     next.transcript = AgentTranscript {
                         agent: claim.agent,
                         transcript_id: claim.transcript_id,
                         transcript_file: claim.transcript_file,
                         started_at_ms: claim.started_at_ms,
                     };
+                } else if tick.clear_live_claim {
+                    next.transcript = AgentTranscript::default();
                 }
             }
 

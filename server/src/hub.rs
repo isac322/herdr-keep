@@ -9377,15 +9377,21 @@ mod tests {
 
     #[tokio::test]
     async fn tab_id_reused_after_the_missing_tab_cleanup_gets_a_session() {
-        for next_core in ["core-test", "core-new"] {
+        // The next document of the same Core, the first one after it lost the document, or another Core's.
+        for (next_core, restarted) in [
+            ("core-test", false),
+            ("core-test", true),
+            ("core-new", true),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let (_mock, hub) = hub_with_shell_tab_first(tmp.path()).await;
             let mut state = crate::workers::reconciler::ReconcileState::default();
+            let mut open = (*hub.core_client.snapshot().await).clone();
+            open.doc_version = Some(50);
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
             reconcile(&hub, &mut state).await;
             assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_some());
 
-            let mut open = (*hub.core_client.snapshot().await).clone();
-            open.core_id = Some(next_core.into());
             let closed = without_tab(&open, REOPENED_TAB);
             hub.core_client.set_snapshot_for_test(closed.clone()).await;
             state
@@ -9400,11 +9406,580 @@ mod tests {
             reconcile(&hub, &mut state).await;
             assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_none());
 
-            open.doc_version = closed.doc_version.map(|v| v + 1);
+            open.core_id = Some(next_core.into());
+            open.doc_version = if restarted {
+                Some(1)
+            } else {
+                closed.doc_version.map(|v| v + 1)
+            };
             hub.core_client.set_snapshot_for_test(open.clone()).await;
             reconcile(&hub, &mut state).await;
             assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_some());
             pin(&hub, REOPENED_TAB).await.expect("pin");
+        }
+    }
+
+    const AGENT_TABS: [&str; 4] = ["tb-awake", "tb-pinned", "tb-settled", "tb-snoozed"];
+    /// The document version of [`hub_with_threads`].
+    const THREADS_DOC_VERSION: u64 = 50;
+
+    fn dormant_tab(id: &str, folder: &str) -> Value {
+        json!({ "id": id, "name": id, "root": { "id": format!("p-{id}"), "type": "block", "content": {
+            "mod": "keep-dormant",
+            "props": { "tabId": id, "snapshot": {
+                "tabId": id, "agent": "claude", "transcriptId": format!("sid-{id}"), "cwd": folder
+            } }
+        } } })
+    }
+
+    /// One thread per shelf that runs an agent, a sleeping one, and a plain shell.
+    async fn hub_with_threads(
+        dir: &std::path::Path,
+    ) -> (Arc<crate::core_client::test_mock::MockCore>, Arc<Hub>) {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let folder = repo.to_string_lossy().into_owned();
+        let live_tab = |id: &str| {
+            json!({ "id": id, "name": id, "root": {
+                "id": format!("p-{id}"), "type": "block", "content": { "terminal": format!("t-{id}") }
+            } })
+        };
+        let store = Arc::new(Store::open(&dir.join("state.db")).unwrap());
+        let mut tabs = vec![live_tab("tb-shell"), dormant_tab("tb-asleep", &folder)];
+        let mut terminals = vec![json!({
+            "address": "t-tb-shell", "state": "live", "cwd": folder,
+            "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+            "foreground": { "name": "zsh", "argv": ["-zsh"] }
+        })];
+        for id in AGENT_TABS.into_iter().chain(["tb-asleep"]) {
+            let file = dir.join(format!("sid-{id}.jsonl"));
+            let head = json!({ "type": "user", "cwd": repo.join("sub").to_string_lossy() });
+            std::fs::write(&file, format!("{{}}\n{head}\n")).unwrap();
+            let file = file.to_string_lossy().into_owned();
+            let mut row = SessionAggregate::new_default(id, now_ms()).to_persisted_row();
+            row.space_id = "sp1".into();
+            row.title = format!("Title {id}");
+            row.title_source = "manual".into();
+            row.last_seen_tab_name = id.into();
+            row.workspace_folder = folder.clone();
+            row.last_known_agent = Some("claude".into());
+            match id {
+                "tb-pinned" => {
+                    row.shelf_state = "pinned".into();
+                    row.pinned_at = Some(now_ms());
+                }
+                "tb-settled" => {
+                    row.shelf_state = "settled".into();
+                    row.settled_at = Some(now_ms());
+                    row.settled_reason = Some("manual".into());
+                }
+                "tb-snoozed" => {
+                    row.shelf_state = "snoozed".into();
+                    row.snoozed_at = Some(now_ms());
+                    row.snoozed_until = Some(now_ms() + 86_400_000);
+                }
+                _ => {}
+            }
+            if id == "tb-asleep" {
+                row.dormant = true;
+                row.unloaded_at = Some(now_ms());
+                row.snapshot = Some(SessionSnapshot {
+                    tab_id: id.into(),
+                    agent: "claude".into(),
+                    transcript_id: format!("sid-{id}"),
+                    transcript_file: file,
+                    cwd: repo.join("sub").to_string_lossy().into_owned(),
+                    ..Default::default()
+                });
+            } else {
+                // Only the labels of the terminal name the conversation.
+                tabs.push(live_tab(id));
+                terminals.push(json!({
+                    "address": format!("t-{id}"), "state": "live", "status": "idle", "cwd": folder,
+                    "program": { "key": "claude", "name": "claude", "agent": true },
+                    "foreground": { "name": "claude", "argv": ["claude"] },
+                    "labels": {
+                        "herdr.tab": id, "keep.agent": "claude",
+                        "keep.session_id": format!("sid-{id}"), "keep.session_file": file
+                    }
+                }));
+            }
+            store
+                .upsert_session(&SessionAggregate::from_persisted_row(row))
+                .unwrap();
+        }
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir,
+            json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": folder, "tabs": tabs }] }),
+            terminals,
+        );
+        mock.state.lock().unwrap().doc_version = THREADS_DOC_VERSION;
+        core_client.refresh_all().await.unwrap();
+        let hub = make_test_hub(store, core_client, EventBus::new(64), dir);
+        (mock, hub)
+    }
+
+    /// Reads everything from Core again, as after a lost connection.
+    async fn reconnect(hub: &Arc<Hub>) {
+        let mut snap = (*hub.core_client.snapshot().await).clone();
+        snap.doc_loaded = false;
+        snap.doc_version = None;
+        snap.raw_doc = None;
+        hub.core_client.set_snapshot_for_test(snap).await;
+        hub.core_client.refresh_all().await.unwrap();
+    }
+
+    /// Reconciles until the tabs that are missing now count as missing for good. Returns the
+    /// worktrees that would be removed.
+    async fn reconcile_past_missing_grace(
+        hub: &Arc<Hub>,
+        state: &mut crate::workers::reconciler::ReconcileState,
+    ) -> Vec<String> {
+        let mut candidates = Vec::new();
+        for _ in 0..2 {
+            for first_missing in state.first_missing_at_by_tab.values_mut() {
+                *first_missing -= 60_000;
+            }
+            let out = crate::workers::reconciler::reconcile_local_with_coordinator(
+                &hub.coordinator,
+                &hub.core_client,
+                &hub.git_pr,
+                &hub.paths.app_home,
+                false,
+                state,
+            )
+            .await;
+            candidates.extend(out.closed_worktree_candidates.into_iter().map(|c| c.tab_id));
+        }
+        candidates
+    }
+
+    async fn unarchive(hub: &Arc<Hub>, tab_id: &str, resume: bool) -> Result<Value, RpcErr> {
+        hub.execute_local_json(
+            codec_for(3).expect("v3").as_ref(),
+            "core-local".into(),
+            DomainRequest::SessionArchive {
+                target: TargetSpec::default(),
+                tab_id: tab_id.into(),
+                archived: false,
+                resume_if_unloaded: resume.then_some(true),
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn threads_of_a_lost_layout_are_archived_and_can_be_restored() {
+        let empty = || json!({ "spaces": [] });
+        let tabs = |ids: &[&str]| {
+            let tabs: Vec<Value> = ids.iter().map(|id| dormant_tab(id, "/tmp")).collect();
+            json!({ "spaces": [{ "id": "sp9", "name": "other", "folder": "/tmp", "tabs": tabs }] })
+        };
+        // What was lost, the Core id after it, and the documents Core then has. `None` is the old one.
+        let cases = [
+            (
+                "state dir, no tab yet",
+                "core-new",
+                vec![Some((empty(), 0))],
+            ),
+            ("state dir", "core-new", vec![Some((tabs(&["tb-new"]), 1))]),
+            (
+                "docs.json, no tab yet",
+                "core-test",
+                vec![Some((empty(), 0))],
+            ),
+            ("docs.json", "core-test", vec![Some((tabs(&["tb-new"]), 1))]),
+            // The document outlives the terminals, then herdr-app drops the dead tabs.
+            (
+                "machine id",
+                "core-new",
+                vec![None, Some((tabs(&["tb-asleep"]), THREADS_DOC_VERSION + 1))],
+            ),
+        ];
+        for (lost, core_id, documents) in cases {
+            for daemon_was_down in [false, true] {
+                let case = format!("{lost}, daemon down: {daemon_was_down}");
+                let tmp = tempfile::tempdir().unwrap();
+                let repo = tmp.path().join("repo");
+                let sub = repo.join("sub").to_string_lossy().into_owned();
+                let (mock, mut hub) = hub_with_threads(tmp.path()).await;
+                let mut state = crate::workers::reconciler::ReconcileState::default();
+                reconcile(&hub, &mut state).await;
+                assert!(hub.store.get_session("tb-shell").unwrap().is_some());
+
+                {
+                    let mut st = mock.state.lock().unwrap();
+                    st.hello_core_id = core_id.into();
+                    st.terminals.clear();
+                }
+                if daemon_was_down {
+                    let store = Arc::new(Store::open(&tmp.path().join("state.db")).unwrap());
+                    let core_client = Arc::clone(&hub.core_client);
+                    hub = make_test_hub(store, core_client, EventBus::new(64), tmp.path());
+                    state = Default::default();
+                }
+                for document in documents.clone() {
+                    if let Some((doc, version)) = document {
+                        let mut st = mock.state.lock().unwrap();
+                        st.doc = doc;
+                        st.doc_version = version;
+                    }
+                    reconnect(&hub).await;
+                    let removed = reconcile_past_missing_grace(&hub, &mut state).await;
+                    assert!(removed.is_empty(), "{case}: {removed:?}");
+                }
+
+                assert!(
+                    hub.store.get_session("tb-shell").unwrap().is_none(),
+                    "{case}"
+                );
+                let asleep_is_listed = hub.core_client.snapshot().await.lists_tab("tb-asleep");
+                for id in AGENT_TABS.into_iter().chain(["tb-asleep"]) {
+                    if id == "tb-asleep" && asleep_is_listed {
+                        let (sess, _) = hub.store.get_session(id).unwrap().expect(&case);
+                        assert!(sess.is_dormant() && !sess.is_archived(), "{case}");
+                        continue;
+                    }
+                    let (sess, _) = hub.store.get_session(id).unwrap().expect(&case);
+                    assert!(sess.is_archived() && sess.is_dormant(), "{case}: {id}");
+                    assert_eq!(sess.title(), format!("Title {id}"), "{case}");
+                    assert_eq!(
+                        sess.workspace_folder(),
+                        repo.to_string_lossy(),
+                        "{case}: {id}"
+                    );
+
+                    let dormant = unarchive(&hub, id, false).await.expect(&case);
+                    assert_eq!(dormant["session"]["shelf"], json!("active"), "{case}: {id}");
+                    let (sess, _) = hub.store.get_session(id).unwrap().unwrap();
+                    let snapshot = sess.snapshot().unwrap();
+                    assert_eq!(snapshot.agent, "claude", "{case}: {id}");
+                    assert_eq!(snapshot.transcript_id, format!("sid-{id}"), "{case}");
+                    assert_eq!(snapshot.cwd, sub, "{case}: {id}");
+                    assert!(
+                        hub.core_client.snapshot().await.lists_tab(id),
+                        "{case}: {id}"
+                    );
+                }
+
+                // Restored threads belong to the new layout: closing one removes it as usual.
+                reconcile(&hub, &mut state).await;
+                let without = without_tab(&*hub.core_client.snapshot().await, "tb-awake");
+                hub.core_client.set_snapshot_for_test(without).await;
+                let removed = reconcile_past_missing_grace(&hub, &mut state).await;
+                assert_eq!(removed, ["tb-awake"], "{case}");
+                assert!(
+                    hub.store.get_session("tb-awake").unwrap().is_none(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn archived_thread_of_a_lost_layout_resumes_its_conversation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, hub) = hub_with_threads(tmp.path()).await;
+        let mut state = Default::default();
+        reconcile(&hub, &mut state).await;
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.hello_core_id = "core-new".into();
+            st.terminals.clear();
+            st.doc = json!({ "spaces": [] });
+            st.doc_version = 0;
+        }
+        reconnect(&hub).await;
+        reconcile_past_missing_grace(&hub, &mut state).await;
+
+        let resumed = unarchive(&hub, "tb-awake", true).await.expect("resume");
+        assert_eq!(resumed["session"]["residency"], json!("live"));
+        let st = mock.state.lock().unwrap();
+        let (_, run) = st.calls.iter().find(|(m, _)| m == "terminal.run").unwrap();
+        let sub = tmp.path().join("repo").join("sub");
+        assert_eq!(run["cwd"], json!(sub.to_string_lossy()));
+        assert!(run.to_string().contains("sid-tb-awake"), "{run}");
+    }
+
+    #[tokio::test]
+    async fn threads_that_core_still_has_stay_when_its_id_or_document_changes() {
+        // The document is kept, or herdr-app lists the running terminals in a new one a bit later.
+        for (core_id, document_lost) in [
+            ("core-test", false),
+            ("core-new", false),
+            ("core-test", true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, hub) = hub_with_threads(tmp.path()).await;
+            let mut state = Default::default();
+            reconcile(&hub, &mut state).await;
+            let doc = {
+                let mut st = mock.state.lock().unwrap();
+                st.hello_core_id = core_id.into();
+                let doc = st.doc.clone();
+                if document_lost {
+                    st.doc = json!({ "spaces": [] });
+                    st.doc_version = 0;
+                }
+                doc
+            };
+            reconnect(&hub).await;
+            let mut removed = reconcile_past_missing_grace(&hub, &mut state).await;
+            if document_lost {
+                {
+                    let mut st = mock.state.lock().unwrap();
+                    st.doc = doc;
+                    st.doc_version = 1;
+                }
+                reconnect(&hub).await;
+                removed.extend(reconcile_past_missing_grace(&hub, &mut state).await);
+            }
+            assert!(removed.is_empty());
+            for (id, shelf) in [
+                ("tb-awake", "active"),
+                ("tb-pinned", "pinned"),
+                ("tb-settled", "settled"),
+                ("tb-snoozed", "snoozed"),
+            ] {
+                let (sess, _) = hub.store.get_session(id).unwrap().unwrap();
+                assert_eq!(sess.shelf_wire(), shelf, "{core_id} {document_lost}");
+                assert!(!sess.is_dormant(), "{core_id} {document_lost}: {id}");
+            }
+
+            let closed = without_tab(&*hub.core_client.snapshot().await, "tb-pinned");
+            hub.core_client.set_snapshot_for_test(closed).await;
+            let removed = reconcile_past_missing_grace(&hub, &mut state).await;
+            assert_eq!(removed, ["tb-pinned"], "{core_id} {document_lost}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_keeps_the_conversation_that_its_terminal_is_labelled_with() {
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let _home_guard = crate::workers::sessions::TestHomeGuard::set(tmp.path());
+        // Another conversation in the same folder, which a search would find.
+        let codex_dir = tmp.path().join(".codex/sessions/2026/12/01");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let folder = tmp.path().to_string_lossy();
+        let head =
+            json!({ "type": "session_meta", "payload": { "id": "sid-found", "cwd": folder } });
+        std::fs::write(codex_dir.join("rollout-sid-found.jsonl"), head.to_string()).unwrap();
+        let (mock, hub) = hub_with_shell_tab_first(tmp.path()).await;
+        let mut state = Default::default();
+        let agent = |kind: &str, labels: Value| {
+            let mut st = mock.state.lock().unwrap();
+            let term = st.terminals.get_mut("t-child").unwrap();
+            term["program"] = json!({ "key": kind, "name": kind, "agent": true });
+            term["foreground"] = json!({ "name": kind, "argv": [kind] });
+            term["labels"] = labels;
+        };
+        let conversation = || {
+            let sess = hub.store.get_session(REOPENED_TAB).unwrap().unwrap().0;
+            (
+                sess.live_agent().map(str::to_string),
+                sess.transcript_id().map(str::to_string),
+                sess.transcript_file().map(str::to_string),
+            )
+        };
+        let some = |s: &str| Some(s.to_string());
+
+        // The agent starts, the user clears it, and then starts another agent in the same terminal.
+        for (kind, id, file) in [
+            ("claude", "sid-1", Some("/tmp/sid-1.jsonl")),
+            ("claude", "sid-2", None),
+            ("codex", "sid-3", Some("/tmp/sid-3.jsonl")),
+            ("codex", "sid-4", None),
+        ] {
+            let mut labels = json!({ "keep.agent": kind, "keep.session_id": id });
+            if let Some(file) = file {
+                labels["keep.session_file"] = json!(file);
+            }
+            agent(kind, labels);
+            hub.core_client.refresh_all().await.unwrap();
+            reconcile(&hub, &mut state).await;
+            assert_eq!(
+                conversation(),
+                (some(kind), some(id), file.map(str::to_string))
+            );
+        }
+
+        // An agy label can name a sub-agent, so it is not taken as it is.
+        agent(
+            "agy",
+            json!({ "keep.agent": "agy", "keep.session_id": "sid-sub" }),
+        );
+        hub.core_client.refresh_all().await.unwrap();
+        reconcile(&hub, &mut state).await;
+        assert_eq!(conversation().1, None);
+
+        // The terminal leaves the tab while a tick that still saw it there runs.
+        agent(
+            "claude",
+            json!({ "keep.agent": "claude", "keep.session_id": "sid-5" }),
+        );
+        hub.core_client.refresh_all().await.unwrap();
+        let seen = (*hub.core_client.snapshot().await).clone();
+        let mut current = seen.clone();
+        for pane in current.panes.iter_mut().filter(|p| p.tab == REOPENED_TAB) {
+            pane.terminal = Some("t-other".into());
+        }
+        reconcile_across_snapshot_change(&mock, &hub, &mut state, &seen, &current).await;
+        assert_eq!(conversation().1, None);
+    }
+
+    #[tokio::test]
+    async fn adopted_thread_stays_while_its_terminal_runs_under_a_new_core_id() {
+        for core_id in ["core-test", "core-new"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_mock, hub) = hub_with_shell_tab_first(tmp.path()).await;
+            let mut state = Default::default();
+            let mut open = (*hub.core_client.snapshot().await).clone();
+            open.doc_version = Some(50);
+            open.terminals.get_mut("t-child").unwrap().created_ms = Some(now_ms());
+            open.terminals.get_mut("t-child").unwrap().labels.clear();
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            pin(&hub, REOPENED_TAB).await.expect("pin");
+            let is_pinned = || {
+                let sess = hub.store.get_session(REOPENED_TAB).unwrap();
+                sess.is_some_and(|(s, _)| s.is_pinned())
+            };
+
+            // Core lost the document but not the terminals. herdr-app lists the tab again later.
+            open.core_id = Some(core_id.into());
+            let mut empty = open.clone();
+            empty.spaces.clear();
+            empty.panes.clear();
+            empty.raw_doc = None;
+            empty.doc_version = Some(0);
+            hub.core_client.set_snapshot_for_test(empty).await;
+            reconcile_past_missing_grace(&hub, &mut state).await;
+            assert!(is_pinned(), "{core_id}");
+            open.doc_version = Some(1);
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert!(is_pinned(), "{core_id}");
+
+            // It belongs to the new layout now, also when the terminal ends.
+            open.terminals.get_mut("t-child").unwrap().term_state = "finished".into();
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert!(is_pinned(), "{core_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn threads_missing_from_the_first_layout_after_the_upgrade_are_archived() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Rows without a layout, as an older version leaves them.
+        let (mock, hub) = hub_with_threads(tmp.path()).await;
+        for id in AGENT_TABS {
+            let mut row = hub
+                .store
+                .get_session(id)
+                .unwrap()
+                .unwrap()
+                .0
+                .to_persisted_row();
+            row.live_agent = Some("claude".into());
+            row.transcript_id = Some(format!("sid-{id}"));
+            hub.store
+                .upsert_session(&SessionAggregate::from_persisted_row(row))
+                .unwrap();
+        }
+        {
+            // Core lost its terminals, and herdr-app dropped their tabs but not the sleeping one.
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.clear();
+            st.doc = json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": "/tmp",
+                "tabs": [dormant_tab("tb-asleep", "/tmp")] }] });
+            st.doc_version += 1;
+        }
+        reconnect(&hub).await;
+        let mut row = SessionAggregate::new_default(REOPENED_TAB, 1).to_persisted_row();
+        row.title = "Adopted".into();
+        row.transcript_id = Some("sid-adopted".into());
+        hub.store
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
+            .unwrap();
+        let removed = reconcile_past_missing_grace(&hub, &mut Default::default()).await;
+        assert!(removed.is_empty(), "{removed:?}");
+        for id in AGENT_TABS {
+            let (sess, _) = hub.store.get_session(id).unwrap().expect(id);
+            assert!(sess.is_archived(), "{id}");
+            assert_eq!(sess.snapshot().unwrap().transcript_id, format!("sid-{id}"));
+        }
+        assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_none());
+        let sessions = hub.store.list_sessions().unwrap();
+        let adopted = sessions.values().find(|s| s.title() == "Adopted");
+        assert!(adopted.unwrap().is_archived());
+        let (asleep, _) = hub.store.get_session("tb-asleep").unwrap().unwrap();
+        assert!(!asleep.is_archived());
+    }
+
+    #[tokio::test]
+    async fn terminal_tab_id_of_another_core_is_a_new_thread() {
+        for archived in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_mock, hub) = hub_with_shell_tab_first(tmp.path()).await;
+            let mut state = Default::default();
+            let mut open = (*hub.core_client.snapshot().await).clone();
+            open.doc_version = Some(50);
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            let old = hub.store.get_session(REOPENED_TAB).unwrap().unwrap().0;
+            let mut row = old.to_persisted_row();
+            row.title = "Old thread".into();
+            row.title_source = "manual".into();
+            row.transcript_id = Some("sid-old".into());
+            row.live_agent = Some("claude".into());
+            if archived {
+                row.shelf_state = "archived".into();
+                row.archived_at = Some(1);
+                row.settled_at = Some(1);
+            }
+            hub.store
+                .upsert_session(&SessionAggregate::from_persisted_row(row))
+                .unwrap();
+            let old_threads = || {
+                let sessions = hub.store.list_sessions().unwrap();
+                sessions
+                    .into_values()
+                    .filter(|s| s.title() == "Old thread")
+                    .collect::<Vec<_>>()
+            };
+
+            // The id names the same terminal after a restart, and when only the Core id changed.
+            for core_id in ["core-test", "core-same-terminals"] {
+                open.core_id = Some(core_id.into());
+                hub.core_client.set_snapshot_for_test(open.clone()).await;
+                reconcile(&hub, &mut state).await;
+                assert_eq!(old_threads()[0].id(), REOPENED_TAB, "{core_id}");
+            }
+
+            // This Core lost everything, and already has a new child with the same address.
+            open.core_id = Some("core-new".into());
+            open.doc_version = Some(2);
+            open.terminals.get_mut("t-child").unwrap().created_ms = Some(now_ms() + 1);
+            // Its terminals are not read yet, so the tab cannot be told from the old one.
+            open.terminals_loaded = false;
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert_eq!(old_threads()[0].id(), REOPENED_TAB);
+            open.terminals_loaded = true;
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            for _ in 0..2 {
+                reconcile_past_missing_grace(&hub, &mut state).await;
+            }
+            let new = hub.store.get_session(REOPENED_TAB).unwrap().unwrap().0;
+            assert_ne!(new.title(), "Old thread");
+            assert!(new.transcript_id().is_none() && !new.is_archived());
+            pin(&hub, REOPENED_TAB).await.expect("pin");
+            let old = old_threads();
+            assert_eq!(old.len(), 1);
+            assert!(old[0].is_archived());
+            assert_ne!(old[0].id(), REOPENED_TAB);
         }
     }
 

@@ -130,6 +130,23 @@ fn matching_omp_session_id(path: &Path, target_cwd: &Path) -> Option<String> {
     None
 }
 
+/// The folder a conversation was started in, as its transcript names it. Agents look a conversation
+/// up by this folder, which can be below the workspace folder of the thread.
+pub fn read_transcript_cwd(transcript_file: &str) -> Option<String> {
+    let path = crate::domain::path::expand_tilde_nonempty(transcript_file)?;
+    let reader = BufReader::new(File::open(path).ok()?);
+    reader
+        .lines()
+        .take(64)
+        .map_while(Result::ok)
+        .find_map(|line| {
+            let obj: Value = serde_json::from_str(line.trim()).ok()?;
+            let cwd = obj.get("cwd").or_else(|| obj.pointer("/payload/cwd"))?;
+            let cwd = cwd.as_str()?;
+            Path::new(cwd).is_dir().then(|| cwd.to_string())
+        })
+}
+
 pub fn detect_agent_kind(raw: &str) -> String {
     crate::domain::agents::detect_agent_kind(raw)
 }

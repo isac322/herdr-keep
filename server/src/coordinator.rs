@@ -443,6 +443,39 @@ impl SessionCoordinator {
             .await
     }
 
+    /// Gives a session another tab id. Clients see the old id removed and the new one added.
+    pub async fn rename_session_locked(
+        &self,
+        guard: &TabLockGuard,
+        to: &str,
+    ) -> Result<Option<SessionAggregate>, StoreError> {
+        let Some(((removed, mut ticket), (agg, tracked_prs, added_ticket))) =
+            self.store.rename_session(guard.tab_id(), to)?
+        else {
+            return Ok(None);
+        };
+        if let Some(bus) = &self.events {
+            ticket.arm_cancel_reset(bus.clone(), self.current_core_id());
+        }
+        self.forest.write().await.remove_tab_state(guard.tab_id());
+        if let Some(bus) = &self.events {
+            ticket.publish(
+                bus,
+                DomainEvent::SessionRemoved {
+                    core_id: self.current_core_id(),
+                    machine: None,
+                    seq: Some(removed.seq),
+                    tab_id: guard.tab_id().to_string(),
+                },
+            );
+        } else {
+            ticket.cancel();
+        }
+        self.publish_session_refresh(&agg, tracked_prs, added_ticket)
+            .await;
+        Ok(Some(agg))
+    }
+
     /// Lifts the deletion mark of a tab that herdr-app opened again, see
     /// [`Store::clear_reopened_tab_tombstone`]. `seen` is the snapshot the caller works from. It
     /// only decides which Core the caller means: a reattach can have removed the tab from another
