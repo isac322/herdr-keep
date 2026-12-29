@@ -11,9 +11,11 @@ pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
     resolve_project_cleanup_rule, rule_is_active,
 };
-use crate::domain::terminal_tree::{descendant_tabs_in_snapshot, has_live_descendants_in_snapshot};
+use crate::domain::terminal_tree::{
+    LiveTerminalForest, descendant_tabs_in_snapshot, has_live_descendants_in_snapshot,
+};
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, SessionView};
-use crate::store::{MutationPolicy, Store, WorktreeQuarantineRow, now_ms};
+use crate::store::{CachedTables, MutationPolicy, Store, WorktreeQuarantineRow, now_ms};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
@@ -46,7 +48,7 @@ pub struct ClosedWorktreeCandidate {
 pub struct DeadlineEvalCtx {
     pub snap: Arc<CoreSnapshot>,
     pub settings: Map<String, Value>,
-    pub sessions: BTreeMap<String, SessionAggregate>,
+    pub tables: Arc<CachedTables>,
     pub evaluated_at_ms: i64,
 }
 
@@ -1552,6 +1554,14 @@ async fn evaluate_deadlines_inner(
     let store = coordinator.store();
     let tab_locks = coordinator.tab_locks();
     let forest = coordinator.forest();
+    let runtimes_in = |forest: &LiveTerminalForest, snap: &CoreSnapshot| {
+        snap.spaces
+            .iter()
+            .filter(|sp| sp.machine.is_none())
+            .flat_map(|sp| sp.tabs.iter())
+            .map(|tab| (tab.id.clone(), forest.live_runtime_for_tab(&tab.id)))
+            .collect::<HashMap<_, _>>()
+    };
     let span = tracing::info_span!(
         "worker.scheduler.evaluate_deadlines",
         woken = tracing::field::Empty,
@@ -1563,20 +1573,34 @@ async fn evaluate_deadlines_inner(
         let mut woken_count = 0_i64;
         let mut unloaded_count = 0_i64;
         let now = now_ms();
-        let needs_forest_rebuild = shared_ctx.is_none();
-        let (settings, snap, sessions, shared_evaluated_at) = match shared_ctx {
-            Some(ctx) => (
-                ctx.settings,
-                ctx.snap,
-                ctx.sessions,
-                reconcile_evaluated_at_ms.or(Some(ctx.evaluated_at_ms)),
-            ),
-            None => (
-                store.get_settings_map().unwrap_or_default(),
-                core_client.snapshot().await,
-                store.list_sessions().unwrap_or_default(),
-                reconcile_evaluated_at_ms,
-            ),
+        let (settings, snap, tables, runtimes, shared_evaluated_at) = match shared_ctx {
+            Some(ctx) => {
+                let runtimes = runtimes_in(&*forest.read().await, &ctx.snap);
+                (
+                    ctx.settings,
+                    ctx.snap,
+                    ctx.tables,
+                    runtimes,
+                    reconcile_evaluated_at_ms.or(Some(ctx.evaluated_at_ms)),
+                )
+            }
+            None => {
+                let live = match coordinator.rebuild_live_forest(core_client).await {
+                    Ok(live) => live,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read sessions; skipping deadlines");
+                        return None;
+                    }
+                };
+                let runtimes = runtimes_in(&live.forest, &live.core);
+                (
+                    store.get_settings_map().unwrap_or_default(),
+                    live.core,
+                    live.tables,
+                    runtimes,
+                    reconcile_evaluated_at_ms,
+                )
+            }
         };
         let pending_prs = if pending_prs_needed(&settings) {
             summarize_pending(&store.list_pending_prs().unwrap_or_default(), now)
@@ -1627,33 +1651,12 @@ async fn evaluate_deadlines_inner(
             }
         };
 
-        let runtimes = if needs_forest_rebuild {
-            let projects = store.list_projects().unwrap_or_default();
-            let git_cache = store.list_git_cache().unwrap_or_default();
-            let mut f = forest.write().await;
-            f.rebuild(&snap, &sessions, &projects, &git_cache, now);
-            snap.spaces
-                .iter()
-                .filter(|sp| sp.machine.is_none())
-                .flat_map(|sp| sp.tabs.iter())
-                .map(|tab| (tab.id.clone(), f.live_runtime_for_tab(&tab.id)))
-                .collect::<std::collections::HashMap<_, _>>()
-        } else {
-            let f = forest.read().await;
-            snap.spaces
-                .iter()
-                .filter(|sp| sp.machine.is_none())
-                .flat_map(|sp| sp.tabs.iter())
-                .map(|tab| (tab.id.clone(), f.live_runtime_for_tab(&tab.id)))
-                .collect::<std::collections::HashMap<_, _>>()
-        };
-
         for sp in &snap.spaces {
             if sp.machine.is_some() {
                 continue;
             }
             for tab in &sp.tabs {
-                let Some(m) = sessions.get(&tab.id).cloned() else {
+                let Some(m) = tables.sessions.get(&tab.id).cloned() else {
                     continue;
                 };
                 let rt = runtimes.get(&tab.id).cloned().unwrap_or_default();
@@ -1866,20 +1869,11 @@ async fn evaluate_deadlines_inner(
         }
 
         if woken_count > 0 || unloaded_count > 0 || store.write_epoch() != start_write_epoch {
-            let fresh_snap = core_client.snapshot().await;
-            let fresh_now = now_ms();
-            if let Ok(tables) = store.cached_tables_for_snapshot() {
-                let next_live_views = {
-                    let mut f = forest.write().await;
-                    f.rebuild(
-                        &fresh_snap,
-                        &tables.sessions,
-                        &tables.projects,
-                        &tables.git_cache,
-                        fresh_now,
-                    );
-                    f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), fresh_now)
-                };
+            let next_live_views = coordinator
+                .rebuild_live_forest(core_client)
+                .await
+                .map(|live| live.views());
+            if let Ok(next_live_views) = next_live_views {
                 let is_stale_rev = |tid: &str, rev: i64| {
                     store
                         .cached_tables_for_snapshot()
@@ -5126,7 +5120,7 @@ mod tests {
         core_client.refresh_all().await.unwrap();
 
         let snap = core_client.snapshot().await;
-        let sessions = store.list_sessions().unwrap();
+        let tables = store.cached_tables_for_snapshot().unwrap();
         let settings = store.get_settings_map().unwrap();
         let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(16)));
 
@@ -5137,7 +5131,7 @@ mod tests {
             Some(DeadlineEvalCtx {
                 snap,
                 settings,
-                sessions,
+                tables,
                 evaluated_at_ms: now,
             }),
         )
