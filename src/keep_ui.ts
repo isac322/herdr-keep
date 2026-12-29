@@ -1543,6 +1543,7 @@ export class AsyncLoader {
     }
   }
 
+  /** Stops the load in flight. The last settled error stays, as do the rows it belongs to. */
   cancel(): void {
     this._gen++;
     if (this._cancelDelay) {
@@ -1553,6 +1554,12 @@ export class AsyncLoader {
     this.loadingMore = false;
     this.showLoading = false;
     this._sync(null);
+  }
+
+  /** `cancel()` for a view that moves on to another target: the old target's error goes too. */
+  reset(): void {
+    this.error = null;
+    this.cancel();
   }
 
   isStale(gen: number): boolean {
