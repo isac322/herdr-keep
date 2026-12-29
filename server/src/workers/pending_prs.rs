@@ -290,15 +290,20 @@ fn parse_gh_pr(p: &Value) -> Option<PrCandidate> {
     })
 }
 
-/// Reads the reply to [`branch_query`]. A PR asked for by number that no longer exists is left out; any other
-/// error makes the lookup fail, since a partial reply could hide an open PR.
+/// Reads the reply to [`branch_query`]. A PR asked for by number that no longer exists is left out, and a repository
+/// that no longer exists has no PRs: neither can be read later, so failing would block the thread's settle for good.
+/// Any other error makes the lookup fail, since a partial reply could hide an open PR.
 fn parse_branch_prs(raw: &[u8]) -> Option<Vec<PrCandidate>> {
     let v: Value = serde_json::from_slice(raw).ok()?;
     let errors = v.get("errors").and_then(Value::as_array);
     if errors.is_some_and(|errors| errors.iter().any(|e| e["type"] != "NOT_FOUND")) {
         return None;
     }
-    let repository = v.pointer("/data/repository")?.as_object()?;
+    let repository = v.pointer("/data/repository")?;
+    if repository.is_null() && errors.is_some_and(|errors| !errors.is_empty()) {
+        return Some(Vec::new());
+    }
+    let repository = repository.as_object()?;
     let listed = repository.get("pullRequests")?.get("nodes")?.as_array()?;
     let mut out: Vec<PrCandidate> = Vec::new();
     let by_number = repository
@@ -593,14 +598,14 @@ fn select_pending_pr_rows<'a>(
         if row.is_waiting() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
             stale.entry(row.tab_id.as_str()).or_default().push(row);
         }
-        let interval = lookup_interval(row, now, finished_interval, branch_prs);
-        // A settle also rests on PRs that finished too long ago for their branch to be looked up regularly.
-        if checks.contains_key(&row.tab_id)
-            && (interval.is_some() || row.prs.iter().any(|p| !p.is_consumed()))
-        {
+        // [`lookup_interval`] bounds repeated polling. A check runs once, so it covers the old branches too.
+        if checks.contains_key(&row.tab_id) {
             due_keys.insert((row.repo.as_str(), row.branch.as_str()));
         }
-        let Some(interval) = interval.filter(|_| regular) else {
+        if !regular {
+            continue;
+        }
+        let Some(interval) = lookup_interval(row, now, finished_interval, branch_prs) else {
             continue;
         };
         let last = looked_up_at
@@ -1686,6 +1691,13 @@ mod tests {
         let partial = reply(json!([missing, { "type": "RESOURCE_LIMITS_EXCEEDED" }]));
         assert!(parse_branch_prs(partial.as_bytes()).is_none());
         assert!(parse_branch_prs(br#"{"data":{"repository":null}}"#).is_none());
+        // A deleted repository has no PRs, but one that may not be read now could have some.
+        let no_repository = |error: &str| {
+            let reply = json!({ "data": { "repository": null }, "errors": [{ "type": error }] });
+            parse_branch_prs(reply.to_string().as_bytes())
+        };
+        assert_eq!(no_repository("NOT_FOUND"), Some(vec![]));
+        assert_eq!(no_repository("FORBIDDEN"), None);
         assert!(parse_branch_prs(b"not json").is_none());
     }
 

@@ -3951,6 +3951,10 @@ mod tests {
 
     impl SettleFixture {
         async fn new(last_activity_at: i64) -> Self {
+            Self::with_a_merged_at(last_activity_at, now_ms()).await
+        }
+
+        async fn with_a_merged_at(last_activity_at: i64, a_merged_at: i64) -> Self {
             let dir = TempDir::new().unwrap();
             let store = Arc::new(Store::open_in_memory().unwrap());
             store
@@ -3976,8 +3980,8 @@ mod tests {
                 )))
                 .unwrap();
             let now = now_ms();
-            for (branch, number) in [("a", 1), ("b", 9)] {
-                let pushed = store.record_pending_push("tb", "github.com/o/r", branch, "s", now);
+            for (branch, number, at) in [("a", 1, a_merged_at), ("b", 9, now)] {
+                let pushed = store.record_pending_push("tb", "github.com/o/r", branch, "s", at);
                 assert!(pushed.unwrap().is_some());
                 let rows = store.list_pending_prs().unwrap();
                 let row = rows.iter().find(|r| r.branch == branch).unwrap();
@@ -3986,7 +3990,7 @@ mod tests {
                     state: "MERGED".into(),
                     ..Default::default()
                 };
-                let seen = store.update_pending_pr_lookup(row, &merged, now);
+                let seen = store.update_pending_pr_lookup(row, &merged, at);
                 assert!(seen.unwrap().is_some());
                 if branch == "a" {
                     store.consume_finished_pending_prs("tb", 0).unwrap();
@@ -4093,6 +4097,27 @@ mod tests {
         f.eval().await;
         assert_eq!(f.settled().as_deref(), Some("pr_merged"));
         assert_eq!(f.poll(false).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_settle_looks_up_branches_too_old_for_regular_polling() {
+        let f = SettleFixture::with_a_merged_at(now_ms(), now_ms() - 3 * 3_600_000).await;
+        f.looked_up_at.take();
+        assert_eq!(f.poll(true).await, 1, "only `b` is polled");
+        f.open_late_pr();
+        f.eval().await;
+        assert_eq!(f.poll(false).await, 2);
+        f.eval().await;
+        assert_eq!(f.settled(), None);
+        assert!(f.shows(2));
+
+        // Without a late PR the old branch is read once, and the thread settles.
+        let f = SettleFixture::with_a_merged_at(now_ms(), now_ms() - 3 * 3_600_000).await;
+        f.eval().await;
+        assert_eq!(f.poll(false).await, 2);
+        f.eval().await;
+        assert_eq!(f.settled().as_deref(), Some("pr_merged"));
+        assert_eq!(f.poll(true).await, 0);
     }
 
     #[tokio::test]
