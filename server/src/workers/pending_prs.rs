@@ -17,13 +17,15 @@
 //!
 //! A branch can have several PRs (a new one after a merge, one per base), each tracked by number. A PR belongs to
 //! the thread when it contains a commit the thread pushed; an open one also when it appeared after a confirmed
-//! push. Only threads with tracked pushes are polled. Once every tracked PR is merged or closed and no pushed
+//! push. Only threads with tracked pushes are polled, and a branch whose PRs all finished only while another PR can
+//! still be expected from it ([`lookup_interval`]). Once every tracked PR is merged or closed and no pushed
 //! commit is still waiting for its PR, the scheduler settles the idle thread and consumes those PRs, so a later
 //! manual unsettle/resume sticks.
 
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot};
-use crate::store::{BranchLookup, PendingPrRow, PrLookup, Store, ThreadPr, now_ms};
+use crate::protocol::domain::PrInfoRecord;
+use crate::store::{BranchLookup, PendingPrRow, PrLookup, Store, now_ms};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::sessions::{parse_iso_timestamp_ms, write_own_terminal_labels};
 use futures_util::stream::{self, StreamExt};
@@ -38,7 +40,8 @@ use tokio::time::Duration;
 
 /// Terminal label prefix the git hook writes and the reconciler consumes.
 pub const PUSH_LABEL_PREFIX: &str = "keep.push.";
-/// How long a pushed branch without a PR keeps blocking settle (and stays tracked) after its last push.
+/// How long a PR is expected from a branch: after its last push (which blocks settle meanwhile), and after its PRs
+/// were seen to finish.
 pub const UNRESOLVED_GRACE_MS: i64 = 2 * 60 * 60 * 1000;
 /// Tolerated clock skew between the local push time and GitHub's PR `createdAt`.
 const GITHUB_SKEW_MS: i64 = 10 * 60 * 1000;
@@ -420,65 +423,111 @@ async fn lookup_branch(
 
 /// `gh` lookups running at once; one per distinct (repo, branch), however many threads track it.
 const PR_LOOKUP_CONCURRENCY: usize = 4;
-/// Minimum interval between re-checks of already-`CLOSED` tracked PRs so reopens are caught without
-/// tight polling or extra SQLite writes on unchanged PRs.
-pub const CLOSED_PR_RECHECK_INTERVAL_MS: i64 = 5 * 60 * 1000;
+/// Minimum interval between re-checks of a branch whose PRs all finished, so a reopened or late PR is caught
+/// without tight polling.
+pub const FINISHED_BRANCH_RECHECK_INTERVAL_MS: i64 = 5 * 60 * 1000;
 
 type PartitionedPendingPrs<'a> = (
     BTreeMap<&'a str, Vec<&'a PendingPrRow>>,
     BTreeMap<&'a str, Vec<&'a PendingPrRow>>,
 );
 
+/// The daemon's own check of a checked-out branch reports an open PR of `row`'s branch that is not tracked yet.
+fn has_untracked_open_pr(
+    row: &PendingPrRow,
+    now: i64,
+    branch_prs: &BTreeMap<String, PrInfoRecord>,
+) -> bool {
+    let Some((host, slug)) = row.repo.split_once('/') else {
+        return false;
+    };
+    branch_prs.values().any(|c| {
+        c.state.as_deref() == Some("OPEN")
+            && c.head_ref_name.as_deref() == Some(row.branch.as_str())
+            && c.checked_at + UNRESOLVED_GRACE_MS >= now
+            && c.number
+                .is_some_and(|n| !row.prs.iter().any(|p| p.number == n))
+            && c.url
+                .as_deref()
+                .and_then(|url| {
+                    url.split_once("://")?
+                        .1
+                        .rsplit_once("/pull/")?
+                        .0
+                        .split_once('/')
+                })
+                .is_some_and(|(h, s)| {
+                    h.eq_ignore_ascii_case(api_host(host)) && s.eq_ignore_ascii_case(slug)
+                })
+    })
+}
+
+/// How often a pushed branch is looked up, or `None` once no more PRs are expected from it.
+///
+/// - A commit waits for its PR, or a PR is open: every poll.
+/// - All PRs finished less than [`UNRESOLVED_GRACE_MS`] ago: another one may still be opened without a push (a
+///   second base, a replacement). Every poll while the thread can still settle on them, else `finished_interval`.
+/// - Later on, `finished_interval` only while there is a sign of more: a closed PR, which can be reopened, or an
+///   open PR the daemon saw on a checked-out branch.
+fn lookup_interval(
+    row: &PendingPrRow,
+    now: i64,
+    finished_interval: i64,
+    branch_prs: &BTreeMap<String, PrInfoRecord>,
+) -> Option<i64> {
+    let waiting = row.is_waiting() && row.last_pushed_at + UNRESOLVED_GRACE_MS >= now;
+    if waiting || row.prs.iter().any(|p| !p.is_terminal()) {
+        return Some(0);
+    }
+    // A finished PR's `checked_at` is when it was seen to finish: only changes are written.
+    let finished_at = row.prs.iter().map(|p| p.checked_at).max()?;
+    let recent = finished_at + UNRESOLVED_GRACE_MS >= now;
+    if recent && row.prs.iter().any(|p| !p.is_consumed()) {
+        return Some(0);
+    }
+    (recent
+        || row.prs.iter().any(|p| p.state == "CLOSED")
+        || has_untracked_open_pr(row, now, branch_prs))
+    .then_some(finished_interval)
+}
+
 fn select_pending_pr_rows<'a>(
     rows: &'a [PendingPrRow],
     now: i64,
-    closed_checked_at: &HashMap<(String, String), i64>,
-    closed_recheck_interval_ms: i64,
+    looked_up_at: &HashMap<(String, String), i64>,
+    finished_interval: i64,
+    branch_prs: &BTreeMap<String, PrInfoRecord>,
 ) -> PartitionedPendingPrs<'a> {
     let mut stale: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
     let mut live: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
-    let mut open_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
-
-    let mut idle: Vec<&PendingPrRow> = Vec::new();
+    let mut due_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
     for row in rows {
-        let expired = row.is_waiting() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now;
-        if expired {
+        if row.is_waiting() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
             stale.entry(row.tab_id.as_str()).or_default().push(row);
         }
-        if (row.is_waiting() && !expired) || row.prs.iter().any(|p| p.state == "OPEN") {
-            open_keys.insert((row.repo.as_str(), row.branch.as_str()));
-            live.entry(row.tab_id.as_str()).or_default().push(row);
-        } else {
-            idle.push(row);
-        }
-    }
-
-    for row in idle {
-        let closed_at = |p: &ThreadPr| (p.state == "CLOSED").then_some(p.checked_at);
-        let Some(checked_at) = row.prs.iter().filter_map(closed_at).max() else {
+        let Some(interval) = lookup_interval(row, now, finished_interval, branch_prs) else {
             continue;
         };
-        let piggybacked = open_keys.contains(&(row.repo.as_str(), row.branch.as_str()));
-        let last_checked = closed_checked_at
+        let last = looked_up_at
             .get(&(row.repo.clone(), row.branch.clone()))
             .copied()
-            .unwrap_or(checked_at);
-        let cooldown_elapsed = closed_recheck_interval_ms <= 0
-            || now.saturating_sub(last_checked) >= closed_recheck_interval_ms;
-        if piggybacked || cooldown_elapsed {
+            .or_else(|| row.prs.iter().map(|p| p.checked_at).max())
+            .unwrap_or(0);
+        if interval == 0 || now.saturating_sub(last) >= interval {
+            due_keys.insert((row.repo.as_str(), row.branch.as_str()));
+        }
+    }
+    // A branch is looked up once for every thread that tracks a PR of it or waits for one.
+    for row in rows {
+        let expired = row.prs.is_empty() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now;
+        if !expired && due_keys.contains(&(row.repo.as_str(), row.branch.as_str())) {
             live.entry(row.tab_id.as_str()).or_default().push(row);
         }
     }
     (stale, live)
 }
 
-fn has_closed_pr(row: &PendingPrRow) -> bool {
-    row.prs.iter().any(|p| p.state == "CLOSED")
-}
-
-/// Re-checks every unfinished tracked push against GitHub, and closed PRs too (including consumed
-/// and older closed PRs at `closed_recheck_interval_ms`), since a closed PR can be reopened without
-/// a new push. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] stop waiting without a lookup.
+/// Looks up every branch that is due by [`lookup_interval`]. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] stop waiting without a lookup.
 /// A tab's changes are written together under its tab lock, which the scheduler holds while it re-reads the rows
 /// and records a settle, so it never sees half of them; a busy tab is retried on the next poll. Each tab is
 /// written, re-sent to clients and `wake` notified as soon as its own lookups finish, not after the slowest one.
@@ -488,26 +537,17 @@ pub async fn refresh_pending_prs_throttled(
     tab_locks: &TabLockRegistry,
     coordinator: Option<&SessionCoordinator>,
     wake: &Notify,
-    closed_checked_at: &mut HashMap<(String, String), i64>,
-    closed_recheck_interval_ms: i64,
+    looked_up_at: &mut HashMap<(String, String), i64>,
+    finished_interval: i64,
 ) -> bool {
     let rows = store.list_pending_prs().unwrap_or_default();
     let now = now_ms();
-    let active_closed_keys: BTreeSet<(String, String)> = rows
-        .iter()
-        .filter(|r| has_closed_pr(r))
-        .map(|r| (r.repo.clone(), r.branch.clone()))
-        .collect();
-    closed_checked_at.retain(|k, _| active_closed_keys.contains(k));
+    let branch_prs = store.list_pr_cache().unwrap_or_default();
+    looked_up_at
+        .retain(|(repo, branch), _| rows.iter().any(|r| r.repo == *repo && r.branch == *branch));
     let mut changed = false;
     let (stale, live) =
-        select_pending_pr_rows(&rows, now, closed_checked_at, closed_recheck_interval_ms);
-    let checked_closed_keys: BTreeSet<(String, String)> = live
-        .values()
-        .flat_map(|tab_rows| tab_rows.iter())
-        .filter(|r| has_closed_pr(r))
-        .map(|r| (r.repo.clone(), r.branch.clone()))
-        .collect();
+        select_pending_pr_rows(&rows, now, looked_up_at, finished_interval, &branch_prs);
     for (tab, tab_rows) in &stale {
         let Some(_guard) = tab_locks.try_lock(tab) else {
             continue;
@@ -553,8 +593,8 @@ pub async fn refresh_pending_prs_throttled(
         .buffer_unordered(PR_LOOKUP_CONCURRENCY);
     let mut found: BTreeMap<(String, String), Option<Vec<PrCandidate>>> = BTreeMap::new();
     while let Some((key, cands)) = lookups.next().await {
-        if cands.is_some() && checked_closed_keys.contains(&key) {
-            closed_checked_at.insert(key.clone(), now_ms());
+        if cands.is_some() {
+            looked_up_at.insert(key.clone(), now_ms());
         }
         let tabs = key_tabs.get(&key).cloned().unwrap_or_default();
         found.insert(key, cands);
@@ -937,6 +977,7 @@ pub fn omp_git_hook_args(app_home: &std::path::Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ThreadPr;
     use serde_json::json;
 
     fn row(tab: &str, shas: &[&str], first: i64) -> PendingPrRow {
@@ -1155,6 +1196,170 @@ mod tests {
         let expired = store.delete_pending_prs_for_tab("t", &[&rows[0]]);
         assert!(expired.unwrap().is_some());
         assert_eq!(listed(&store), [shown(1, "MERGED")]);
+    }
+
+    /// The branches due at `now`, with their lookup recorded as the poller does.
+    fn due(
+        rows: &[PendingPrRow],
+        now: i64,
+        looked_up_at: &mut HashMap<(String, String), i64>,
+        branch_prs: &BTreeMap<String, PrInfoRecord>,
+    ) -> usize {
+        let interval = FINISHED_BRANCH_RECHECK_INTERVAL_MS;
+        let (_, live) = select_pending_pr_rows(rows, now, looked_up_at, interval, branch_prs);
+        let live: Vec<_> = live.into_values().flatten().collect();
+        for r in &live {
+            looked_up_at.insert((r.repo.clone(), r.branch.clone()), now);
+        }
+        live.len()
+    }
+
+    /// [`poll`], if the branch is due at `now`.
+    async fn poll_if_due(store: &Store, now: i64, cands: &[PrCandidate]) -> bool {
+        let rows = store.list_pending_prs().unwrap();
+        let due = due(&rows, now, &mut HashMap::new(), &BTreeMap::new()) > 0;
+        if due {
+            poll(store, cands).await;
+        }
+        due
+    }
+
+    fn settle(store: &Store, reason: &str) {
+        let settled = store.settle_session_from_prs("t", 0, |s| {
+            let mut row = s.unwrap().to_persisted_row();
+            row.shelf_state = "settled".into();
+            row.settled_at = Some(25);
+            row.settled_reason = Some(reason.into());
+            let next = crate::domain::session::SessionAggregate::from_persisted_row(row);
+            Ok((next, true))
+        });
+        assert!(settled.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_pr_opened_after_the_merge_without_a_push_keeps_a_busy_thread_open() {
+        let store = thread_store();
+        let now = now_ms();
+        push(&store, "s1", now);
+        let merged = cand(1, "MERGED", "s1", now);
+        poll(&store, std::slice::from_ref(&merged)).await;
+        assert_eq!(summary(&store, now), (true, false));
+        // Still working, the agent opens a second PR against another base: seen on the very next poll.
+        let late = cand(2, "OPEN", "s1", now + 1);
+        assert!(poll_if_due(&store, now + 60_000, &[merged, late]).await);
+        assert_eq!(summary(&store, now + 60_000), (false, true));
+        assert_eq!(listed(&store), [shown(1, "MERGED"), shown(2, "OPEN")]);
+    }
+
+    #[tokio::test]
+    async fn a_late_pr_is_shown_on_a_settled_thread_without_moving_it() {
+        // Settled by the first merge, or by hand.
+        for reason in ["pr_merged", "user"] {
+            let store = thread_store();
+            let now = now_ms();
+            push(&store, "s1", now);
+            let merged = cand(1, "MERGED", "s1", now);
+            poll(&store, std::slice::from_ref(&merged)).await;
+            settle(&store, reason);
+            let late = cand(2, "OPEN", "s1", now + 1);
+            let later = now + 60 * 60 * 1000;
+            assert!(poll_if_due(&store, later, &[merged.clone(), late]).await);
+            assert_eq!(listed(&store), [shown(1, "MERGED"), shown(2, "OPEN")]);
+            // Resumed, the thread has an open PR and the first merge does not settle it again.
+            assert_eq!(summary(&store, later), (false, true));
+
+            let both = [merged, cand(2, "MERGED", "s1", now + 1)];
+            assert!(poll_if_due(&store, later, &both).await);
+            store.consume_finished_pending_prs("t", 0).unwrap();
+            let (session, prs) = store.get_session("t").unwrap().unwrap();
+            assert!(session.is_settled());
+            assert_eq!(session.settled_at(), Some(25));
+            assert!(prs[0].caused_settle_at.is_some());
+            assert_eq!(prs[1].caused_settle_at, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replacement_of_a_closed_pr_is_found_long_after() {
+        let store = thread_store();
+        let now = now_ms();
+        push(&store, "s1", now);
+        let closed = cand(1, "CLOSED", "s1", now);
+        poll(&store, std::slice::from_ref(&closed)).await;
+        settle(&store, "pr_closed");
+        let two_days = now + 48 * 60 * 60 * 1000;
+        let replacement = cand(2, "OPEN", "s1", two_days);
+        assert!(poll_if_due(&store, two_days, &[closed, replacement]).await);
+        assert_eq!(listed(&store), [shown(1, "CLOSED"), shown(2, "OPEN")]);
+    }
+
+    fn merged_row(consumed_at: i64) -> PendingPrRow {
+        let mut r = row("t", &["s1"], 0);
+        r.waiting_sha.clear();
+        r.prs = vec![ThreadPr {
+            checked_at: 1_000,
+            consumed_at,
+            ..pr(1, "MERGED")
+        }];
+        r
+    }
+
+    #[test]
+    fn a_merged_branch_stops_being_polled_within_two_hours() {
+        for (consumed_at, max_lookups) in [(1_000, 24), (0, 120)] {
+            let rows = [merged_row(consumed_at)];
+            let mut looked_up_at = HashMap::new();
+            let mut lookups = |minutes: std::ops::RangeInclusive<i64>| -> usize {
+                minutes
+                    .map(|m| {
+                        due(
+                            &rows,
+                            1_000 + m * 60_000,
+                            &mut looked_up_at,
+                            &BTreeMap::new(),
+                        )
+                    })
+                    .sum()
+            };
+            assert_eq!(lookups(1..=120), max_lookups);
+            assert_eq!(lookups(121..=7 * 24 * 60), 0);
+        }
+    }
+
+    #[test]
+    fn an_open_pr_seen_on_the_checked_out_branch_wakes_a_finished_branch() {
+        let rows = [merged_row(1_000)];
+        let now = 1_000 + 48 * 60 * 60 * 1000;
+        let seen = |number: i64, state: &str, url: &str, checked_at: i64| {
+            let rec = PrInfoRecord {
+                root: "/r".into(),
+                branch: "local-name".into(),
+                machine: None,
+                checked_at,
+                none: false,
+                number: Some(number),
+                title: None,
+                url: Some(url.into()),
+                state: Some(state.into()),
+                is_draft: None,
+                head_ref_name: Some("feat".into()),
+                base_ref_name: None,
+                additions: None,
+                deletions: None,
+            };
+            due(
+                &rows,
+                now,
+                &mut HashMap::new(),
+                &BTreeMap::from([(String::new(), rec)]),
+            )
+        };
+        assert_eq!(seen(2, "OPEN", "https://github.com/O/r/pull/2", now), 1);
+        // Already tracked, finished, in another repository, or from a checkout nobody looks at any more.
+        assert_eq!(seen(1, "OPEN", "https://github.com/o/r/pull/1", now), 0);
+        assert_eq!(seen(2, "MERGED", "https://github.com/o/r/pull/2", now), 0);
+        assert_eq!(seen(2, "OPEN", "https://github.com/up/r/pull/2", now), 0);
+        assert_eq!(seen(2, "OPEN", "https://github.com/o/r/pull/2", 1_000), 0);
     }
 
     #[tokio::test]
@@ -1624,8 +1829,13 @@ mod tests {
         }];
         let t_48h = 10_000 + 48 * 3600 * 1000;
         let mut throttled = HashMap::new();
-        let (_, live_due) =
-            select_pending_pr_rows(&rows, t_48h, &throttled, CLOSED_PR_RECHECK_INTERVAL_MS);
+        let (_, live_due) = select_pending_pr_rows(
+            &rows,
+            t_48h,
+            &throttled,
+            FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+            &BTreeMap::new(),
+        );
         assert_eq!(
             live_due.get("tb-closed").map(|v| v.len()),
             Some(1),
@@ -1636,17 +1846,19 @@ mod tests {
             &rows,
             t_48h + 60_000,
             &throttled,
-            CLOSED_PR_RECHECK_INTERVAL_MS,
+            FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+            &BTreeMap::new(),
         );
         assert!(
             live_skip.is_empty(),
-            "CLOSED PR must be throttled inside CLOSED_PR_RECHECK_INTERVAL_MS"
+            "CLOSED PR must be throttled inside FINISHED_BRANCH_RECHECK_INTERVAL_MS"
         );
         let (_, live_again) = select_pending_pr_rows(
             &rows,
-            t_48h + CLOSED_PR_RECHECK_INTERVAL_MS,
+            t_48h + FINISHED_BRANCH_RECHECK_INTERVAL_MS,
             &throttled,
-            CLOSED_PR_RECHECK_INTERVAL_MS,
+            FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+            &BTreeMap::new(),
         );
         assert_eq!(live_again.get("tb-closed").map(|v| v.len()), Some(1));
 
@@ -1665,7 +1877,8 @@ mod tests {
             &mixed,
             t_48h + 60_000,
             &throttled,
-            CLOSED_PR_RECHECK_INTERVAL_MS,
+            FINISHED_BRANCH_RECHECK_INTERVAL_MS,
+            &BTreeMap::new(),
         );
         assert_eq!(live_piggyback.get("tb-open").map(|v| v.len()), Some(1));
         assert_eq!(live_piggyback.get("tb-closed").map(|v| v.len()), Some(1));
