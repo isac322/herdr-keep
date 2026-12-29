@@ -411,6 +411,8 @@ impl SessionCoordinator {
         })
     }
 
+    /// Deletes the session of a thread that Keep was told to delete, with its tab and terminals.
+    /// No document brings it back: herdr-app can still write the tab from its own memory.
     pub async fn delete_session_locked(
         &self,
         guard: &TabLockGuard,
@@ -421,10 +423,10 @@ impl SessionCoordinator {
             .await
     }
 
-    /// Deletes the session of a tab whose last terminal lives on elsewhere, so herdr-app may open
-    /// the same tab id for it again. `removed_in` is the first document without the tab: only
-    /// older documents are kept from recreating the session.
-    pub async fn delete_moved_session_locked(
+    /// Deletes the session of a tab that is gone from the layout, because it was closed or its last
+    /// terminal was reattached. herdr-app can open the same tab id again, so only documents up to
+    /// `removed_in`, which lacks the tab, are kept from recreating the session.
+    pub async fn delete_closed_session_locked(
         &self,
         guard: &TabLockGuard,
         tab_id: &str,
@@ -432,6 +434,26 @@ impl SessionCoordinator {
     ) -> Result<Option<i64>, StoreError> {
         self.delete_session_inner(guard, tab_id, false, Some(removed_in))
             .await
+    }
+
+    /// Lifts the deletion mark of a tab that herdr-app opened again, see
+    /// [`Store::clear_reopened_tab_tombstone`]. `seen` is the snapshot the caller works from. It
+    /// only decides which Core the caller means: a reattach can have removed the tab from another
+    /// Core since, so the mark is compared with the document that is current under the tab lock.
+    pub async fn reopen_tab_locked(
+        &self,
+        guard: &TabLockGuard,
+        core_client: &CoreClient,
+        seen: &CoreSnapshot,
+    ) -> Result<bool, StoreError> {
+        let current = core_client.snapshot().await;
+        if current.core_id != seen.core_id || current.tab_open(guard.tab_id()) != Some(true) {
+            return Ok(false);
+        }
+        match current.doc_revision() {
+            Some(doc) => self.store.clear_reopened_tab_tombstone(guard.tab_id(), doc),
+            None => Ok(false),
+        }
     }
 
     async fn delete_session_inner(
