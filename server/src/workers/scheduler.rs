@@ -29,7 +29,7 @@ use crate::workers::reconciler::{
     session_views_equal_ignoring_epoch, unload_local_session_locked,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -490,7 +490,7 @@ fn path_in_worktree_root(candidate: &str, wt_root_cmp: &str) -> bool {
 
 pub(crate) fn is_worktree_in_use_by_other(
     wt_top_path: &str,
-    excluded_tab_id: &str,
+    excluded_tab_ids: &[&str],
     excluded_term_ids: &HashSet<String>,
     snap: &CoreSnapshot,
     sessions: &BTreeMap<String, SessionAggregate>,
@@ -508,7 +508,7 @@ pub(crate) fn is_worktree_in_use_by_other(
         let mut has_other_tab = false;
         for tb in &sp.tabs {
             local_tab_ids.insert(tb.id.as_str());
-            if tb.id != excluded_tab_id {
+            if !excluded_tab_ids.contains(&tb.id.as_str()) {
                 has_other_tab = true;
             }
         }
@@ -518,7 +518,9 @@ pub(crate) fn is_worktree_in_use_by_other(
     }
 
     for pane in &snap.panes {
-        if pane.tab == excluded_tab_id || !local_tab_ids.contains(pane.tab.as_str()) {
+        if excluded_tab_ids.contains(&pane.tab.as_str())
+            || !local_tab_ids.contains(pane.tab.as_str())
+        {
             continue;
         }
         if path_in_worktree_root(&pane.cwd, &wt_root_cmp) {
@@ -536,7 +538,7 @@ pub(crate) fn is_worktree_in_use_by_other(
     }
 
     for (tid, sess) in sessions {
-        if tid == excluded_tab_id {
+        if excluded_tab_ids.contains(&tid.as_str()) {
             continue;
         }
         if path_in_worktree_root(sess.workspace_folder(), &wt_root_cmp) {
@@ -550,6 +552,16 @@ pub(crate) fn is_worktree_in_use_by_other(
     }
 
     false
+}
+
+/// Orders `worktreeKeepWhen` policies by how much local work they protect.
+fn keep_when_strictness(keep_when: &str) -> u8 {
+    match keep_when {
+        "any-local-files" => 3,
+        "uncommitted-changes" => 2,
+        "tracked-changes" => 1,
+        _ => 0,
+    }
 }
 
 async fn check_worktree_clean(top_path: &str, keep_when: &str) -> Result<(), &'static str> {
@@ -650,7 +662,7 @@ async fn verify_worktree_unused_now(
     core_client: &CoreClient,
     tab_locks: &TabLockRegistry,
     top_path: &str,
-    excluded_tab_id: &str,
+    excluded_tab_ids: &[&str],
     excluded_term_ids: &HashSet<String>,
 ) -> Result<(), &'static str> {
     let snap = core_client.snapshot().await;
@@ -667,7 +679,7 @@ async fn verify_worktree_unused_now(
     if tab_locks.is_worktree_leased(&wt_canon)
         || is_worktree_in_use_by_other(
             top_path,
-            excluded_tab_id,
+            excluded_tab_ids,
             excluded_term_ids,
             &snap,
             &sessions,
@@ -818,13 +830,16 @@ pub(crate) fn recover_interrupted_worktree_quarantines(store: &Store) {
 ///    and prune only its matching git worktree admin entry.
 ///
 /// Lock ordering: always acquire any `tab_id` lock before calling this (never reverse).
+///
+/// `excluded_tab_ids` are the sessions going away together with the worktree; the caller must hold the
+/// lock of each one that still exists.
 pub(crate) async fn remove_worktree_guarded(
     store: &Store,
     core_client: &CoreClient,
     tab_locks: &TabLockRegistry,
     folder: &str,
     keep_when: &str,
-    excluded_tab_id: &str,
+    excluded_tab_ids: &[&str],
     excluded_term_ids: &HashSet<String>,
 ) -> (bool, &'static str) {
     remove_worktree_guarded_with_options(
@@ -833,7 +848,7 @@ pub(crate) async fn remove_worktree_guarded(
         tab_locks,
         folder,
         keep_when,
-        excluded_tab_id,
+        excluded_tab_ids,
         excluded_term_ids,
         || async {},
         false,
@@ -849,7 +864,7 @@ async fn remove_worktree_guarded_with_hook<F, Fut>(
     tab_locks: &TabLockRegistry,
     folder: &str,
     keep_when: &str,
-    excluded_tab_id: &str,
+    excluded_tab_ids: &[&str],
     excluded_term_ids: &HashSet<String>,
     on_after_quarantine: F,
 ) -> (bool, &'static str)
@@ -863,7 +878,7 @@ where
         tab_locks,
         folder,
         keep_when,
-        excluded_tab_id,
+        excluded_tab_ids,
         excluded_term_ids,
         on_after_quarantine,
         false,
@@ -878,7 +893,7 @@ async fn remove_worktree_guarded_with_options<F, Fut>(
     tab_locks: &TabLockRegistry,
     folder: &str,
     keep_when: &str,
-    excluded_tab_id: &str,
+    excluded_tab_ids: &[&str],
     excluded_term_ids: &HashSet<String>,
     on_after_quarantine: F,
     simulate_partial_delete_failure: bool,
@@ -899,7 +914,7 @@ where
         core_client,
         tab_locks,
         &top_path,
-        excluded_tab_id,
+        excluded_tab_ids,
         excluded_term_ids,
     )
     .await
@@ -923,7 +938,7 @@ where
         core_client,
         tab_locks,
         &top_path,
-        excluded_tab_id,
+        excluded_tab_ids,
         excluded_term_ids,
     )
     .await
@@ -991,7 +1006,7 @@ where
                 core_client,
                 tab_locks,
                 &top_path,
-                excluded_tab_id,
+                excluded_tab_ids,
                 excluded_term_ids,
             )
             .await
@@ -1003,7 +1018,7 @@ where
                     core_client,
                     tab_locks,
                     &quarantine_str,
-                    excluded_tab_id,
+                    excluded_tab_ids,
                     excluded_term_ids,
                 )
                 .await
@@ -1092,7 +1107,7 @@ pub(crate) async fn cleanup_closed_session_worktree(
         tab_locks,
         &top_path,
         keep_when,
-        &candidate.tab_id,
+        &[&candidate.tab_id],
         &empty_terms,
     )
     .await;
@@ -1138,6 +1153,16 @@ pub(crate) async fn cleanup_closed_session_worktrees(
     results
 }
 
+/// A settled or archived session whose cleanup rule is due.
+struct DueSession {
+    id: String,
+    reason: &'static str,
+    keep_when: String,
+    ws_root: String,
+    is_worktree: bool,
+    terminals: Vec<String>,
+}
+
 pub async fn run_storage_cleanup(
     coordinator: &SessionCoordinator,
     core_client: &CoreClient,
@@ -1173,6 +1198,10 @@ pub async fn run_storage_cleanup(
         .and_then(|v| v.as_str())
         .unwrap_or("delete_thread");
 
+    // Due sessions that share a worktree form one group: judged one by one, each would count as the
+    // other's user and none of them could ever be cleaned up.
+    let mut groups: Vec<Vec<DueSession>> = Vec::new();
+    let mut group_by_worktree: HashMap<String, usize> = HashMap::new();
     let descendant_tabs = descendant_tabs_in_snapshot(&snap);
     for sp in &snap.spaces {
         if sp.machine.is_some() {
@@ -1247,7 +1276,7 @@ pub async fn run_storage_cleanup(
                 .map(|d| settled_days >= d || meta.is_archived())
                 .unwrap_or(true);
 
-            let mut reason: Option<&str> = None;
+            let mut reason: Option<&'static str> = None;
             if let Some(d) = eff_rule
                 .get("worktreeSettledAfterDays")
                 .and_then(|v| v.as_f64())
@@ -1276,65 +1305,98 @@ pub async fn run_storage_cleanup(
                 reason = Some("unchanged");
             }
 
-            let Some(match_reason) = reason else { continue };
-            let tab_guard = tab_locks.lock(&tab.id).await;
-            let Some((cur_meta, _)) = store.get_session(&tab.id).ok().flatten() else {
+            let Some(reason) = reason else { continue };
+            let is_worktree = gi.is_some_and(|g| g.is_worktree);
+            let group = if is_worktree {
+                *group_by_worktree
+                    .entry(canonical_worktree_key(&ws_root))
+                    .or_insert(groups.len())
+            } else {
+                groups.len()
+            };
+            if group == groups.len() {
+                groups.push(Vec::new());
+            }
+            groups[group].push(DueSession {
+                id: tab.id.clone(),
+                reason,
+                keep_when: keep_when.to_string(),
+                ws_root,
+                is_worktree,
+                terminals: tab_panes.iter().filter_map(|p| p.terminal.clone()).collect(),
+            });
+        }
+    }
+
+    for mut group in groups {
+        // Tab locks are taken in sorted order and held until the whole group is done, so no member can be
+        // resumed or unsettled while its worktree goes away.
+        group.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut members = Vec::with_capacity(group.len());
+        for due in group {
+            let tab_guard = tab_locks.lock(&due.id).await;
+            let Some((cur_meta, _)) = store.get_session(&due.id).ok().flatten() else {
                 continue;
             };
             if !(cur_meta.is_settled() || cur_meta.is_archived())
-                || has_live_descendants_in_snapshot(&*core_client.snapshot().await, &tab.id)
+                || has_live_descendants_in_snapshot(&*core_client.snapshot().await, &due.id)
             {
                 kept += 1;
                 continue;
             }
-            let mut removed_worktree = false;
-            if gi.map(|g| g.is_worktree).unwrap_or(false) {
-                match tokio::fs::try_exists(&ws_root).await {
-                    Ok(true) => {
-                        let excluded_terms: HashSet<String> = tab_panes
-                            .iter()
-                            .filter_map(|p| p.terminal.clone())
-                            .collect();
-                        let (rm_ok, wt_reason) = remove_worktree_guarded(
-                            store,
-                            core_client,
-                            tab_locks,
-                            &ws_root,
-                            keep_when,
-                            &tab.id,
-                            &excluded_terms,
-                        )
-                        .await;
-                        if !rm_ok {
-                            kept += 1;
-                            entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "kept", "reason": wt_reason }));
-                            continue;
-                        }
-                        removed_worktree = true;
-                    }
-                    Ok(false) => {
-                        if action == "worktree_only" {
-                            continue;
-                        }
-                    }
-                    Err(_) => {
-                        kept += 1;
-                        entries.push(json!({
-                            "tabId": tab.id,
-                            "title": cur_meta.title(),
-                            "outcome": "kept",
-                            "reason": "workspace-inaccessible",
-                        }));
-                        continue;
-                    }
+            members.push((due, cur_meta, tab_guard));
+        }
+        let Some((first, ..)) = members.first() else {
+            continue;
+        };
+
+        let mut removed_worktree = false;
+        if first.is_worktree {
+            let kept_reason = match tokio::fs::try_exists(&first.ws_root).await {
+                Ok(true) => {
+                    let tab_ids: Vec<&str> = members.iter().map(|(m, ..)| m.id.as_str()).collect();
+                    let terminals: HashSet<String> = members
+                        .iter()
+                        .flat_map(|(m, ..)| m.terminals.iter().cloned())
+                        .collect();
+                    let keep_when = members
+                        .iter()
+                        .map(|(m, ..)| m.keep_when.as_str())
+                        .max_by_key(|k| keep_when_strictness(k))
+                        .unwrap_or("uncommitted-changes");
+                    let (rm_ok, wt_reason) = remove_worktree_guarded(
+                        store,
+                        core_client,
+                        tab_locks,
+                        &first.ws_root,
+                        keep_when,
+                        &tab_ids,
+                        &terminals,
+                    )
+                    .await;
+                    removed_worktree = rm_ok;
+                    (!rm_ok).then_some(wt_reason)
                 }
-            } else if action == "worktree_only" {
+                Ok(false) if action == "worktree_only" => continue,
+                Ok(false) => None,
+                Err(_) => Some("workspace-inaccessible"),
+            };
+            if let Some(kept_reason) = kept_reason {
+                for (tab, cur_meta, _) in &members {
+                    kept += 1;
+                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "kept", "reason": kept_reason }));
+                }
                 continue;
             }
+        } else if action == "worktree_only" {
+            continue;
+        }
 
+        for (tab, cur_meta, tab_guard) in &members {
+            let match_reason = tab.reason;
             if action == "delete_thread" {
                 if delete_local_session_locked(
-                    &tab_guard,
+                    tab_guard,
                     coordinator,
                     core_client,
                     &tab.id,
@@ -1353,7 +1415,7 @@ pub async fn run_storage_cleanup(
                     }
                     if !cur_meta.is_dormant() {
                         let _ = unload_local_session_locked(
-                            &tab_guard,
+                            tab_guard,
                             coordinator,
                             core_client,
                             &tab.id,
@@ -1368,7 +1430,7 @@ pub async fn run_storage_cleanup(
                     let mut archived_now = false;
                     if let Ok(applied) = coordinator
                         .apply_locked(
-                            &tab_guard,
+                            tab_guard,
                             &tab.id,
                             MutationPolicy::ExistingOnly,
                             &ctx,
@@ -1380,7 +1442,7 @@ pub async fn run_storage_cleanup(
                     }
                     if archived_now {
                         let _ = unload_local_session_locked(
-                            &tab_guard,
+                            tab_guard,
                             coordinator,
                             core_client,
                             &tab.id,
@@ -1392,7 +1454,7 @@ pub async fn run_storage_cleanup(
                     } else if removed_worktree {
                         if !cur_meta.is_dormant() {
                             let _ = unload_local_session_locked(
-                                &tab_guard,
+                                tab_guard,
                                 coordinator,
                                 core_client,
                                 &tab.id,
@@ -2745,6 +2807,212 @@ mod tests {
             3,
             "tb-old must also be removed atomically from docs.json"
         );
+    }
+
+    struct SharedWorktreeFixture {
+        _dir: TempDir,
+        _mock: Arc<crate::core_client::test_mock::MockCore>,
+        store: Arc<Store>,
+        coordinator: SessionCoordinator,
+        core_client: Arc<CoreClient>,
+        worktree: PathBuf,
+    }
+
+    impl SharedWorktreeFixture {
+        fn has(&self, tab_id: &str) -> bool {
+            self.store.get_session(tab_id).unwrap().is_some()
+        }
+
+        async fn cleanup(&self) -> Value {
+            run_storage_cleanup(&self.coordinator, &self.core_client, false).await["lastRun"]
+                .clone()
+        }
+    }
+
+    /// One space whose folder is a linked worktree, holding `tb-a` (cwd: worktree root) and `tb-b`
+    /// (cwd: `web/` inside it). Each is settled for the given number of days, or active on `None`.
+    async fn shared_worktree_fixture(
+        settled_days: [Option<i64>; 2],
+        settings: Value,
+    ) -> SharedWorktreeFixture {
+        use crate::protocol::domain::GitInfoRecord;
+
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        let worktree = dir.path().join("wt-shared");
+        fs::create_dir_all(repo.join("web")).unwrap();
+        fs::write(repo.join("web/f.txt"), "hi\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.email=t@e.c",
+                "-c",
+                "user.name=T",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "shared",
+                &worktree.to_string_lossy(),
+            ],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        store
+            .update_settings_patch(settings.as_object().unwrap())
+            .unwrap();
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
+        let dormant_tab = |id: &str| {
+            json!({ "id": id, "name": id, "root": { "id": format!("p-{id}"), "type": "block",
+                "content": { "mod": "keep-dormant", "props": { "tabId": id } } } })
+        };
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{
+                "id": "sp1", "name": "repo", "folder": worktree.to_string_lossy(),
+                "tabs": [dormant_tab("tb-a"), dormant_tab("tb-b")]
+            }] }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let now = now_ms();
+        let cwds = [worktree.clone(), worktree.join("web")];
+        for ((id, cwd), days) in ["tb-a", "tb-b"].into_iter().zip(&cwds).zip(settled_days) {
+            let settled_at = days.map(|d| now - d * 86_400_000 - 60_000);
+            let mut r = seed_row(id, now);
+            r.shelf_state = if days.is_some() { "settled" } else { "active" }.into();
+            r.settled_at = settled_at;
+            r.settled_reason = days.map(|_| "manual".into());
+            r.dormant = true;
+            r.unloaded_at = Some(now);
+            r.workspace_folder = worktree.to_string_lossy().into();
+            r.snapshot = Some(SessionSnapshot {
+                tab_id: id.into(),
+                agent: "omp".into(),
+                cwd: cwd.to_string_lossy().into(),
+                captured_at: now,
+                ..Default::default()
+            });
+            store
+                .upsert_session(&SessionAggregate::from_persisted_row(r))
+                .unwrap();
+            store
+                .upsert_git_cache_if_changed(&GitInfoRecord {
+                    cwd: cwd.to_string_lossy().into(),
+                    checked_at: now,
+                    is_git: true,
+                    root: worktree.to_string_lossy().into(),
+                    common_dir: Some(repo.join(".git").to_string_lossy().into()),
+                    branch: Some("shared".into()),
+                    is_worktree: true,
+                    ahead_known: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        SharedWorktreeFixture {
+            _dir: dir,
+            _mock: mock,
+            store,
+            coordinator,
+            core_client,
+            worktree,
+        }
+    }
+
+    fn after_one_day(keep_when: &str) -> Value {
+        json!({ "mode": "custom", "worktreeSettledAfterDays": 1, "worktreeKeepWhen": keep_when })
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_removes_worktree_shared_only_by_due_threads() {
+        for action in ["delete_thread", "archive_thread", "worktree_only"] {
+            let fx = shared_worktree_fixture(
+                [Some(8), Some(8)],
+                json!({
+                    "worktreeCleanup": after_one_day("never"),
+                    "settledThreadCleanupAction": action,
+                }),
+            )
+            .await;
+            let run = fx.cleanup().await;
+            assert_eq!(run["counts"]["removed"], json!(2), "{action}: {run}");
+            assert_eq!(run["counts"]["kept"], json!(0), "{action}: {run}");
+            assert!(!fx.worktree.exists(), "{action}");
+            for id in ["tb-a", "tb-b"] {
+                assert_eq!(fx.has(id), action != "delete_thread", "{action} {id}");
+                if action != "delete_thread" {
+                    let (meta, _) = fx.store.get_session(id).unwrap().unwrap();
+                    assert_eq!(meta.is_archived(), action == "archive_thread", "{id}");
+                }
+            }
+            let again = fx.cleanup().await;
+            assert_eq!(again["counts"]["removed"], json!(0), "{action}: {again}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_keeps_worktree_shared_with_a_thread_that_is_not_due() {
+        for other in [None, Some(0)] {
+            let fx = shared_worktree_fixture(
+                [Some(8), other],
+                json!({ "worktreeCleanup": after_one_day("never") }),
+            )
+            .await;
+            let run = fx.cleanup().await;
+            assert_eq!(run["counts"]["removed"], json!(0), "{other:?}: {run}");
+            assert_eq!(run["entries"][0]["reason"], json!("in-use-kept"), "{run}");
+            assert!(fx.worktree.exists() && fx.has("tb-a") && fx.has("tb-b"));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_applies_strictest_keep_policy_of_shared_worktree() {
+        // Overrides give `tb-a` "never" and `tb-b` (in `web/`) "uncommitted-changes".
+        let fx = shared_worktree_fixture([Some(8), Some(8)], json!({})).await;
+        let root = fx.worktree.to_string_lossy();
+        let settings = json!({
+            "worktreeCleanup": after_one_day("never"),
+            "projectCleanupOverrides": {
+                format!("local::{root}/web"): after_one_day("uncommitted-changes"),
+            },
+        });
+        fx.store
+            .update_settings_patch(settings.as_object().unwrap())
+            .unwrap();
+        fs::write(fx.worktree.join("draft.txt"), "wip").unwrap();
+
+        let run = fx.cleanup().await;
+        assert_eq!(run["counts"]["kept"], json!(2), "{run}");
+        assert_eq!(run["entries"][0]["reason"], json!("dirty-kept"), "{run}");
+        assert!(fx.worktree.exists() && fx.has("tb-a") && fx.has("tb-b"));
+
+        fs::remove_file(fx.worktree.join("draft.txt")).unwrap();
+        let run = fx.cleanup().await;
+        assert_eq!(run["counts"]["removed"], json!(2), "{run}");
+        assert!(!fx.worktree.exists());
     }
 
     #[tokio::test]
@@ -5031,7 +5299,7 @@ mod tests {
             &tab_locks,
             &wt_race.to_string_lossy(),
             "uncommitted-changes",
-            "tb-closing",
+            &["tb-closing"],
             &empty_terms,
             || async {
                 assert!(
@@ -5091,7 +5359,7 @@ mod tests {
             &tab_locks,
             &wt_race.to_string_lossy(),
             "uncommitted-changes",
-            "tb-closing",
+            &["tb-closing"],
             &empty_terms,
         )
         .await;
@@ -5161,7 +5429,7 @@ mod tests {
             &tab_locks,
             &wt_lease.to_string_lossy(),
             "uncommitted-changes",
-            "tb-lease",
+            &["tb-lease"],
             &empty_terms,
         )
         .await;
@@ -5176,7 +5444,7 @@ mod tests {
             &tab_locks,
             &wt_lease.to_string_lossy(),
             "uncommitted-changes",
-            "tb-lease",
+            &["tb-lease"],
             &empty_terms,
         )
         .await;
@@ -5268,7 +5536,7 @@ mod tests {
                 &locks_t,
                 &wt_cancel_str,
                 "uncommitted-changes",
-                "tb-cancel",
+                &["tb-cancel"],
                 &empty_terms,
                 move || async move {
                     entered_c.notify_one();
@@ -5318,7 +5586,7 @@ mod tests {
             &tab_locks,
             &wt_collide.to_string_lossy(),
             "uncommitted-changes",
-            "tb-collide",
+            &["tb-collide"],
             &empty_collide,
             move || async move {
                 fs::create_dir_all(&wt_collide_clone).unwrap();
@@ -5391,7 +5659,7 @@ mod tests {
             &tab_locks,
             &wt_partial.to_string_lossy(),
             "uncommitted-changes",
-            "tb-partial",
+            &["tb-partial"],
             &empty_terms,
             || async {},
             true,
