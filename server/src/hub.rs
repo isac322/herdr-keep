@@ -9600,7 +9600,8 @@ mod tests {
             for daemon_was_down in [false, true] {
                 let case = format!("{lost}, daemon down: {daemon_was_down}");
                 let tmp = tempfile::tempdir().unwrap();
-                let sub = tmp.path().join("repo/sub").to_string_lossy().into_owned();
+                let repo = tmp.path().join("repo");
+                let sub = repo.join("sub").to_string_lossy().into_owned();
                 let (mock, mut hub) = hub_with_threads(tmp.path()).await;
                 let mut state = crate::workers::reconciler::ReconcileState::default();
                 reconcile(&hub, &mut state).await;
@@ -9642,7 +9643,11 @@ mod tests {
                     let (sess, _) = hub.store.get_session(id).unwrap().expect(&case);
                     assert!(sess.is_archived() && sess.is_dormant(), "{case}: {id}");
                     assert_eq!(sess.title(), format!("Title {id}"), "{case}");
-                    assert!(sess.workspace_folder().ends_with("/repo"), "{case}: {id}");
+                    assert_eq!(
+                        sess.workspace_folder(),
+                        repo.to_string_lossy(),
+                        "{case}: {id}"
+                    );
 
                     let dormant = unarchive(&hub, id, false).await.expect(&case);
                     assert_eq!(dormant["session"]["shelf"], json!("active"), "{case}: {id}");
@@ -9691,7 +9696,7 @@ mod tests {
         assert_eq!(resumed["session"]["residency"], json!("live"));
         let st = mock.state.lock().unwrap();
         let (_, run) = st.calls.iter().find(|(m, _)| m == "terminal.run").unwrap();
-        let sub = tmp.path().join("repo/sub");
+        let sub = tmp.path().join("repo").join("sub");
         assert_eq!(run["cwd"], json!(sub.to_string_lossy()));
         assert!(run.to_string().contains("sid-tb-awake"), "{run}");
     }
