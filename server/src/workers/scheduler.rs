@@ -3077,6 +3077,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_worktree_guarded_rolls_back_when_excluded_tab_starts_working() {
+        // The terminals run outside the worktree, so only the activity of `tb-a` can protect it.
+        let lead = |status: &str| json!({ "address": "t-a", "status": status, "state": "live", "cwd": "/tmp" });
+        let child = json!({ "address": "t-child", "parent": "t-a", "status": "idle", "state": "live", "cwd": "/tmp" });
+        for (case, terminals, removed) in [
+            ("idle", vec![lead("idle")], true),
+            ("working", vec![lead("working")], false),
+            ("live child", vec![lead("idle"), child], false),
+        ] {
+            let fx = shared_worktree_fixture([Some(8), Some(8)], json!({})).await;
+            let res = remove_worktree_guarded_with_hook(
+                &fx.store,
+                &fx.core_client,
+                fx.coordinator.tab_locks(),
+                &fx.worktree.to_string_lossy(),
+                "never",
+                &["tb-a", "tb-b"],
+                &HashSet::from(["t-a".to_string()]),
+                || async {
+                    let mut st = fx.mock.state.lock().unwrap();
+                    st.doc["spaces"][0]["tabs"][0]["root"] = json!({ "id": "p-tb-a", "type": "block",
+                        "content": { "type": "terminal", "terminal": "t-a" } });
+                    st.doc_version += 1;
+                    for t in terminals {
+                        let address = t["address"].as_str().unwrap().to_string();
+                        st.terminals.insert(address, t);
+                    }
+                },
+            )
+            .await;
+            let expected = if removed { "removed" } else { "in-use-kept" };
+            assert_eq!(res, (removed, expected), "{case}");
+            assert_eq!(fx.worktree.exists(), !removed, "{case}");
+        }
+    }
+
+    #[tokio::test]
     async fn run_storage_cleanup_applies_strictest_keep_policy_of_shared_worktree() {
         // Overrides give `tb-a` "never" and `tb-b` (in `web/`) "uncommitted-changes".
         let fx = shared_worktree_fixture([Some(8), Some(8)], json!({})).await;
