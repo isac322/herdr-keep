@@ -19,8 +19,8 @@
 //! the thread when it contains a commit the thread pushed; an open one also when it appeared after a confirmed
 //! push. Only threads with tracked pushes are polled, and a branch whose PRs all finished only while another PR can
 //! still be expected from it ([`lookup_interval`]). Once every tracked PR is merged or closed and no pushed
-//! commit is still waiting for its PR, the scheduler settles the idle thread and consumes those PRs, so a later
-//! manual unsettle/resume sticks.
+//! commit is still waiting for its PR, the scheduler has the thread's branches looked up once more ([`SettleChecks`]),
+//! then settles the idle thread and consumes those PRs, so a later manual unsettle/resume sticks.
 
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot};
@@ -35,6 +35,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use tokio::sync::Notify;
 use tokio::time::Duration;
 
@@ -387,7 +389,7 @@ fn api_host(host: &str) -> &str {
 }
 
 /// Runs `gh` and returns its output. `gh api` also prints the reply, and fails, when it holds GraphQL errors.
-async fn run_gh(args: Vec<String>) -> Option<Vec<u8>> {
+pub async fn run_gh(args: Vec<String>) -> Option<Vec<u8>> {
     let mut cmd = tokio::process::Command::new("gh");
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     crate::platform::hide_window_async(&mut cmd);
@@ -399,8 +401,8 @@ async fn run_gh(args: Vec<String>) -> Option<Vec<u8>> {
 }
 
 /// The PRs that matter for one pushed branch, read with a single `gh` call. `None` if it fails.
-async fn lookup_branch(
-    gh: impl AsyncFn(Vec<String>) -> Option<Vec<u8>>,
+async fn lookup_branch<F: Future<Output = Option<Vec<u8>>>>(
+    gh: &impl Fn(Vec<String>) -> F,
     repo: &str,
     branch: &str,
     rows: &[&PendingPrRow],
@@ -491,12 +493,98 @@ fn lookup_interval(
     .then_some(finished_interval)
 }
 
+/// The last lookup before a thread settles on its PRs. Its branches were last looked up at different times, some
+/// minutes ago, and the agent may have opened another PR just before it went idle. So once the scheduler finds the
+/// thread ready to settle, all its branches are looked up together, and it settles only if it is still ready then.
+#[derive(Default)]
+pub struct SettleChecks {
+    /// By tab id.
+    tabs: Mutex<BTreeMap<String, SettleCheck>>,
+    next_id: AtomicU64,
+    requested: Notify,
+}
+
+struct SettleCheck {
+    /// Tells a check from an earlier one of the same thread.
+    id: u64,
+    state: SettleCheckState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SettleCheckState {
+    Due,
+    /// GitHub could not be read. The thread does not settle on its PRs until a later try succeeds.
+    Failed {
+        retry_at: i64,
+    },
+    Passed,
+}
+
+impl SettleChecks {
+    fn tabs(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, SettleCheck>> {
+        self.tabs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state of the check of a thread that is ready to settle; asks for one if there is none yet.
+    pub fn check(&self, tab: &str) -> SettleCheckState {
+        let mut tabs = self.tabs();
+        if let Some(check) = tabs.get(tab) {
+            return check.state;
+        }
+        let state = SettleCheckState::Due;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        tabs.insert(tab.to_string(), SettleCheck { id, state });
+        self.requested.notify_one();
+        state
+    }
+
+    /// Forgets the checks of all threads but `ready`: one that worked again needs a new check.
+    pub fn retain(&self, ready: &BTreeSet<String>) {
+        self.tabs().retain(|tab, _| ready.contains(tab));
+    }
+
+    /// Resolves once a check was asked for.
+    pub async fn requested(&self) {
+        self.requested.notified().await;
+    }
+
+    /// Stands in for lookups that found nothing new.
+    #[cfg(test)]
+    pub fn pass_all(&self) {
+        for check in self.tabs().values_mut() {
+            check.state = SettleCheckState::Passed;
+        }
+    }
+
+    fn due(&self, now: i64) -> BTreeMap<String, u64> {
+        self.tabs()
+            .iter()
+            .filter(|(_, c)| match c.state {
+                SettleCheckState::Due => true,
+                SettleCheckState::Failed { retry_at } => retry_at <= now,
+                SettleCheckState::Passed => false,
+            })
+            .map(|(tab, c)| (tab.clone(), c.id))
+            .collect()
+    }
+
+    fn finish(&self, tab: &str, id: u64, state: SettleCheckState) {
+        if let Some(check) = self.tabs().get_mut(tab).filter(|c| c.id == id) {
+            check.state = state;
+        }
+    }
+}
+
+/// Picks the rows to look up: with `regular`, those due by [`lookup_interval`], and always those of the threads in
+/// `checks`.
 fn select_pending_pr_rows<'a>(
     rows: &'a [PendingPrRow],
     now: i64,
     looked_up_at: &HashMap<(String, String), i64>,
     finished_interval: i64,
     branch_prs: &BTreeMap<String, PrInfoRecord>,
+    checks: &BTreeMap<String, u64>,
+    regular: bool,
 ) -> PartitionedPendingPrs<'a> {
     let mut stale: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
     let mut live: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
@@ -505,7 +593,14 @@ fn select_pending_pr_rows<'a>(
         if row.is_waiting() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
             stale.entry(row.tab_id.as_str()).or_default().push(row);
         }
-        let Some(interval) = lookup_interval(row, now, finished_interval, branch_prs) else {
+        let interval = lookup_interval(row, now, finished_interval, branch_prs);
+        // A settle also rests on PRs that finished too long ago for their branch to be looked up regularly.
+        if checks.contains_key(&row.tab_id)
+            && (interval.is_some() || row.prs.iter().any(|p| !p.is_consumed()))
+        {
+            due_keys.insert((row.repo.as_str(), row.branch.as_str()));
+        }
+        let Some(interval) = interval.filter(|_| regular) else {
             continue;
         };
         let last = looked_up_at
@@ -527,35 +622,44 @@ fn select_pending_pr_rows<'a>(
     (stale, live)
 }
 
-/// Looks up every branch that is due by [`lookup_interval`]. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] stop waiting without a lookup.
+/// Looks up every branch that is due by [`lookup_interval`] (only if `regular`) or by [`SettleChecks`]. Pushes that
+/// got no PR within [`UNRESOLVED_GRACE_MS`] stop waiting without a lookup.
 /// A tab's changes are written together under its tab lock, which the scheduler holds while it re-reads the rows
 /// and records a settle, so it never sees half of them; a busy tab is retried on the next poll. Each tab is
 /// written, re-sent to clients and `wake` notified as soon as its own lookups finish, not after the slowest one.
 /// Returns whether any row changed.
-pub async fn refresh_pending_prs_throttled(
-    store: &Store,
-    tab_locks: &TabLockRegistry,
-    coordinator: Option<&SessionCoordinator>,
+pub async fn refresh_pending_prs_throttled<F: Future<Output = Option<Vec<u8>>>>(
+    coordinator: &SessionCoordinator,
+    gh: impl Fn(Vec<String>) -> F,
     wake: &Notify,
     looked_up_at: &mut HashMap<(String, String), i64>,
     finished_interval: i64,
+    regular: bool,
 ) -> bool {
+    let store = coordinator.store();
+    let tab_locks = coordinator.tab_locks();
     let rows = store.list_pending_prs().unwrap_or_default();
     let now = now_ms();
     let branch_prs = store.list_pr_cache().unwrap_or_default();
     looked_up_at
         .retain(|(repo, branch), _| rows.iter().any(|r| r.repo == *repo && r.branch == *branch));
     let mut changed = false;
-    let (stale, live) =
-        select_pending_pr_rows(&rows, now, looked_up_at, finished_interval, &branch_prs);
+    let checks = coordinator.settle_checks().due(now);
+    let (stale, live) = select_pending_pr_rows(
+        &rows,
+        now,
+        looked_up_at,
+        finished_interval,
+        &branch_prs,
+        &checks,
+        regular,
+    );
     for (tab, tab_rows) in &stale {
         let Some(_guard) = tab_locks.try_lock(tab) else {
             continue;
         };
         if let Ok(Some((agg, prs, _ev, ticket))) = store.delete_pending_prs_for_tab(tab, tab_rows) {
-            if let Some(coord) = coordinator {
-                coord.publish_session_refresh(&agg, prs, ticket).await;
-            }
+            coordinator.publish_session_refresh(&agg, prs, ticket).await;
             changed = true;
             wake.notify_one();
         }
@@ -579,6 +683,7 @@ pub async fn refresh_pending_prs_throttled(
     }
     let keys: Vec<(String, String)> = key_tabs.keys().cloned().collect();
     let live_rows = &live;
+    let gh = &gh;
     let mut lookups = stream::iter(keys)
         .map(|(repo, branch)| async move {
             let tracked: Vec<&PendingPrRow> = live_rows
@@ -587,15 +692,13 @@ pub async fn refresh_pending_prs_throttled(
                 .copied()
                 .filter(|r| r.repo == repo && r.branch == branch)
                 .collect();
-            let cands = lookup_branch(run_gh, &repo, &branch, &tracked).await;
+            let cands = lookup_branch(gh, &repo, &branch, &tracked).await;
             ((repo, branch), cands)
         })
         .buffer_unordered(PR_LOOKUP_CONCURRENCY);
     let mut found: BTreeMap<(String, String), Option<Vec<PrCandidate>>> = BTreeMap::new();
+    let mut unapplied: BTreeSet<&str> = BTreeSet::new();
     while let Some((key, cands)) = lookups.next().await {
-        if cands.is_some() {
-            looked_up_at.insert(key.clone(), now_ms());
-        }
         let tabs = key_tabs.get(&key).cloned().unwrap_or_default();
         found.insert(key, cands);
         for tab in tabs {
@@ -603,18 +706,49 @@ pub async fn refresh_pending_prs_throttled(
                 continue;
             };
             *left -= 1;
-            if *left == 0
-                && apply_tab_lookups(store, tab_locks, tab, &live[tab], &found, coordinator).await
-            {
-                changed = true;
+            if *left > 0 {
+                continue;
+            }
+            let applied =
+                apply_tab_lookups(store, tab_locks, tab, &live[tab], &found, Some(coordinator))
+                    .await;
+            match applied {
+                Some(tab_changed) => changed |= tab_changed,
+                None => {
+                    unapplied.insert(tab);
+                }
+            }
+            if let Some(id) = checks.get(tab) {
+                let read = live[tab].iter().all(|r| {
+                    found
+                        .get(&(r.repo.clone(), r.branch.clone()))
+                        .is_some_and(Option::is_some)
+                });
+                let state = match applied {
+                    _ if !read => SettleCheckState::Failed {
+                        retry_at: now + finished_interval,
+                    },
+                    Some(_) => SettleCheckState::Passed,
+                    None => SettleCheckState::Due,
+                };
+                coordinator.settle_checks().finish(tab, *id, state);
+            }
+            if applied == Some(true) || checks.contains_key(tab) {
                 wake.notify_one();
             }
+        }
+    }
+    // A result that was not written has to be looked up again.
+    for (key, cands) in found {
+        if cands.is_some() && key_tabs[&key].is_disjoint(&unapplied) {
+            looked_up_at.insert(key, now);
         }
     }
     changed
 }
 
-/// Writes one tab's lookup results together under its tab lock. Returns whether any row changed.
+/// Writes one tab's lookup results together under its tab lock. Returns whether any row changed, or
+/// `None` if the results could not be written now.
 async fn apply_tab_lookups(
     store: &Store,
     tab_locks: &TabLockRegistry,
@@ -622,7 +756,7 @@ async fn apply_tab_lookups(
     rows: &[&PendingPrRow],
     found: &BTreeMap<(String, String), Option<Vec<PrCandidate>>>,
     coordinator: Option<&SessionCoordinator>,
-) -> bool {
+) -> Option<bool> {
     let updates: Vec<(&PendingPrRow, BranchLookup)> = rows
         .iter()
         .filter_map(|&row| {
@@ -658,20 +792,19 @@ async fn apply_tab_lookups(
         })
         .collect();
     if updates.is_empty() {
-        return false;
+        return Some(false);
     }
-    let Some(_guard) = tab_locks.try_lock(tab) else {
-        return false;
-    };
+    let _guard = tab_locks.try_lock(tab)?;
     let refs: Vec<(&PendingPrRow, &BranchLookup)> = updates.iter().map(|(r, l)| (*r, l)).collect();
     match store.update_pending_pr_lookups_for_tab(tab, &refs, now_ms()) {
         Ok(Some((agg, prs, _ev, ticket))) => {
             if let Some(coord) = coordinator {
                 coord.publish_session_refresh(&agg, prs, ticket).await;
             }
-            true
+            Some(true)
         }
-        _ => false,
+        // A push landed meanwhile, or the write failed.
+        _ => None,
     }
 }
 
@@ -1206,7 +1339,15 @@ mod tests {
         branch_prs: &BTreeMap<String, PrInfoRecord>,
     ) -> usize {
         let interval = FINISHED_BRANCH_RECHECK_INTERVAL_MS;
-        let (_, live) = select_pending_pr_rows(rows, now, looked_up_at, interval, branch_prs);
+        let (_, live) = select_pending_pr_rows(
+            rows,
+            now,
+            looked_up_at,
+            interval,
+            branch_prs,
+            &BTreeMap::new(),
+            true,
+        );
         let live: Vec<_> = live.into_values().flatten().collect();
         for r in &live {
             looked_up_at.insert((r.repo.clone(), r.branch.clone()), now);
@@ -1480,13 +1621,13 @@ mod tests {
             ];
             nodes.extend((2..18).map(|n| reply_pr(n, "MERGED", &["old"])));
             let reply = json!({ "data": { "repository": { "pullRequests": { "nodes": nodes } } } });
-            let gh = async |_: Vec<String>| {
+            let gh = |_: Vec<String>| {
                 calls.set(calls.get() + 1);
-                Some(reply.to_string().into_bytes())
+                std::future::ready(Some(reply.to_string().into_bytes()))
             };
             let rows = store.list_pending_prs().unwrap();
             let refs: Vec<&PendingPrRow> = rows.iter().collect();
-            lookup_branch(gh, "github.com/o/r", "feat", &refs)
+            lookup_branch(&gh, "github.com/o/r", "feat", &refs)
                 .await
                 .unwrap()
         };
@@ -1835,6 +1976,8 @@ mod tests {
             &throttled,
             FINISHED_BRANCH_RECHECK_INTERVAL_MS,
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
         );
         assert_eq!(
             live_due.get("tb-closed").map(|v| v.len()),
@@ -1848,6 +1991,8 @@ mod tests {
             &throttled,
             FINISHED_BRANCH_RECHECK_INTERVAL_MS,
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
         );
         assert!(
             live_skip.is_empty(),
@@ -1859,6 +2004,8 @@ mod tests {
             &throttled,
             FINISHED_BRANCH_RECHECK_INTERVAL_MS,
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
         );
         assert_eq!(live_again.get("tb-closed").map(|v| v.len()), Some(1));
 
@@ -1879,6 +2026,8 @@ mod tests {
             &throttled,
             FINISHED_BRANCH_RECHECK_INTERVAL_MS,
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
         );
         assert_eq!(live_piggyback.get("tb-open").map(|v| v.len()), Some(1));
         assert_eq!(live_piggyback.get("tb-closed").map(|v| v.len()), Some(1));
