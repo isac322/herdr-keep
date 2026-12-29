@@ -519,6 +519,13 @@ fn parse_json_vec_or_empty<T: serde::de::DeserializeOwned>(s: &str) -> Vec<T> {
     }
 }
 
+/// A version of the herdr-app document. Only versions of the same Core can be compared.
+#[derive(Clone, Copy, Debug)]
+pub struct DocRevision<'a> {
+    pub core_id: Option<&'a str>,
+    pub version: u64,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     cache: RwLock<StoreReadCache>,
@@ -1232,8 +1239,10 @@ impl Store {
                  );
 
                  CREATE TABLE IF NOT EXISTS deleted_tabs (
-                    tab_id     TEXT PRIMARY KEY,
-                    deleted_at INTEGER NOT NULL
+                    tab_id      TEXT PRIMARY KEY,
+                    deleted_at  INTEGER NOT NULL,
+                    doc_version INTEGER,
+                    doc_core_id TEXT
                  );
 
                  CREATE TABLE IF NOT EXISTS deleted_projects (
@@ -1483,6 +1492,11 @@ impl Store {
                 .startup_reclaim_terminals
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = reclaim_tids;
+        }
+        for (col, ty) in [("doc_version", "INTEGER"), ("doc_core_id", "TEXT")] {
+            if !Self::table_has_column(&conn, "deleted_tabs", col)? {
+                conn.execute_batch(&format!("ALTER TABLE deleted_tabs ADD COLUMN {col} {ty};"))?;
+            }
         }
         Self::migrate_legacy_project_colors(&conn)?;
         Ok(())
@@ -2907,6 +2921,30 @@ impl Store {
         Ok(out)
     }
 
+    /// Forgets that `tab_id` was deleted if `doc`, the herdr-app document that lists it, is newer
+    /// than the one it was removed from: herdr-app opened the tab again. An older document is a
+    /// late read of the removed tab. A Core that lost its state has a new id and counts versions
+    /// from 0 again, so a document of another Core is never such a late read. Deletions without a
+    /// version always stay.
+    pub fn clear_reopened_tab_tombstone(
+        &self,
+        tab_id: &str,
+        doc: DocRevision<'_>,
+    ) -> Result<bool, StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        let cleared = conn
+            .prepare_cached(
+                "DELETE FROM deleted_tabs WHERE tab_id = ?1 AND doc_version IS NOT NULL
+                 AND (doc_version < ?2 OR doc_core_id IS NOT ?3)",
+            )?
+            .execute(params![tab_id, doc.version as i64, doc.core_id])?
+            > 0;
+        if cleared {
+            self.cache_write().invalidate_tables();
+        }
+        Ok(cleared)
+    }
+
     #[cfg(test)]
     pub fn prune_deleted_tabs(&self, still_present: &HashSet<String>) -> Result<usize, StoreError> {
         self.prune_deleted_tabs_with_grace(still_present, 0)
@@ -4010,6 +4048,7 @@ impl Store {
         &self,
         tab_id: &str,
         force_tombstone: bool,
+        removed_in_doc: Option<DocRevision<'_>>,
     ) -> Result<Option<(EventLogEntry, PublishTicket)>, StoreError> {
         let span = tracing::info_span!(
             "store.delete_session",
@@ -4026,9 +4065,15 @@ impl Store {
         let ts = now_ms();
         if affected > 0 || force_tombstone {
             let mut tstmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO deleted_tabs(tab_id, deleted_at) VALUES (?1, ?2)",
+                "INSERT OR REPLACE INTO deleted_tabs(tab_id, deleted_at, doc_version, doc_core_id)
+                 VALUES (?1, ?2, ?3, ?4)",
             )?;
-            tstmt.execute(params![tab_id, ts])?;
+            tstmt.execute(params![
+                tab_id,
+                ts,
+                removed_in_doc.map(|d| d.version as i64),
+                removed_in_doc.and_then(|d| d.core_id)
+            ])?;
         }
         if affected == 0 && !force_tombstone {
             tx.commit()?;
@@ -4051,7 +4096,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn delete_session(&self, tab_id: &str) -> Result<Option<EventLogEntry>, StoreError> {
-        self.delete_session_tx_and_log(tab_id, false)
+        self.delete_session_tx_and_log(tab_id, false, None)
             .map(|opt| opt.map(|(ev, _ticket)| ev))
     }
 
@@ -6018,6 +6063,57 @@ mod tests {
         );
         assert_eq!(snap.settings["unloadGraceSeconds"], json!(45));
         assert!(store.get_fleet_settings_map().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tombstone_doc_revision_is_added_to_existing_database() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.db");
+        let store = Store::open(&path).unwrap();
+        store.upsert_session(&mk_session("tb-old", "Old")).unwrap();
+        store.delete_session("tb-old").unwrap();
+        drop(store);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE deleted_tabs DROP COLUMN doc_version;
+                 ALTER TABLE deleted_tabs DROP COLUMN doc_core_id;",
+            )
+            .unwrap();
+
+        let store = Store::open(&path).unwrap();
+        let doc = |core_id: &'static str, version| DocRevision {
+            core_id: Some(core_id),
+            version,
+        };
+        // A deletion without a document version is not lifted by any document.
+        assert!(
+            !store
+                .clear_reopened_tab_tombstone("tb-old", doc("b", 99))
+                .unwrap()
+        );
+        for reopened_in in [doc("a", 8), doc("b", 1)] {
+            store
+                .upsert_session(&mk_session("tb-moved", "Moved"))
+                .unwrap();
+            store
+                .delete_session_tx_and_log("tb-moved", false, Some(doc("a", 7)))
+                .unwrap();
+            assert!(
+                !store
+                    .clear_reopened_tab_tombstone("tb-moved", doc("a", 7))
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .clear_reopened_tab_tombstone("tb-moved", reopened_in)
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            store.list_deleted_tabs().unwrap(),
+            BTreeSet::from(["tb-old".to_string()])
+        );
     }
 
     #[test]

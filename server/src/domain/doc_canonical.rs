@@ -75,6 +75,97 @@ pub fn collect_doc_leaves(node: &Value, out: &mut Vec<DocLeafInfo>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneRemoval {
+    NotFound,
+    /// Other panes remain in the tab.
+    Removed,
+    /// The tab shows nothing else, so the caller has to remove the tab itself.
+    LastPane,
+}
+
+/// Removes the pane that shows `terminal` from a tab and leaves its other panes in place.
+pub fn remove_terminal_from_tab(tab: &mut Value, terminal: &str) -> PaneRemoval {
+    let mut leaves = Vec::new();
+    let Some(root) = tab.get_mut("root") else {
+        return PaneRemoval::NotFound;
+    };
+    collect_doc_leaves(root, &mut leaves);
+    let is_removed = |l: &DocLeafInfo| l.terminal.as_deref() == Some(terminal);
+    if !leaves.iter().any(is_removed) {
+        return PaneRemoval::NotFound;
+    }
+    let Some(heir) = leaves.iter().find(|l| !is_removed(l)) else {
+        return PaneRemoval::LastPane;
+    };
+    remove_terminal_leaf(root, terminal);
+    for key in ["focused_pane", "focusedPane"] {
+        let was_focused = tab.get(key).and_then(|v| v.as_str()).is_some_and(|f| {
+            leaves
+                .iter()
+                .filter(|l| is_removed(l))
+                .any(|l| l.pane_id == f)
+        });
+        if was_focused {
+            tab[key] = json!(heir.pane_id);
+        }
+    }
+    PaneRemoval::Removed
+}
+
+/// Edits the tree like herdr-app does when it closes a pane: the neighbour takes over the freed
+/// weight, and a nested split left with one child gives its place and size to that child. The
+/// root split stays even with one child, which is how herdr-app stores a tab with one pane.
+fn remove_terminal_leaf(split: &mut Value, terminal: &str) {
+    let Some(children) = split.get_mut("children").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    let mut idx = 0;
+    while idx < children.len() {
+        let child = &mut children[idx];
+        let mut gone = child
+            .pointer("/content/terminal")
+            .or_else(|| child.get("terminal"))
+            .and_then(|v| v.as_str())
+            == Some(terminal);
+        if !gone && child.get("children").is_some() {
+            remove_terminal_leaf(child, terminal);
+            let size = child.get("size").cloned();
+            if let Some(nested) = child.get_mut("children").and_then(|v| v.as_array_mut()) {
+                gone = nested.is_empty();
+                if nested.len() == 1 {
+                    let mut only = nested.remove(0);
+                    if let Some(obj) = only.as_object_mut() {
+                        match size {
+                            Some(size) => obj.insert("size".into(), size),
+                            None => obj.remove("size"),
+                        };
+                    }
+                    *child = only;
+                }
+            }
+        }
+        if !gone {
+            idx += 1;
+            continue;
+        }
+        let freed = node_weight(&children.remove(idx));
+        if let Some(neighbour) = children.get_mut(idx.saturating_sub(1))
+            && let (Some(freed), Some(own)) = (freed, node_weight(neighbour))
+        {
+            neighbour["size"] = json!({ "weight": own + freed });
+        }
+    }
+}
+
+/// `None` for a node with a fixed pixel size.
+fn node_weight(node: &Value) -> Option<f64> {
+    match node.get("size") {
+        None | Some(Value::Null) => Some(1.0),
+        Some(size) => size.get("weight").and_then(|w| w.as_f64()),
+    }
+}
+
 #[cfg(test)]
 pub fn collect_raw_doc_terminals(val: &Value) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
@@ -1485,6 +1576,47 @@ pub fn rollback_detach_owned_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_terminal_from_tab_keeps_fixed_sizes_and_drops_emptied_splits() {
+        let block = |id: &str, term: &str, size: Value| json!({ "id": id, "type": "block", "size": size, "content": { "terminal": term } });
+        let weight = |w: f64| json!({ "weight": w });
+        let mut tab = json!({ "id": "tb", "root": { "id": "root", "type": "row", "children": [
+            block("a", "t-a", weight(1.0)),
+            { "id": "col", "type": "column", "size": weight(2.0), "children": [
+                block("x", "t-x", weight(1.0))
+            ] },
+            block("mod", "t-b", json!({ "px": 240 }))
+        ] } });
+
+        assert_eq!(
+            remove_terminal_from_tab(&mut tab, "t-none"),
+            PaneRemoval::NotFound
+        );
+        assert_eq!(
+            remove_terminal_from_tab(&mut tab, "t-x"),
+            PaneRemoval::Removed
+        );
+        assert_eq!(
+            tab["root"]["children"],
+            json!([
+                block("a", "t-a", weight(3.0)),
+                block("mod", "t-b", json!({ "px": 240 }))
+            ])
+        );
+        assert_eq!(
+            remove_terminal_from_tab(&mut tab, "t-a"),
+            PaneRemoval::Removed
+        );
+        assert_eq!(
+            tab["root"]["children"],
+            json!([block("mod", "t-b", json!({ "px": 240 }))])
+        );
+        assert_eq!(
+            remove_terminal_from_tab(&mut tab, "t-b"),
+            PaneRemoval::LastPane
+        );
+    }
 
     fn make_rich_root(pane_id: &str, term: &str) -> Value {
         json!({
