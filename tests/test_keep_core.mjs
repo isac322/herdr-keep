@@ -184,7 +184,7 @@ const mockModules = {
           else queue.push(line);
         };
         host._activeWsPush = push;
-        return {
+        const socket = {
           write: async (line) => {
             if (closed) throw new Error("ws closed");
             const msg = JSON.parse(String(line));
@@ -232,6 +232,8 @@ const mockModules = {
             while (waiters.length > 0) waiters.shift().reject(new Error("ws closed"));
           },
         };
+        host.dropWs = socket.close;
+        return socket;
       },
     },
   },
@@ -13395,4 +13397,95 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     else host.shared.set("keep.daemonPeers", savedPeers);
   }
   console.log("PASS Part AB: peers after a delta catch-up");
+}
+
+// ---------------------------------------------------------------------------
+// Part AC: the local Core comes back with another id; the daemon ends the connection
+// ---------------------------------------------------------------------------
+{
+  const saved = { ws: host.wsMockActive, rpc: host.rpcHandler, hello: host.helloOverride };
+  const CLOCK = 1_800_000_000_000;
+  const view = (id, title, epoch, overrides = {}) =>
+    mkSessionView({ id, spaceId: "sp1", title, revision: 5, liveEpoch: CLOCK + epoch, ...overrides });
+  const title = (id) => core.getState().sessions[id]?.title;
+  let coreId = "core-old";
+  let headSeq = 8;
+  let views = [view("tb-kept", "kept", 0), view("tb-gone", "gone", 0), view("tb-reused", "old thread", 0)];
+  let pins = 0;
+  const reads = [];
+  host.wsMockActive = true;
+  host.helloOverride = (msg) => ({
+    type: "welcome",
+    id: msg.id,
+    ok: true,
+    negotiated_schema: msg.client?.schema_version ?? 3,
+    server_schema_range: { min: 3, max: 3 },
+    server_version: "0.7.1",
+    local_core_id: coreId,
+    session: "default",
+  });
+  host.rpcHandler = async (method) => {
+    if (method === "session.pin") {
+      pins++;
+      return new Promise(() => {}); // The connection ends before the reply.
+    }
+    if (method === "sync.since") {
+      reads.push(method);
+      return { mode: "delta", core_id: coreId, head_seq: headSeq, events: [], machines: [], sessions: {} };
+    }
+    if (method !== "state.snapshot") return {};
+    reads.push(method);
+    const machine = {
+      core_id: coreId,
+      machine: null,
+      head_seq: headSeq,
+      projects: {},
+      settings: {},
+      sessions: Object.fromEntries(views.map((v) => [v.id, v])),
+      deleted_tabs: [],
+    };
+    return { local_core_id: coreId, machines: { [coreId]: machine }, peers: [] };
+  };
+  const event = (name, data, seq) =>
+    host.pushWsEvent({ type: "event", event: name, core_id: coreId, ...(seq ? { seq } : {}), data });
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    core.startDaemonSync();
+    await waitUntil(() => title("tb-gone") === "gone", { label: "state of the old Core" });
+    event("session.removed", { tab_id: "tb-reused" }, 9);
+    await waitUntil(() => !title("tb-reused"), { label: "deletion" });
+    core.pinThread("tb-kept", true);
+    await waitUntil(() => pins === 1, { label: "pin sent" });
+
+    coreId = "core-new";
+    headSeq = 12;
+    views = [
+      view("tb-kept", "kept, renamed", 10, { shelf: "pinned", revision: 6 }),
+      view("tb-reused", "new thread", 10),
+    ];
+    reads.length = 0;
+    await host.dropWs();
+    await waitUntil(() => title("tb-kept") === "kept, renamed", { label: "state after the new welcome" });
+    assert.deepEqual(reads, ["state.snapshot"], "a full read, no delta against the old Core");
+    assert.equal(title("tb-gone"), undefined, "a thread that the daemon no longer has is gone");
+    assert.equal(title("tb-reused"), "new thread", "a deletion under the old Core does not hide a new thread");
+    await waitUntil(() => (host.shared.get("keep.rpcOutbox") || []).length === 0, { label: "pin settled" });
+    assert.equal(pins, 1, "the pin whose reply was lost is not sent again");
+
+    event("session.upserted", { session: view("tb-kept", "changed later", 20, { shelf: "pinned", revision: 7 }) }, 13);
+    await waitUntil(() => title("tb-kept") === "changed later", { label: "events of the new Core" });
+
+    // The same id again: an ordinary reconnect stays a delta.
+    reads.length = 0;
+    headSeq = 13;
+    await host.dropWs();
+    await waitUntil(() => reads.length > 0, { label: "read after an ordinary reconnect" });
+    assert.equal(reads[0], "sync.since");
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = saved.ws;
+    host.rpcHandler = saved.rpc;
+    host.helloOverride = saved.hello;
+  }
+  console.log("PASS Part AC: another local Core id");
 }
