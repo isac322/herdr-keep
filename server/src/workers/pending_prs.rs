@@ -40,9 +40,9 @@ use tokio::time::Duration;
 pub const PUSH_LABEL_PREFIX: &str = "keep.push.";
 /// How long a pushed branch without a PR keeps blocking settle (and stays tracked) after its last push.
 pub const UNRESOLVED_GRACE_MS: i64 = 2 * 60 * 60 * 1000;
-/// Tolerated clock skew between the local push time and GitHub's PR `createdAt` / `closedAt`.
+/// Tolerated clock skew between the local push time and GitHub's PR `createdAt`.
 const GITHUB_SKEW_MS: i64 = 10 * 60 * 1000;
-const PR_JSON_FIELDS: &str = "number,state,headRefOid,url,createdAt,closedAt,isCrossRepository,title,isDraft,additions,deletions";
+const PR_GRAPHQL_FIELDS: &str = "number state headRefOid url createdAt isCrossRepository title isDraft additions deletions commits(last:100){nodes{commit{oid}}}";
 const ZERO_SHA_CHARS: &[char] = &['0'];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -238,11 +238,9 @@ pub struct PrCandidate {
     pub head_oid: String,
     pub url: String,
     pub created_at_ms: Option<i64>,
-    /// When it was merged or closed.
-    pub closed_at_ms: Option<i64>,
     /// The head branch lives in another repository (a fork).
     pub cross_repository: bool,
-    /// The PR's commits, only fetched by `gh pr view`.
+    /// The PR's latest commits.
     pub commits: Vec<String>,
     pub title: String,
     pub is_draft: bool,
@@ -261,11 +259,6 @@ impl PrCandidate {
 
 fn parse_gh_pr(p: &Value) -> Option<PrCandidate> {
     let text = |key: &str| p.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-    let time = |key: &str| {
-        p.get(key)
-            .and_then(Value::as_str)
-            .and_then(parse_iso_timestamp_ms)
-    };
     let count = |key: &str| p.get(key).and_then(Value::as_i64).unwrap_or(0);
     let flag = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
     Some(PrCandidate {
@@ -273,15 +266,17 @@ fn parse_gh_pr(p: &Value) -> Option<PrCandidate> {
         state: p.get("state")?.as_str()?.to_string(),
         head_oid: text("headRefOid"),
         url: text("url"),
-        created_at_ms: time("createdAt"),
-        closed_at_ms: time("closedAt"),
+        created_at_ms: p
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_timestamp_ms),
         cross_repository: flag("isCrossRepository"),
         commits: p
-            .get("commits")
+            .pointer("/commits/nodes")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|c| c.get("oid")?.as_str().map(str::to_string))
+            .filter_map(|c| c.pointer("/commit/oid")?.as_str().map(str::to_string))
             .collect(),
         title: text("title"),
         is_draft: flag("isDraft"),
@@ -290,9 +285,27 @@ fn parse_gh_pr(p: &Value) -> Option<PrCandidate> {
     })
 }
 
-pub fn parse_gh_pr_list(raw: &[u8]) -> Option<Vec<PrCandidate>> {
+/// Reads the reply to [`branch_query`]. A PR asked for by number that no longer exists is left out; any other
+/// error makes the lookup fail, since a partial reply could hide an open PR.
+fn parse_branch_prs(raw: &[u8]) -> Option<Vec<PrCandidate>> {
     let v: Value = serde_json::from_slice(raw).ok()?;
-    Some(v.as_array()?.iter().filter_map(parse_gh_pr).collect())
+    let errors = v.get("errors").and_then(Value::as_array);
+    if errors.is_some_and(|errors| errors.iter().any(|e| e["type"] != "NOT_FOUND")) {
+        return None;
+    }
+    let repository = v.pointer("/data/repository")?.as_object()?;
+    let listed = repository.get("pullRequests")?.get("nodes")?.as_array()?;
+    let mut out: Vec<PrCandidate> = Vec::new();
+    let by_number = repository
+        .iter()
+        .filter(|(key, _)| *key != "pullRequests")
+        .map(|(_, pr)| pr);
+    for pr in listed.iter().chain(by_number).filter_map(parse_gh_pr) {
+        if !out.iter().any(|c| c.number == pr.number) {
+            out.push(pr);
+        }
+    }
+    Some(out)
 }
 
 /// The PRs of one pushed branch among `cands`, and whether they account for its waiting commit.
@@ -339,37 +352,39 @@ pub fn match_prs<'a>(cands: &'a [PrCandidate], row: &PendingPrRow) -> BranchMatc
     BranchMatch { prs, covered }
 }
 
-/// PRs to read one by one after the branch list: unfinished tracked ones that fell out of the (newest-first,
-/// truncated) list, and, while a pushed commit is not any listed head, those whose commits may hold it: open, or
-/// finished after that push.
-fn prs_to_view(rows: &[&PendingPrRow], cands: &[PrCandidate]) -> BTreeSet<i64> {
-    let mut out = BTreeSet::new();
-    for row in rows {
-        out.extend(
-            row.prs
-                .iter()
-                .filter(|p| p.state != "MERGED" && !cands.iter().any(|c| c.number == p.number))
-                .map(|p| p.number),
-        );
-        if !row.is_waiting() || cands.iter().any(|c| c.head_oid == row.waiting_sha) {
-            continue;
-        }
-        out.extend(
-            cands
-                .iter()
-                .filter(|c| {
-                    !c.cross_repository
-                        && (c.state == "OPEN"
-                            || c.closed_at_ms
-                                .is_some_and(|t| t + GITHUB_SKEW_MS >= row.last_pushed_at))
-                })
-                .map(|c| c.number),
-        );
-    }
-    out
+/// One query for the branch's newest PRs and, by number, the unfinished tracked ones that may have fallen out of
+/// that list, each with its commits. It costs one rate-limit point however many PRs it returns; `gh pr list
+/// --json commits` costs about twenty, because it also asks for every commit's authors.
+fn branch_query(rows: &[&PendingPrRow]) -> String {
+    let numbers: BTreeSet<i64> = rows
+        .iter()
+        .flat_map(|r| &r.prs)
+        .filter(|p| p.state != "MERGED")
+        .map(|p| p.number)
+        .collect();
+    let by_number: String = numbers
+        .iter()
+        .map(|n| format!(" pr{n}:pullRequest(number:{n}){{{PR_GRAPHQL_FIELDS}}}"))
+        .collect();
+    format!(
+        "query($owner:String!,$name:String!,$head:String!){{repository(owner:$owner,name:$name){{\
+         pullRequests(headRefName:$head,first:20,orderBy:{{field:CREATED_AT,direction:DESC}})\
+         {{nodes{{{PR_GRAPHQL_FIELDS}}}}}{by_number}}}}}"
+    )
 }
 
-async fn gh_json(args: &[&str]) -> Option<Vec<u8>> {
+/// The host `gh api` needs for a remote's host. `gh --repo` maps `ssh.github.com` (SSH over port 443) and the like
+/// itself, `gh api --hostname` does not.
+fn api_host(host: &str) -> &str {
+    if host.ends_with(".github.com") {
+        "github.com"
+    } else {
+        host
+    }
+}
+
+/// Runs `gh` and returns its output. `gh api` also prints the reply, and fails, when it holds GraphQL errors.
+async fn run_gh(args: Vec<String>) -> Option<Vec<u8>> {
     let mut cmd = tokio::process::Command::new("gh");
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     crate::platform::hide_window_async(&mut cmd);
@@ -377,44 +392,30 @@ async fn gh_json(args: &[&str]) -> Option<Vec<u8>> {
         .await
         .ok()?
         .ok()?;
-    out.status.success().then_some(out.stdout)
+    Some(out.stdout)
 }
 
-/// The branch's PRs, with the ones [`prs_to_view`] asks for read individually. `None` if the list fails.
+/// The PRs that matter for one pushed branch, read with a single `gh` call. `None` if it fails.
 async fn lookup_branch(
+    gh: impl AsyncFn(Vec<String>) -> Option<Vec<u8>>,
     repo: &str,
     branch: &str,
     rows: &[&PendingPrRow],
 ) -> Option<Vec<PrCandidate>> {
-    let raw = gh_json(&[
-        "pr",
-        "list",
-        "--repo",
-        repo,
-        "--head",
-        branch,
-        "--state",
-        "all",
-        "--limit",
-        "20",
-        "--json",
-        PR_JSON_FIELDS,
-    ])
-    .await?;
-    let mut cands = parse_gh_pr_list(&raw)?;
-    let fields = format!("{PR_JSON_FIELDS},commits");
-    for number in prs_to_view(rows, &cands) {
-        let number = number.to_string();
-        let Some(pr) = gh_json(&["pr", "view", &number, "--repo", repo, "--json", &fields])
-            .await
-            .and_then(|raw| parse_gh_pr(&serde_json::from_slice(&raw).ok()?))
-        else {
-            continue;
-        };
-        cands.retain(|c| c.number != pr.number);
-        cands.push(pr);
+    let mut parts = repo.splitn(3, '/');
+    let (host, owner, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let mut args: Vec<String> = ["api", "graphql", "--hostname", api_host(host)]
+        .map(str::to_string)
+        .into();
+    for field in [
+        format!("query={}", branch_query(rows)),
+        format!("owner={owner}"),
+        format!("name={name}"),
+        format!("head={branch}"),
+    ] {
+        args.extend(["-f".to_string(), field]);
     }
-    Some(cands)
+    parse_branch_prs(&gh(args).await?)
 }
 
 /// `gh` lookups running at once; one per distinct (repo, branch), however many threads track it.
@@ -546,7 +547,7 @@ pub async fn refresh_pending_prs_throttled(
                 .copied()
                 .filter(|r| r.repo == repo && r.branch == branch)
                 .collect();
-            let cands = lookup_branch(&repo, &branch, &tracked).await;
+            let cands = lookup_branch(run_gh, &repo, &branch, &tracked).await;
             ((repo, branch), cands)
         })
         .buffer_unordered(PR_LOOKUP_CONCURRENCY);
@@ -936,6 +937,7 @@ pub fn omp_git_hook_args(app_home: &std::path::Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn row(tab: &str, shas: &[&str], first: i64) -> PendingPrRow {
         PendingPrRow {
@@ -971,7 +973,6 @@ mod tests {
             head_oid: head.into(),
             url: format!("https://github.com/o/r/pull/{number}"),
             created_at_ms: Some(created),
-            closed_at_ms: (state != "OPEN").then_some(created),
             ..Default::default()
         }
     }
@@ -1181,11 +1182,6 @@ mod tests {
         push(&store, "s1", now);
         // Opened, updated from the base and merged between two polls: only its commits show the push.
         let mut advanced = cand(1, "MERGED", "update-branch", now + 1);
-        let rows = store.list_pending_prs().unwrap();
-        assert_eq!(
-            prs_to_view(&[&rows[0]], std::slice::from_ref(&advanced)),
-            BTreeSet::from([1])
-        );
         advanced.commits = vec!["s1".into(), "update-branch".into()];
         poll(&store, &[advanced]).await;
         assert_eq!(summary(&store, now + 2), (true, false));
@@ -1250,33 +1246,87 @@ mod tests {
         assert_eq!(store.head_seq().unwrap(), seq, "nothing left to write");
     }
 
-    #[test]
-    fn unfinished_prs_missing_from_the_list_are_read_by_number() {
-        let mut tracked = row("t", &["s1"], 0);
-        tracked.waiting_sha.clear();
-        tracked.prs = vec![pr(7, "OPEN"), pr(8, "CLOSED"), pr(9, "MERGED")];
-        assert_eq!(
-            prs_to_view(&[&tracked], &[cand(20, "OPEN", "x", 0)]),
-            BTreeSet::from([7, 8])
-        );
-        assert_eq!(
-            prs_to_view(
-                &[&tracked],
-                &[cand(7, "OPEN", "s1", 0), cand(8, "CLOSED", "s1", 0)]
-            ),
-            BTreeSet::new()
-        );
+    fn reply_pr(number: i64, state: &str, commits: &[&str]) -> Value {
+        let nodes: Vec<Value> = commits
+            .iter()
+            .map(|oid| json!({ "commit": { "oid": oid } }))
+            .collect();
+        json!({
+            "number": number, "state": state, "headRefOid": commits.last(), "url": format!("u{number}"),
+            "createdAt": "2026-12-01T14:09:48Z", "isCrossRepository": false, "title": "T", "isDraft": true,
+            "additions": 88, "deletions": 8, "commits": { "nodes": nodes },
+        })
+    }
+
+    #[tokio::test]
+    async fn a_second_base_opened_after_someone_else_advanced_the_head_is_tracked() {
+        let store = thread_store();
+        let now = 50_000_000;
+        push(&store, "s1", now);
+        poll(&store, &[cand(1, "OPEN", "s1", now)]).await;
+
+        // Nothing waits any more. Someone else advances the branch, then #20 opens against another base, next to
+        // finished PRs from earlier uses of the branch name.
+        let calls = std::cell::Cell::new(0);
+        let lookup = async |first_state: &str| {
+            let mut nodes = vec![
+                reply_pr(20, "OPEN", &["s1", "theirs"]),
+                reply_pr(1, first_state, &["s1", "theirs"]),
+            ];
+            nodes.extend((2..18).map(|n| reply_pr(n, "MERGED", &["old"])));
+            let reply = json!({ "data": { "repository": { "pullRequests": { "nodes": nodes } } } });
+            let gh = async |_: Vec<String>| {
+                calls.set(calls.get() + 1);
+                Some(reply.to_string().into_bytes())
+            };
+            let rows = store.list_pending_prs().unwrap();
+            let refs: Vec<&PendingPrRow> = rows.iter().collect();
+            lookup_branch(gh, "github.com/o/r", "feat", &refs)
+                .await
+                .unwrap()
+        };
+        for polls in 1..=3 {
+            poll(&store, &lookup("OPEN").await).await;
+            assert_eq!(listed(&store), [shown(1, "OPEN"), shown(20, "OPEN")]);
+            assert_eq!(calls.get(), polls, "one call per poll, not one per PR");
+        }
+        poll(&store, &lookup("MERGED").await).await;
+        assert_eq!(summary(&store, now + 1), (false, true));
     }
 
     #[test]
-    fn gh_pr_list_json_parses() {
-        let raw = br#"[{"number":1383,"state":"MERGED","headRefOid":"12ca","url":"u","createdAt":"2026-12-01T14:09:48Z","closedAt":"2026-12-02T14:09:48Z","isCrossRepository":true,"commits":[{"oid":"ab"}],"title":"T","isDraft":true,"additions":88,"deletions":8}]"#;
-        let got = parse_gh_pr_list(raw).unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].number, 1383);
-        assert!(got[0].created_at_ms.is_some() && got[0].closed_at_ms.is_some());
-        assert!(got[0].cross_repository);
-        assert_eq!(got[0].commits, ["ab"]);
+    fn unfinished_tracked_prs_are_also_read_by_number() {
+        let mut tracked = row("t", &["s1"], 0);
+        tracked.prs = vec![pr(7, "OPEN"), pr(8, "CLOSED"), pr(9, "MERGED")];
+        let query = branch_query(&[&tracked, &tracked]);
+        assert_eq!(query.matches("pullRequest(number:").count(), 2);
+        assert!(query.contains("pr7:pullRequest(number:7)"));
+        assert!(query.contains("pr8:pullRequest(number:8)"));
+    }
+
+    #[test]
+    fn branch_reply_merges_the_list_with_prs_read_by_number() {
+        let reply = |errors: Value| {
+            json!({
+                "data": { "repository": {
+                    "pullRequests": { "nodes": [reply_pr(20, "OPEN", &["a", "b"])] },
+                    "pr7": reply_pr(7, "MERGED", &["c"]),
+                    "pr8": null,
+                    "pr20": reply_pr(20, "OPEN", &["a", "b"]),
+                } },
+                "errors": errors,
+            })
+            .to_string()
+        };
+        let missing = json!({ "type": "NOT_FOUND" });
+        let got = parse_branch_prs(reply(json!([missing])).as_bytes()).unwrap();
+        assert_eq!(
+            got.iter().map(|c| c.number).collect::<Vec<_>>(),
+            [20, 7],
+            "each PR once, without the one that is gone"
+        );
+        assert!(got[0].created_at_ms.is_some());
+        assert_eq!((got[0].head_oid.as_str(), got[0].commits.len()), ("b", 2));
         assert_eq!(
             (
                 got[0].title.as_str(),
@@ -1286,7 +1336,18 @@ mod tests {
             ),
             ("T", true, 88, 8)
         );
-        assert!(parse_gh_pr_list(b"not json").is_none());
+        // Anything else that went wrong may have hidden a PR.
+        let partial = reply(json!([missing, { "type": "RESOURCE_LIMITS_EXCEEDED" }]));
+        assert!(parse_branch_prs(partial.as_bytes()).is_none());
+        assert!(parse_branch_prs(br#"{"data":{"repository":null}}"#).is_none());
+        assert!(parse_branch_prs(b"not json").is_none());
+    }
+
+    #[test]
+    fn ssh_over_https_host_maps_to_the_api_host() {
+        assert_eq!(api_host("ssh.github.com"), "github.com");
+        assert_eq!(api_host("github.com"), "github.com");
+        assert_eq!(api_host("ghe.corp"), "ghe.corp");
     }
 
     #[test]
