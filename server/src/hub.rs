@@ -28,7 +28,8 @@ use crate::protocol::{
     EventBus, RpcResult, WireCodec, codec_for, negotiate_peer, server_schema_range,
 };
 use crate::store::{
-    CachedSyncOutcome, MutationPolicy, SessionEventLogPayload, Store, StoreMutationError, now_ms,
+    CachedSyncOutcome, CachedTables, MutationPolicy, SessionEventLogPayload, Store,
+    StoreMutationError, now_ms,
 };
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use crate::workers::favicon::{FAVICON_RECHECK_MS, refresh_favicons_blocking};
@@ -153,6 +154,12 @@ struct AllSnapshotsResp<'a> {
 struct SingleSnapshotResp<'a> {
     local_core_id: &'a str,
     snapshot: LocalSnapshotBorrowed<'a>,
+}
+
+struct LiveRead {
+    core: Arc<CoreSnapshot>,
+    tables: Arc<CachedTables>,
+    sessions: BTreeMap<String, SessionView>,
 }
 
 #[derive(Serialize)]
@@ -1196,25 +1203,12 @@ impl Hub {
                         remotes = tracing::field::Empty
                     );
                     async move {
-                        let cs = self.core_client.snapshot().await;
                         let cleanup = self.last_cleanup.read().await.clone();
-                        let tables = self
-                            .store
-                            .cached_tables_for_snapshot()
-                            .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-
-                        let local_sessions = {
-                            let now = now_ms();
-                            let mut f = self.live_forest.write().await;
-                            f.rebuild(
-                                &cs,
-                                &tables.sessions,
-                                &tables.projects,
-                                &tables.git_cache,
-                                now,
-                            );
-                            f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), now)
-                        };
+                        let LiveRead {
+                            core: cs,
+                            tables,
+                            sessions: local_sessions,
+                        } = self.read_live().await?;
 
                         let mut total_sessions = local_sessions.len() as i64;
                         let mut total_projects = tables.projects.len() as i64;
@@ -1328,8 +1322,9 @@ impl Hub {
                             head_seq,
                             mut events,
                         } => {
-                            let cs = self.core_client.snapshot().await;
-                            let sessions = self.refresh_live_sessions().await;
+                            let LiveRead {
+                                core: cs, sessions, ..
+                            } = self.read_live().await?;
                             let now = now_ms();
                             for ev in &mut events {
                                 if ev.kind == "upsert_session" {
@@ -1363,21 +1358,13 @@ impl Hub {
                                 },
                             ))
                         }
-                        CachedSyncOutcome::FullSnapshotRequired { tables } => {
-                            let cs = self.core_client.snapshot().await;
+                        CachedSyncOutcome::FullSnapshotRequired { .. } => {
                             let cleanup = self.last_cleanup.read().await.clone();
-                            let local_sessions = {
-                                let now = now_ms();
-                                let mut f = self.live_forest.write().await;
-                                f.rebuild(
-                                    &cs,
-                                    &tables.sessions,
-                                    &tables.projects,
-                                    &tables.git_cache,
-                                    now,
-                                );
-                                f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), now)
-                            };
+                            let LiveRead {
+                                core: cs,
+                                tables,
+                                sessions: local_sessions,
+                            } = self.read_live().await?;
                             let active_handoffs = self
                                 .store
                                 .list_active_handoff_transfers()
@@ -3747,21 +3734,37 @@ impl Hub {
         }
     }
 
-    async fn refresh_live_sessions(&self) -> BTreeMap<String, SessionView> {
-        let cs = self.core_client.snapshot().await;
+    /// Projects every session from the current Core state and tables. Readers drop live events
+    /// whose `live_epoch` is below the one this read gives its views, so both inputs are taken
+    /// under the forest lock: nothing projected before this read can be newer than it.
+    async fn read_live(&self) -> Result<LiveRead, RpcErr> {
+        let mut forest = self.live_forest.write().await;
+        let core = self.core_client.snapshot().await;
+        let tables = self
+            .store
+            .cached_tables_for_snapshot()
+            .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
         let now = now_ms();
-        if let Ok(tables) = self.store.cached_tables_for_snapshot() {
-            let mut f = self.live_forest.write().await;
-            f.rebuild(
-                &cs,
-                &tables.sessions,
-                &tables.projects,
-                &tables.git_cache,
-                now,
-            );
-            return f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), now);
-        }
-        BTreeMap::new()
+        forest.rebuild(
+            &core,
+            &tables.sessions,
+            &tables.projects,
+            &tables.git_cache,
+            now,
+        );
+        let sessions = forest.build_all_views(&tables.sessions, Some(&tables.tracked_prs), now);
+        Ok(LiveRead {
+            core,
+            tables,
+            sessions,
+        })
+    }
+
+    async fn refresh_live_sessions(&self) -> BTreeMap<String, SessionView> {
+        self.read_live()
+            .await
+            .map(|read| read.sessions)
+            .unwrap_or_default()
     }
 
     fn transition_ctx_and_settings(&self) -> (TransitionCtx, Map<String, Value>) {
@@ -4412,15 +4415,6 @@ async fn emit_remote_session_upserted(
             && entry.generation <= generation
         {
             if let Some(snap_arc) = entry.snapshot.as_mut() {
-                // A live view held back during a sync can predate the revision that sync read.
-                if seq.is_none()
-                    && snap_arc
-                        .sessions
-                        .get(&view.id)
-                        .is_some_and(|known| known.revision > view.revision)
-                {
-                    return;
-                }
                 let snap = Arc::make_mut(snap_arc);
                 if let Some(s) = seq
                     && s > snap.head_seq
@@ -4441,6 +4435,43 @@ async fn emit_remote_session_upserted(
         seq,
         session: Box::new(view),
     });
+}
+
+/// Applies a `session.upserted` event of a synced connection. The peer can have built its view
+/// before the state that is cached (a sync answer and the events around it are not ordered), and
+/// `(revision, live_epoch)` tells. The cache must come from this connection's sync: a restarted
+/// peer counts epochs from zero, but a restart also ends the connection.
+async fn emit_remote_live_view(
+    hub: &Hub,
+    generation: u64,
+    core_id: &str,
+    local_alias: &str,
+    seq: Option<i64>,
+    mut view: SessionView,
+) {
+    if let Some(snap) = hub
+        .peers_state
+        .read()
+        .await
+        .get(core_id)
+        .and_then(|entry| entry.snapshot.as_ref())
+    {
+        match snap.sessions.get(&view.id) {
+            Some(known)
+                if (known.revision, known.live_epoch) > (view.revision, view.live_epoch) =>
+            {
+                if seq.is_none() {
+                    return;
+                }
+                // Subscribers still need the seq, so it carries the newer view.
+                view = known.clone();
+            }
+            // Creating a session has a seq: a live view cannot bring a deleted one back.
+            None if seq.is_none() && snap.deleted_tabs.contains(&view.id) => return,
+            _ => {}
+        }
+    }
+    emit_remote_session_upserted(hub, generation, core_id, local_alias, seq, view).await;
 }
 
 /// Replaces the peer's cached sessions with the ones a delta read returned, and publishes each
@@ -5453,15 +5484,15 @@ async fn run_ssh_peer_loop(
                 view: Box<SessionView>,
             },
             SessionRemoved {
-                seq: Option<i64>,
+                seq: i64,
                 tab_id: String,
             },
         }
         impl BufferedPeerEvent {
             fn seq(&self) -> Option<i64> {
                 match self {
-                    Self::Patch { seq, .. } => Some(*seq),
-                    Self::SessionUpserted { seq, .. } | Self::SessionRemoved { seq, .. } => *seq,
+                    Self::Patch { seq, .. } | Self::SessionRemoved { seq, .. } => Some(*seq),
+                    Self::SessionUpserted { seq, .. } => *seq,
                 }
             }
         }
@@ -5622,7 +5653,7 @@ async fn run_ssh_peer_loop(
                                             .await;
                                         }
                                         BufferedPeerEvent::SessionUpserted { seq, view } => {
-                                            emit_remote_session_upserted(
+                                            emit_remote_live_view(
                                                 &hub,
                                                 generation,
                                                 &core_id,
@@ -5638,7 +5669,7 @@ async fn run_ssh_peer_loop(
                                                 generation,
                                                 &core_id,
                                                 &local_alias,
-                                                seq,
+                                                Some(seq),
                                                 tab_id,
                                             )
                                             .await;
@@ -5807,10 +5838,10 @@ async fn run_ssh_peer_loop(
                                             }
                                         } else {
                                             last_seq = seq;
-                                            emit_remote_session_upserted(&hub, generation, &core_id, &local_alias, Some(seq), view).await;
+                                            emit_remote_live_view(&hub, generation, &core_id, &local_alias, Some(seq), view).await;
                                         }
                                     } else {
-                                        emit_remote_session_upserted(&hub, generation, &core_id, &local_alias, None, view).await;
+                                        emit_remote_live_view(&hub, generation, &core_id, &local_alias, None, view).await;
                                     }
                                 }
                         } else if ev_name == "session.removed" {
@@ -5824,20 +5855,22 @@ async fn run_ssh_peer_loop(
                                     .get("seq")
                                     .and_then(|x| x.as_i64())
                                     .or_else(|| v.pointer("/data/seq").and_then(|x| x.as_i64()));
-                                if !synced_initial {
-                                    if buffered_events.len() >= MAX_BUFFERED_PATCHES {
-                                        tracing::warn!(peer = %core_id, "buffered_events limit reached during sync; resetting");
-                                        history.note_cursor(last_seq);
-                                        last_seq = 0;
-                                        break;
-                                    }
-                                    buffered_events.push(BufferedPeerEvent::SessionRemoved { seq: seq_opt, tab_id });
-                                } else if let Some(seq) = seq_opt {
-                                    if seq <= last_seq {
+                                // Every deletion has a seq. The peer repeats it without one later,
+                                // when the tab id can already be in use again.
+                                if let Some(seq) = seq_opt {
+                                    if !synced_initial {
+                                        if buffered_events.len() >= MAX_BUFFERED_PATCHES {
+                                            tracing::warn!(peer = %core_id, "buffered_events limit reached during sync; resetting");
+                                            history.note_cursor(last_seq);
+                                            last_seq = 0;
+                                            break;
+                                        }
+                                        buffered_events.push(BufferedPeerEvent::SessionRemoved { seq, tab_id });
+                                    } else if seq <= last_seq {
                                         continue;
                                     } else if seq > last_seq + 1 {
                                         tracing::debug!(peer = %core_id, expected = last_seq + 1, got = seq, "peer seq gap on session.removed; requesting sync.since catch-up");
-                                        buffered_events.push(BufferedPeerEvent::SessionRemoved { seq: seq_opt, tab_id });
+                                        buffered_events.push(BufferedPeerEvent::SessionRemoved { seq, tab_id });
                                         synced_initial = false;
                                         sync_req_seq = sync_req_seq.wrapping_add(1);
                                         active_sync_req_id = format!("sync-init-{}", sync_req_seq);
@@ -5859,8 +5892,6 @@ async fn run_ssh_peer_loop(
                                         last_seq = seq;
                                         emit_remote_session_removed(&hub, generation, &core_id, &local_alias, Some(seq), tab_id).await;
                                     }
-                                } else {
-                                    emit_remote_session_removed(&hub, generation, &core_id, &local_alias, None, tab_id).await;
                                 }
                             }
                         } else if ev_name == "doc.synced" {
@@ -9197,17 +9228,179 @@ cat "reply-$n"
     }
 
     #[cfg(unix)]
+    fn peer_upserted(seq: Option<i64>, session: SessionView) -> Value {
+        json!({
+            "type": "event",
+            "event": "session.upserted",
+            "core_id": "peer-1",
+            "seq": seq,
+            "data": { "session": session },
+        })
+    }
+
+    #[cfg(unix)]
+    fn peer_removed(seq: Option<i64>, tab_id: &str) -> Value {
+        json!({
+            "type": "event",
+            "event": "session.removed",
+            "core_id": "peer-1",
+            "seq": seq,
+            "data": { "tab_id": tab_id },
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_events_older_than_the_peer_sync_answer_are_ignored() {
+        let view = |id, live_epoch, status| SessionView {
+            live_epoch,
+            ..peer_session(id, 2, status)
+        };
+        let (hub, published) = run_scripted_peer(&[
+            vec![peer_full_read(
+                5,
+                &[
+                    view("tb-again", 1, "idle"),
+                    view("tb-child", 1, "idle"),
+                    view("tb-gone", 1, "idle"),
+                    view("tb-seq", 1, "idle"),
+                ],
+            )],
+            vec![
+                peer_upserted(None, view("tb-child", 9, "working")),
+                peer_upserted(None, view("tb-gone", 9, "working")),
+                // Committed after the head the answer names, but its session is in the answer.
+                peer_upserted(Some(7), view("tb-seq", 9, "working")),
+                // Removed and created again before the answer.
+                peer_removed(None, "tb-again"),
+                peer_upserted(None, view("tb-again", 11, "working")),
+                peer_delta(
+                    6,
+                    json!([{
+                        "seq": 6,
+                        "kind": "remove_session",
+                        "entity_id": "tb-gone",
+                        "payload": { "id": "tb-gone" },
+                        "created_at": 0,
+                    }]),
+                    &[
+                        view("tb-again", 10, "idle"),
+                        view("tb-child", 10, "pending_approval"),
+                        view("tb-seq", 10, "pending_approval"),
+                    ],
+                ),
+                // The peer can also write its answer before events that precede it.
+                peer_upserted(None, view("tb-child", 9, "working")),
+                peer_upserted(None, view("tb-gone", 9, "working")),
+                peer_removed(None, "tb-again"),
+                peer_upserted(None, view("tb-child", 12, "done")),
+            ],
+            vec![peer_delta(
+                7,
+                json!([]),
+                &[
+                    view("tb-again", 13, "working"),
+                    view("tb-child", 13, "done"),
+                    view("tb-seq", 13, "pending_approval"),
+                ],
+            )],
+        ])
+        .await;
+
+        assert_eq!(
+            peer_session_events(&published[1]),
+            [
+                (Some(6), "tb-gone", None),
+                (None, "tb-child", Some("pending_approval")),
+                (None, "tb-seq", Some("pending_approval")),
+                (Some(7), "tb-seq", Some("pending_approval")),
+                (None, "tb-again", Some("working")),
+            ]
+        );
+        assert_eq!(
+            peer_session_events(&published[2]),
+            [(None, "tb-child", Some("done"))]
+        );
+        let peers = hub.peers_state.read().await;
+        let snap = peers["peer-1"].snapshot.as_ref().unwrap();
+        assert_eq!(
+            snap.sessions.keys().collect::<Vec<_>>(),
+            ["tb-again", "tb-child", "tb-seq"]
+        );
+    }
+
+    #[tokio::test]
+    async fn state_reads_use_the_core_state_of_their_live_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({ "spaces": [{
+                "id": "sp1",
+                "name": "repo",
+                "tabs": [{
+                    "id": "tb1",
+                    "name": "Parent",
+                    "root": { "id": "p1", "type": "block", "content": { "terminal": "t-lead" } }
+                }]
+            }] }),
+            vec![
+                json!({ "address": "t-lead", "status": "idle", "state": "live" }),
+                json!({ "address": "t-child", "parent": "t-lead", "status": "working", "state": "live" }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let working = core_client.snapshot().await;
+        let mut waiting = (*working).clone();
+        waiting.terminals.get_mut("t-child").unwrap().status = "pending_approval".into();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_session(&SessionAggregate::new_default("tb1", 1000))
+            .unwrap();
+        let head = store.head_seq().unwrap();
+        let hub = make_test_hub(
+            store,
+            Arc::clone(&core_client),
+            EventBus::new(16),
+            tmp.path(),
+        );
+        let since = |after_seq| DomainRequest::SyncSince {
+            target: TargetSpec::default(),
+            after_seq,
+        };
+        for (request, sessions) in [
+            (peer_snapshot_request(), "/machines/core-local/sessions"),
+            (since(head), "/sessions"),
+            (since(head + 1), "/snapshot/sessions"),
+        ] {
+            core_client.set_snapshot_for_test((*working).clone()).await;
+            let forest = hub.live_forest.write().await;
+            let reader = Arc::clone(&hub);
+            let read = tokio::spawn(async move {
+                let codec = codec_for(3).unwrap();
+                match reader.execute_local(codec.as_ref(), request).await {
+                    Ok(RpcResult::Raw(raw)) => serde_json::from_str::<Value>(raw.get()).unwrap(),
+                    Ok(RpcResult::Json(value)) => value,
+                    Err(err) => panic!("{}", err.message),
+                }
+            });
+            // Let the read run until it waits for the forest.
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            core_client.set_snapshot_for_test(waiting.clone()).await;
+            drop(forest);
+            let result = read.await.unwrap();
+            assert_eq!(
+                result.pointer(&format!("{sessions}/tb1/children/highestStatus")),
+                Some(&json!("pending_approval")),
+                "{result}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn live_views_that_arrive_during_a_peer_sync_are_applied_after_it() {
-        let upserted = |seq: Option<i64>, session: SessionView| {
-            json!({
-                "type": "event",
-                "event": "session.upserted",
-                "core_id": "peer-1",
-                "seq": seq,
-                "data": { "session": session },
-            })
-        };
         let (hub, published) = run_scripted_peer(&[
             vec![peer_full_read(
                 5,
@@ -9219,15 +9412,10 @@ cat "reply-$n"
             )],
             vec![
                 // Older than the revision 2 that the sync answer below holds.
-                upserted(None, peer_session("tb-other", 1, "working")),
-                upserted(Some(7), peer_session("tb-child", 3, "working")),
-                upserted(None, peer_session("tb-child", 3, "pending_approval")),
-                json!({
-                    "type": "event",
-                    "event": "session.removed",
-                    "core_id": "peer-1",
-                    "data": { "tab_id": "tb-gone" },
-                }),
+                peer_upserted(None, peer_session("tb-other", 1, "working")),
+                peer_upserted(Some(7), peer_session("tb-child", 3, "working")),
+                peer_upserted(None, peer_session("tb-child", 3, "pending_approval")),
+                peer_removed(Some(8), "tb-gone"),
                 peer_delta(
                     6,
                     json!([{
@@ -9254,12 +9442,12 @@ cat "reply-$n"
                 (None, "tb-child", Some("idle")),
                 (Some(7), "tb-child", Some("working")),
                 (None, "tb-child", Some("pending_approval")),
-                (None, "tb-gone", None),
+                (Some(8), "tb-gone", None),
             ]
         );
         let peers = hub.peers_state.read().await;
         let snap = peers["peer-1"].snapshot.as_ref().unwrap();
-        assert_eq!(snap.head_seq, 7);
+        assert_eq!(snap.head_seq, 8);
         assert_eq!(
             snap.sessions["tb-child"].children.highest_status,
             "pending_approval"
