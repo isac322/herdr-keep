@@ -474,9 +474,13 @@ fn apply_keep_event(s: &mut Inner, mut v: Value, replayed: bool) -> bool {
             if older {
                 return false;
             }
-            // Removed since, or an order that the views do not tell: only the daemon knows which is newer.
-            if replayed && order.is_none_or(cmp::Ordering::is_eq) {
-                return known.is_none_or(|k| **k != session);
+            // Creating a session always has a number, so this one is most likely deleted.
+            let Some(known) = known else {
+                return true;
+            };
+            // An order that the views do not tell: only the daemon knows which is newer.
+            if replayed && order.is_some_and(cmp::Ordering::is_eq) {
+                return **known != session;
             }
         }
         if !older {
@@ -703,6 +707,20 @@ pub(crate) mod tests {
         assert!(asked(&s).await);
         begin(&s);
         answer(&s, 12, &[session("a", "A new", 5)]);
+        assert!(!asked(&s).await);
+    }
+
+    // Guards: I3
+    #[tokio::test]
+    async fn a_live_update_does_not_bring_a_deleted_session_back() {
+        let s = connected();
+        removed(&s, "a", Some(11));
+        upserted(&s, session("a", "A old", 5), None);
+        expect(&s, &[]);
+        assert!(asked(&s).await);
+        // Created again, with a revision that starts over.
+        upserted(&s, session("a", "A again", 1), Some(12));
+        expect(&s, &[("a", "A again")]);
         assert!(!asked(&s).await);
     }
 

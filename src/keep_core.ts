@@ -6943,6 +6943,7 @@ function applySessionRemovedEvent(ev: Record<string, any>): void {
   const cid = ev?.core_id || data.core_id || null;
   const seq = Number.isFinite(ev?.seq) ? ev.seq : Number.isFinite(data.seq) ? data.seq : null;
   // Every deletion has a seq. The daemon repeats it without one later, when the tab id can be in use again.
+  // A session that a peer lost without a deletion comes as a `state.snapshot`.
   if (seq == null) return;
   if (cid) _lastSeqByCore.set(cid, seq);
   _syncedMachines.add(mAlias || "local");

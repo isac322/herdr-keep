@@ -13163,7 +13163,21 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await settled();
     assert.equal(title("tb-old"), "newer", "an event newer than the second read wins");
 
-    // 6. A restarted peer: the hub sends only the views that differ.
+    // 6. A peer lost one session and got another back, without an event for either: the hub sends its whole state.
+    const peerState = (head_seq, views) =>
+      push("state.snapshot", { snapshot: machine("core-p", "mbp", head_seq, views) }, null, "core-p");
+    peerState(1, [
+      view("tb-p", "read", CLOCK + 50),
+      view("tb-lost", "held", CLOCK + 50),
+      view("tb-back", "held", CLOCK),
+    ]);
+    push("session.removed", { machine: "mbp", tab_id: "tb-back" }, 2, "core-p");
+    await waitUntil(() => title("mbp/tb-lost") === "held" && !title("mbp/tb-back"), { label: "peer sessions held" });
+    peerState(2, [view("tb-p", "read", CLOCK + 60), view("tb-back", "back", CLOCK + 60)]);
+    await waitUntil(() => title("mbp/tb-back") === "back", { label: "session that came back" });
+    assert.equal(title("mbp/tb-lost"), undefined, "a session that the peer lost disappears");
+
+    // A restarted peer: the hub sends only the views that differ.
     peerUpsert(view("tb-p", "restarted", CLOCK + 5_000));
     await waitUntil(() => title("mbp/tb-p") === "restarted", { label: "restarted peer" });
     peerUpsert(view("tb-p", "older daemon", 900));
