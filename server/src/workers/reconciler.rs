@@ -13,9 +13,10 @@ pub use crate::domain::project::{
     ProjectUpsertSpec, apply_project_upsert, canonical_project_identity,
 };
 use crate::domain::session::{
-    ActivityKind, ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, RuntimeTickInput,
-    SessionAggregate, SessionEffect, SessionEvent, apply_event, merge_resume_snapshot,
-    pick_lead_pane_index, sanitize_preview_lines, validate_compound_resume_flags,
+    ActivityKind, ActivityState, BlockedKind, DORMANT_PREVIEW_LINE_CAP, LiveTranscriptClaim,
+    RuntimeTickInput, SessionAggregate, SessionEffect, SessionEvent, apply_event,
+    merge_resume_snapshot, pick_lead_pane_index, sanitize_preview_lines,
+    validate_compound_resume_flags,
 };
 #[cfg(test)]
 use crate::domain::terminal_tree::LiveTerminalForest;
@@ -845,6 +846,59 @@ fn resolve_lead_agent_info<'a, 'b>(
     Some((ag_kind, lead_term, sid, sfile))
 }
 
+/// The conversation that the agent hook wrote to the labels of a tab's lead terminal.
+struct LabelledConversation {
+    terminal: String,
+    agent: String,
+    id: String,
+    file: Option<String>,
+}
+
+impl LabelledConversation {
+    /// What the row of `sess` keeps of it, so the conversation is known when the terminal is gone.
+    fn claim_for(&self, sess: &SessionAggregate) -> LiveTranscriptClaim {
+        let same_agent = sess.live_agent() == Some(self.agent.as_str());
+        let known_file = sess
+            .transcript_file()
+            .filter(|_| same_agent && sess.transcript_id() == Some(self.id.as_str()));
+        LiveTranscriptClaim {
+            agent: Some(self.agent.clone()),
+            transcript_id: Some(self.id.clone()),
+            transcript_file: self.file.clone().or_else(|| known_file.map(str::to_string)),
+            started_at_ms: sess.agent_started_at_ms().filter(|_| same_agent),
+        }
+    }
+}
+
+/// `None` for agy: its label can name a sub-agent, so the probe stores the resolved conversation.
+fn labelled_conversation(
+    tab_panes: &[&CorePane],
+    terminals: &BTreeMap<String, CoreTerminal>,
+    best_agent: Option<&str>,
+) -> Option<LabelledConversation> {
+    let agent = best_agent.filter(|a| !matches!(*a, "" | "shell" | "agy"))?;
+    let lead = tab_panes.iter().find_map(|p| {
+        let t = terminals.get(p.terminal.as_ref()?)?;
+        (detect_terminal_agent_kind(t, Some(p)) == agent).then_some(t)
+    })?;
+    let label = |keys: [&str; 2]| {
+        keys.iter()
+            .find_map(|k| {
+                lead.labels
+                    .get(*k)
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+            })
+            .map(str::to_string)
+    };
+    Some(LabelledConversation {
+        terminal: lead.address.clone(),
+        agent: agent.to_string(),
+        id: label(["keep.session_id", "t3.session_id"])?,
+        file: label(["keep.session_file", "t3.session_file"]),
+    })
+}
+
 /// Whether the title and transcript of a session come from `terminal`, a pane of its tab: it is
 /// the first agent of the tab, no pane runs an agent now, or the session names its conversation.
 pub(crate) fn session_describes_terminal(
@@ -1111,7 +1165,10 @@ fn enqueue_tab_probes(
         Some((ts, s)) => (*ts, s.clone()),
         None => (
             jsonl_title_checked_at,
-            sess.filter(|s| s.transcript().agent.as_deref() == Some(ag_kind))
+            // From before this tick, which can have stored a new label already.
+            sessions_for_claims
+                .get(tab_id)
+                .filter(|s| s.transcript().agent.as_deref() == Some(ag_kind))
                 .and_then(|s| s.transcript_id().map(str::to_string))
                 .unwrap_or_default(),
         ),
@@ -2347,6 +2404,19 @@ pub async fn reconcile_local_with_coordinator(
                     .cloned()
                     .unwrap_or_default();
 
+                // A reattach can have moved the terminal out of the tab after `tab_snap` was read.
+                let panes_now = core_client.snapshot().await;
+                let labelled = labelled_conversation(
+                    &cur_panes,
+                    &tab_snap.terminals,
+                    live_sum.best_agent.as_deref(),
+                )
+                .filter(|c| {
+                    panes_now.panes.iter().any(|p| {
+                        p.tab == tab.id && p.terminal.as_deref() == Some(c.terminal.as_str())
+                    })
+                });
+
                 let compute_raw_desired_title =
                     |base_state: &SessionAggregate,
                      is_new: bool,
@@ -2505,7 +2575,7 @@ pub async fn reconcile_local_with_coordinator(
                             last_seen_tab_name: last_seen_opt,
                             clear_jsonl_title,
                             last_known_agent: live_sum.best_agent.clone(),
-                            live_claim: None,
+                            live_claim: labelled.as_ref().map(|c| c.claim_for(base_state)),
                             clear_live_claim,
                             has_active_children: child_sig.has_active_children,
                             terminals_ready: snap_ready,
@@ -2668,9 +2738,7 @@ pub async fn reconcile_local_with_coordinator(
                     if post_did_finish {
                         finished_tabs.push((tab.id.clone(), sp.folder.clone()));
                     }
-                    if sess.transcript_id().is_some()
-                        || matches!(live_sum.best_agent.as_deref(), None | Some("shell"))
-                    {
+                    if matches!(live_sum.best_agent.as_deref(), None | Some("shell")) {
                         state.live_claim_checked_at.remove(&tab.id);
                     }
                     let probe_best_agent = live_sum.best_agent.as_deref().or_else(|| {
@@ -3185,7 +3253,12 @@ pub async fn reconcile_local_with_coordinator(
                     .or(o.agy_sid.as_deref())
                     .unwrap_or("");
                 let disc_file = o.discovered.as_ref().map(|d| d.4.as_str()).unwrap_or("");
+                // The label names the conversation; a search by folder can find another one.
+                let is_other = t.ag_kind != "agy"
+                    && !t.raw_label_sid.is_empty()
+                    && t.raw_label_sid != disc_sid;
                 let need_claim = (t.want_live_claim
+                    && !is_other
                     && (!disc_sid.is_empty() || !disc_file.is_empty()))
                     || (t.ag_kind == "agy"
                         && agy_root.is_some_and(|root_id| {

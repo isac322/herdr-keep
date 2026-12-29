@@ -9492,9 +9492,7 @@ mod tests {
                     ..Default::default()
                 });
             } else {
-                row.live_agent = Some("claude".into());
-                row.transcript_id = Some(format!("sid-{id}"));
-                row.transcript_file = Some(file.clone());
+                // Only the labels of the terminal name the conversation.
                 tabs.push(live_tab(id));
                 terminals.push(json!({
                     "address": format!("t-{id}"), "state": "live", "status": "idle", "cwd": folder,
@@ -9748,6 +9746,81 @@ mod tests {
             let removed = reconcile_past_missing_grace(&hub, &mut state).await;
             assert_eq!(removed, ["tb-pinned"], "{core_id} {document_lost}");
         }
+    }
+
+    #[tokio::test]
+    async fn session_keeps_the_conversation_that_its_terminal_is_labelled_with() {
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let _home_guard = crate::workers::sessions::TestHomeGuard::set(tmp.path());
+        // Another conversation in the same folder, which a search would find.
+        let codex_dir = tmp.path().join(".codex/sessions/2026/12/01");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let folder = tmp.path().to_string_lossy();
+        let head =
+            json!({ "type": "session_meta", "payload": { "id": "sid-found", "cwd": folder } });
+        std::fs::write(codex_dir.join("rollout-sid-found.jsonl"), head.to_string()).unwrap();
+        let (mock, hub) = hub_with_shell_tab_first(tmp.path()).await;
+        let mut state = Default::default();
+        let agent = |kind: &str, labels: Value| {
+            let mut st = mock.state.lock().unwrap();
+            let term = st.terminals.get_mut("t-child").unwrap();
+            term["program"] = json!({ "key": kind, "name": kind, "agent": true });
+            term["foreground"] = json!({ "name": kind, "argv": [kind] });
+            term["labels"] = labels;
+        };
+        let conversation = || {
+            let sess = hub.store.get_session(REOPENED_TAB).unwrap().unwrap().0;
+            (
+                sess.live_agent().map(str::to_string),
+                sess.transcript_id().map(str::to_string),
+                sess.transcript_file().map(str::to_string),
+            )
+        };
+        let some = |s: &str| Some(s.to_string());
+
+        // The agent starts, the user clears it, and then starts another agent in the same terminal.
+        for (kind, id, file) in [
+            ("claude", "sid-1", Some("/tmp/sid-1.jsonl")),
+            ("claude", "sid-2", None),
+            ("codex", "sid-3", Some("/tmp/sid-3.jsonl")),
+            ("codex", "sid-4", None),
+        ] {
+            let mut labels = json!({ "keep.agent": kind, "keep.session_id": id });
+            if let Some(file) = file {
+                labels["keep.session_file"] = json!(file);
+            }
+            agent(kind, labels);
+            hub.core_client.refresh_all().await.unwrap();
+            reconcile(&hub, &mut state).await;
+            assert_eq!(
+                conversation(),
+                (some(kind), some(id), file.map(str::to_string))
+            );
+        }
+
+        // An agy label can name a sub-agent, so it is not taken as it is.
+        agent(
+            "agy",
+            json!({ "keep.agent": "agy", "keep.session_id": "sid-sub" }),
+        );
+        hub.core_client.refresh_all().await.unwrap();
+        reconcile(&hub, &mut state).await;
+        assert_eq!(conversation().1, None);
+
+        // The terminal leaves the tab while a tick that still saw it there runs.
+        agent(
+            "claude",
+            json!({ "keep.agent": "claude", "keep.session_id": "sid-5" }),
+        );
+        hub.core_client.refresh_all().await.unwrap();
+        let seen = (*hub.core_client.snapshot().await).clone();
+        let mut current = seen.clone();
+        for pane in current.panes.iter_mut().filter(|p| p.tab == REOPENED_TAB) {
+            pane.terminal = Some("t-other".into());
+        }
+        reconcile_across_snapshot_change(&mock, &hub, &mut state, &seen, &current).await;
+        assert_eq!(conversation().1, None);
     }
 
     #[tokio::test]
