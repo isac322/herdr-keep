@@ -239,6 +239,18 @@ const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS {TABLE} (
     PRIMARY KEY (tab_id, repo, branch)
 );";
 
+/// Clears `confirmed_at` when a row starts over (`first_pushed_at` changes) and the writer left the old value: v0.21.0
+/// does not know the column. It is part of the database, so it also runs while v0.21.0 has it open.
+const PENDING_PR_RESTART_TRIGGER: &str = "thread_pending_prs_restarted";
+const PENDING_PR_RESTART_TRIGGER_DDL: &str = "CREATE TRIGGER thread_pending_prs_restarted
+        AFTER UPDATE OF first_pushed_at ON thread_pending_prs
+        WHEN NEW.first_pushed_at <> OLD.first_pushed_at
+            AND NEW.confirmed_at NOT IN (0, NEW.first_pushed_at)
+     BEGIN
+        UPDATE thread_pending_prs SET confirmed_at = 0
+         WHERE tab_id = NEW.tab_id AND repo = NEW.repo AND branch = NEW.branch;
+     END;";
+
 /// One branch a thread pushed, plus the pull request it resolved to (if any yet).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingPrRow {
@@ -683,6 +695,27 @@ impl Store {
             )
             .optional()?
             .is_some())
+    }
+
+    /// Creates [`PENDING_PR_RESTART_TRIGGER_DDL`] once. Before that, v0.21.0 may already have restarted rows v0.22.0
+    /// confirmed; those are cleared by age, as a confirmation read late stays within the 10 minutes a push is kept.
+    fn ensure_pending_pr_restart_trigger(conn: &Connection) -> Result<(), StoreError> {
+        let exists = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                params![PENDING_PR_RESTART_TRIGGER],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            conn.execute_batch(
+                "UPDATE thread_pending_prs SET confirmed_at = 0
+                  WHERE confirmed_at > 0 AND confirmed_at + 600000 < first_pushed_at;",
+            )?;
+            conn.execute_batch(PENDING_PR_RESTART_TRIGGER_DDL)?;
+        }
+        Ok(())
     }
 
     fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, StoreError> {
@@ -1216,6 +1249,7 @@ impl Store {
                  INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3');
                  PRAGMA user_version = 3;"
             ))?;
+            Self::ensure_pending_pr_restart_trigger(&conn)?;
             return Ok(());
         }
 
@@ -1362,6 +1396,7 @@ impl Store {
                  DROP TABLE IF EXISTS thread_snapshots;
                  DROP TABLE IF EXISTS threads;",
             )?;
+            Self::ensure_pending_pr_restart_trigger(&tx)?;
             tx.execute(
                 "DELETE FROM meta WHERE key = ?1",
                 params![LEGACY_SHELVED_CHILD_SNAPSHOTS_META_KEY],
@@ -1419,6 +1454,7 @@ impl Store {
                     ))?;
                 }
             }
+            Self::ensure_pending_pr_restart_trigger(&conn)?;
             if !Self::table_has_column(&conn, "projects", "icon")? {
                 conn.execute_batch("ALTER TABLE projects ADD COLUMN icon TEXT;")?;
             }
@@ -2433,6 +2469,17 @@ impl Store {
                 ..Default::default()
             },
         };
+        Self::write_pending_pr_tx(&tx, &next)?;
+        let refresh = Self::session_refresh_event_tx(&tx, tab_id)?;
+        tx.commit()?;
+        Ok(self.finalize_pr_commit_under_lock(refresh))
+    }
+
+    /// Writes every column of `row`. Its session has to exist.
+    pub fn write_pending_pr_tx(
+        tx: &rusqlite::Transaction<'_>,
+        row: &PendingPrRow,
+    ) -> Result<(), StoreError> {
         tx.prepare_cached(
             "INSERT INTO thread_pending_prs
                 (tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at,
@@ -2455,27 +2502,25 @@ impl Store {
                 confirmed_at = excluded.confirmed_at",
         )?
         .execute(params![
-            next.tab_id,
-            next.repo,
-            next.branch,
-            serde_json::to_string(&next.shas)?,
-            next.first_pushed_at,
-            next.last_pushed_at,
-            next.pr_number,
-            next.pr_state,
-            next.pr_url,
-            next.checked_at,
-            next.pr_title,
-            next.pr_is_draft,
-            next.pr_additions,
-            next.pr_deletions,
-            next.consumed_at,
-            next.caused_settle_at,
-            next.confirmed_at,
+            row.tab_id,
+            row.repo,
+            row.branch,
+            serde_json::to_string(&row.shas)?,
+            row.first_pushed_at,
+            row.last_pushed_at,
+            row.pr_number,
+            row.pr_state,
+            row.pr_url,
+            row.checked_at,
+            row.pr_title,
+            row.pr_is_draft,
+            row.pr_additions,
+            row.pr_deletions,
+            row.consumed_at,
+            row.caused_settle_at,
+            row.confirmed_at,
         ])?;
-        let refresh = Self::session_refresh_event_tx(&tx, tab_id)?;
-        tx.commit()?;
-        Ok(self.finalize_pr_commit_under_lock(refresh))
+        Ok(())
     }
 
     fn row_to_pending_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingPrRow> {
@@ -6545,6 +6590,69 @@ mod tests {
                 .is_some()
         );
         assert!(cause_of(1).is_some());
+    }
+
+    #[test]
+    fn push_recorded_by_v0_21_does_not_inherit_an_older_confirmation() {
+        // How v0.21.0 records a push onto a finished PR: it does not know `confirmed_at`.
+        const V0_21_PUSH: &str = "INSERT INTO thread_pending_prs
+                (tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at)
+             VALUES ('tb-1', 'github.com/o/r', 'feat', '[\"s2\"]', 20000000, 20000000)
+             ON CONFLICT(tab_id, repo, branch) DO UPDATE SET
+                shas_json = excluded.shas_json, first_pushed_at = excluded.first_pushed_at,
+                last_pushed_at = excluded.last_pushed_at, pr_number = NULL, pr_state = NULL;";
+        let confirmed = |store: &Store, branch: &str| {
+            let rows = store.list_pending_prs().unwrap();
+            rows.iter()
+                .find(|r| r.branch == branch)
+                .unwrap()
+                .confirmed_at
+        };
+        // A database only v0.22.0 used has no trigger yet when v0.21.0 writes to it.
+        for has_trigger in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let db = dir.path().join("state.db");
+            {
+                let store = Store::open(&db).unwrap();
+                store.upsert_session(&mk_session("tb-1", "t")).unwrap();
+                let push = |branch: &str, sha: &str, at: i64| {
+                    let saved =
+                        store.record_pending_push("tb-1", "github.com/o/r", branch, sha, at);
+                    assert!(saved.unwrap().is_some());
+                };
+                for branch in ["feat", "again"] {
+                    push(branch, "s1", 10_000_000);
+                }
+                for row in store.list_pending_prs().unwrap() {
+                    let saved = store.update_pending_pr_lookup(&row, &merged_lookup(), 10_000_001);
+                    assert!(saved.unwrap().is_some());
+                }
+                // A new push this version saw succeed starts over with its own confirmation.
+                push("again", "s2", 20_000_000);
+                // The confirmation of an earlier push may be read after a later claim.
+                let claimed =
+                    store.record_claimed_push("tb-1", "github.com/o/r", "late", "s2", 20_000_000);
+                assert!(claimed.unwrap().is_some());
+                push("late", "s1", 19_700_000);
+            }
+            {
+                let conn = Connection::open(&db).unwrap();
+                if !has_trigger {
+                    conn.execute_batch("DROP TRIGGER IF EXISTS thread_pending_prs_restarted;")
+                        .unwrap();
+                }
+                conn.execute_batch(V0_21_PUSH).unwrap();
+            }
+            let store = Store::open(&db).unwrap();
+            assert_eq!(confirmed(&store, "feat"), 0, "trigger: {has_trigger}");
+            assert_eq!(confirmed(&store, "again"), 20_000_000);
+            assert_eq!(confirmed(&store, "late"), 19_700_000);
+            // The next push that succeeds confirms the row again.
+            let saved =
+                store.record_pending_push("tb-1", "github.com/o/r", "feat", "s3", 30_000_000);
+            assert!(saved.unwrap().is_some());
+            assert_eq!(confirmed(&store, "feat"), 30_000_000);
+        }
     }
 
     #[test]
