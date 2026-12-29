@@ -4459,8 +4459,8 @@ async fn emit_remote_session_upserted(
 
 /// Applies a `session.upserted` event of a synced connection. The peer can have built its view
 /// before the state that is cached (a sync answer and the events around it are not ordered), and
-/// `(revision, live_epoch)` tells. The cache must come from this connection's sync: a restarted
-/// peer counts epochs from zero, but a restart also ends the connection.
+/// `(revision, live_epoch)` tells. The cache must come from this connection's sync: an older peer
+/// counts epochs from zero after a restart, but a restart also ends the connection.
 async fn emit_remote_live_view(
     hub: &Hub,
     generation: u64,

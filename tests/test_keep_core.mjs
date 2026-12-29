@@ -13003,3 +13003,203 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   }
   console.log("PASS Part Z: Release v0.11.1 QA contracts (QA-F1-01..04, QA-F2-01..07)");
 }
+
+// ---------------------------------------------------------------------------
+// Part AA: order of session views from events, state reads and RPC replies
+// ---------------------------------------------------------------------------
+{
+  const saved = { ws: host.wsMockActive, rpc: host.rpcHandler, spaces: host.spaces, panes: host.panes };
+  const savedPeers = host.shared.get("keep.daemonPeers");
+  const CLOCK = 1_800_000_000_000;
+  const view = (id, title, epoch, overrides = {}) =>
+    mkSessionView({ id, spaceId: "sp1", title, revision: 5, liveEpoch: epoch, ...overrides });
+  const push = (event, data, seq, coreId = "local-1") =>
+    host.pushWsEvent({ type: "event", event, core_id: coreId, ...(seq == null ? {} : { seq }), data });
+  const upsert = (session, seq) => push("session.upserted", { machine: null, session }, seq);
+  const peerUpsert = (session) => push("session.upserted", { machine: "mbp", session }, null, "core-p");
+  const remove = (tab_id, seq) => push("session.removed", { machine: null, tab_id }, seq);
+  const title = (id) => core.getState().sessions[id]?.title;
+  const settled = () => new Promise((r) => setTimeout(r, 120));
+
+  const machine = (core_id, alias, head_seq, views) => ({
+    core_id,
+    machine: alias,
+    head_seq,
+    projects: {},
+    settings: {},
+    sessions: Object.fromEntries(views.map((v) => [v.id, v])),
+  });
+  let localHead = 5;
+  let localViews = [];
+  let peerViews = [];
+  const fullRead = () => ({
+    local_core_id: "local-1",
+    machines: {
+      "local-1": machine("local-1", null, localHead, localViews),
+      "core-p": machine("core-p", "mbp", 1, peerViews),
+    },
+    peers: [{ name: "mbp", core_id: "core-p", state: "connected" }],
+  });
+  // Each held read waits until the test answers it.
+  let heldReads = null;
+  const heldRead = async () => {
+    await waitUntil(() => heldReads.length > 0, { label: "held state read" });
+    return heldReads.shift();
+  };
+  let delta = null;
+  let holdSettle = null;
+  let loseSettle = false;
+  let resultRead = null;
+  host.spaces = [];
+  host.panes = [];
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    if (method === "sync.since" && delta) {
+      if (heldReads) await new Promise((resolve) => heldReads.push(resolve));
+      return delta;
+    }
+    if (method === "state.snapshot") {
+      if (params.machine === "local") return new Promise((resolve) => (resultRead = resolve));
+      if (params.machine === "mbp") return { local_core_id: "core-p", snapshot: fullRead().machines["core-p"] };
+      if (heldReads) await new Promise((resolve) => heldReads.push(resolve));
+      return fullRead();
+    }
+    if (method === "session.settle" && loseSettle) throw Object.assign(new Error("no reply"), { code: "timeout" });
+    if (method === "session.settle" && holdSettle) return new Promise((resolve) => holdSettle.push(resolve));
+    return {};
+  };
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    localViews = [
+      view("tb-old", "first", CLOCK),
+      view("tb-new", "first", CLOCK),
+      view("tb-again", "first", CLOCK),
+      view("tb-seq", "first", CLOCK),
+    ];
+    peerViews = [view("tb-p", "first", CLOCK)];
+    core.startDaemonSync();
+    await waitUntil(() => title("tb-old") === "first" && title("mbp/tb-p") === "first", { label: "first read" });
+
+    // 1. A state read against the events around it, all of one revision.
+    heldReads = [];
+    push("sync.reset_required", { reason: "test" });
+    let answer = await heldRead();
+    upsert(view("tb-old", "older", CLOCK + 9));
+    remove("tb-again");
+    upsert(view("tb-new", "newer", CLOCK + 11));
+    upsert(view("tb-seq", "older", CLOCK + 9), 6);
+    peerUpsert(view("tb-p", "older", CLOCK + 9));
+    localViews = ["tb-old", "tb-new", "tb-again", "tb-seq"].map((id) => view(id, "read", CLOCK + 10));
+    peerViews = [view("tb-p", "read", CLOCK + 10)];
+    heldReads = null;
+    answer();
+    await waitUntil(() => title("tb-old") !== "first", { label: "second read" });
+    await settled();
+    assert.equal(title("tb-old"), "read", "an event older than the read does not replace it");
+    assert.equal(title("tb-new"), "newer", "an event newer than the read wins");
+    assert.equal(title("tb-again"), "read", "an older removal does not remove a session that the read has");
+    assert.equal(title("tb-seq"), "read", "an older view with a seq does not replace the read");
+    assert.equal(title("mbp/tb-p"), "read", "a peer's older event does not replace the read");
+
+    // 2. The same outside a sync: the daemon can also write the answer first.
+    upsert(view("tb-old", "older", CLOCK + 9));
+    upsert(view("tb-new", "newest", CLOCK + 13));
+    upsert(view("tb-new", "older", CLOCK + 12));
+    remove("tb-again");
+    upsert(view("tb-seq", "next", CLOCK + 13), 7);
+    await waitUntil(() => title("tb-seq") === "next", { label: "seq 7 applied after the skipped view of seq 6" });
+    await settled();
+    assert.equal(title("tb-old"), "read");
+    assert.equal(title("tb-new"), "newest");
+    assert.equal(title("tb-again"), "read");
+
+    // 3. An RPC reply that events have overtaken.
+    holdSettle = [];
+    core.settleThread("tb-old");
+    await waitUntil(() => holdSettle.length > 0, { label: "settle sent" });
+    upsert(view("tb-old", "settled, then changed", CLOCK + 21, { revision: 6, shelf: "settled" }), 8);
+    await waitUntil(() => title("tb-old") === "settled, then changed", { label: "seq 8" });
+    holdSettle.shift()({ seq: 8, session: view("tb-old", "reply", CLOCK + 20, { revision: 6, shelf: "settled" }) });
+    holdSettle = null;
+    await settled();
+    assert.equal(title("tb-old"), "settled, then changed", "an older reply does not replace a newer event");
+
+    // The reply is lost, so the client reads the state; an event overtakes that answer too.
+    loseSettle = true;
+    core.settleThread("tb-new");
+    await waitUntil(() => Boolean(resultRead), { timeoutMs: 8000, label: "state read for a lost reply" });
+    upsert(view("tb-new", "newer than the result", CLOCK + 23));
+    await waitUntil(() => title("tb-new") === "newer than the result", { label: "event during the result read" });
+    localHead = 8;
+    localViews = [view("tb-new", "result", CLOCK + 22), view("tb-again", "result", CLOCK + 22)];
+    resultRead({ local_core_id: "local-1", snapshot: fullRead().machines["local-1"] });
+    await waitUntil(() => title("tb-again") === "result", { label: "result read applied" });
+    assert.equal(title("tb-new"), "newer than the result", "a result read does not replace a newer event");
+
+    // 4. A deleted session: a view without a seq does not bring it back, a new one with a lower revision does.
+    remove("tb-again", 9);
+    upsert(view("tb-again", "older", CLOCK + 14));
+    await settled();
+    assert.equal(title("tb-again"), undefined, "an older view does not bring a deleted session back");
+    upsert(view("tb-again", "created again", CLOCK + 30, { revision: 1 }), 10);
+    await waitUntil(() => title("tb-again") === "created again", { label: "recreated with a lower revision" });
+
+    // 5. A gap found after the read makes one more read; events are held back during it too.
+    localHead = 10;
+    localViews = [view("tb-old", "read", CLOCK + 40, { revision: 6 }), view("tb-new", "read", CLOCK + 40)];
+    heldReads = [];
+    push("sync.reset_required", { reason: "test" });
+    answer = await heldRead();
+    upsert(view("tb-new", "after a gap", CLOCK + 41), 12);
+    answer();
+    answer = await heldRead();
+    upsert(view("tb-old", "newer", CLOCK + 43, { revision: 6 }));
+    await settled();
+    localHead = 12;
+    localViews = [view("tb-old", "gap read", CLOCK + 42, { revision: 6 }), view("tb-new", "gap read", CLOCK + 42)];
+    heldReads = null;
+    answer();
+    await waitUntil(() => title("tb-new") === "gap read", { label: "gap read" });
+    await settled();
+    assert.equal(title("tb-old"), "newer", "an event newer than the second read wins");
+
+    // 6. A restarted peer: the hub sends only the views that differ.
+    peerUpsert(view("tb-p", "restarted", CLOCK + 5_000));
+    await waitUntil(() => title("mbp/tb-p") === "restarted", { label: "restarted peer" });
+    peerUpsert(view("tb-p", "older daemon", 900));
+    await waitUntil(() => title("mbp/tb-p") === "older daemon", { label: "peer that counts epochs from zero" });
+    peerUpsert(view("tb-p", "older daemon, restarted", 1));
+    await waitUntil(() => title("mbp/tb-p") === "older daemon, restarted", { label: "it restarted" });
+
+    // 7. The own daemon restarted with its clock set back. The delta read also deletes a session.
+    host.shared.set("keep.daemonPeers", []);
+    delta = {
+      mode: "delta",
+      core_id: "local-1",
+      head_seq: 13,
+      events: [{ seq: 13, kind: "remove_session", entity_id: "tb-new", payload: { id: "tb-new" }, created_at: 0 }],
+      machines: [],
+      sessions: { "tb-old": view("tb-old", "restarted", CLOCK - 100, { revision: 6 }) },
+    };
+    heldReads = [];
+    const reconnected = core.reconnectDaemon();
+    answer = await heldRead();
+    upsert(view("tb-new", "older", CLOCK - 101));
+    heldReads = null;
+    answer();
+    await reconnected;
+    await waitUntil(() => title("tb-old") === "restarted", { label: "delta read after a restart" });
+    upsert(view("tb-old", "live again", CLOCK - 99, { revision: 6 }));
+    await waitUntil(() => title("tb-old") === "live again", { label: "events after a restart" });
+    assert.equal(title("tb-new"), undefined, "an older event does not undo a deletion in the delta");
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = saved.ws;
+    host.rpcHandler = saved.rpc;
+    host.spaces = saved.spaces;
+    host.panes = saved.panes;
+    if (savedPeers === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", savedPeers);
+  }
+  console.log("PASS Part AA: session view order");
+}

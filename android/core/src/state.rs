@@ -3,6 +3,7 @@
 //! Snapshots and events reach the phone in any order. Everything is applied under one
 //! lock, and events that arrive while a snapshot is on its way are replayed over it.
 
+use std::cmp;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -404,6 +405,21 @@ impl MachineState {
     }
 }
 
+/// Which view of a session the daemon built first. `Equal` also when the views do not tell: a
+/// `liveEpoch` below 1e12 is from an older daemon, which counts from zero at every start.
+fn view_order(a: &Value, b: &Value) -> cmp::Ordering {
+    let number = |v: &Value, key| v.int(key).unwrap_or(0);
+    let epochs = (number(a, "liveEpoch"), number(b, "liveEpoch"));
+    let by_epoch = if epochs.0.min(epochs.1) < 1_000_000_000_000 {
+        cmp::Ordering::Equal
+    } else {
+        epochs.0.cmp(&epochs.1)
+    };
+    number(a, "revision")
+        .cmp(&number(b, "revision"))
+        .then(by_epoch)
+}
+
 /// Apply one event. True when only a new snapshot can tell what the state is.
 /// `replayed`: the event arrived while the snapshot now installed was on its way.
 fn apply_keep_event(s: &mut Inner, mut v: Value, replayed: bool) -> bool {
@@ -438,8 +454,8 @@ fn apply_keep_event(s: &mut Inner, mut v: Value, replayed: bool) -> bool {
         let Some(id) = data.text("tab_id") else {
             return false;
         };
-        // Live updates carry no number, so the snapshot may be newer than this one.
-        if replayed && seq.is_none() && machine.session(&id).is_some() {
+        // Every deletion has a number. Its repeat without one can come after the id is in use again.
+        if seq.is_none() && machine.session(&id).is_some() {
             return true;
         }
         machine.sessions.retain(|(k, _)| *k != id);
@@ -451,19 +467,21 @@ fn apply_keep_event(s: &mut Inner, mut v: Value, replayed: bool) -> bool {
         let Some(id) = session.text("id") else {
             return false;
         };
+        let known = machine.session(&id);
+        let order = known.map(|k| view_order(&session, k));
+        let older = order.is_some_and(cmp::Ordering::is_lt);
         if seq.is_none() {
-            let known = machine.session(&id);
-            let revision = |v: &Value| v.int("revision").unwrap_or(0);
-            let newer = revision(&session).cmp(&known.map_or(0, |k| revision(k)));
-            if known.is_some() && newer.is_lt() {
+            if older {
                 return false;
             }
-            // Removed since, or changed without a new revision: only the daemon knows which is newer.
-            if replayed && (known.is_none() || newer.is_eq()) {
+            // Removed since, or an order that the views do not tell: only the daemon knows which is newer.
+            if replayed && order.is_none_or(cmp::Ordering::is_eq) {
                 return known.is_none_or(|k| **k != session);
             }
         }
-        machine.put(&id, Arc::new(session));
+        if !older {
+            machine.put(&id, Arc::new(session));
+        }
     }
     if let Some(seq) = seq {
         s.seq.insert(core, seq);
@@ -686,6 +704,42 @@ pub(crate) mod tests {
         begin(&s);
         answer(&s, 12, &[session("a", "A new", 5)]);
         assert!(!asked(&s).await);
+    }
+
+    // Guards: I3
+    #[tokio::test]
+    async fn views_of_one_revision_are_ordered_by_their_epoch() {
+        let view = |title: &str, epoch: i64| {
+            let mut v = session("a", title, 5);
+            v["liveEpoch"] = json!(epoch);
+            v
+        };
+        const CLOCK: i64 = 1_800_000_000_000;
+        let s = connected();
+        begin(&s);
+        upserted(&s, view("older", CLOCK), None);
+        upserted(&s, view("newer", CLOCK + 2), None);
+        answer(&s, 10, &[view("read", CLOCK + 1)]);
+        expect(&s, &[("a", "newer")]);
+        assert!(!asked(&s).await);
+
+        // Without a snapshot on its way, and with a number.
+        upserted(&s, view("older", CLOCK), None);
+        upserted(&s, view("older", CLOCK), Some(11));
+        expect(&s, &[("a", "newer")]);
+        upserted(&s, view("next", CLOCK + 3), Some(12));
+        expect(&s, &[("a", "next")]);
+        assert!(!asked(&s).await);
+
+        // An older daemon counts from zero after each start.
+        upserted(&s, view("counted", 500), None);
+        upserted(&s, view("restarted", 1), None);
+        expect(&s, &[("a", "restarted")]);
+
+        // The repeat of an earlier deletion, after the id came into use again.
+        removed(&s, "a", None);
+        expect(&s, &[("a", "restarted")]);
+        assert!(asked(&s).await);
     }
 
     #[tokio::test]
