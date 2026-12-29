@@ -609,6 +609,7 @@ export default class KeepProjectHome extends View {
         worktreeMode: attachPath ? "local" : isWt ? "worktree" : "local",
         branchName: attachPath ? null : isWt ? rawVal || null : null,
         baseRef: attachPath ? null : isWt ? explicitBase : null,
+        expectedCheckout: attachPath ? { branch: rawVal, repoFolder: binding.folder } : null,
         skipWorktreeModeMemory: Boolean(attachPath),
         agentKind: launchAgentKind,
         customArgv: launchAgentEntry?.run || null,
@@ -622,6 +623,11 @@ export default class KeepProjectHome extends View {
         this.titleInput.set_value("");
       } else if (res.error) {
         this._launchError = res.error;
+        if (res.code === "worktree_changed") {
+          const stale = this.branchCache[binding.bindingKey];
+          if (stale) this.branchCache[binding.bindingKey] = { ...stale, branches: [], worktrees: [] };
+          this.ensureBranchesLoaded(binding, c2, true);
+        }
       }
       c2.notify();
     });

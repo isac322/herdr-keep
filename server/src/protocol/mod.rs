@@ -431,6 +431,20 @@ mod tests {
             enc_p,
             serde_json::json!({ "tab_id": "t1", "awaiting": false })
         );
+        // A hub forwards the expected checkout to the peer that owns the folder.
+        let prepare = codec3
+            .decode_request(
+                "workspace.prepare_thread",
+                serde_json::json!({
+                    "folder": "/w/wt1",
+                    "expected_branch": "feat/one",
+                    "expected_repo": "/w/repo",
+                }),
+            )
+            .unwrap();
+        let (_, forwarded) = codec3.encode_request(&prepare);
+        assert_eq!(forwarded["expected_branch"], "feat/one");
+        assert_eq!(forwarded["expected_repo"], "/w/repo");
         let events = desc["events"].as_array().unwrap();
         assert!(events.iter().any(|v| v == "session.upserted"));
         assert!(events.iter().any(|v| v == "session.removed"));
