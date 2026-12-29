@@ -411,6 +411,8 @@ impl SessionCoordinator {
         })
     }
 
+    /// Deletes the session of a thread that Keep was told to delete, with its tab and terminals.
+    /// No document brings it back: herdr-app can still write the tab from its own memory.
     pub async fn delete_session_locked(
         &self,
         guard: &TabLockGuard,
@@ -421,10 +423,10 @@ impl SessionCoordinator {
             .await
     }
 
-    /// Deletes the session of a tab whose last terminal lives on elsewhere, so herdr-app may open
-    /// the same tab id for it again. `removed_in` is the first document without the tab: only
-    /// older documents are kept from recreating the session.
-    pub async fn delete_moved_session_locked(
+    /// Deletes the session of a tab that is gone from the layout, because it was closed or its last
+    /// terminal was reattached. herdr-app can open the same tab id again, so only documents up to
+    /// `removed_in`, which lacks the tab, are kept from recreating the session.
+    pub async fn delete_closed_session_locked(
         &self,
         guard: &TabLockGuard,
         tab_id: &str,

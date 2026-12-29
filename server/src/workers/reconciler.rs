@@ -586,6 +586,30 @@ fn insert_claimed_file(set: &mut BTreeSet<String>, raw: &str) {
     }
 }
 
+type SessionClaims = (BTreeSet<String>, BTreeSet<String>);
+
+fn insert_label_claims(entry: &mut SessionClaims, term: &CoreTerminal) {
+    for key in [
+        "keep.session_id",
+        "t3.session_id",
+        "keep.pending_session_id",
+    ] {
+        if let Some(val) = term.labels.get(key) {
+            let tr = val.trim();
+            if !tr.is_empty() {
+                entry.0.insert(tr.to_string());
+            }
+        }
+    }
+    for key in ["keep.session_file", "t3.session_file"] {
+        if let Some(val) = term.labels.get(key) {
+            insert_claimed_file(&mut entry.1, val);
+        }
+    }
+}
+
+/// Conversations in use, by tab. A running terminal that no tab shows, such as a sub-agent, holds
+/// its own under its address, so that no tab discovers it.
 fn collect_claimed_sessions(
     snap: &CoreSnapshot,
     sessions: &BTreeMap<String, SessionAggregate>,
@@ -619,26 +643,19 @@ fn collect_claimed_sessions(
             insert_claimed_file(&mut entry.1, &th_snap.transcript_file);
         }
     }
+    let shown: HashSet<&str> = snap
+        .panes
+        .iter()
+        .filter_map(|p| p.terminal.as_deref())
+        .collect();
+    for term in snap.terminals.values() {
+        if term.term_state != "finished" && !shown.contains(term.address.as_str()) {
+            insert_label_claims(claimed.entry(term.address.clone()).or_default(), term);
+        }
+    }
     for p in &snap.panes {
         if let Some(term) = p.terminal.as_ref().and_then(|a| snap.terminals.get(a)) {
-            let entry = claimed.entry(p.tab.clone()).or_default();
-            for key in [
-                "keep.session_id",
-                "t3.session_id",
-                "keep.pending_session_id",
-            ] {
-                if let Some(val) = term.labels.get(key) {
-                    let tr = val.trim();
-                    if !tr.is_empty() {
-                        entry.0.insert(tr.to_string());
-                    }
-                }
-            }
-            for key in ["keep.session_file", "t3.session_file"] {
-                if let Some(val) = term.labels.get(key) {
-                    insert_claimed_file(&mut entry.1, val);
-                }
-            }
+            insert_label_claims(claimed.entry(p.tab.clone()).or_default(), term);
         }
         if matches!(
             p.mod_name.as_deref(),
@@ -823,6 +840,37 @@ fn resolve_lead_agent_info<'a, 'b>(
         })
         .unwrap_or_default();
     Some((ag_kind, lead_term, sid, sfile))
+}
+
+/// Whether the title and transcript of a session come from `terminal`, a pane of its tab: it is
+/// the first agent of the tab, no pane runs an agent now, or the session names its conversation.
+pub(crate) fn session_describes_terminal(
+    sess: &SessionAggregate,
+    tab_panes: &[&CorePane],
+    terminals: &BTreeMap<String, CoreTerminal>,
+    terminal: &str,
+) -> bool {
+    let first_agent = tab_panes.iter().find_map(|p| {
+        let addr = p.terminal.as_deref()?;
+        let kind = detect_terminal_agent_kind(terminals.get(addr)?, Some(p));
+        (!kind.is_empty() && kind != "shell").then_some(addr)
+    });
+    if first_agent.is_none_or(|addr| addr == terminal) {
+        return true;
+    }
+    let has_label = |keys: [&str; 2], value: Option<&str>| {
+        value.is_some_and(|v| {
+            terminals.get(terminal).is_some_and(|t| {
+                keys.iter()
+                    .any(|k| t.labels.get(*k).is_some_and(|l| l.trim() == v))
+            })
+        })
+    };
+    has_label(["keep.session_id", "t3.session_id"], sess.transcript_id())
+        || has_label(
+            ["keep.session_file", "t3.session_file"],
+            sess.transcript_file(),
+        )
 }
 
 fn should_clear_jsonl_title(
@@ -2681,9 +2729,13 @@ pub async fn reconcile_local_with_coordinator(
                 };
                 let first_at = *state.first_missing_at_by_tab.entry(tid.clone()).or_insert(now);
                 if now - first_at >= 5_000 {
-                    if core_client.snapshot().await.tab_open(&tid) != Some(false) {
+                    let current = core_client.snapshot().await;
+                    let Some(closed_in) = current
+                        .doc_revision()
+                        .filter(|_| current.tab_open(&tid) == Some(false))
+                    else {
                         continue;
-                    }
+                    };
                     let orphan_folder = store
                         .get_session(&tid)
                         .ok()
@@ -2701,7 +2753,7 @@ pub async fn reconcile_local_with_coordinator(
                             }
                         })
                         .unwrap_or_default();
-                    if let Ok(ev_opt) = coordinator.delete_session_locked(&guard, &tid, false).await {
+                    if let Ok(ev_opt) = coordinator.delete_closed_session_locked(&guard, &tid, closed_in).await {
                         if ev_opt.is_some() {
                             sessions_written += 1;
                             if !orphan_folder.is_empty() {
@@ -3176,6 +3228,14 @@ pub async fn reconcile_local_with_coordinator(
                     let Some(tab_guard) = tab_locks.try_lock(&task.tab_id) else {
                         continue;
                     };
+                    // The probe describes the terminal it started from, which can have left the tab.
+                    if let Some(addr) = &task.lead_term_addr
+                        && !core_client.snapshot().await.panes.iter().any(|p| {
+                            p.tab == task.tab_id && p.terminal.as_deref() == Some(addr.as_str())
+                        })
+                    {
+                        continue;
+                    }
                     if need_title || need_claim || need_dormant_snap_update {
                         let discovered_at = matches!(task.key, TitleProbeKey::DiscoverAndJsonl { .. })
                             .then_some(now);
@@ -6666,6 +6726,29 @@ mod tests {
         r.title = id.into();
         r.title_source = "manual".into();
         r
+    }
+
+    #[test]
+    fn conversation_of_a_terminal_without_a_tab_is_claimed_while_it_runs() {
+        let child = |address: &str, state: &str| CoreTerminal {
+            address: address.into(),
+            term_state: state.into(),
+            labels: BTreeMap::from([("keep.session_id".to_string(), format!("sid-{address}"))]),
+            ..Default::default()
+        };
+        let snap = CoreSnapshot {
+            terminals: [child("t-run", "live"), child("t-end", "finished")]
+                .into_iter()
+                .map(|t| (t.address.clone(), t))
+                .collect(),
+            ..Default::default()
+        };
+        let claimed = collect_claimed_sessions(&snap, &BTreeMap::new());
+        let filter = build_discovery_filter_for_tab("tb", None, None, None, &claimed);
+        assert_eq!(
+            filter.exclude_session_ids,
+            BTreeSet::from(["sid-t-run".to_string()])
+        );
     }
 
     #[test]

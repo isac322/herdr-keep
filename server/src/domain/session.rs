@@ -2076,6 +2076,14 @@ pub enum SessionEvent {
         jsonl_title_checked_at: i64,
         session_discovery_checked_at: Option<i64>,
     },
+    /// A pane left the tab with its terminal and other panes stay. `live_activity` and `max_turn`
+    /// are what the remaining panes show. `title_without_pane` is set if the title and transcript
+    /// of the session came from the pane that left, and replaces a title the user did not set.
+    PaneMovedAway {
+        live_activity: ActivityState,
+        max_turn: i64,
+        title_without_pane: Option<String>,
+    },
     SetHandoffMeta {
         handoff_lineage: Option<Option<HandoffLineage>>,
         handoff_banner: Option<Option<HandoffBanner>>,
@@ -2768,6 +2776,31 @@ pub fn apply_event(
             next.enrichment.jsonl_title_checked_at = jsonl_title_checked_at;
             if let Some(sd) = session_discovery_checked_at {
                 next.enrichment.session_discovery_checked_at = sd;
+            }
+        }
+        SessionEvent::PaneMovedAway {
+            live_activity,
+            max_turn,
+            title_without_pane,
+        } => {
+            // Work that goes on elsewhere did not finish here, so there is no transition to report.
+            next.activity = PersistedActivity {
+                working_since: live_activity.working_since(),
+                state: live_activity,
+                working_left_at: None,
+            };
+            next.attention.last_turn = max_turn;
+            next.attention.seen_turn = next.attention.seen_turn.min(max_turn);
+            if let Some(title) = title_without_pane {
+                next.jsonl_title.clear();
+                next.enrichment = EnrichmentMeta::default();
+                next.last_known_agent = None;
+                next.transcript = AgentTranscript::default();
+                next.attention.unread = false;
+                next.attention.seen_turn = max_turn;
+                if next.title_source != "manual" {
+                    next.title = title;
+                }
             }
         }
         SessionEvent::SetHandoffMeta {

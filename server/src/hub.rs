@@ -46,7 +46,8 @@ use crate::workers::reconciler::{
     CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
     delete_local_session_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
     is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
-    resume_local_session_locked, session_views_equal_ignoring_epoch, unload_local_session_locked,
+    resume_local_session_locked, session_describes_terminal, session_views_equal_ignoring_epoch,
+    unload_local_session_locked,
 };
 use crate::workers::scheduler::{
     remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
@@ -1534,6 +1535,65 @@ impl Hub {
         Ok(self.lookup_tab_in_core_doc(tab_id).await)
     }
 
+    /// Removes from the session of a tab what it took from `terminal`, a pane that just left the
+    /// tab, and publishes the result. `before` is the snapshot that still shows the pane there.
+    /// `last_activity_at` stays: it does not say which pane it came from, and an older time could
+    /// make the thread due for auto-settle or unload at once.
+    async fn forget_moved_pane(
+        &self,
+        guard: &TabLockGuard,
+        before: &CoreSnapshot,
+        terminal: &str,
+    ) -> Result<(), RpcErr> {
+        let tab_id = guard.tab_id();
+        self.refresh_live_sessions().await;
+        let now = now_ms();
+        let current = self.core_client.snapshot().await;
+        let live = live_summary_for_tab(&current, tab_id, now);
+        let space_name = current
+            .spaces
+            .iter()
+            .find(|sp| sp.machine.is_none() && sp.tabs.iter().any(|t| t.id == tab_id))
+            .map(|sp| sp.name.trim())
+            .filter(|n| !n.is_empty() && *n != "No project")
+            .unwrap_or("Session");
+        let panes: Vec<&CorePane> = before.panes.iter().filter(|p| p.tab == tab_id).collect();
+        let applied = self
+            .coordinator
+            .apply_locked(
+                guard,
+                tab_id,
+                MutationPolicy::ExistingOnly,
+                &self.coordinator.transition_ctx(now),
+                |existing| {
+                    let from_pane = existing.is_some_and(|sess| {
+                        session_describes_terminal(sess, &panes, &before.terminals, terminal)
+                    });
+                    Ok((
+                        None,
+                        SessionEvent::PaneMovedAway {
+                            live_activity: live.activity.clone(),
+                            max_turn: live.max_turn,
+                            title_without_pane: from_pane.then(|| space_name.to_string()),
+                        },
+                    ))
+                },
+            )
+            .await;
+        match applied {
+            Ok(applied) => {
+                if applied.seq.is_none() {
+                    self.coordinator.emit_upserted(None, applied.view);
+                }
+                Ok(())
+            }
+            Err(StoreMutationError::Domain(
+                DomainError::NotFound(_) | DomainError::SessionDeleted,
+            )) => Ok(()),
+            Err(e) => Err(map_mutation_err(e)),
+        }
+    }
+
     async fn require_tab_exists_for_upsert(
         &self,
         guard: &TabLockGuard,
@@ -2000,13 +2060,11 @@ impl Hub {
                     .await;
                 let _ = self.core_client.terminal_keep(&child_term_id, false).await;
                 if tab_kept {
-                    let updated = self.refresh_live_sessions().await;
-                    if let Some(view) = updated.get(&tab_id) {
-                        self.coordinator.emit_upserted(None, view.clone());
-                    }
+                    self.forget_moved_pane(&_tab_guard, &cs, &child_term_id)
+                        .await?;
                 } else {
                     self.coordinator
-                        .delete_moved_session_locked(
+                        .delete_closed_session_locked(
                             &_tab_guard,
                             &tab_id,
                             DocRevision {
@@ -9314,6 +9372,164 @@ mod tests {
         hub.core_client.set_snapshot_for_test(seen_in_a).await;
         reconcile(&hub, &mut state).await;
         assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn tab_id_reused_after_the_missing_tab_cleanup_gets_a_session() {
+        for next_core in ["core-test", "core-new"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_mock, hub) = hub_with_shell_tab_first(tmp.path()).await;
+            let mut state = crate::workers::reconciler::ReconcileState::default();
+            reconcile(&hub, &mut state).await;
+            assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_some());
+
+            let mut open = (*hub.core_client.snapshot().await).clone();
+            open.core_id = Some(next_core.into());
+            let closed = without_tab(&open, REOPENED_TAB);
+            hub.core_client.set_snapshot_for_test(closed.clone()).await;
+            state
+                .first_missing_at_by_tab
+                .insert(REOPENED_TAB.into(), now_ms() - 60_000);
+            reconcile(&hub, &mut state).await;
+            assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_none());
+
+            // The document that lacked the tab, or an older one, does not bring the session back.
+            open.doc_version = closed.doc_version;
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_none());
+
+            open.doc_version = closed.doc_version.map(|v| v + 1);
+            hub.core_client.set_snapshot_for_test(open.clone()).await;
+            reconcile(&hub, &mut state).await;
+            assert!(hub.store.get_session(REOPENED_TAB).unwrap().is_some());
+            pin(&hub, REOPENED_TAB).await.expect("pin");
+        }
+    }
+
+    #[tokio::test]
+    async fn reattach_from_split_tab_drops_what_the_session_took_from_the_child() {
+        // The child is the first agent next to a shell or another agent, or it comes second.
+        for (first, second, child_is_lead) in [
+            ("t-child", "t-shell", true),
+            ("t-child", "t-other", true),
+            ("t-other", "t-child", false),
+        ] {
+            for manual in [false, true] {
+                let case = format!("{first} {second} manual={manual}");
+                let tmp = tempfile::tempdir().unwrap();
+                let folder = tmp.path().to_string_lossy();
+                let claude = |address: &str, parent: Option<&str>, status: &str, turn: i64| {
+                    json!({
+                        "address": address, "parent": parent, "status": status, "turn": turn,
+                        "state": "live", "cwd": folder,
+                        "program": { "key": "claude", "name": "claude", "agent": true },
+                        "foreground": { "name": "claude", "argv": ["claude"] }
+                    })
+                };
+                let mut child = claude("t-child", Some("t-parent"), "working", 4);
+                child["labels"] = json!({ "keep.session_id": "sid-child" });
+                let block = |term: &str| json!({ "id": format!("p-{term}"), "type": "block", "content": { "terminal": term } });
+                let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+                    tmp.path(),
+                    json!({ "spaces": [{ "id": "sp1", "name": "repo", "folder": folder, "tabs": [
+                        { "id": "tb-parent", "name": "", "root": block("t-parent") },
+                        { "id": "tb-det", "name": "", "root": {
+                            "id": "root", "type": "row", "children": [block(first), block(second)]
+                        } }
+                    ] }] }),
+                    vec![
+                        claude("t-parent", None, "idle", 0),
+                        child,
+                        claude("t-other", None, "idle", 0),
+                        json!({
+                            "address": "t-shell", "state": "live", "cwd": folder,
+                            "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+                            "foreground": { "name": "zsh", "argv": ["-zsh"] }
+                        }),
+                    ],
+                );
+                core_client.refresh_all().await.unwrap();
+                let store = Arc::new(Store::open_in_memory().unwrap());
+                let hub = make_test_hub(
+                    Arc::clone(&store),
+                    core_client,
+                    EventBus::new(64),
+                    tmp.path(),
+                );
+                let sid = if child_is_lead {
+                    "sid-child"
+                } else {
+                    "sid-other"
+                };
+                let mut row = SessionAggregate::new_default("tb-det", 1000).to_persisted_row();
+                row.space_id = "sp1".into();
+                row.title = "Row title".into();
+                row.title_source = if manual { "manual" } else { "auto" }.into();
+                row.jsonl_title = "Row title".into();
+                row.shelf_state = "pinned".into();
+                row.pinned_at = Some(1000);
+                row.last_status = "working".into();
+                row.working_since = Some(1000);
+                row.last_known_agent = Some("claude".into());
+                row.live_agent = Some("claude".into());
+                row.transcript_id = Some(sid.into());
+                row.last_turn = 4;
+                row.unread = true;
+                store
+                    .upsert_session(&SessionAggregate::from_persisted_row(row))
+                    .unwrap();
+
+                reattach(&hub, "tb-det").await.expect("reattach");
+
+                let row = store
+                    .get_session("tb-det")
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .to_persisted_row();
+                assert_eq!(row.shelf_state, "pinned", "{case}");
+                assert_eq!(row.pinned_at, Some(1000), "{case}");
+                assert_eq!(row.last_status, "idle", "{case}");
+                assert_eq!(row.working_since, None, "{case}");
+                assert_eq!(row.last_turn, 0, "{case}");
+                let title = if manual || !child_is_lead {
+                    "Row title"
+                } else {
+                    "repo"
+                };
+                assert_eq!(row.title, title, "{case}");
+                assert_eq!(row.jsonl_title.is_empty(), child_is_lead, "{case}");
+                assert_eq!(row.unread, !child_is_lead, "{case}");
+                let kept_sid = (!child_is_lead).then(|| "sid-other".to_string());
+                assert_eq!(row.transcript_id, kept_sid, "{case}");
+
+                let guard = hub.tab_locks.lock("tb-det").await;
+                let unloaded = unload_local_session_locked(
+                    &guard,
+                    &hub.coordinator,
+                    &hub.core_client,
+                    "tb-det",
+                    true,
+                )
+                .await
+                .unwrap()
+                .expect("unloads");
+                let snapshot = unloaded.aggregate.snapshot().expect("snapshot");
+                let agent = if second == "t-shell" {
+                    "shell"
+                } else {
+                    "claude"
+                };
+                assert_eq!(snapshot.agent, agent, "{case}");
+                assert_eq!(
+                    snapshot.transcript_id,
+                    kept_sid.unwrap_or_default(),
+                    "{case}"
+                );
+                assert!(snapshot.secondary_panes.is_empty(), "{case}");
+            }
+        }
     }
 
     #[tokio::test]
