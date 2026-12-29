@@ -1382,6 +1382,9 @@ impl SessionAggregate {
     pub fn transcript(&self) -> &AgentTranscript {
         &self.transcript
     }
+    pub fn last_known_agent(&self) -> Option<&str> {
+        self.last_known_agent.as_deref()
+    }
     pub fn transcript_id(&self) -> Option<&str> {
         self.transcript.transcript_id.as_deref()
     }
