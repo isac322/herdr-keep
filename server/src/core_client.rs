@@ -1,6 +1,7 @@
 use crate::platform::{LocalClientReadHalf, LocalClientWriteHalf, connect_local, split_client};
 #[cfg(test)]
 use crate::platform::{LocalListener, split_server};
+use crate::store::DocRevision;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -310,6 +311,16 @@ pub struct CoreSnapshot {
     pub panes: Vec<CorePane>,
     pub machines: Vec<Value>,
     pub raw_doc: Option<Arc<Value>>,
+}
+
+impl CoreSnapshot {
+    /// `None` until the document of the current Core is read; `spaces` can be older until then.
+    pub fn doc_revision(&self) -> Option<DocRevision<'_>> {
+        self.doc_version.map(|version| DocRevision {
+            core_id: self.core_id.as_deref(),
+            version,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

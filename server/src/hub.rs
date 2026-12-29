@@ -29,7 +29,8 @@ use crate::protocol::{
     EventBus, RpcResult, WireCodec, codec_for, negotiate_peer, server_schema_range,
 };
 use crate::store::{
-    CachedSyncOutcome, MutationPolicy, SessionEventLogPayload, Store, StoreMutationError, now_ms,
+    CachedSyncOutcome, DocRevision, MutationPolicy, SessionEventLogPayload, Store,
+    StoreMutationError, now_ms,
 };
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use crate::workers::favicon::{FAVICON_RECHECK_MS, refresh_favicons_blocking};
@@ -1550,9 +1551,9 @@ impl Hub {
                 .iter()
                 .any(|sp| sp.machine.is_none() && sp.tabs.iter().any(|t| t.id == tab_id));
             let reopened = is_open
-                && cs.doc_version.is_some_and(|v| {
+                && cs.doc_revision().is_some_and(|doc| {
                     self.store
-                        .clear_reopened_tab_tombstone(tab_id, v)
+                        .clear_reopened_tab_tombstone(tab_id, doc)
                         .unwrap_or(false)
                 });
             if !reopened {
@@ -1934,7 +1935,7 @@ impl Hub {
                 let parent_bare = normalize_tab_id(&parent_tab);
                 let (tab_kept, doc_version) = self
                     .core_client
-                    .update_herdr_app_doc_versioned(None, |existed, val| {
+                    .update_herdr_app_doc_versioned(cs.core_id.as_deref(), |existed, val| {
                         if !existed {
                             return Err(format!(
                                 "Cannot reattach session {}: herdr-app layout document is absent",
@@ -2033,7 +2034,14 @@ impl Hub {
                     }
                 } else {
                     self.coordinator
-                        .delete_moved_session_locked(&_tab_guard, &tab_id, doc_version)
+                        .delete_moved_session_locked(
+                            &_tab_guard,
+                            &tab_id,
+                            DocRevision {
+                                core_id: cs.core_id.as_deref(),
+                                version: doc_version,
+                            },
+                        )
                         .await
                         .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 }
@@ -8909,6 +8917,35 @@ mod tests {
             core_client.set_snapshot_for_test((*stale).clone()).await;
             reconcile(&hub, &mut state).await;
             assert!(store.get_session(TAB).unwrap().is_none());
+
+            // Core lost its state: a new id, and document versions start over.
+            let mut switched = (*stale).clone();
+            switched.core_id = Some("core-new".into());
+            switched.doc_loaded = false;
+            switched.doc_version = None;
+            core_client.set_snapshot_for_test(switched).await;
+            reconcile(&hub, &mut state).await;
+            assert!(
+                store.get_session(TAB).unwrap().is_none(),
+                "the tabs of the old Core stay in the snapshot until the new document is read"
+            );
+            {
+                let mut st = mock.state.lock().unwrap();
+                st.hello_core_id = "core-new".into();
+                st.doc["spaces"][0]["tabs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(adopted.clone());
+                st.doc_version = 1;
+            }
+            core_client.refresh_all().await.unwrap();
+            if reconcile_first {
+                reconcile(&hub, &mut state).await;
+                assert!(store.get_session(TAB).unwrap().is_some());
+            }
+            pin(&hub, TAB)
+                .await
+                .expect("tab of the new Core can be pinned");
         }
     }
 

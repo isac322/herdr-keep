@@ -1974,9 +1974,9 @@ pub async fn reconcile_local_with_coordinator(
                 }
                 if !cur_sessions.contains_key(&tab.id)
                     && deleted_tabs.contains(&tab.id)
-                    && !snap.doc_version.is_some_and(|v| {
+                    && !snap.doc_revision().is_some_and(|doc| {
                         store
-                            .clear_reopened_tab_tombstone(&tab.id, v)
+                            .clear_reopened_tab_tombstone(&tab.id, doc)
                             .unwrap_or(false)
                     })
                 {

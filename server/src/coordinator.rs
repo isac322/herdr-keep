@@ -9,7 +9,9 @@ use crate::protocol::EventBus;
 use crate::protocol::domain::{DomainEvent, SessionView, TrackedPr};
 #[cfg(test)]
 use crate::store::CachedTables;
-use crate::store::{MutationPolicy, PublishTicket, Store, StoreError, StoreMutationError, now_ms};
+use crate::store::{
+    DocRevision, MutationPolicy, PublishTicket, Store, StoreError, StoreMutationError, now_ms,
+};
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use serde_json::{Map, Value};
 #[cfg(test)]
@@ -355,15 +357,15 @@ impl SessionCoordinator {
     }
 
     /// Deletes the session of a tab whose last terminal lives on elsewhere, so herdr-app may open
-    /// the same tab id for it again. `doc_version` is the first document without the tab: only
+    /// the same tab id for it again. `removed_in` is the first document without the tab: only
     /// older documents are kept from recreating the session.
     pub async fn delete_moved_session_locked(
         &self,
         guard: &TabLockGuard,
         tab_id: &str,
-        doc_version: u64,
+        removed_in: DocRevision<'_>,
     ) -> Result<Option<i64>, StoreError> {
-        self.delete_session_inner(guard, tab_id, false, Some(doc_version))
+        self.delete_session_inner(guard, tab_id, false, Some(removed_in))
             .await
     }
 
@@ -372,7 +374,7 @@ impl SessionCoordinator {
         guard: &TabLockGuard,
         tab_id: &str,
         force_tombstone: bool,
-        removed_in_doc: Option<u64>,
+        removed_in_doc: Option<DocRevision<'_>>,
     ) -> Result<Option<i64>, StoreError> {
         if guard.tab_id() != tab_id {
             return Err(StoreError::Integrity(format!(
