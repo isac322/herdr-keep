@@ -1,5 +1,5 @@
 use crate::core_client::{CorePane, CoreSnapshot, CoreTerminal};
-use crate::domain::path::canonical_folder_key;
+use crate::domain::path::{canonical_folder_key, normalize_folder};
 use crate::domain::project::canonical_project_identity;
 use crate::domain::session::{
     ActivityState, BlockedKind, LiveRuntime, PaneObservation, SessionAggregate, activity_severity,
@@ -9,6 +9,7 @@ use crate::protocol::domain::{
 };
 use crate::workers::reconciler::{detect_terminal_agent_kind, normalize_pane_status};
 use crate::workers::sessions::clean_harness_title_lexical;
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_PARENT_DEPTH: usize = 32;
@@ -237,6 +238,23 @@ fn for_each_live_descendant(
             return;
         }
     }
+}
+
+/// The core id of a machine that an address names, by its name or by the id itself.
+fn machine_core_id(machines: &[Value], prefix: &str) -> Option<String> {
+    let field = |machine: &Value, key: &str| {
+        machine
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    machines
+        .iter()
+        .find(|m| {
+            field(m, "name").as_deref() == Some(prefix) || field(m, "id").as_deref() == Some(prefix)
+        })
+        .and_then(|m| field(m, "id"))
 }
 
 fn leaf_name(path: &str) -> Option<String> {
@@ -523,11 +541,23 @@ impl LiveTerminalForest {
             let parent_proj_id = canonical_project_identity(parent_root_for_id).map(|(k, _)| k);
 
             let child_cwd = term.cwd.trim().to_string();
-            let child_common = resolve_git_common_dir(&child_cwd, git_cache);
-            let child_proj_id = canonical_project_identity(&child_cwd).map(|(k, _)| k);
+            // Core qualifies the address of a terminal on another machine. Its folder is not on
+            // this disk, so the local git cache, projects and symlinks say nothing about it.
+            let remote_machine = term.address.split_once('/').map(|(machine, _)| machine);
+            let is_remote = remote_machine.is_some();
+            let child_common = (!is_remote)
+                .then(|| resolve_git_common_dir(&child_cwd, git_cache))
+                .flatten();
 
             let parent_cwd_canon = canonical_folder_key(parent_cwd);
-            let child_cwd_canon = canonical_folder_key(&child_cwd);
+            let child_cwd_canon = if is_remote {
+                Some(normalize_folder(&child_cwd)).filter(|folder| !folder.is_empty())
+            } else {
+                canonical_folder_key(&child_cwd)
+            };
+            let child_proj_id = child_cwd_canon
+                .as_ref()
+                .map(|folder| format!("local::{folder}"));
             let same_tree_subdir =
                 is_same_or_descendant_path(child_cwd_canon.as_deref(), parent_cwd_canon.as_deref());
             let is_cross_project = if parent_common.is_some() && child_common.is_some() {
@@ -553,9 +583,13 @@ impl LiveTerminalForest {
             } else {
                 effective_terminal_status(term, None)
             };
-            let branch = resolve_git_branch(&child_cwd, git_cache)
+            let branch = (!is_remote)
+                .then(|| resolve_git_branch(&child_cwd, git_cache))
+                .flatten()
                 .or_else(|| term.labels.get("git.branch").cloned());
-            let project_name = if child_cwd.is_empty() {
+            let project_name = if is_remote {
+                leaf_name(&child_cwd)
+            } else if child_cwd.is_empty() {
                 None
             } else {
                 proj_index
@@ -576,7 +610,8 @@ impl LiveTerminalForest {
                 cwd: child_cwd,
                 project_name,
                 branch,
-                machine: snap.core_name.clone(),
+                machine: remote_machine.map(str::to_string),
+                core_id: remote_machine.and_then(|name| machine_core_id(&snap.machines, name)),
                 status,
                 status_kind: (!term.status_kind.is_empty()).then(|| term.status_kind.clone()),
                 status_msg: term.status_msg.clone(),
@@ -1005,6 +1040,78 @@ mod tests {
         assert_eq!(attn.source, "child");
         assert!(!view.guards.can_archive);
         assert!(view.guards.settle_needs_cascade_confirm);
+    }
+
+    #[test]
+    fn child_on_another_machine_names_that_machine_and_skips_local_git_and_projects() {
+        let mut snap = mk_snap();
+        snap.core_name = Some("this-host".into());
+        snap.machines = vec![serde_json::json!({ "id": "core-dev", "name": "devbox" })];
+        for (address, cwd) in [
+            ("devbox/t7", "/srv/x"),
+            ("core-dev/t8", "/srv/x"),
+            ("other/t9", "/srv/x"),
+            ("t-here", "/srv/x"),
+        ] {
+            snap.terminals.insert(
+                address.into(),
+                CoreTerminal {
+                    address: address.into(),
+                    parent: Some("t-lead".into()),
+                    term_state: "live".into(),
+                    cwd: cwd.into(),
+                    program: "claude".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let git_cache = BTreeMap::from([(
+            "local::/srv/x".into(),
+            GitInfoRecord {
+                is_git: true,
+                root: "/srv/x".into(),
+                branch: Some("local-branch".into()),
+                ..Default::default()
+            },
+        )]);
+        let project: ProjectRecord = serde_json::from_value(serde_json::json!({
+            "key": "local::/srv/x", "folder": "/srv/x", "name": "Local project",
+            "createdAt": 0, "updatedAt": 0
+        }))
+        .expect("project");
+        let projects = BTreeMap::from([(project.key.clone(), project)]);
+        let agg = SessionAggregate::new_default("tb1", 100);
+        let sessions = BTreeMap::from([("tb1".into(), agg.clone())]);
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(&snap, &sessions, &projects, &git_cache, 500);
+        let view = forest.project_session(&agg, None, 500);
+        let facts = |address: &str| {
+            let c = view
+                .children
+                .items
+                .iter()
+                .find(|c| c.address == address)
+                .expect("child");
+            (
+                c.machine.as_deref(),
+                c.core_id.as_deref(),
+                c.branch.as_deref(),
+                c.project_name.as_deref(),
+            )
+        };
+        assert_eq!(
+            facts("devbox/t7"),
+            (Some("devbox"), Some("core-dev"), None, Some("x"))
+        );
+        assert_eq!(
+            facts("core-dev/t8"),
+            (Some("core-dev"), Some("core-dev"), None, Some("x"))
+        );
+        assert_eq!(facts("other/t9"), (Some("other"), None, None, Some("x")));
+        assert_eq!(
+            facts("t-here"),
+            (None, None, Some("local-branch"), Some("Local project"))
+        );
     }
 
     #[test]

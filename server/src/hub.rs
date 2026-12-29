@@ -4150,11 +4150,30 @@ fn stamp_session_view_machine(view: &mut SessionView, alias: &str) {
     if let Some(ref mut sn) = view.snapshot {
         sn.machine = Some(alias.to_string());
     }
-    for c in &mut view.children.items {
+    for c in view
+        .children
+        .items
+        .iter_mut()
+        .chain(&mut view.recent_failed_children)
+        .filter(|c| runs_on_the_threads_machine(&c.address))
+    {
         c.machine = Some(alias.to_string());
     }
-    for c in &mut view.recent_failed_children {
-        c.machine = Some(alias.to_string());
+}
+
+/// Core qualifies the address of a child that runs on another machine than its thread.
+fn runs_on_the_threads_machine(address: &str) -> bool {
+    !address.contains('/')
+}
+
+fn stamp_child_json_obj(child: &mut Value, alias: &str) {
+    if let Some(co) = child.as_object_mut()
+        && co
+            .get("address")
+            .and_then(Value::as_str)
+            .is_some_and(runs_on_the_threads_machine)
+    {
+        co.insert("machine".into(), Value::String(alias.to_string()));
     }
 }
 
@@ -4170,17 +4189,13 @@ fn stamp_session_view_json_obj(view_obj: &mut Map<String, Value>, alias: &str) {
         .and_then(|i| i.as_array_mut())
     {
         for child in items {
-            if let Some(co) = child.as_object_mut() {
-                co.insert("machine".into(), Value::String(alias.to_string()));
-            }
+            stamp_child_json_obj(child, alias);
         }
     }
     for rkey in ["recentFailedChildren", "recent_failed_children"] {
         if let Some(arr) = view_obj.get_mut(rkey).and_then(|v| v.as_array_mut()) {
             for child in arr {
-                if let Some(co) = child.as_object_mut() {
-                    co.insert("machine".into(), Value::String(alias.to_string()));
-                }
+                stamp_child_json_obj(child, alias);
             }
         }
     }
@@ -7867,6 +7882,38 @@ mod tests {
             .await
             .expect("valid settings update succeeds");
         assert_eq!(ok["settings"]["prPollSeconds"], json!(12));
+    }
+
+    #[test]
+    fn relayed_view_keeps_the_machine_of_a_child_that_runs_elsewhere() {
+        let child =
+            |address: &str, machine: Option<&str>| crate::protocol::domain::ChildAgentView {
+                address: address.into(),
+                machine: machine.map(str::to_string),
+                ..Default::default()
+            };
+        let mut view = SessionView::default();
+        view.children.items = vec![child("t5", None), child("gpu/t6", Some("gpu"))];
+        view.recent_failed_children = vec![child("t8", None), child("gpu/t9", Some("gpu"))];
+        let mut forwarded = json!({ "session": view.clone() });
+
+        stamp_session_view_machine(&mut view, "mbp");
+        stamp_forwarded_response(&mut forwarded, "mbp");
+        let forwarded: SessionView =
+            serde_json::from_value(forwarded["session"].take()).expect("view");
+        for v in [&view, &forwarded] {
+            let machines: Vec<_> = v
+                .children
+                .items
+                .iter()
+                .chain(&v.recent_failed_children)
+                .map(|c| c.machine.as_deref())
+                .collect();
+            assert_eq!(
+                machines,
+                [Some("mbp"), Some("gpu"), Some("mbp"), Some("gpu")]
+            );
+        }
     }
 
     #[test]
