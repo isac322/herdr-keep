@@ -193,7 +193,7 @@ async fn attribute_observed_pushes(
                 let Some(addr) = p.terminal.as_deref() else {
                     continue;
                 };
-                managed_terms.push(addr);
+                managed_terms.push((tab.id.as_str(), addr));
                 let Some(term) = snap
                     .terminals
                     .get(addr)
@@ -227,31 +227,43 @@ async fn attribute_observed_pushes(
         }
     }
     // Hook labels a managed tab has yet to ingest; an unattached terminal's stale label never counts.
-    let hook_claims: Vec<PushRecord> = managed_terms
+    let hook_claims: Vec<(&str, PushRecord)> = managed_terms
         .iter()
-        .filter_map(|a| snap.terminals.get(*a))
-        .flat_map(|t| &t.labels)
-        .filter(|(k, _)| k.starts_with(PUSH_LABEL_PREFIX))
-        .filter_map(|(_, v)| serde_json::from_str::<PushRecord>(v).ok())
+        .filter_map(|(tab, a)| Some((*tab, snap.terminals.get(*a)?)))
+        .flat_map(|(tab, t)| t.labels.iter().map(move |(k, v)| (tab, k, v)))
+        .filter(|(_, k, _)| k.starts_with(PUSH_LABEL_PREFIX))
+        .filter_map(|(tab, _, v)| Some((tab, serde_json::from_str::<PushRecord>(v).ok()?)))
         .collect();
     let mut worktrees: BTreeMap<String, Option<Vec<(String, String)>>> = BTreeMap::new();
     let mut cwd_repos: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut retry = Vec::new();
     for mut push in pushes {
-        // Already recorded by the `pre-push` hook: a saved row or a label still waiting to be ingested, from
-        // around this push. An older claim (a rejected push) does not hide this one from another tab.
+        // Named by the `pre-push` hook: a saved row or a label still waiting to be ingested, from around this push.
+        // The reflog entry confirms that claim; the one nearest to the push wins, another may be a dry run or a
+        // rejected push. An older claim (a rejected push) does not hide this one from another tab.
         let near =
             |at: i64| at >= push.at - HOOK_CLAIM_BEFORE_MS && at <= push.at + HOOK_CLAIM_AFTER_MS;
-        let already = recorded.iter().any(|r| {
-            r.repo == push.repo
-                && r.branch == push.branch
-                && r.shas.contains(&push.sha)
-                && near(r.last_pushed_at)
-        }) || hook_claims.iter().any(|r| {
-            r.repo == push.repo && r.branch == push.branch && r.sha == push.sha && near(r.at)
-        });
-        if already {
-            continue;
+        let saved = recorded
+            .iter()
+            .filter(|r| r.repo == push.repo && r.branch == push.branch)
+            .filter(|r| r.shas.contains(&push.sha) && near(r.last_pushed_at))
+            .map(|r| {
+                let open = r.confirmed_at == 0 && !r.is_terminal();
+                (r.last_pushed_at, open, r.tab_id.as_str())
+            });
+        let labelled = hook_claims
+            .iter()
+            .filter(|(_, r)| r.repo == push.repo && r.branch == push.branch)
+            .filter(|(_, r)| r.sha == push.sha && near(r.at))
+            .map(|(tab, r)| (r.at, true, *tab));
+        if let Some((_, open, tab)) = saved
+            .chain(labelled)
+            .min_by_key(|(at, _, _)| (at - push.at).abs())
+        {
+            if !open {
+                continue;
+            }
+            push.owner = Some(tab.to_string());
         }
         let tab_id = match push.owner.clone() {
             Some(owner) => owner,
@@ -3999,11 +4011,37 @@ mod tests {
         };
         let coordinator = make_coord(Arc::clone(&store), None);
 
-        // The hook's label for this push is still on tb-hook's terminal (not ingested yet): the lone tab in
-        // the pushed worktree must not be credited as well.
+        // The hook's label for this push is still on tb-hook's terminal (not ingested yet): the reflog entry confirms
+        // it there, and the lone tab in the pushed worktree must not be credited as well.
         git_pr.requeue_observed_pushes(vec![push("feat")]);
         attribute_observed_pushes(&coordinator, &core_client, &git_pr).await;
-        assert!(store.list_pending_prs().unwrap().is_empty());
+        let rows = store.list_pending_prs().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].tab_id.as_str(), rows[0].confirmed_at),
+            ("tb-hook", now)
+        );
+
+        // A claim already saved is confirmed in place; the same entry seen again changes nothing.
+        store
+            .record_claimed_push("tb-hook", "github.com/o/r", "feat-1", &sha, now - 2_000)
+            .unwrap();
+        let saved = |branch: &str| {
+            let rows = store.list_pending_prs().unwrap();
+            let rows: Vec<_> = rows.into_iter().filter(|r| r.branch == branch).collect();
+            assert_eq!(rows.len(), 1);
+            rows[0].clone()
+        };
+        assert_eq!(saved("feat-1").confirmed_at, 0);
+        for _ in 0..2 {
+            git_pr.requeue_observed_pushes(vec![push("feat-1")]);
+            attribute_observed_pushes(&coordinator, &core_client, &git_pr).await;
+            let row = saved("feat-1");
+            assert_eq!((row.tab_id.as_str(), row.confirmed_at), ("tb-hook", now));
+        }
+        for branch in ["feat", "feat-1"] {
+            store.delete_pending_pr(&saved(branch)).unwrap();
+        }
 
         // Without a hook record, the push goes to the tab working in the worktree at the pushed commit.
         git_pr.requeue_observed_pushes(vec![push("feat-2")]);
@@ -4018,7 +4056,7 @@ mod tests {
         // A slow push: the hook's saved claim for tb-hook is older than the claim window. The lone tab at the
         // pushed commit still does not take it without a push command or busy agent of its own.
         store
-            .record_pending_push(
+            .record_claimed_push(
                 "tb-hook",
                 "github.com/o/r",
                 "feat-3",

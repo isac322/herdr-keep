@@ -181,7 +181,7 @@ pub struct DeferredOrphanCleanup {
 }
 /// Push SHAs kept per tracked branch; enough to match a PR head after force-pushes and follow-up commits.
 const PENDING_PR_MAX_SHAS: usize = 50;
-const PENDING_PR_SELECT: &str = "SELECT tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at, pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at FROM thread_pending_prs";
+const PENDING_PR_SELECT: &str = "SELECT tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at, pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at, confirmed_at FROM thread_pending_prs";
 /// Additive table (no `user_version` bump): replicated Fleet Common settings with `uhlc` LWW + tombstones.
 const FLEET_SETTINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS fleet_settings (
     key        TEXT PRIMARY KEY,
@@ -235,6 +235,7 @@ const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS {TABLE} (
     pr_deletions    INTEGER NOT NULL DEFAULT 0,
     consumed_at     INTEGER NOT NULL DEFAULT 0,
     caused_settle_at INTEGER NOT NULL DEFAULT 0,
+    confirmed_at    INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tab_id, repo, branch)
 );";
 
@@ -263,6 +264,11 @@ pub struct PendingPrRow {
     /// The `settled_at` of the settle this PR caused, written in the settle's own transaction; 0 if it caused
     /// none. Unlike `consumed_at` it survives a reopen, so the thread keeps naming what settled it.
     pub caused_settle_at: i64,
+    /// When a push of this branch was first seen to succeed (its remote-tracking reflog entry); 0 while only the
+    /// `pre-push` hook reported one. Git runs that hook before the update and for `--dry-run` too, so it alone
+    /// does not show that this thread's work reached the remote.
+    #[serde(default)]
+    pub confirmed_at: i64,
 }
 
 /// What a `gh pr list` lookup found for one tracked push.
@@ -1329,6 +1335,7 @@ impl Store {
                         "caused_settle_at",
                         "caused_settle_at INTEGER NOT NULL DEFAULT 0",
                     ),
+                    ("confirmed_at", "confirmed_at INTEGER NOT NULL DEFAULT 0"),
                 ] {
                     if !Self::table_has_column(&tx, "thread_pending_prs", col)? {
                         tx.execute_batch(&format!(
@@ -1404,6 +1411,7 @@ impl Store {
                     "caused_settle_at",
                     "caused_settle_at INTEGER NOT NULL DEFAULT 0",
                 ),
+                ("confirmed_at", "confirmed_at INTEGER NOT NULL DEFAULT 0"),
             ] {
                 if !Self::table_has_column(&conn, "thread_pending_prs", col)? {
                     conn.execute_batch(&format!(
@@ -2360,6 +2368,31 @@ impl Store {
         sha: &str,
         pushed_at: i64,
     ) -> Result<Option<SessionPrCommit>, StoreError> {
+        self.record_push(tab_id, repo, branch, sha, pushed_at, true)
+    }
+
+    /// Records a push the `pre-push` hook announced. Whether it succeeds is not known yet, see
+    /// [`PendingPrRow::confirmed_at`].
+    pub fn record_claimed_push(
+        &self,
+        tab_id: &str,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+        pushed_at: i64,
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
+        self.record_push(tab_id, repo, branch, sha, pushed_at, false)
+    }
+
+    fn record_push(
+        &self,
+        tab_id: &str,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+        pushed_at: i64,
+        confirmed: bool,
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
         let mut conn = self.conn_lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let session_exists = tx
@@ -2384,6 +2417,9 @@ impl Store {
                     row.shas.drain(..excess);
                 }
                 row.last_pushed_at = row.last_pushed_at.max(pushed_at);
+                if confirmed && row.confirmed_at == 0 {
+                    row.confirmed_at = pushed_at;
+                }
                 row
             }
             _ => PendingPrRow {
@@ -2393,14 +2429,15 @@ impl Store {
                 shas: vec![sha.to_string()],
                 first_pushed_at: pushed_at,
                 last_pushed_at: pushed_at,
+                confirmed_at: if confirmed { pushed_at } else { 0 },
                 ..Default::default()
             },
         };
         tx.prepare_cached(
             "INSERT INTO thread_pending_prs
                 (tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at,
-                 pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at, confirmed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(tab_id, repo, branch) DO UPDATE SET
                 shas_json = excluded.shas_json,
                 first_pushed_at = excluded.first_pushed_at,
@@ -2414,7 +2451,8 @@ impl Store {
                 pr_additions = excluded.pr_additions,
                 pr_deletions = excluded.pr_deletions,
                 consumed_at = excluded.consumed_at,
-                caused_settle_at = excluded.caused_settle_at",
+                caused_settle_at = excluded.caused_settle_at,
+                confirmed_at = excluded.confirmed_at",
         )?
         .execute(params![
             next.tab_id,
@@ -2433,6 +2471,7 @@ impl Store {
             next.pr_deletions,
             next.consumed_at,
             next.caused_settle_at,
+            next.confirmed_at,
         ])?;
         let refresh = Self::session_refresh_event_tx(&tx, tab_id)?;
         tx.commit()?;
@@ -2458,6 +2497,7 @@ impl Store {
             pr_deletions: r.get(13)?,
             consumed_at: r.get(14)?,
             caused_settle_at: r.get(15)?,
+            confirmed_at: r.get(16)?,
         })
     }
 

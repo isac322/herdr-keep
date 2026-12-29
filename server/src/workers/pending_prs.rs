@@ -12,7 +12,8 @@
 //!   `GIT_CONFIG_*` variables that include `<app-home>/git/herdr-keep.gitconfig`, a `pre-push` hook
 //!   (`herdr-keepd git-hook pre-push`) that stamps the branch onto the calling terminal (`HC_TERMINAL_ID`) as a
 //!   `keep.push.*` label. This names the tab exactly, even for a worktree no tab is in. A push the hook claimed
-//!   is not attributed again.
+//!   is not attributed again. Git runs the hook before the update, also for a dry run or a push the remote then
+//!   rejects, so the reflog entry confirms the claim. Without one, only a PR at a claimed commit matches.
 //!
 //! Only threads with pending rows are polled; once every tracked PR is merged or closed the scheduler settles
 //! the idle thread and clears its list, so a later manual unsettle/resume sticks.
@@ -192,7 +193,7 @@ pub async fn ingest_push_labels(
                 continue;
             }
             let recorded = match serde_json::from_str::<PushRecord>(val) {
-                Ok(rec) => match store.record_pending_push(
+                Ok(rec) => match store.record_claimed_push(
                     tab_id,
                     &rec.repo,
                     &rec.branch,
@@ -277,7 +278,8 @@ pub fn parse_gh_pr_list(raw: &[u8]) -> Option<Vec<PrCandidate>> {
 }
 
 /// Picks the PR for a tracked push: the already-resolved number, else a PR whose head is one of the pushed SHAs,
-/// else a PR opened after the first push. Older PRs that merely reuse the branch name never match. A resolved
+/// else a PR opened after the first push that is known to have succeeded: a push only the `pre-push` hook
+/// reported may have been a dry run or rejected, and then a newer PR is someone else's. Older PRs that merely reuse the branch name never match. A resolved
 /// number that is missing from the (newest-first, truncated) list is never rebound to another PR.
 pub fn select_pr<'a>(cands: &'a [PrCandidate], row: &PendingPrRow) -> Option<&'a PrCandidate> {
     if let Some(n) = row.pr_number {
@@ -295,8 +297,9 @@ pub fn select_pr<'a>(cands: &'a [PrCandidate], row: &PendingPrRow) -> Option<&'a
             cands
                 .iter()
                 .filter(|c| {
-                    c.created_at_ms
-                        .is_some_and(|t| t + CREATED_AT_SKEW_MS >= row.first_pushed_at)
+                    row.confirmed_at > 0
+                        && c.created_at_ms
+                            .is_some_and(|t| t + CREATED_AT_SKEW_MS >= row.confirmed_at)
                 })
                 .collect(),
         )
@@ -823,6 +826,7 @@ mod tests {
             shas: shas.iter().map(|s| s.to_string()).collect(),
             first_pushed_at: first,
             last_pushed_at: first,
+            confirmed_at: first,
             ..Default::default()
         }
     }
@@ -897,6 +901,24 @@ mod tests {
             select_pr(std::slice::from_ref(&reused), &tracked),
             Some(&reused)
         );
+    }
+
+    #[test]
+    fn select_pr_needs_a_confirmed_push_unless_the_commit_matches() {
+        // A dry run or a rejected push, then someone else opens a PR from the same branch.
+        let mut claimed = row("t", &["ours"], 50_000_000);
+        claimed.confirmed_at = 0;
+        let theirs = cand(9, "MERGED", "theirs", 50_060_000);
+        assert_eq!(select_pr(std::slice::from_ref(&theirs), &claimed), None);
+        // No reflog entry (single-branch clone), but the PR is at the pushed commit.
+        let ours = cand(10, "OPEN", "ours", 50_060_000);
+        assert_eq!(
+            select_pr(&[ours.clone(), theirs.clone()], &claimed),
+            Some(&ours)
+        );
+        // Only a PR opened after the push that succeeded counts, not after the rejected one before it.
+        claimed.confirmed_at = 50_000_000 + CREATED_AT_SKEW_MS + 120_000;
+        assert_eq!(select_pr(std::slice::from_ref(&theirs), &claimed), None);
     }
 
     #[test]
@@ -1211,6 +1233,7 @@ mod tests {
             pr_deletions: 0,
             consumed_at: 10_000,
             caused_settle_at: 10_000,
+            confirmed_at: 1_000,
         }];
         let t_48h = 10_000 + 48 * 3600 * 1000;
         let mut throttled = HashMap::new();
@@ -1260,6 +1283,7 @@ mod tests {
             pr_deletions: 0,
             consumed_at: 0,
             caused_settle_at: 0,
+            confirmed_at: 1_000,
         });
         let (_, live_piggyback) = select_pending_pr_rows(
             &mixed,
