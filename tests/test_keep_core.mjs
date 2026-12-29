@@ -6872,29 +6872,29 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       core_id: "local-1",
       snapshot: { core_id: "local-1", head_seq: 1, sessions: {}, projects: {}, settings: {} },
     };
-    targetedSnapshots.set("gpu-remote", {
-      local_core_id: "rem-gpu",
-      snapshot: {
-        ...settingsSnapshot.snapshot,
-        core_id: "rem-gpu",
-        machine: "gpu-remote",
-        head_seq: 1,
-        settings: restoredSettings,
-        settings_overrides: restoredSettings,
+    fullSnapshotOverride = {
+      local_core_id: "local-1",
+      machines: {
+        "rem-gpu": {
+          ...settingsSnapshot.snapshot,
+          core_id: "rem-gpu",
+          machine: "gpu-remote",
+          head_seq: 1,
+          settings: restoredSettings,
+          settings_overrides: restoredSettings,
+        },
       },
-    });
-    const peersBefore = host.shared.get("keep.daemonPeers");
-    host.shared.set("keep.daemonPeers", [{ name: "gpu-remote", core_id: "rem-gpu", state: "connected" }]);
+      peers: [],
+    };
     seenMethods.length = 0;
     await coreOutbox.reconnectDaemon();
     await nextTurn();
     await nextTurn();
     syncSinceOverride = null;
-    if (peersBefore === undefined) host.shared.delete("keep.daemonPeers");
-    else host.shared.set("keep.daemonPeers", peersBefore);
+    fullSnapshotOverride = null;
     assert.ok(
-      seenMethods.some(({ method, params }) => method === "state.snapshot" && params?.machine === "gpu-remote"),
-      "the snapshot-mode resync fetched the peer snapshot"
+      seenMethods.some(({ method, params }) => method === "state.snapshot" && !params?.machine),
+      "the snapshot-mode resync read the hub's copy of the peers"
     );
     assert.equal(
       coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
@@ -13216,4 +13216,183 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     else host.shared.set("keep.daemonPeers", savedPeers);
   }
   console.log("PASS Part AA: session view order");
+}
+
+// ---------------------------------------------------------------------------
+// Part AB: peers after a delta catch-up with the own daemon
+// ---------------------------------------------------------------------------
+{
+  const saved = { ws: host.wsMockActive, rpc: host.rpcHandler, spaces: host.spaces, panes: host.panes };
+  const savedPeers = host.shared.get("keep.daemonPeers");
+  const CLOCK = 1_800_000_000_000;
+  const view = (id, title, epoch, overrides = {}) =>
+    mkSessionView({ id, spaceId: "sp1", title, revision: 5, liveEpoch: CLOCK + epoch, ...overrides });
+  const title = (id) => core.getState().sessions[`mbp/${id}`]?.title;
+  const lastCleanup = () => core.getState().cleanupByMachine?.mbp?.lastRun?.finishedAt;
+  const cleanup = (finishedAt) => ({ running: false, lastRun: { finishedAt, counts: {}, entries: [] } });
+  const machine = (core_id, alias, head_seq, views, extra = {}) => ({
+    core_id,
+    machine: alias,
+    head_seq,
+    projects: {},
+    settings: {},
+    sessions: Object.fromEntries(views.map((v) => [v.id, v])),
+    ...extra,
+  });
+  const peer = (head_seq, views, extra = {}) => machine("core-p", "mbp", head_seq, views, { history: "h1", ...extra });
+  const peerEvent = (event, data, seq) =>
+    host.pushWsEvent({
+      type: "event",
+      event,
+      core_id: "core-p",
+      ...(seq ? { seq } : {}),
+      data: { machine: "mbp", ...data },
+    });
+  let hubPeer = null; // The hub's copy; null when it has none.
+  let state = "connected";
+  let fail = 0;
+  let direct = null;
+  let reads = [];
+  host.spaces = [];
+  host.panes = [];
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    const peers = [{ name: "mbp", core_id: "core-p", state }];
+    if (method === "peer.refresh") return { peers };
+    if (method === "sync.since") {
+      return { mode: "delta", core_id: "local-1", head_seq: 5, events: [], machines: [], sessions: {} };
+    }
+    if (method === "session.delete") return { deleted: true };
+    if (method !== "state.snapshot") return {};
+    reads.push(params.machine ?? "all");
+    if (params.machine) {
+      if (!direct) throw Object.assign(new Error("offline"), { code: "target_offline" });
+      return { local_core_id: "core-p", snapshot: direct };
+    }
+    if (fail > 0) {
+      fail--;
+      throw Object.assign(new Error("read failed"), { code: "internal_error" });
+    }
+    const machines = { "local-1": machine("local-1", null, 5, []) };
+    if (hubPeer) machines["core-p"] = hubPeer;
+    return { local_core_id: "local-1", machines, peers };
+  };
+  const reconnect = async () => {
+    reads = [];
+    await core.reconnectDaemon();
+    await waitUntil(() => reads.length > 0, { label: "peer read after the delta" }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 60));
+  };
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    hubPeer = peer(3, [view("tb-a", "first", 0), view("tb-b", "first", 0)], { cleanup: cleanup(100) });
+    core.startDaemonSync();
+    await waitUntil(() => title("tb-a") === "first", { label: "first read" });
+
+    // 1. The peer went offline before the app lost its daemon, and changed meanwhile.
+    peerEvent("peer.status", { name: "mbp", core_id: "core-p", state: "reconnecting" });
+    await waitUntil(() => core.getDaemonPeers()[0]?.state === "reconnecting", { label: "peer shown as offline" });
+    hubPeer = peer(3, [view("tb-a", "missed", 10), view("tb-b", "first", 10)], {
+      cleanup: cleanup(100),
+      active_handoffs: [{ id: "tr-1", status: "queued_busy", updatedAtMs: 10 }],
+    });
+    direct = peer(3, [], {
+      cleanup: cleanup(300),
+      active_handoffs: [{ id: "tr-1", status: "running", updatedAtMs: 20 }],
+    });
+    await reconnect();
+    assert.equal(title("tb-a"), "missed", "a change of a peer listed as offline arrives with the reconnect");
+    assert.equal(core.getDaemonPeers()[0]?.state, "connected");
+    assert.equal(lastCleanup(), 300, "the peer itself has its last cleanup");
+    assert.equal(core.getHandoffTransfer("tr-1")?.status, "running", "and its handoffs");
+    assert.equal(title("tb-b"), "first", "that read changes nothing else");
+
+    // 2. The hub's copy is older than what the app has from the peer itself.
+    direct = null;
+    host.spaces = [{ id: "mbp/sp1", machine: "mbp", name: "repo", folder: "/r", tabs: [{ id: "mbp/tb-b" }] }];
+    await core.deleteThread("mbp/tb-b", true);
+    host.spaces = [];
+    core.sweepUiFlightHints();
+    peerEvent("session.upserted", { session: view("tb-a", "newer", 30) });
+    await waitUntil(() => title("tb-a") === "newer" && !title("tb-b"), { label: "events" });
+    hubPeer = peer(3, [view("tb-a", "older", 20), view("tb-b", "deleted", 20)], { cleanup: cleanup(100) });
+    await reconnect();
+    assert.equal(title("tb-a"), "newer", "an older view does not replace a newer one");
+    assert.equal(title("tb-b"), undefined, "a deleted thread does not come back");
+    assert.equal(lastCleanup(), 300, "an older cleanup result does not replace a newer one");
+    peerEvent("session.removed", { tab_id: "tb-b" }, 4);
+    peerEvent("session.upserted", { session: view("tb-a", "newer still", 35) });
+    await waitUntil(() => title("tb-a") === "newer still", { label: "the deletion's event" });
+    hubPeer = peer(3, []);
+    await reconnect();
+    assert.equal(title("tb-a"), "newer still", "a copy from before the last event is not applied");
+    // Created again: that has a seq, so the copy reaches further.
+    hubPeer = peer(5, [view("tb-a", "newer still", 40), view("tb-b", "created again", 40, { revision: 1 })]);
+    await reconnect();
+    assert.equal(title("tb-b"), "created again");
+
+    // 3. The hub restarted and has not reached the peer yet.
+    state = "unreachable";
+    hubPeer = null;
+    await reconnect();
+    assert.equal(title("tb-a"), "newer still", "threads of a peer that the answer does not have stay");
+    hubPeer = { core_id: "core-p", machine: "mbp", head_seq: 0 };
+    await reconnect();
+    assert.equal(title("tb-a"), "newer still", "threads of a peer without a loaded state stay");
+
+    // 4. A peer whose store was restored starts a new history, with lower numbers.
+    state = "connected";
+    hubPeer = peer(1, [view("tb-a", "restored", 50, { revision: 2 })], { history: "h2" });
+    await reconnect();
+    assert.equal(title("tb-a"), "restored");
+
+    // 5. An older hub does not name histories.
+    hubPeer = peer(1, [view("tb-a", "older hub", 60, { revision: 2 })], { history: undefined });
+    await reconnect();
+    assert.equal(title("tb-a"), "older hub");
+
+    // 6. The read fails: it is repeated, a limited number of times.
+    hubPeer = peer(1, [view("tb-a", "after a retry", 70, { revision: 2 })], { history: "h2" });
+    fail = 1;
+    await reconnect();
+    assert.equal(title("tb-a"), "older hub");
+    await waitUntil(() => title("tb-a") === "after a retry", { timeoutMs: 3000, label: "retry after a failed read" });
+    assert.deepEqual(reads.filter((m) => m === "all").length, 2);
+    await new Promise((r) => setTimeout(r, 1300));
+    assert.equal(reads.filter((m) => m === "all").length, 2, "no read follows a good one");
+
+    // With every read failing, the retries end. The test's timer runs them without the wait.
+    core.stopDaemonSync({ disconnect: true });
+    const delays = [];
+    core.startDaemonSync({
+      timer: {
+        after: (ms, fn) => {
+          if ([1000, 5000, 30000].includes(ms)) delays.push(ms);
+          const t = setTimeout(fn, [1000, 5000, 30000].includes(ms) ? 5 : ms);
+          return { cancel: () => clearTimeout(t) };
+        },
+      },
+    });
+    await waitUntil(() => title("tb-a") === "after a retry" && core.getDaemonStatus().status === "connected", {
+      label: "connected again",
+    });
+    fail = Number.POSITIVE_INFINITY;
+    await reconnect();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(delays, [1000, 5000, 30000]);
+    assert.equal(reads.length, 4, "one read and three retries");
+    fail = 0;
+    hubPeer = peer(1, [view("tb-a", "next connection", 80, { revision: 2 })], { history: "h2" });
+    await reconnect();
+    assert.equal(title("tb-a"), "next connection", "the next connection reads again");
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = saved.ws;
+    host.rpcHandler = saved.rpc;
+    host.spaces = saved.spaces;
+    host.panes = saved.panes;
+    if (savedPeers === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", savedPeers);
+  }
+  console.log("PASS Part AB: peers after a delta catch-up");
 }
