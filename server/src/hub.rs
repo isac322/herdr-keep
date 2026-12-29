@@ -441,6 +441,8 @@ struct PeerConnection {
 
 /// How often `Stop & settle` looks in Core for the children it stopped, and how long it waits in between.
 const STOP_CHILDREN_CHECKS: u32 = 5;
+/// Together with the terminal read before it, stays below the 15 s a client waits for its request.
+const STOP_CHILDREN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const STOP_CHILDREN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 pub struct Hub {
@@ -1746,8 +1748,17 @@ impl Hub {
                         .active_children_in(&cs, &tab_id, tctx.now_ms, true)
                         .await;
                     if kill_children {
-                        self.stop_children(&tab_id, active_addrs, tctx.now_ms)
-                            .await?;
+                        tokio::time::timeout(
+                            STOP_CHILDREN_TIMEOUT,
+                            self.stop_children(&tab_id, active_addrs, tctx.now_ms),
+                        )
+                        .await
+                        .map_err(|_| {
+                            RpcErr::new(
+                                "session_busy",
+                                "Stopping the sub-agents took too long. Try again.",
+                            )
+                        })??;
                         (
                             Some(sum.activity),
                             Some(sum.max_turn),
