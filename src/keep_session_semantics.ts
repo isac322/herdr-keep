@@ -52,6 +52,16 @@ export function normalizeRawHostStatus(rawStatus: unknown, statusKind?: unknown)
   return "idle";
 }
 
+/** The agent stopped mid-task until the user answers, so ending its terminal loses the request. */
+export function isWaitingOnUser(activity: string | null | undefined): boolean {
+  return activity === "pending_approval" || activity === "awaiting_input" || activity === "plan_ready";
+}
+
+/** Work that ending the terminal would lose. Mirrors `ActivityKind::is_busy_for_archive` in the daemon. */
+export function isBusyActivity(activity: string | null | undefined): boolean {
+  return activity === "working" || isWaitingOnUser(activity);
+}
+
 export function activitySeverity(status: string | null | undefined): number {
   if (!status) return 0;
   return ACTIVITY_SEVERITY[status] ?? 0;

@@ -332,6 +332,41 @@ describe("Banner, details & AgentInfo.since timing", () => {
       resetLayout({ panelHidden: false });
     }
   });
+  test("Put to sleep and Stop keep an agent that waits for a plan review, like a question", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, core, findById, clickElement } = drv;
+    drv.seedWorkspace();
+    resetLayout({ panelTab: "details" });
+    host.wsMockActive = true;
+    host.rpcHandler = async () => ({});
+    host.shared.set("keep.daemonStatus", { status: "connected" });
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    const seededTerminals = host.terminals;
+    const seededPanes = host.panes;
+    const { view, cx } = mountView("keep-details");
+
+    const sleepRequests = (state, kind) => {
+      host.terminals = seededTerminals.map((tm) =>
+        tm.address === "term1" ? { ...tm, status: state, report: { app: "claude", state, kind } } : tm
+      );
+      host.panes = seededPanes.map((p) => (p.tab === "tb1" ? { ...p, status: state } : p));
+      host.shared.set("keep.rpcActions", []);
+      clickElement(view.render(cx), "dt-mem");
+      if (findById(view.render(cx), "dt-mem")) clickElement(view.render(cx), "dt-mem");
+      return host.shared.get("keep.rpcActions").filter((a) => a.kind === "unload").length;
+    };
+    assert.equal(sleepRequests("blocked", "plan"), 0, "a plan-waiting pane is not put to sleep");
+    assert.equal(sleepRequests("blocked", "question"), 0, "a question-waiting pane is not put to sleep");
+    assert.equal(sleepRequests("idle", ""), 1, "an idle pane is put to sleep");
+
+    for (const status of ["plan_ready", "awaiting_input"]) {
+      host.overlays.length = 0;
+      core.stopSubAgent("tb1", { address: "t-child", name: "helper", status });
+      assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm", `${status}: stopping the sub-agent asks first`);
+    }
+  });
+
   test("3-(6b): AgentInfo.since minute ticks & legacy fallback", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

@@ -553,7 +553,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
             });
             await flushAsync();
 
-            // QA-04b: Loaded rows on Path A -> refresh fails with error -> old rows cleared, retry shows loading
+            // QA-04b: Loaded rows on Path A -> refresh fails with error -> rows stay under the error until a retry succeeds
             const resolveAForErr = setDeferred("local::/tmp/ok-repo");
             clickElement(v24.render(cx24), "diff-refresh");
             await flushAsync();
@@ -568,19 +568,20 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
             const errAfterLoadTxt = collectText(v24.render(cx24)).join("\n");
             assert.ok(
               errAfterLoadTxt.includes("refresh boom") &&
-                !errAfterLoadTxt.includes("ok.ts") &&
+                errAfterLoadTxt.includes("ok.ts") &&
+                errAfterLoadTxt.includes("OK_LINE") &&
                 !errAfterLoadTxt.includes(core.t("diff.clean")),
-              "QA-04b: refresh error clears prior loaded rows and shows error banner"
+              "QA-04b: refresh error keeps prior loaded rows under the error banner"
             );
             const resolveRetryAfterLoad = setDeferred("local::/tmp/ok-repo");
             clickElement(v24.render(cx24), "diff-retry");
             await flushAsync();
             const retryAfterLoadTxt = collectText(v24.render(cx24)).join("\n");
             assert.ok(
-              retryAfterLoadTxt.includes(core.t("diff.loading")) &&
-                !retryAfterLoadTxt.includes("refresh boom") &&
-                !retryAfterLoadTxt.includes("ok.ts"),
-              "QA-04b: retry after refresh error shows diff.loading"
+              !retryAfterLoadTxt.includes(core.t("diff.loading")) &&
+                retryAfterLoadTxt.includes("refresh boom") &&
+                retryAfterLoadTxt.includes("ok.ts"),
+              "QA-04b: a retry keeps the rows and the error until it settles"
             );
             resolveRetryAfterLoad({
               cwd: "/tmp/ok-repo",
@@ -590,6 +591,10 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
               truncated: false,
             });
             await flushAsync();
+            assert.ok(
+              !collectText(v24.render(cx24)).join("\n").includes("refresh boom"),
+              "QA-04b: a successful retry clears the error"
+            );
 
             // QA-05: Out-of-order slow B -> fast C does not overwrite C or cancel C's watcher
             host.spaces = [
@@ -2324,6 +2329,215 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         resetLayout();
       }
     }
+  });
+
+  const mountDiffWithAnswers = async (first) => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { host, clock, core, mountView, collectText, flushAsync, resetLayout, seedWorkspace } = drv;
+    seedWorkspace();
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    const calls = [];
+    const state = { answer: first };
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method !== "fs.diff") return {};
+      calls.push(params.cwd);
+      const answer = await state.answer;
+      if (answer instanceof Error) throw answer;
+      return { cwd: params.cwd, repoRoot: null, statusLines: [], diffLines: [], truncated: false, ...answer };
+    };
+    resetLayout({ panelTab: "diff" });
+    const { view, cx } = mountView("keep-diff");
+    const settle = async () => {
+      await flushAsync();
+      await clock.advance(300);
+      await flushAsync();
+    };
+    const text = () => collectText(view.render(cx)).join("\n");
+    const setCwd = (cwd) => {
+      host.spaces = host.spaces.map((s) => ({ ...s, folder: cwd }));
+      host.panes = host.panes.map((p) => ({ ...p, cwd }));
+    };
+    view.render(cx);
+    await settle();
+    return { drv, host, core, view, cx, calls, state, flushAsync, settle, text, setCwd };
+  };
+  const patchAnswer = (name, line, extra = {}) => ({
+    repoRoot: "/tmp/alpha",
+    repoPrefix: "",
+    statusLines: [` M ${name}`],
+    diffLines: [`diff --git a/${name} b/${name}`, "@@ -1 +1 @@", `+${line}`].map((text) => ({ kind: " ", text })),
+    ...extra,
+  });
+
+  test("keep-diff: an error beside a known repository draws the patch and keeps watching", async () => {
+    const { host, core, view, calls, state, flushAsync, settle, text } = await mountDiffWithAnswers(
+      patchAnswer("part.ts", "PARTIAL_LINE", { statusLines: [], error: "status timed out" })
+    );
+    const partial = text();
+    assert.ok(partial.includes("status timed out"), "the error is shown");
+    assert.ok(partial.includes("PARTIAL_LINE"), "with the patch that arrived");
+    const watch = host.watches.at(-1);
+    assert.ok(watch && !watch.settled, "the repository is watched");
+
+    watch.fire(["/tmp/alpha/a"]);
+    await settle();
+    assert.equal(calls.length, 2, "a change asks again");
+    for (const p of ["b", "c", "d"]) {
+      host.watches.at(-1).fire([`/tmp/alpha/${p}`]);
+      await flushAsync();
+    }
+    await settle();
+    assert.equal(calls.length, 3, "changes during a lasting failure share one debounced request");
+    await settle();
+    assert.equal(calls.length, 3, "a failure alone never asks again");
+
+    state.answer = { repoRoot: "/tmp/alpha", error: "all timed out" };
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    const kept = text();
+    assert.ok(kept.includes("all timed out") && kept.includes("PARTIAL_LINE"), "an empty failure keeps the rows");
+
+    state.answer = patchAnswer("part.ts", "FRESH_LINE");
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    const fresh = text();
+    assert.ok(fresh.includes("FRESH_LINE") && !fresh.includes("timed out"), "success replaces rows and error");
+    assert.ok(!fresh.includes(core.t("diff.loading")));
+    view.close();
+  });
+
+  test("keep-diff: a repository known only by an error never reads as clean", async () => {
+    const { core, view, cx, state, settle, text, drv } = await mountDiffWithAnswers({
+      repoRoot: "/tmp/alpha",
+      error: "all timed out",
+    });
+    const first = text();
+    assert.ok(first.includes("all timed out") && !first.includes(core.t("diff.clean")));
+    drv.resetLayout({ panelHidden: true });
+    view.render(cx);
+    drv.resetLayout({ panelTab: "diff" });
+    state.answer = new Promise(() => {});
+    const reopened = text();
+    assert.ok(reopened.includes("all timed out") && !reopened.includes(core.t("diff.clean")), "nor after reopening");
+    await settle();
+    assert.ok(!text().includes(core.t("diff.clean")), "nor while the next request runs");
+    view.close();
+  });
+
+  test("keep-diff: a failed refresh keeps the loaded rows and the watch, then recovers", async () => {
+    const { drv, host, view, cx, calls, state, settle, text } = await mountDiffWithAnswers(
+      patchAnswer("ok.ts", "LOADED_LINE")
+    );
+    assert.ok(text().includes("LOADED_LINE"));
+    state.answer = new Error("rpc timeout");
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    assert.equal(calls.length, 2);
+    assert.ok(view.error, "the failure is reported");
+    const failed = text();
+    assert.ok(failed.includes(view.error) && failed.includes("LOADED_LINE"), "above the last rows");
+    assert.ok(!host.watches.at(-1).settled, "the watch survives");
+
+    drv.resetLayout({ panelHidden: true });
+    view.render(cx);
+    drv.resetLayout({ panelTab: "diff" });
+    assert.ok(text().includes("LOADED_LINE"), "reopening keeps the rows");
+    await settle();
+    assert.ok(text().includes("LOADED_LINE"), "also when that refresh fails too");
+    assert.ok(!host.watches.at(-1).settled, "and watches again");
+
+    state.answer = patchAnswer("ok.ts", "RECOVERED_LINE");
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    assert.ok(text().includes("RECOVERED_LINE"));
+    assert.equal(view.error, null, "the next success clears the error");
+    view.close();
+  });
+
+  test("keep-diff: a location that never loaded shows only its error and retries on a change", async () => {
+    const { host, view, state, settle, text } = await mountDiffWithAnswers({
+      ...patchAnswer("x.ts", "UNPLACED"),
+      repoRoot: null,
+      error: "rev-parse timed out",
+    });
+    const failed = text();
+    assert.ok(failed.includes("rev-parse timed out") && !failed.includes("UNPLACED") && !failed.includes("+1"));
+    state.answer = patchAnswer("ok.ts", "FIRST_LINE");
+    host.watches.at(-1).fire(["/tmp/alpha/a"]);
+    await settle();
+    const loaded = text();
+    assert.ok(loaded.includes("FIRST_LINE") && !loaded.includes("timed out"));
+    view.close();
+  });
+
+  test("keep-diff: an error leaves with its location, and a late answer cannot bring it or its rows back", async () => {
+    const { drv, host, core, view, cx, state, settle, text, setCwd } = await mountDiffWithAnswers({
+      error: "git failed on A",
+    });
+    assert.ok(text().includes("git failed on A"));
+    setCwd("");
+    assert.ok(text().includes(core.t("diff.noWorkspace")));
+    await settle();
+    drv.resetLayout({ panelHidden: true });
+    view.render(cx);
+    drv.resetLayout({ panelTab: "diff" });
+    const reopened = text();
+    assert.ok(
+      reopened.includes(core.t("diff.noWorkspace")) && !reopened.includes("git failed on A"),
+      "reopening without a workspace shows no old error"
+    );
+    await settle();
+
+    let answerA = null;
+    state.answer = new Promise((r) => (answerA = r));
+    setCwd("/tmp/alpha");
+    view.render(cx);
+    await settle();
+    state.answer = patchAnswer("b.ts", "B_LINE", { repoRoot: "/tmp/beta" });
+    setCwd("/tmp/beta");
+    view.render(cx);
+    await settle();
+    const watch = host.watches.at(-1);
+    answerA(patchAnswer("a.ts", "A_LATE", { error: "late failure" }));
+    await settle();
+    assert.equal(view.repoRoot, "/tmp/beta");
+    assert.ok(!watch.settled && host.watches.at(-1) === watch, "B's watch is untouched");
+    const onB = text();
+    assert.ok(onB.includes("B_LINE") && !onB.includes("A_LATE") && !onB.includes("late failure"));
+    view.close();
+  });
+
+  test("keep-files: a folder whose first listing failed is watched and lists again on a change", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { host, clock, core, mountView, flushAsync } = drv;
+    drv.seedWorkspace();
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    let error = "listing timed out";
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) =>
+      method === "fs.files"
+        ? { cwd: params.path, entries: error ? [] : ["back.ts"], total: error ? 0 : 1, hasMore: false, error }
+        : {};
+    drv.resetLayout({ panelTab: "files" });
+    const { view, cx } = mountView("keep-files");
+    view.render(cx);
+    await flushAsync();
+    assert.equal(view.loadError, "listing timed out");
+    error = null;
+    const watch = host.watches.at(-1);
+    assert.ok(watch && !watch.settled, "the folder is watched despite the error");
+    watch.fire(["/tmp/alpha/back.ts"]);
+    await flushAsync();
+    await clock.advance(300);
+    await flushAsync();
+    assert.deepEqual(view.entries, ["back.ts"]);
+    assert.equal(view.loadError, null);
+    view.close();
   });
 
   test("right panel: file diff focus, Show in Files, active-file routes, loading feedback & narrow head", async () => {

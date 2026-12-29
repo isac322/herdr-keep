@@ -978,6 +978,10 @@ pub enum DomainRequest {
         worktree_mode: Option<String>,
         branch_name: Option<String>,
         base_ref: Option<String>,
+        /// Branch the client showed for the existing checkout in `folder`.
+        expected_branch: Option<String>,
+        /// Folder of the repository that checkout must belong to.
+        expected_repo: Option<String>,
         is_scratch: bool,
         agent: Option<String>,
         name: Option<String>,

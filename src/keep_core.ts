@@ -27,6 +27,7 @@ import {
   RESUME_RESTORE_WOKE_GRACE_MS,
   normalizeRawHostStatus,
   activitySeverity,
+  isBusyActivity,
   isElevatedAttentionKind,
 } from "./keep_session_semantics.ts";
 import {
@@ -5909,11 +5910,7 @@ export function applySessionIntentToView(
         next.shelf = "settled";
         next.settledAt = base.settledAt ?? nowMs;
         next.settledReason = intent.reason ?? "manual";
-        next.settledWhileWorking = Boolean(
-          base.isWorkingEffective ||
-            base.effectiveActivity === "pending_approval" ||
-            base.effectiveActivity === "awaiting_input"
-        );
+        next.settledWhileWorking = Boolean(base.isWorkingEffective || isBusyActivity(base.effectiveActivity));
         next.pinnedAt = null;
         next.snoozedAt = null;
         next.snoozedUntil = null;
@@ -13639,7 +13636,7 @@ function buildOfflineSyntheticSessionView(
     ownActivity: effActivity,
     effectiveActivity: effActivity,
     isWorkingEffective: effActivity === "working",
-    hasBusyPane: effActivity === "working" || effActivity === "pending_approval" || effActivity === "awaiting_input",
+    hasBusyPane: isBusyActivity(effActivity),
     statusKind: null,
     statusMsg: null,
     statusProgress: null,
@@ -13678,16 +13675,13 @@ export function canSessionAwaitChildren(session: SessionView | null | undefined)
   const ownActivity = session.ownActivity || "idle";
   const isUnloaded = session.residency === "unloaded";
   const isWorkingNow = Boolean(session.isWorkingEffective);
-  const isOwnBlocked = ownActivity === "pending_approval" || ownActivity === "awaiting_input";
   const shelf = session.shelf || "active";
   return Boolean(
     shelf === "active" &&
       !isUnloaded &&
       !isWorkingNow &&
-      !isOwnBlocked &&
-      ownActivity !== "working" &&
+      !isBusyActivity(ownActivity) &&
       ownActivity !== "failed" &&
-      ownActivity !== "plan_ready" &&
       session.workingLeftAt == null &&
       (session.children?.working || 0) > 0 &&
       (session.children?.attention || 0) === 0 &&
@@ -14906,11 +14900,7 @@ export function settleThread(tabId: string, reason = "manual", opts: { cascade?:
   const agentMap = new Map(agents().map((a) => [a.address, a]));
   const { status, maxTurn } = pickHighestStatus(tabPanes, termMap, agentMap, null);
   const effAct = existing?.effectiveActivity || status;
-  const isCurrentlyActive =
-    Boolean(existing?.isWorkingEffective) ||
-    effAct === "working" ||
-    effAct === "pending_approval" ||
-    effAct === "awaiting_input";
+  const isCurrentlyActive = Boolean(existing?.isWorkingEffective) || isBusyActivity(effAct);
   const nextLastTurn = Math.max(existing?.lastTurn || 0, maxTurn || 0);
   const nextSeenTurn = Math.max(existing?.seenTurn || 0, nextLastTurn);
   const activeTab = focused()?.tab;
@@ -15164,7 +15154,7 @@ export async function killChild(
 
 /** Working or waiting for the user: stopping it now loses its work. */
 export function isSubAgentRunning(child: Pick<ChildAgentView, "status">): boolean {
-  return child.status === "working" || child.status === "pending_approval" || child.status === "awaiting_input";
+  return isBusyActivity(child.status);
 }
 
 /** Closes a sub-agent's terminal, which ends the agent: asks first while it runs. */
@@ -15797,7 +15787,7 @@ export async function unloadThread(
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   for (const p of termPanes) {
     const { status: s } = pickHighestStatus([p], termMap, null, null);
-    if (s === "working" || s === "pending_approval" || s === "awaiting_input") {
+    if (isBusyActivity(s)) {
       if (delegatedFromUi) endUnloadFlight();
       return false;
     }
@@ -16837,6 +16827,7 @@ export async function createNewThread({
   worktreeMode,
   branchName,
   baseRef = null,
+  expectedCheckout = null,
   skipWorktreeModeMemory = false,
   agentKind,
   customArgv = null,
@@ -16852,13 +16843,15 @@ export async function createNewThread({
   worktreeMode?: string | null;
   branchName?: string | null;
   baseRef?: string | null;
+  /** The branch the user was shown for the existing checkout in `folder`, and a folder of its repository. */
+  expectedCheckout?: { branch: string; repoFolder: string } | null;
   skipWorktreeModeMemory?: boolean;
   agentKind?: string | null;
   customArgv?: string[] | null;
   promptText?: string | null;
   isScratch?: boolean;
   shouldDispatch?: (() => boolean) | null;
-}): Promise<{ ok: boolean; error?: string; aborted?: boolean }> {
+}): Promise<{ ok: boolean; error?: string; code?: string; aborted?: boolean }> {
   if (shouldDispatch && !shouldDispatch()) return { ok: false, aborted: true };
   const matchedById = projectSpaceId ? (spaces().find((sp) => sp.id === projectSpaceId) as any) : null;
   const targetMachine = machine !== undefined ? machine || null : (matchedById?.machine ?? null);
@@ -16909,6 +16902,9 @@ export async function createNewThread({
             worktree_mode: isScratch ? null : worktreeMode,
             branch_name: branchName,
             ...(baseRef ? { base_ref: baseRef } : {}),
+            ...(expectedCheckout
+              ? { expected_branch: expectedCheckout.branch, expected_repo: expectedCheckout.repoFolder }
+              : {}),
             is_scratch: Boolean(isScratch),
             agent: agentKind,
             name,
@@ -16922,6 +16918,10 @@ export async function createNewThread({
     await nextTimerTurn();
     if (prep && prep.ok === false) {
       return { ok: false, error: prep.error || formatDaemonError(null, targetMachine) };
+    }
+    // An older daemon, or an older hub on the way to it, drops the expectation without an error.
+    if (prep?.ok && expectedCheckout && prep.verifiedBranch !== expectedCheckout.branch) {
+      return { ok: false, error: t("newThread.attachUnsupportedDaemon") };
     }
     if (prep?.ok) {
       daemonPrepared = true;
@@ -16939,6 +16939,13 @@ export async function createNewThread({
     const e = err as MutationRpcError | null;
     if (e?.code === "aborted" && rpcNotWritten(e)) {
       return { ok: false, aborted: true };
+    }
+    if (expectedCheckout && e?.code === "worktree_changed") {
+      return {
+        ok: false,
+        code: e.code,
+        error: t("newThread.worktreeChanged", { branch: expectedCheckout.branch }),
+      };
     }
     // Launch without preparation only when the daemon or peer is confirmed unavailable. Connection
     // errors look the same for a stopped daemon and a reset socket, so an unsent request is followed
@@ -16969,7 +16976,12 @@ export async function createNewThread({
     }
   }
 
-  if (!daemonPrepared && !isScratch && worktreeMode === "worktree" && !(typeof checking === "function" && checking())) {
+  if (
+    !daemonPrepared &&
+    !isScratch &&
+    (worktreeMode === "worktree" || expectedCheckout) &&
+    !(typeof checking === "function" && checking())
+  ) {
     return { ok: false, error: formatDaemonError(daemonErr as any, targetMachine) };
   }
 

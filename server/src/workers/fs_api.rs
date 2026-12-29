@@ -1700,6 +1700,56 @@ pub fn list_branches(folder: &str) -> Value {
     })
 }
 
+/// Why `folder` is not the root of a checkout with `branch` checked out right now, or `None`
+/// when it is. `repo` is any folder of the repository it must belong to; one that no longer
+/// resolves to a repository is not compared.
+pub(crate) fn checkout_mismatch(
+    folder: &str,
+    branch: &str,
+    repo: Option<&str>,
+) -> Result<Option<String>, GitError> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let Some(path) = expand_tilde_nonempty(folder).filter(|p| p.is_dir()) else {
+        return Ok(Some(format!("Worktree folder '{folder}' no longer exists")));
+    };
+    // Older Git prints the common directory relative to the folder it runs in.
+    let rev_parse = |dir: &Path, arg: &str| -> Result<Option<PathBuf>, GitError> {
+        match run_git_blocking(Some(dir), &["rev-parse", arg], TIMEOUT) {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                Ok(Some(canonical_path(&dir.join(text.trim()))))
+            }
+            Err(GitError::Failed { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    if rev_parse(&path, "--show-toplevel")? != Some(canonical_path(&path)) {
+        return Ok(Some(format!("'{folder}' is no longer a Git checkout")));
+    }
+    if let Some(repo_path) = repo.and_then(expand_tilde_nonempty).filter(|p| p.is_dir())
+        && let Some(expected) = rev_parse(&repo_path, "--git-common-dir")?
+        && rev_parse(&path, "--git-common-dir")? != Some(expected)
+    {
+        return Ok(Some(format!(
+            "'{folder}' now belongs to another repository"
+        )));
+    }
+    // Unlike `rev-parse`, this also names a branch that has no commit yet.
+    match run_git_blocking(Some(&path), &["symbolic-ref", "--quiet", "HEAD"], TIMEOUT) {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let head = text.trim();
+            let current = head.strip_prefix("refs/heads/").unwrap_or(head);
+            Ok((current != branch)
+                .then(|| format!("'{folder}' has '{current}' checked out, not '{branch}'")))
+        }
+        Err(GitError::Failed { code: Some(1), .. }) => Ok(Some(format!(
+            "'{folder}' has a detached HEAD, not '{branch}'"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_thread_workspace(
     folder: &str,

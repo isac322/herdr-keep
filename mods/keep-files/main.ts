@@ -341,14 +341,13 @@ export default class KeepFiles extends View {
     const dir = dirOverride || loc.cwd;
     const on = machineOverride !== undefined ? machineOverride : dirOverride ? this.machine : loc.on;
     if (!dir) {
-      this._loader.cancel();
+      this._loader.reset();
       this.cwd = null;
       this.machine = on;
       this.entries = [];
       this.total = 0;
       this.hasMore = false;
       this.partial = false;
-      this.loadError = null;
       this.stopWatch();
       this.leaveFolder();
       return myGen;
@@ -375,7 +374,7 @@ export default class KeepFiles extends View {
       { cx, showLoadingDelayMs: 0 }
     );
     if (this._closed) return null;
-    if (cx && this.cwd && this.wasVisible && !this.loadError && this._navGen === myGen) {
+    if (cx && this.cwd && this.wasVisible && this._navGen === myGen) {
       this.ensureWatch(this.cwd, this.machine, cx);
     }
     if (this.loadQueued) {
