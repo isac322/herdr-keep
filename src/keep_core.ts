@@ -10329,7 +10329,7 @@ export function prCacheKey(
   return `${machine || "local"}::${root || ""}:${branch || ""}`;
 }
 
-/** A branch a thread pushed and the PR it resolved to (`thread_pending_prs`, sent on the thread record). */
+/** One PR of a branch a thread pushed, or a push still waiting for one (sent on the thread record). */
 /** Open PRs first, then pushes still waiting for a PR, then finished ones. */
 function trackedPrRank(pr: TrackedPr): number {
   if (!pr.number) return 2;

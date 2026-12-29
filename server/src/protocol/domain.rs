@@ -538,7 +538,7 @@ pub struct SessionView {
     pub handoff_banner: Option<HandoffBanner>,
 }
 
-/// A branch a session pushed, and the pull request it resolved to once one exists.
+/// One pull request of a branch a session pushed, or (without `number`) a push still waiting for one.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackedPr {
