@@ -929,7 +929,8 @@ try {
             } catch {}
           }
         }
-        if (lines.length >= expectedResponses) endStdinOnce();
+        // Live events can arrive between the answers.
+        if (lines.filter((l) => l.type !== "event").length >= expectedResponses) endStdinOnce();
       });
       child.once("error", reject);
       const watchdog = setTimeout(() => {
