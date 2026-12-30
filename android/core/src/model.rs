@@ -262,10 +262,19 @@ pub struct Session {
     pub await_action: Option<ThreadAction>,
 }
 
+/// Where a thread was moved to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MovedTo {
+    Core(String),
+    /// The id of the thread there. Older daemons stored a machine name that only they may use.
+    Tab(String),
+}
+
 /// A thread with the facts that only the core's own rules use.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Thread {
     pub session: Session,
+    pub moved_to: Option<MovedTo>,
     pub created_at: i64,
     pub updated_at: i64,
     pub pinned_at: Option<i64>,
@@ -487,14 +496,17 @@ pub(crate) fn parse_thread(v: &Value, route: &Route) -> Option<(Thread, TitleSou
             .filter(|p| p.is_object())
             .map(PullRequest::parse)
             .collect(),
-        handoff_target: v.at("handoffLineage").text("toMachine"),
+        handoff_target: None,
         handing_off: false,
         tabs: Vec::new(),
         actions,
         await_action,
     };
     let manual = v.at("titleSource").as_str() == Some("manual");
+    let lineage = v.at("handoffLineage");
     let thread = Thread {
+        moved_to: (lineage.text("toCoreId").map(MovedTo::Core))
+            .or_else(|| lineage.text("toTabId").map(MovedTo::Tab)),
         created_at: v.int("createdAt").unwrap_or(0),
         updated_at: v.int("updatedAt").unwrap_or(0),
         pinned_at: v.int("pinnedAt"),
