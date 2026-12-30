@@ -156,11 +156,9 @@ impl HubView {
         for (route, snap) in &preferred {
             view.add_core(route, snap, &machines);
         }
-        view.cores = preferred.into_iter().map(|(route, _)| route).collect();
-        view.names = view
-            .cores
+        view.names = preferred
             .iter()
-            .map(|r| MachineName {
+            .map(|(r, _)| MachineName {
                 core_id: r.core_id.clone(),
                 name: r.machine_name.clone(),
             })
@@ -183,7 +181,69 @@ impl HubView {
                 }),
             }
         }
+        view.mark_handoffs(&preferred);
+        view.cores = preferred.into_iter().map(|(route, _)| route).collect();
         view
+    }
+
+    /// The daemon that runs a handoff lists it, also when the thread is on another machine. It names other
+    /// machines in its own way, and tab ids can repeat, so only Core ids tell which thread and target it is.
+    fn mark_handoffs(&mut self, machines: &[(CoreRoute, &Snapshot)]) {
+        let mut running = HashMap::new();
+        for (route, snap) in machines {
+            let lister = route.core_id.as_str();
+            let handoffs = snap
+                .keep_machine(lister)
+                .map_or(&[][..], |m| m.facts.list("active_handoffs"));
+            for h in handoffs {
+                let core = |id: &str, name: &str| {
+                    let own = matches!(h.at(name).as_str(), None | Some("local"));
+                    h.at(id).as_str().or(own.then_some(lister))
+                };
+                let ended = matches!(
+                    h.at("status").as_str(),
+                    Some("completed" | "cancelled" | "failed")
+                );
+                // An older daemon does not tell the Core of another machine.
+                if let (false, Some(source), Some(tab)) = (
+                    ended,
+                    core("srcCoreId", "srcMachine"),
+                    h.at("srcTabId").as_str(),
+                ) {
+                    running.insert((source, tab), core("targetCoreId", "targetMachine"));
+                }
+            }
+        }
+        let name = |core: &str| {
+            let shown = self.names.iter().find(|n| n.core_id == core);
+            shown.map(|n| &n.name).or_else(|| {
+                let mut snaps = machines.iter().map(|(_, snap)| snap);
+                snaps.find_map(|snap| snap.names.get(core))
+            })
+        };
+        let marks: Vec<_> = self
+            .threads
+            .iter()
+            .map(|t| {
+                let s = &t.session;
+                let now = running.get(&(s.core_id.as_str(), s.tab_id.as_str()));
+                let target = now.copied().unwrap_or_else(|| match &t.moved_to {
+                    Some(MovedTo::Core(core)) => Some(core),
+                    // The ids of moved threads are random.
+                    Some(MovedTo::Tab(tab)) => self
+                        .threads
+                        .iter()
+                        .find(|t| t.session.tab_id == *tab)
+                        .map(|t| t.session.core_id.as_str()),
+                    None => None,
+                });
+                (now.is_some(), target.and_then(name).cloned())
+            })
+            .collect();
+        for (t, (handing_off, target)) in self.threads.iter_mut().zip(marks) {
+            t.session.handing_off = handing_off;
+            t.session.handoff_target = target;
+        }
     }
 
     fn add_core(
@@ -226,18 +286,6 @@ impl HubView {
         if settings.flag("autoResumeOnUnsettle") == Some(false) {
             self.no_resume.insert(core.into());
         }
-        let handoffs: HashMap<&str, &Value> = machine
-            .facts
-            .list("active_handoffs")
-            .iter()
-            .filter(|h| {
-                !matches!(
-                    h.at("status").as_str(),
-                    Some("completed" | "cancelled" | "failed")
-                )
-            })
-            .filter_map(|h| Some((h.at("srcTabId").as_str()?, h)))
-            .collect();
         let live_layouts = link_snap.layouts.get(core);
         let layouts: &[TabLayout] = live_layouts
             .or_else(|| snap.layouts.get(core))
@@ -310,10 +358,6 @@ impl HubView {
                     let key = (comparison_path(root), branch.clone());
                     s.pull_requests.extend(prs.get(&key).cloned());
                 }
-            }
-            if let Some(handoff) = handoffs.get(s.tab_id.as_str()) {
-                s.handing_off = true;
-                s.handoff_target = handoff.text("targetMachine").or(s.handoff_target.take());
             }
             for child in &mut s.children {
                 child.terminal = address(alias, &child.address);
@@ -717,7 +761,7 @@ pub(crate) mod tests {
                 "git_cache": {"/work/tool": {"root": "/work/tool", "branch": "fix", "isGit": true}},
                 "pr_cache": {"1": {"root": "/work/tool/", "branch": "fix", "number": 7}},
                 "projects": {"p": {"folder": "/work/tool/", "color": "#010203"}, "home": {"folder": "/home/me"}},
-                "active_handoffs": [{"srcTabId": "t", "status": "running", "targetMachine": "box"}],
+                "active_handoffs": [{"srcTabId": "t", "status": "running", "targetMachine": "box", "targetCoreId": "core"}],
             }),
             json!([
                 {"address": "t1", "cwd": "/work/tool", "title": "⠋ Fix login", "status": "working"},
@@ -737,7 +781,7 @@ pub(crate) mod tests {
         assert_eq!(s.pull_requests, [PullRequest { number: Some(7) }]);
         assert_eq!(
             (s.handing_off, s.handoff_target.as_deref()),
-            (true, Some("box"))
+            (true, Some("Mine"))
         );
         let tabs: Vec<_> = s
             .tabs
@@ -768,6 +812,114 @@ pub(crate) mod tests {
                 name: "Mine".into()
             }]
         );
+    }
+
+    /// `machines` as the daemon of core "a" answers. It calls "b" bee and "c" cee.
+    fn hub_of(machines: Value) -> HubView {
+        let state = state();
+        let peers = json!([{"core_id": "b", "name": "bee"}, {"core_id": "c", "name": "cee"}]);
+        let answer = json!({"local_core_id": "a", "machines": machines, "peers": peers});
+        state.play("[]".into(), HashMap::new(), answer.to_string());
+        HubView::derive(vec![MachineInput {
+            conn_id: "conn".into(),
+            label: "Mine".into(),
+            online: true,
+            keepd: true,
+            state,
+        }])
+    }
+
+    /// (core, handing off, target) of each thread that says something about a handoff.
+    fn handoffs(view: &HubView) -> Vec<(&str, bool, Option<&str>)> {
+        view.threads
+            .iter()
+            .map(|t| &t.session)
+            .filter(|s| s.handing_off || s.handoff_target.is_some())
+            .map(|s| {
+                (
+                    s.core_id.as_str(),
+                    s.handing_off,
+                    s.handoff_target.as_deref(),
+                )
+            })
+            .collect()
+    }
+
+    // Guards: I3
+    #[test]
+    fn a_handoff_marks_the_thread_that_moves_whoever_runs_it() {
+        // Every Core counts the ids of adopted terminals from the start.
+        const TAB: &str = "adopt:tb:t3";
+        let running = |lister: &str, handoff: Value| {
+            let machine = |core: &str| {
+                let listed = if core == lister {
+                    json!([handoff])
+                } else {
+                    json!([])
+                };
+                json!({"core_id": core, "machine": (core != "a").then_some(core),
+                    "sessions": {TAB: {"id": TAB}}, "active_handoffs": listed})
+            };
+            hub_of(json!([machine("a"), machine("b"), machine("c")]))
+        };
+        let handoff = |src: Value, target: Value| {
+            let mut h = json!({"srcTabId": TAB, "status": "running"});
+            for part in [src, target] {
+                h.as_object_mut()
+                    .unwrap()
+                    .extend(part.as_object().unwrap().clone());
+            }
+            h
+        };
+        let here = || json!({"srcMachine": "local"});
+        let to_here = || json!({"targetMachine": "local"});
+        let from = |core: &str| json!({"srcMachine": "its-name", "srcCoreId": core});
+        let to = |core: &str| json!({"targetMachine": "its-name", "targetCoreId": core});
+        for (lister, h, expected) in [
+            ("a", handoff(here(), to("b")), ("a", true, Some("bee"))),
+            (
+                "a",
+                handoff(from("b"), to_here()),
+                ("b", true, Some("Mine")),
+            ),
+            ("a", handoff(from("b"), to("c")), ("b", true, Some("cee"))),
+            ("b", handoff(from("c"), to_here()), ("c", true, Some("bee"))),
+            ("b", handoff(from("a"), to_here()), ("a", true, Some("bee"))),
+            ("b", handoff(here(), to("x")), ("b", true, None)),
+        ] {
+            assert_eq!(handoffs(&running(lister, h.clone())), [expected], "{h}");
+        }
+        // An older daemon does not tell whose thread it is.
+        let old = handoff(json!({"srcMachine": "cee"}), to_here());
+        assert_eq!(handoffs(&running("b", old)), []);
+        let mut failed = handoff(from("b"), to_here());
+        failed["status"] = json!("failed");
+        assert_eq!(handoffs(&running("a", failed)), []);
+    }
+
+    // Guards: I3
+    #[test]
+    fn a_moved_thread_names_its_target_as_this_phone_does() {
+        let moved = |lineage: Value| {
+            let view = hub_of(json!([
+                {"core_id": "a", "sessions": {"new": {"id": "new"}}},
+                {"core_id": "b", "machine": "bee", "sessions": {"old": {"id": "old", "handoffLineage": lineage}}},
+            ]));
+            view.threads
+                .iter()
+                .find_map(|t| t.session.handoff_target.clone())
+        };
+        let to = |core: &str| {
+            moved(json!({"toMachine": "its-name", "toCoreId": core, "toTabId": "gone"}))
+        };
+        assert_eq!(to("a").as_deref(), Some("Mine"));
+        assert_eq!(to("c").as_deref(), Some("cee"));
+        assert_eq!(to("x"), None);
+        // Stored by an older daemon: the machine that has the thread is the target.
+        let old = |tab: &str| moved(json!({"toMachine": "local", "toTabId": tab}));
+        assert_eq!(old("new").as_deref(), Some("Mine"));
+        assert_eq!(old("gone"), None);
+        assert_eq!(moved(json!({"fromMachine": "local"})), None);
     }
 
     // Guards: I6
