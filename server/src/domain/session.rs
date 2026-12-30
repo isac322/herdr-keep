@@ -712,6 +712,22 @@ pub struct PaneObservation {
     pub is_bare_shell: bool,
 }
 
+/// The commands that the user ran in the panes of a tab, see `CommandWatch`. All 0 without one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandHold {
+    Running,
+    Ended { at: i64, output_until: i64 },
+}
+
+impl Default for CommandHold {
+    fn default() -> Self {
+        Self::Ended {
+            at: 0,
+            output_until: 0,
+        }
+    }
+}
+
 /// Ephemeral runtime state observed from `herdr-core` + `LiveTerminalForest`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveRuntime {
@@ -726,6 +742,8 @@ pub struct LiveRuntime {
     pub detached_from_tab: Option<String>,
     pub detached_terminal: Option<String>,
     pub live_epoch: u64,
+    /// Only the scheduler fills it in, before it asks for `unload_eligibility`.
+    pub commands: CommandHold,
 }
 
 impl LiveRuntime {
@@ -757,6 +775,7 @@ impl LiveRuntime {
             detached_from_tab,
             detached_terminal,
             live_epoch,
+            commands: CommandHold::default(),
         }
     }
 
@@ -1488,7 +1507,11 @@ impl SessionAggregate {
             Shelf::Snoozed { snoozed_at, .. } if cfg.unload_snoozed => snoozed_at,
             _ => return UnloadEligibility::Ineligible,
         };
-        let due = state_ts.max(self.last_activity_at) + cfg.unload_grace_ms;
+        let CommandHold::Ended { at, output_until } = rt.commands else {
+            return UnloadEligibility::Ineligible;
+        };
+        let idle_since = state_ts.max(self.last_activity_at).max(at);
+        let due = (idle_since + cfg.unload_grace_ms).max(output_until);
         if due <= now_ms {
             UnloadEligibility::Due
         } else {
