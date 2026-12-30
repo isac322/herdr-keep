@@ -622,6 +622,10 @@ impl Shelf {
     }
 }
 
+/// The app reports the thread in front at once and then every 15 minutes, so a thread settles at most 45 minutes
+/// earlier than its full idle window after the last use.
+const IDLE_WINDOW_RENEW_MS: i64 = 30 * 60_000;
+
 /// Residency axis orthogonal to Shelf and Attention.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dormancy {
@@ -1436,11 +1440,20 @@ impl SessionAggregate {
     /// so returning to `Active` (unsettle, wake, snooze expiry, unpin, unarchive, auto-wake)
     /// grants a fresh N-day window without mutating `last_activity_at`.
     pub fn idle_settle_due_at(&self, cfg: &SessionAutomationPolicy) -> Option<i64> {
+        Some(self.idle_window_start()? + cfg.auto_settle_days? * 86_400_000)
+    }
+
+    fn idle_window_start(&self) -> Option<i64> {
         let Shelf::Active { activated_at } = self.shelf else {
             return None;
         };
-        let days = cfg.auto_settle_days?;
-        Some(activated_at.max(self.last_activity_at) + days * 86_400_000)
+        Some(activated_at.max(self.last_activity_at))
+    }
+
+    /// Whether `SessionEvent::InFront` is worth a write.
+    pub fn idle_window_is_old(&self, now: i64) -> bool {
+        self.idle_window_start()
+            .is_some_and(|start| now - start >= IDLE_WINDOW_RENEW_MS)
     }
 
     pub fn is_own_working_effective(&self, rt: &LiveRuntime) -> bool {
@@ -2029,6 +2042,9 @@ pub enum SessionEvent {
     MarkSeen {
         seen_turn: i64,
     },
+    /// The user has the thread in front: its idle window starts again, but it did nothing itself, so
+    /// `last_activity_at` stays.
+    InFront,
     Rename {
         title: Option<String>,
         synced_tab_name: Option<String>,
@@ -2388,6 +2404,12 @@ pub fn apply_event(
             next.attention.unread = unread;
             if !unread {
                 next.attention.seen_turn = next.attention.seen_turn.max(next.attention.last_turn);
+            }
+        }
+        SessionEvent::InFront => {
+            preserve_updated_at = true;
+            if let Shelf::Active { activated_at } = &mut next.shelf {
+                *activated_at = now;
             }
         }
         SessionEvent::MarkSeen { seen_turn } => {

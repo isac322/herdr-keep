@@ -213,6 +213,22 @@ pub fn normalize_pane_status(pane: Option<&CorePane>, term: Option<&CoreTerminal
     }
 }
 
+/// Whether a pane of the tab shows a shell or something the user started in one, not an agent.
+pub(crate) fn has_shell_pane(snap: &CoreSnapshot, tab_id: &str) -> bool {
+    snap.panes
+        .iter()
+        .filter(|p| p.tab == tab_id)
+        .filter_map(|p| Some((p, snap.terminals.get(p.terminal.as_ref()?)?)))
+        .any(|(p, t)| {
+            t.term_state != "finished"
+                && !t.has_live_agent_status
+                && matches!(
+                    detect_terminal_agent_kind(t, Some(p)).as_str(),
+                    "" | "shell"
+                )
+        })
+}
+
 /// See [`runs_command`].
 pub(crate) fn pane_runs_command(
     pane: &CorePane,

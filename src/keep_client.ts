@@ -1876,6 +1876,14 @@ export class KeepClient {
     );
   }
 
+  sessionInFront(tabId: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "session.in_front",
+      { ...toTargetParams(target), tab_id: tabId },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
   ackDormantPane(tabId: string, target: KeepTarget = null): Promise<any> {
     return this.request(
       "session.ack_dormant_pane",
