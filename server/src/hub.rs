@@ -9676,6 +9676,343 @@ mod tests {
         }
     }
 
+    type Mock = Arc<crate::core_client::test_mock::MockCore>;
+
+    /// [`hub_with_threads`] with what Core says about the processes, after a first tick.
+    async fn hub_with_running_agents(dir: &std::path::Path) -> (Mock, Arc<Hub>) {
+        let (mock, hub) = hub_with_threads(dir).await;
+        for (i, id) in AGENT_TABS.into_iter().enumerate() {
+            edit_terminal(&mock, id, |t| {
+                t["pid"] = json!(100 + i);
+                t["foreground"]["pid"] = json!(500 + i);
+                t["created_ms"] = json!(1);
+                t["reported"] = json!(true);
+                t["status"] = json!({ "app": "claude-code", "state": "idle" });
+            });
+            let mut st = mock.state.lock().unwrap();
+            st.screens
+                .insert(format!("t-{id}"), "[me@pc repo]$ ".into());
+        }
+        (mock, hub)
+    }
+
+    fn edit_terminal(mock: &Mock, tab: &str, edit: impl FnOnce(&mut Value)) {
+        let mut st = mock.state.lock().unwrap();
+        edit(st.terminals.get_mut(&format!("t-{tab}")).unwrap());
+    }
+
+    /// The agent is gone and a shell is in front: the one the agent was started from, or a new one
+    /// that Core started because it lost the terminal.
+    fn to_shell(t: &mut Value, lost_and_new_pid: Option<u32>) {
+        t["program"] = json!({ "key": "shell", "name": "bash", "shell": true, "agent": false });
+        t["status"] = Value::Null;
+        if let Some(pid) = lost_and_new_pid {
+            t["pid"] = json!(pid);
+            t["reported"] = json!(false);
+        }
+        t["foreground"] =
+            json!({ "name": "bash", "argv": ["/bin/bash"], "cwd": t["cwd"], "pid": t["pid"] });
+    }
+
+    async fn tick(hub: &Arc<Hub>, state: &mut crate::workers::reconciler::ReconcileState) {
+        hub.core_client.refresh_all().await.unwrap();
+        reconcile(hub, state).await;
+    }
+
+    fn session(hub: &Arc<Hub>, tab: &str) -> SessionAggregate {
+        hub.store.get_session(tab).unwrap().unwrap().0
+    }
+
+    fn label(mock: &Mock, tab: &str, key: &str) -> Option<String> {
+        let st = mock.state.lock().unwrap();
+        let value = st.terminals[&format!("t-{tab}")]["labels"].get(key)?;
+        Some(value.as_str()?.to_string())
+    }
+
+    #[tokio::test]
+    async fn thread_sleeps_when_core_lost_the_terminal_of_its_agent() {
+        // A new process can have the pid of the old one after a reboot.
+        for same_pid in [false, true] {
+            for daemon_was_down in [false, true] {
+                let case = format!("same pid: {same_pid}, daemon down: {daemon_was_down}");
+                let tmp = tempfile::tempdir().unwrap();
+                let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+                let mut state = Default::default();
+                tick(&hub, &mut state).await;
+                for (i, id) in AGENT_TABS.into_iter().enumerate() {
+                    let pid = if same_pid { 100 + i } else { 900 + i };
+                    edit_terminal(&mock, id, |t| to_shell(t, Some(pid as u32)));
+                }
+                if daemon_was_down {
+                    state = Default::default();
+                }
+                tick(&hub, &mut state).await;
+                for (id, shelf) in [
+                    ("tb-awake", "active"),
+                    ("tb-pinned", "pinned"),
+                    ("tb-settled", "settled"),
+                    ("tb-snoozed", "snoozed"),
+                ] {
+                    let sess = session(&hub, id);
+                    assert!(sess.is_dormant(), "{case}: {id}");
+                    assert_eq!(sess.shelf_wire(), shelf, "{case}");
+                    assert_eq!(sess.title(), format!("Title {id}"), "{case}");
+                    let snapshot = sess.snapshot().unwrap();
+                    assert_eq!(snapshot.agent, "claude", "{case}: {id}");
+                    assert_eq!(snapshot.transcript_id, format!("sid-{id}"), "{case}");
+                    let sub = tmp.path().join("repo").join("sub");
+                    assert_eq!(snapshot.cwd, sub.to_string_lossy(), "{case}: {id}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_whose_user_quit_the_agent_stays_a_shell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+        let mut state = Default::default();
+        tick(&hub, &mut state).await;
+        assert_eq!(
+            label(&mock, "tb-awake", "keep.agent_root").unwrap(),
+            "claude:100:reported"
+        );
+
+        edit_terminal(&mock, "tb-awake", |t| to_shell(t, None));
+        tick(&hub, &mut state).await;
+        // Core loses the terminal later.
+        for lost in [false, true] {
+            if lost {
+                edit_terminal(&mock, "tb-awake", |t| to_shell(t, Some(900)));
+                state = Default::default();
+                tick(&hub, &mut state).await;
+            }
+            let sess = session(&hub, "tb-awake");
+            assert!(
+                !sess.is_dormant() && sess.transcript_id().is_none(),
+                "{lost}"
+            );
+            assert_eq!(label(&mock, "tb-awake", "keep.session_id"), None, "{lost}");
+            assert_eq!(label(&mock, "tb-awake", "keep.agent_root"), None, "{lost}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_that_core_starts_again_keeps_running() {
+        for hookless in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+            let mut state = Default::default();
+            tick(&hub, &mut state).await;
+            if hookless {
+                edit_terminal(&mock, "tb-awake", |t| {
+                    for key in ["keep.agent", "keep.session_id", "keep.session_file"] {
+                        t["labels"].as_object_mut().unwrap().remove(key);
+                    }
+                });
+            }
+            // Core runs the resume command through a shell, whose startup files can take a while.
+            edit_terminal(&mock, "tb-awake", |t| {
+                to_shell(t, Some(900));
+                t["foreground"]["argv"] = json!(["/bin/bash", "-lic", "\"$1\" __resume \"$2\""]);
+            });
+            tick(&hub, &mut state).await;
+            tick(&hub, &mut state).await;
+            assert!(!session(&hub, "tb-awake").is_dormant(), "{hookless}");
+            edit_terminal(&mock, "tb-awake", |t| {
+                t["program"] = json!({ "key": "claude", "name": "claude", "agent": true });
+                t["foreground"] = json!({ "name": "claude", "argv": ["claude"], "pid": 901 });
+            });
+            tick(&hub, &mut state).await;
+            let sess = session(&hub, "tb-awake");
+            assert!(!sess.is_dormant(), "{hookless}");
+            assert_eq!(sess.transcript_id(), Some("sid-tb-awake"), "{hookless}");
+            assert_eq!(
+                label(&mock, "tb-awake", "keep.agent_root").unwrap(),
+                "claude:900"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn used_shell_of_a_lost_agent_stays_open_and_keeps_the_conversation() {
+        for used in ["ran a command", "runs a command", "changed the folder"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+            let mut state = crate::workers::reconciler::ReconcileState::default();
+            tick(&hub, &mut state).await;
+            edit_terminal(&mock, "tb-awake", |t| {
+                to_shell(t, Some(900));
+                match used {
+                    "runs a command" => {
+                        // What the terminal was started with is not what runs.
+                        t["argv"] = json!(["/bin/bash", "-ic", "claude"]);
+                        t["program"] = json!({ "key": "sleep", "name": "sleep" });
+                        t["foreground"] = json!({ "name": "sleep", "argv": ["sleep"], "pid": 901 });
+                    }
+                    "changed the folder" => t["foreground"]["cwd"] = json!("/tmp"),
+                    _ => {}
+                }
+            });
+            if used == "ran a command" {
+                let screen = "[me@pc repo]$ ls\nsub\n[me@pc repo]$ ";
+                let mut st = mock.state.lock().unwrap();
+                st.screens.insert("t-tb-awake".into(), screen.into());
+            }
+            for _ in 0..2 {
+                tick(&hub, &mut state).await;
+                for shell in state.lost_shells.values_mut() {
+                    shell.first_seen -= 60_000;
+                }
+            }
+            // The command ends.
+            edit_terminal(&mock, "tb-awake", |t| to_shell(t, Some(900)));
+            tick(&hub, &mut state).await;
+            let sess = session(&hub, "tb-awake");
+            assert!(!sess.is_dormant(), "{used}");
+            assert_eq!(sess.transcript_id(), Some("sid-tb-awake"), "{used}");
+            let root = label(&mock, "tb-awake", "keep.agent_root").unwrap();
+            assert_eq!(root, "claude:100:reported", "{used}");
+            assert_eq!(
+                label(&mock, "tb-awake", "keep.session_id").unwrap(),
+                "sid-tb-awake"
+            );
+
+            if used == "ran a command" {
+                // An agent that no hook names has its own conversation, also if it is the same one.
+                for (agent, old_labels) in [("claude", false), ("codex", true)] {
+                    edit_terminal(&mock, "tb-awake", |t| {
+                        to_shell(t, Some(900));
+                        t["labels"] =
+                            json!({ "herdr.tab": "tb-awake", "keep.agent_root": "claude:800" });
+                        if old_labels {
+                            t["labels"]["keep.agent"] = json!("claude");
+                            t["labels"]["keep.session_id"] = json!("sid-tb-awake");
+                        }
+                    });
+                    let mut row = session(&hub, "tb-awake").to_persisted_row();
+                    row.live_agent = Some("claude".into());
+                    row.transcript_id = Some("sid-tb-awake".into());
+                    hub.store
+                        .upsert_session(&SessionAggregate::from_persisted_row(row))
+                        .unwrap();
+                    tick(&hub, &mut state).await;
+                    let sess = session(&hub, "tb-awake");
+                    assert_eq!(sess.transcript_id(), Some("sid-tb-awake"), "{agent}");
+
+                    edit_terminal(&mock, "tb-awake", |t| {
+                        t["program"] = json!({ "key": agent, "name": agent, "agent": true });
+                        t["foreground"] = json!({ "name": agent, "argv": [agent], "pid": 902 });
+                    });
+                    tick(&hub, &mut state).await;
+                    tick(&hub, &mut state).await;
+                    let sess = session(&hub, "tb-awake");
+                    assert_eq!(sess.transcript_id(), None, "{agent}");
+                    let root = label(&mock, "tb-awake", "keep.agent_root").unwrap();
+                    assert_eq!(root, format!("{agent}:900"));
+                }
+                continue;
+            }
+            // The user puts it to sleep: it wakes up with the conversation.
+            let guard = hub.tab_locks.lock("tb-awake").await;
+            let slept = unload_local_session_locked(
+                &guard,
+                &hub.coordinator,
+                &hub.core_client,
+                "tb-awake",
+                true,
+            )
+            .await
+            .unwrap()
+            .expect("sleeps");
+            let snapshot = slept.aggregate.snapshot().unwrap();
+            assert_eq!(snapshot.agent, "claude", "{used}");
+            assert_eq!(snapshot.transcript_id, "sid-tb-awake", "{used}");
+        }
+    }
+
+    #[tokio::test]
+    async fn terminals_without_a_recorded_process_are_judged_by_their_reports() {
+        // Labels of an older version. The daemon starts after the agent ended.
+        for (lost, created_ms, sleeps) in [
+            (true, 1, true),
+            (false, 1, false),
+            // Keep started the agent and it failed: that is not a lost terminal.
+            (true, now_ms() + 60_000, false),
+        ] {
+            for in_labels in [true, false] {
+                let case = format!("lost {lost}, created {created_ms}, labels {in_labels}");
+                let tmp = tempfile::tempdir().unwrap();
+                let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+                edit_terminal(&mock, "tb-awake", |t| {
+                    to_shell(t, lost.then_some(900));
+                    t["created_ms"] = json!(created_ms);
+                    if !in_labels {
+                        t["labels"] = json!({ "herdr.tab": "tb-awake" });
+                    }
+                });
+                if !in_labels {
+                    let mut row = session(&hub, "tb-awake").to_persisted_row();
+                    row.live_agent = Some("claude".into());
+                    row.transcript_id = Some("sid-tb-awake".into());
+                    hub.store
+                        .upsert_session(&SessionAggregate::from_persisted_row(row))
+                        .unwrap();
+                }
+                let mut state = Default::default();
+                tick(&hub, &mut state).await;
+                tick(&hub, &mut state).await;
+                let sess = session(&hub, "tb-awake");
+                assert_eq!(sess.is_dormant(), sleeps, "{case}");
+                let snapshot = sess.snapshot().map(|s| s.transcript_id.as_str());
+                assert_eq!(snapshot, sleeps.then_some("sid-tb-awake"), "{case}");
+                // The other agents run on.
+                assert!(!session(&hub, "tb-pinned").is_dormant(), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn split_tab_sleeps_with_every_lost_conversation_unless_an_agent_runs() {
+        for other_runs in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+            {
+                let mut st = mock.state.lock().unwrap();
+                let tabs = st.doc["spaces"][0]["tabs"].as_array_mut().unwrap();
+                tabs.retain(|t| t["id"] != "tb-pinned");
+                let awake = tabs.iter_mut().find(|t| t["id"] == "tb-awake").unwrap();
+                let block = |id: &str| {
+                    json!({ "id": format!("p-{id}"), "type": "block", "size": { "weight": 0.5 },
+                        "content": { "terminal": format!("t-{id}") } })
+                };
+                awake["root"] = json!({ "id": "row", "type": "row",
+                    "children": [block("tb-awake"), block("tb-pinned")] });
+                st.doc_version += 1;
+            }
+            let mut state = Default::default();
+            tick(&hub, &mut state).await;
+            edit_terminal(&mock, "tb-awake", |t| to_shell(t, Some(900)));
+            if !other_runs {
+                edit_terminal(&mock, "tb-pinned", |t| to_shell(t, Some(901)));
+            }
+            tick(&hub, &mut state).await;
+            let sess = session(&hub, "tb-awake");
+            assert_eq!(sess.is_dormant(), !other_runs);
+            if other_runs {
+                assert_eq!(
+                    label(&mock, "tb-awake", "keep.session_id").unwrap(),
+                    "sid-tb-awake"
+                );
+                continue;
+            }
+            let snapshot = sess.snapshot().unwrap();
+            assert_eq!(snapshot.transcript_id, "sid-tb-awake");
+            assert_eq!(snapshot.secondary_panes[0].agent, "claude");
+            assert_eq!(snapshot.secondary_panes[0].transcript_id, "sid-tb-pinned");
+        }
+    }
+
     #[tokio::test]
     async fn archived_thread_of_a_lost_layout_resumes_its_conversation() {
         let tmp = tempfile::tempdir().unwrap();

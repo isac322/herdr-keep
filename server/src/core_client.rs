@@ -3787,6 +3787,7 @@ pub(crate) mod test_mock {
         pub doc: Value,
         pub doc_version: u64,
         pub terminals: BTreeMap<String, Value>,
+        pub screens: HashMap<String, String>,
         pub machines: Vec<Value>,
         pub calls: Vec<(String, Value)>,
         pub next_term_seq: u64,
@@ -3839,6 +3840,7 @@ pub(crate) mod test_mock {
                 doc: initial_doc,
                 doc_version: 1,
                 terminals: tmap,
+                screens: HashMap::new(),
                 machines: Vec::new(),
                 calls: Vec::new(),
                 next_term_seq: 1,
@@ -3997,7 +3999,13 @@ pub(crate) mod test_mock {
                                             || json!({ "address": addr, "labels": {} }),
                                         ))
                                     }
-                                    "terminal.read" => Ok(json!({ "text": "line 1\nline 2\n" })),
+                                    "terminal.read" => {
+                                        let screen = params["terminal"]
+                                            .as_str()
+                                            .and_then(|a| guard.screens.get(a))
+                                            .map_or("line 1\nline 2\n", String::as_str);
+                                        Ok(json!({ "text": screen }))
+                                    }
                                     "terminal.kill" => {
                                         if let Some(next_cid) =
                                             guard.drop_conn_on_kill_then_core_id.take()

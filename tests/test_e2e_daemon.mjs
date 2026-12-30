@@ -2689,6 +2689,11 @@ try {
         await sleep(50);
       }
       assert.ok(seenInit, "E2E-22: daemon must observe initial live agent tab tb-c4");
+      const c4Labels = () => c4Core.getTerminals().find((x) => x.address === "t-c4")?.labels || {};
+      const dlRoot = Date.now() + 3000;
+      while (!c4Labels()["keep.agent_root"] && Date.now() < dlRoot) await sleep(50);
+      const agentLabels = { ...c4Labels() };
+      assert.equal(agentLabels["keep.agent_root"], "codex:401", "E2E-22: root process recorded");
 
       // Agent exits back to interactive zsh while sticky keep.* labels remain on the terminal.
       const shellTerm = {
@@ -2699,7 +2704,7 @@ try {
         status: null,
         program: { key: "shell", name: "zsh", shell: true, agent: false },
         foreground: { name: "zsh", argv: ["-zsh"], cwd: c4Proj },
-        labels: { ...agentTerm.labels },
+        labels: agentLabels,
       };
       c4Core.setTerminals([shellTerm]);
       c4Core.emit("event", { type: "foreground", terminal: shellTerm });
@@ -2726,26 +2731,23 @@ try {
       assert.equal(clearedTerm.labels["herdr.space"], "sp-c4", "E2E-22: herdr.space preserved");
       assert.equal(clearedTerm.labels["custom.tag"], "keep-me", "E2E-22: custom.tag preserved");
 
-      const labelCallsNow = c4Core.rpcCalls.filter(
-        (c) => c.method === "terminal.label" && c.params?.terminal === "t-c4"
-      );
-      assert.equal(labelCallsNow.length, 1, "E2E-22: expected exactly 1 terminal.label RPC");
+      const c4LabelCalls = () =>
+        c4Core.rpcCalls
+          .filter((c) => c.method === "terminal.label" && c.params?.terminal === "t-c4")
+          .map((c) => c.params.labels);
+      const expectedLabelCalls = [
+        { "keep.agent_root": "codex:401" },
+        { "keep.agent_root": "", "keep.agent": "", "keep.session_id": "", "keep.session_file": "" },
+      ];
       assert.deepEqual(
-        labelCallsNow[0].params.labels,
-        { "keep.agent": "", "keep.session_id": "", "keep.session_file": "" },
-        "E2E-22: terminal.label sends empty-string deletions only for stale keys"
+        c4LabelCalls(),
+        expectedLabelCalls,
+        "E2E-22: one record of the root process, then empty-string deletions only for stale keys"
       );
 
       // Observe for 800ms to prove scheduler+reconciler do NOT spin in a ~10Hz terminal.label loop.
       await sleep(800);
-      const labelCallsAfterWindow = c4Core.rpcCalls.filter(
-        (c) => c.method === "terminal.label" && c.params?.terminal === "t-c4"
-      );
-      assert.equal(
-        labelCallsAfterWindow.length,
-        1,
-        `E2E-22: expected no repeated terminal.label loop, saw ${labelCallsAfterWindow.length} calls`
-      );
+      assert.deepEqual(c4LabelCalls(), expectedLabelCalls, "E2E-22: expected no repeated terminal.label loop");
       console.log("PASS E2E-22 (C4): stale keep labels deleted once via empty values without reconcile loop");
     } finally {
       try {

@@ -70,6 +70,8 @@ pub struct ReconcileState {
     pub tombstone_prune_grace_ms: i64,
     pub prior_agent_by_term: HashMap<String, String>,
     pub shell_idle_since_by_term: HashMap<String, i64>,
+    /// Terminals that Core started again as a shell, with the conversation they had still stored.
+    pub lost_shells: HashMap<String, LostShell>,
     pub turn_obs_by_term: HashMap<String, TermTurnObs>,
     /// When this reconciler started observing terminals. Terminals created later are seeded from
     /// their creation state (turn 0, idle), so a first prompt that completes before the first
@@ -95,6 +97,7 @@ impl Default for ReconcileState {
             tombstone_prune_grace_ms: 30_000,
             prior_agent_by_term: HashMap::new(),
             shell_idle_since_by_term: HashMap::new(),
+            lost_shells: HashMap::new(),
             turn_obs_by_term: HashMap::new(),
             turn_obs_since_ms: crate::store::now_ms(),
             first_missing_at_by_tab: HashMap::new(),
@@ -846,6 +849,372 @@ fn resolve_lead_agent_info<'a, 'b>(
     Some((ag_kind, lead_term, sid, sfile))
 }
 
+const STALE_AGENT_LABELS: [&str; 8] = [
+    AGENT_ROOT_LABEL,
+    "keep.agent",
+    "keep.session_id",
+    "keep.pending_session_id",
+    "keep.session_file",
+    "t3.agent",
+    "t3.session_id",
+    "t3.session_file",
+];
+
+/// Label with the process that a terminal's agent ran under, see [`AgentRoot`].
+const AGENT_ROOT_LABEL: &str = "keep.agent_root";
+/// How long the startup files of a new shell may run. What runs longer is a command of the user.
+const LOST_SHELL_START_MS: i64 = 15_000;
+const LOST_SHELL_RETRY_MS: i64 = 500;
+
+#[derive(Clone, Copy, Debug)]
+pub struct LostShell {
+    pub(crate) first_seen: i64,
+    /// It was seen idle, so an agent that runs in it later is a new one and not started by Core.
+    idle: bool,
+    /// The user works in it, so it is not closed.
+    used: bool,
+}
+
+/// The agent seen in a terminal and the root process of the terminal then. Core keeps the labels when
+/// it loses a terminal (reboot, crash, `server stop`) and starts it again as a shell, so a shell under
+/// another root process means that the agent died with the terminal. Under the same one the user quit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentRoot {
+    agent: String,
+    /// 0 if it was not recorded, but the process is known to be gone.
+    pid: u32,
+    /// The terminal had a status report. Core forgets that when it starts a terminal again, which
+    /// tells the two apart when the new process has the same pid.
+    reported: bool,
+}
+
+impl AgentRoot {
+    fn of(term: &CoreTerminal, agent: &str) -> Option<Self> {
+        Some(Self {
+            agent: agent.to_string(),
+            pid: term.spawn_pid?,
+            reported: term.ever_reported,
+        })
+    }
+
+    fn from_label(term: &CoreTerminal) -> Option<Self> {
+        let mut parts = term.labels.get(AGENT_ROOT_LABEL)?.split(':');
+        Some(Self {
+            agent: parts.next().filter(|a| !a.is_empty())?.to_string(),
+            pid: parts.next()?.parse().ok()?,
+            reported: parts.next() == Some("reported"),
+        })
+    }
+
+    fn to_label(&self) -> String {
+        let reported = if self.reported { ":reported" } else { "" };
+        format!("{}:{}{reported}", self.agent, self.pid)
+    }
+
+    /// Whether `term` runs another process now.
+    fn is_gone(&self, term: &CoreTerminal) -> bool {
+        term.spawn_pid != Some(self.pid) || (self.reported && !term.ever_reported)
+    }
+}
+
+/// The agent that runs in a terminal by its status report or its process only. Labels, the document
+/// and the command that the terminal was started with can be from an earlier one.
+fn running_agent(term: &CoreTerminal) -> Option<String> {
+    let is_agent = |kind: &String| !kind.is_empty() && kind != "shell";
+    if term.has_live_agent_status {
+        return Some(detect_agent_kind(&term.app)).filter(is_agent);
+    }
+    if terminal_program_is_shell(term) {
+        return None;
+    }
+    Some(detect_agent_from_argv(&term.fg_argv))
+        .filter(is_agent)
+        .or_else(|| Some(detect_agent_kind(&term.program)).filter(is_agent))
+}
+
+fn label_of<'a>(term: &'a CoreTerminal, keys: [&str; 2]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        term.labels
+            .get(*k)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+fn has_labelled_conversation(term: &CoreTerminal) -> bool {
+    label_of(term, ["keep.session_id", "t3.session_id"]).is_some()
+        || label_of(term, ["keep.session_file", "t3.session_file"]).is_some()
+        || term.labels.contains_key("keep.pending_session_id")
+}
+
+struct LostAgent {
+    agent: String,
+    /// The conversation is the one that the session has.
+    in_row: bool,
+}
+
+/// The agents of a tab that died with their terminal, by terminal. Only those whose conversation is
+/// still known, from the labels or from `sess`.
+fn lost_agents(
+    tab_panes: &[&CorePane],
+    terminals: &BTreeMap<String, CoreTerminal>,
+    sess: Option<&SessionAggregate>,
+) -> BTreeMap<String, LostAgent> {
+    let mut row_agent = sess
+        .filter(|s| s.transcript_id().is_some() || s.transcript_file().is_some())
+        .and_then(|s| s.live_agent());
+    let mut lost = BTreeMap::new();
+    for pane in tab_panes {
+        let Some(term) = pane.terminal.as_ref().and_then(|a| terminals.get(a)) else {
+            continue;
+        };
+        let Some(root) = AgentRoot::from_label(term).filter(|root| root.is_gone(term)) else {
+            continue;
+        };
+        if term.term_state == "finished" || running_agent(term).is_some() {
+            continue;
+        }
+        let labelled = has_labelled_conversation(term);
+        let id = label_of(term, ["keep.session_id", "t3.session_id"]);
+        let in_row = row_agent == Some(root.agent.as_str())
+            // The label of agy can name a sub-agent of the conversation.
+            && (!labelled || root.agent == "agy" || id == sess.and_then(|s| s.transcript_id()));
+        if in_row {
+            row_agent = None;
+        }
+        if in_row || labelled {
+            let agent = root.agent;
+            lost.insert(term.address.clone(), LostAgent { agent, in_row });
+        }
+    }
+    lost
+}
+
+/// A session of a daemon that did not write [`AGENT_ROOT_LABEL`]: the terminal to write it to if the
+/// agent died with it before this daemon started. The missing report tells: a quit agent leaves one.
+fn unrecorded_lost_agent(
+    tab_panes: &[&CorePane],
+    terminals: &BTreeMap<String, CoreTerminal>,
+    sess: &SessionAggregate,
+    started_at: i64,
+) -> Vec<(String, AgentRoot)> {
+    let terms: Vec<_> = tab_panes
+        .iter()
+        .filter_map(|p| Some((*p, terminals.get(p.terminal.as_ref()?)?)))
+        .collect();
+    let is_shell =
+        |p: &CorePane, t: &CoreTerminal| is_idle_shell_eligible_for_label_cleanup(t, Some(p));
+    let row_agent = sess
+        .live_agent()
+        .filter(|_| sess.transcript_id().is_some() || sess.transcript_file().is_some())
+        .filter(|_| {
+            terms
+                .iter()
+                .all(|(p, t)| is_shell(p, t) && !has_labelled_conversation(t))
+        });
+    let candidates = terms.iter().filter(|(p, t)| {
+        is_shell(p, t)
+            && !t.labels.contains_key(AGENT_ROOT_LABEL)
+            && !t.ever_reported
+            && t.spawn_pid.is_some()
+            && t.created_ms.is_some_and(|ms| ms < started_at)
+    });
+    let gone = |t: &CoreTerminal, agent: &str| {
+        let agent = detect_agent_kind(agent);
+        (!agent.is_empty() && agent != "shell").then(|| {
+            let root = AgentRoot {
+                agent,
+                pid: 0,
+                reported: false,
+            };
+            (t.address.clone(), root)
+        })
+    };
+    if let Some(agent) = row_agent {
+        return candidates
+            .take(1)
+            .filter_map(|(_, t)| gone(t, agent))
+            .collect();
+    }
+    candidates
+        .filter(|(_, t)| has_labelled_conversation(t))
+        .filter_map(|(_, t)| gone(t, label_of(t, ["keep.agent", "t3.agent"])?))
+        .collect()
+}
+
+/// `snap` as if the agents in `lost` still ran, for what decides by the running program.
+fn with_lost_agents(snap: &CoreSnapshot, lost: &BTreeMap<String, LostAgent>) -> CoreSnapshot {
+    let mut snap = snap.clone();
+    for (addr, lost) in lost {
+        if let Some(term) = snap.terminals.get_mut(addr) {
+            term.app = lost.agent.clone();
+            term.agent = lost.agent.clone();
+            term.has_live_agent_status = true;
+        }
+    }
+    snap
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellUse {
+    Untouched,
+    /// Something runs in it: its startup files, or a command.
+    Busy,
+    Used,
+}
+
+/// Whether the screen of a shell shows more than its first prompt: a command leaves the prompt that
+/// it was typed at above the current one. Only the first word is compared, because the rest of a
+/// prompt can change (folder, branch), and no digits, because it can start with the time.
+fn screen_shows_used_shell(text: &str) -> bool {
+    let first_word = |l: &str| -> Option<String> {
+        let word = l.split_whitespace().next()?;
+        Some(
+            word.chars()
+                .map(|c| if c.is_ascii_digit() { '0' } else { c })
+                .collect(),
+        )
+    };
+    // Core can show the last screen of the lost program above its new shell.
+    let mut words = text
+        .lines()
+        .rev()
+        .take_while(|l| !l.trim().starts_with("-- the program above ended"))
+        .filter_map(first_word);
+    let prompt = words.next();
+    prompt.is_some_and(|prompt| words.any(|w| w == prompt))
+}
+
+async fn shell_use(core_client: &CoreClient, addr: &str) -> ShellUse {
+    let Ok(detail) = core_client.get_terminal(addr).await else {
+        return ShellUse::Busy;
+    };
+    let record = ["terminal", "record"]
+        .iter()
+        .find_map(|k| detail.get(*k).filter(|v| v.is_object()))
+        .unwrap_or(&detail);
+    let (root, foreground) = (record.get("pid"), record.pointer("/foreground/pid"));
+    if foreground.is_none_or(Value::is_null) || root != foreground {
+        return ShellUse::Busy;
+    }
+    let cwd = record.pointer("/foreground/cwd").filter(|c| !c.is_null());
+    if cwd.is_some() && cwd != record.get("cwd") {
+        return ShellUse::Used;
+    }
+    match core_client.read_terminal(addr, 200).await {
+        Ok(text) if screen_shows_used_shell(&text) => ShellUse::Used,
+        Ok(_) => ShellUse::Untouched,
+        Err(_) => ShellUse::Busy,
+    }
+}
+
+/// Writes [`AGENT_ROOT_LABEL`], and removes the other agent labels of `clear`.
+async fn write_agent_root(
+    core_client: &CoreClient,
+    addr: &str,
+    clear: Option<&CoreTerminal>,
+    root: &AgentRoot,
+) -> Result<bool, String> {
+    let mut patch: BTreeMap<String, String> = STALE_AGENT_LABELS
+        .iter()
+        .filter(|k| clear.is_some_and(|t| t.labels.contains_key(**k)))
+        .map(|k| (k.to_string(), String::new()))
+        .collect();
+    let expected = patch
+        .keys()
+        .map(|k| (k.clone(), clear.and_then(|t| t.labels.get(k).cloned())))
+        .collect();
+    patch.insert(AGENT_ROOT_LABEL.to_string(), root.to_label());
+    core_client
+        .update_terminal_labels_if_current(addr, patch, &expected, |t, _| {
+            let agent = running_agent(t);
+            t.term_state != "finished"
+                && if root.pid == 0 {
+                    agent.is_none()
+                } else {
+                    agent.as_ref() == Some(&root.agent) && t.spawn_pid == Some(root.pid)
+                }
+        })
+        .await
+}
+
+enum LostTab {
+    Sleep,
+    /// The shell still starts.
+    Wait,
+    /// It stays as it is, and so does the stored conversation.
+    Keep,
+}
+
+/// What to do with a tab in which Core started a shell in place of an agent. It sleeps if nothing in
+/// it would be closed that the user needs: only shells, and nobody used them.
+async fn settle_lost_tab(
+    tab_id: &str,
+    tab_panes: &[&CorePane],
+    snap: &CoreSnapshot,
+    lost: &BTreeMap<String, LostAgent>,
+    core_client: &CoreClient,
+    state: &mut ReconcileState,
+    now: i64,
+) -> LostTab {
+    let mut first_seen = now;
+    let mut used = false;
+    for addr in lost.keys() {
+        let entry = state.lost_shells.entry(addr.clone()).or_insert(LostShell {
+            first_seen: now,
+            idle: false,
+            used: false,
+        });
+        first_seen = first_seen.min(entry.first_seen);
+        used |= entry.used;
+    }
+    if used || has_live_descendants_in_snapshot(snap, tab_id) {
+        return LostTab::Keep;
+    }
+    let mut result = ShellUse::Untouched;
+    for pane in tab_panes {
+        let Some(addr) = pane.terminal.as_ref() else {
+            continue;
+        };
+        let Some(term) = snap.terminals.get(addr) else {
+            return LostTab::Wait;
+        };
+        if term.term_state == "finished" {
+            continue;
+        }
+        if !is_idle_shell_eligible_for_label_cleanup(term, Some(pane)) {
+            // Core starts an agent again through a shell with a command, so this can be one.
+            result = ShellUse::Busy;
+            break;
+        }
+        let shell_use = shell_use(core_client, addr).await;
+        if shell_use != ShellUse::Busy
+            && let Some(entry) = state.lost_shells.get_mut(addr)
+        {
+            entry.idle = true;
+        }
+        match shell_use {
+            ShellUse::Untouched => {}
+            other => {
+                result = other;
+                break;
+            }
+        }
+    }
+    match result {
+        ShellUse::Untouched => LostTab::Sleep,
+        ShellUse::Busy if now - first_seen < LOST_SHELL_START_MS => LostTab::Wait,
+        _ => {
+            for addr in lost.keys() {
+                if let Some(entry) = state.lost_shells.get_mut(addr) {
+                    entry.used = true;
+                }
+            }
+            LostTab::Keep
+        }
+    }
+}
+
 /// The conversation that the agent hook wrote to the labels of a tab's lead terminal.
 struct LabelledConversation {
     terminal: String,
@@ -881,16 +1250,7 @@ fn labelled_conversation(
         let t = terminals.get(p.terminal.as_ref()?)?;
         (detect_terminal_agent_kind(t, Some(p)) == agent).then_some(t)
     })?;
-    let label = |keys: [&str; 2]| {
-        keys.iter()
-            .find_map(|k| {
-                lead.labels
-                    .get(*k)
-                    .map(|v| v.trim())
-                    .filter(|v| !v.is_empty())
-            })
-            .map(str::to_string)
-    };
+    let label = |keys: [&str; 2]| label_of(lead, keys).map(str::to_string);
     Some(LabelledConversation {
         terminal: lead.address.clone(),
         agent: agent.to_string(),
@@ -1922,6 +2282,9 @@ pub async fn reconcile_local_with_coordinator(
         state
             .shell_idle_since_by_term
             .retain(|addr, _| snap.terminals.contains_key(addr));
+        state
+            .lost_shells
+            .retain(|addr, _| snap.terminals.contains_key(addr));
         state.turn_obs_by_term.retain(|addr, o| {
             if snap.terminals.contains_key(addr) {
                 o.missing_since = None;
@@ -2225,7 +2588,63 @@ pub async fn reconcile_local_with_coordinator(
                 // interactive shell (either immediately after observing a prior agent or after 2.5s idle shell).
                 let mut mutated_labels = false;
                 let mut refresh_tab_snap = false;
+                let lost = lost_agents(&eff_tab_panes, &eff_snap.terminals, existing_sess_pre);
+                if !lost.is_empty()
+                    && let Some(sess) = existing_sess_pre.filter(|s| !s.is_dormant())
+                    && eff_snap.connected
+                    && eff_snap.terminals_loaded
+                {
+                    match settle_lost_tab(&tab.id, &eff_tab_panes, eff_snap, &lost, core_client, state, now)
+                        .await
+                    {
+                        LostTab::Sleep => {
+                            match unload_local_session_locked(&_tab_guard, coordinator, core_client, &tab.id, true)
+                                .await
+                            {
+                                Ok(Some(applied)) => {
+                                    tracing::info!(tab = %tab.id, "a thread sleeps: Core lost its terminal");
+                                    sessions_written += 1;
+                                    state.last_live_views.insert(tab.id.clone(), applied.view);
+                                    cur_sessions.insert(tab.id.clone(), applied.aggregate);
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, tab = %tab.id, title = %sess.title(), "could not put a thread to sleep");
+                                }
+                            }
+                            continue;
+                        }
+                        LostTab::Wait => {
+                            let due = now + LOST_SHELL_RETRY_MS;
+                            shell_cleanup_due_at =
+                                Some(shell_cleanup_due_at.map(|c| c.min(due)).unwrap_or(due));
+                            continue;
+                        }
+                        LostTab::Keep => {}
+                    }
+                }
+                let row_is_lost = lost.values().any(|l| l.in_row);
+                let mut restarted_agent = false;
                 if eff_snap.connected {
+                    if let Some(sess) = existing_sess_pre.filter(|s| !s.is_dormant()) {
+                        let found = unrecorded_lost_agent(
+                            &eff_tab_panes,
+                            &eff_snap.terminals,
+                            sess,
+                            state.turn_obs_since_ms,
+                        );
+                        if !found.is_empty() {
+                            for (addr, root) in &found {
+                                if let Err(error) = write_agent_root(core_client, addr, None, root).await {
+                                    tracing::debug!(%error, terminal = %addr, "agent root label skipped");
+                                }
+                            }
+                            let due = now + LOST_SHELL_RETRY_MS;
+                            shell_cleanup_due_at =
+                                Some(shell_cleanup_due_at.map(|c| c.min(due)).unwrap_or(due));
+                            continue;
+                        }
+                    }
                     for p in &eff_tab_panes {
                         let Some(term) = p
                             .terminal
@@ -2235,21 +2654,43 @@ pub async fn reconcile_local_with_coordinator(
                             continue;
                         };
                         let cur_ag = detect_terminal_agent_kind(term, Some(p));
+                        if lost.contains_key(&term.address) {
+                            continue;
+                        }
+                        if term.term_state != "finished"
+                            && let Some(agent) = running_agent(term)
+                            && let Some(root) = AgentRoot::of(term, &agent)
+                            && AgentRoot::from_label(term).as_ref() != Some(&root)
+                        {
+                            // An agent started in the shell of a lost one has its own conversation.
+                            let replaced = state
+                                .lost_shells
+                                .remove(&term.address)
+                                .is_some_and(|l| l.idle);
+                            restarted_agent |= replaced;
+                            let stale = replaced
+                                && label_of(term, ["keep.agent", "t3.agent"])
+                                    .is_some_and(|a| detect_agent_kind(a) != agent);
+                            match write_agent_root(
+                                core_client,
+                                &term.address,
+                                stale.then_some(term),
+                                &root,
+                            )
+                            .await
+                            {
+                                Ok(written) => refresh_tab_snap |= written,
+                                Err(error) => {
+                                    tracing::debug!(%error, terminal = %term.address, "agent root label skipped");
+                                }
+                            }
+                        }
                         if !cur_ag.is_empty() && cur_ag != "shell" {
                             state
                                 .prior_agent_by_term
                                 .insert(term.address.clone(), cur_ag);
                             state.shell_idle_since_by_term.remove(&term.address);
                         } else if is_idle_shell_eligible_for_label_cleanup(term, Some(p)) {
-                            const STALE_AGENT_LABELS: [&str; 7] = [
-                                "keep.agent",
-                                "keep.session_id",
-                                "keep.pending_session_id",
-                                "keep.session_file",
-                                "t3.agent",
-                                "t3.session_id",
-                                "t3.session_file",
-                            ];
                             let clear_labels: BTreeMap<String, String> = STALE_AGENT_LABELS
                                 .iter()
                                 .filter(|k| term.labels.contains_key(**k))
@@ -2425,6 +2866,12 @@ pub async fn reconcile_local_with_coordinator(
                     })
                 });
 
+                // Without its agent's terminal the tab has no title of its own to offer.
+                let keeps_lost_title = row_is_lost
+                    || cur_panes.iter().any(|p| {
+                        let addr = p.terminal.as_ref();
+                        addr.is_some_and(|a| !tab_snap.terminals.contains_key(a))
+                    });
                 let compute_raw_desired_title =
                     |base_state: &SessionAggregate,
                      is_new: bool,
@@ -2435,7 +2882,9 @@ pub async fn reconcile_local_with_coordinator(
                             && !is_auto_tab_placeholder(&cur_tab_name, &sp.name)
                         {
                             Some((cur_tab_name.clone(), "manual".to_string()))
-                        } else if !is_new && base_state.title_source() == "manual" {
+                        } else if !is_new
+                            && (base_state.title_source() == "manual" || keeps_lost_title)
+                        {
                             None
                         } else {
                             let is_agy = live_sum.best_agent.as_deref() == Some("agy")
@@ -2550,7 +2999,8 @@ pub async fn reconcile_local_with_coordinator(
                                     .best_agent
                                     .as_deref()
                                     .is_some_and(|new_ag| !new_ag.is_empty() && new_ag != old_ag)
-                            });
+                            }) && !(row_is_lost && live_sum.best_agent.as_deref() == Some("shell"))
+                                || restarted_agent;
 
                         let workspace_folder_opt = if !resolved_workspace_folder.is_empty() {
                             (resolved_workspace_folder != base_state.workspace_folder())
@@ -2582,7 +3032,11 @@ pub async fn reconcile_local_with_coordinator(
                             desired_title,
                             last_seen_tab_name: last_seen_opt,
                             clear_jsonl_title,
-                            last_known_agent: live_sum.best_agent.clone(),
+                            // A shell in place of a lost agent does not end its conversation.
+                            last_known_agent: live_sum
+                                .best_agent
+                                .clone()
+                                .filter(|a| !row_is_lost || a != "shell"),
                             live_claim: labelled.as_ref().map(|c| c.claim_for(base_state)),
                             clear_live_claim,
                             has_active_children: child_sig.has_active_children,
@@ -4942,9 +5396,17 @@ pub async fn unload_local_session_locked(
     let store = coordinator.store();
     let span = tracing::info_span!("worker.reconciler.unload_session", tab_id = %tab_id);
     async move {
-        let snap = core_client.snapshot().await;
+        let mut snap = core_client.snapshot().await;
         if !snap.connected {
             return Err("herdr-core is disconnected".to_string());
+        }
+        let existing = store.get_session(tab_id).ok().flatten().map(|(s, _)| s);
+        let lost = {
+            let panes: Vec<&CorePane> = snap.panes.iter().filter(|p| p.tab == tab_id).collect();
+            lost_agents(&panes, &snap.terminals, existing.as_ref())
+        };
+        if !lost.is_empty() {
+            snap = std::sync::Arc::new(with_lost_agents(&snap, &lost));
         }
         let tab_panes: Vec<&CorePane> = snap.panes.iter().filter(|p| p.tab == tab_id).collect();
         let term_panes: Vec<&CorePane> = tab_panes
@@ -5036,6 +5498,25 @@ pub async fn unload_local_session_locked(
             })
             .map(str::to_string)
             .unwrap_or_else(|| clean_display_path(&home_dir()));
+        // The user can have left the folder in the shell that replaced a lost agent. Core started
+        // that shell in the last folder of the agent.
+        let lost_cwd = async |addr: Option<&String>| -> Option<String> {
+            let addr = addr.filter(|a| lost.contains_key(*a))?;
+            let file = label_of(
+                snap.terminals.get(addr)?,
+                ["keep.session_file", "t3.session_file"],
+            )
+            .or_else(|| existing.as_ref()?.transcript_file())
+            .unwrap_or("")
+            .to_string();
+            let from_transcript = tokio::task::spawn_blocking(move || read_transcript_cwd(&file));
+            if let Some(cwd) = from_transcript.await.ok().flatten() {
+                return Some(cwd);
+            }
+            let detail = core_client.get_terminal(addr).await.ok()?;
+            Some(detail.get("cwd")?.as_str()?.to_string())
+        };
+        let cwd = lost_cwd(Some(&lead_addr)).await.unwrap_or(cwd);
 
         let git_cache = store.list_git_cache().unwrap_or_default();
         let norm_cwd = normalize_folder(&cwd);
@@ -5118,7 +5599,6 @@ pub async fn unload_local_session_locked(
                 .unwrap_or_else(|| "shell".to_string())
         };
 
-        let existing = store.get_session(tab_id).ok().flatten().map(|(s, _)| s);
         let mut session_id = String::new();
         let mut pending_session_id: Option<String> = None;
         let mut session_file = String::new();
@@ -5456,6 +5936,7 @@ pub async fn unload_local_session_locked(
                 .or_else(|| (!p.cwd.trim().is_empty()).then_some(p.cwd.as_str()))
                 .unwrap_or(&cwd)
                 .to_string();
+            let sec_cwd = lost_cwd(p.terminal.as_ref()).await.unwrap_or(sec_cwd);
             if sec_agent != "shell"
                 && sec_sid.is_empty()
                 && let Some(prev_sec) = existing.as_ref().and_then(|e| e.snapshot()).and_then(|s| {
@@ -6999,6 +7480,32 @@ mod tests {
         r.title = id.into();
         r.title_source = "manual".into();
         r
+    }
+
+    #[test]
+    fn a_second_prompt_shows_that_a_shell_was_used() {
+        for (screen, used) in [
+            ("", false),
+            ("[me@pc proj]$ \n\n", false),
+            ("Welcome\nto pc\n[me@pc proj]$ ", false),
+            ("[me@pc proj]$ ls\na b\n[me@pc proj]$ ", true),
+            ("[me@pc proj]$ cd a\n[me@pc a]$ ", true),
+            // The time on the left, a prompt of two lines, and text on the right.
+            ("10:20:59 proj $ ls\n10:21:07 proj $ ", true),
+            ("proj on main\n❯ ls\na\n\nproj on main took 3s\n❯ ", true),
+            ("➜ proj git:(main)      10:20\n", false),
+            (
+                "➜ proj git:(main) ls   10:20\na\n➜ proj git:(main) ✗   10:21\n",
+                true,
+            ),
+            // Core showed the last screen of the lost program first.
+            (
+                "[me@pc proj]$ claude\nhi\n-- the program above ended; this is a new shell --\n[me@pc proj]$ ",
+                false,
+            ),
+        ] {
+            assert_eq!(screen_shows_used_shell(screen), used, "{screen:?}");
+        }
     }
 
     #[test]
