@@ -4324,12 +4324,18 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             fromTabId: "tb1",
             fromWorktree: "/tmp/p1",
             toMachine: "server-b",
+            toCoreId: "core-b",
             toTabId: "tb-remote-1",
             method: "native",
             movedAtMs: Date.now(),
           },
         });
       });
+      assert.ok(
+        !collectIds(dm28.view.render(dm28.cx)).includes("dormant-open-target"),
+        "28c: no button for a machine that is not known here"
+      );
+      host.shared.set("keep.daemonPeers", [{ name: "server-b", core_id: "core-b", state: "connected" }]);
       const dmTreeBackup = dm28.view.render(dm28.cx);
       assert.ok(
         collectIds(dmTreeBackup).includes("dormant-open-target"),

@@ -18,6 +18,7 @@ import {
   UI,
   lookupSessionView,
   getActiveHandoffForTab,
+  movedTo,
   renderAgentIcon,
   renderProjectIcon,
   middleTruncate,
@@ -2003,9 +2004,7 @@ export default class KeepSidebar extends View {
     );
     const activeHandoff = getActiveHandoffForTab(item.tabId);
     const hasActiveHandoff = Boolean(activeHandoff && !["completed", "cancelled"].includes(activeHandoff.status));
-    const handedOffTarget = item.settled
-      ? lookupSessionView(getState().sessions, item.tabId)?.handoffLineage?.toMachine || null
-      : null;
+    const handedOffTarget = item.settled ? movedTo(lookupSessionView(getState().sessions, item.tabId))?.machine : null;
 
     const textRoom = (this.viewW || 312) - CARD_TEXT_INSET;
     // As if medium, so a title keeps its lines when its result is read.
@@ -2136,7 +2135,7 @@ export default class KeepSidebar extends View {
           .child(svg(I("device-pill")).size(UI.iconXs).flex_none().text_color(c.dim))
           .child(metaText(item.machineLabel, c.dim))
       )
-      .when(Boolean(handedOffTarget), (el) => el.child(metaText(`→ @${handedOffTarget}`, c.accentText)));
+      .when(Boolean(handedOffTarget), (el) => el.child(metaText(`→ ${handedOffTarget}`, c.accentText)));
     const line = (h: number, children: Array<Element | null>) =>
       h_flex()
         .h(h)

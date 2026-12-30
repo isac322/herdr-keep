@@ -13745,3 +13745,69 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   }
   console.log("PASS Part AE: the missed end of a handoff");
 }
+
+// ---------------------------------------------------------------------------
+// Part AF: names of machines in handoffs that another daemon ran
+// ---------------------------------------------------------------------------
+{
+  const saved = ["keep.daemonPeers", "keep.daemonStatus", "keep.localHostLabel"].map((k) => [k, host.shared.get(k)]);
+  const peers = (bee) => [
+    { name: bee, core_id: "core-b", state: "connected" },
+    { name: "cee", core_id: "core-c", state: "connected" },
+  ];
+  host.shared.set("keep.daemonPeers", peers("bee"));
+  host.shared.set("keep.daemonStatus", { ...core.getDaemonStatus(), localCoreId: "core-a" });
+  host.shared.set("keep.localHostLabel", "ant");
+  const moved = (toMachine, toCoreId) => ({
+    ...core.movedTo({ id: "tb-old", handoffLineage: { toMachine, toCoreId, toTabId: "tb-new" } }),
+  });
+  try {
+    core.mutateState((d) => {
+      d.sessions = {};
+    });
+    assert.equal(core.movedTo({ id: "tb-old" }), null);
+    assert.deepEqual(moved("its-name", "core-b"), { machine: "@bee", tabKey: "bee/tb-new" });
+    assert.deepEqual(moved("its-name", "core-a"), { machine: "@ant", tabKey: "tb-new" });
+    host.shared.set("keep.daemonPeers", peers("hive"));
+    assert.deepEqual(moved("bee", "core-b"), { machine: "@hive", tabKey: "hive/tb-new" }, "renamed since");
+    const unknown = { machine: "another machine", tabKey: null };
+    assert.deepEqual(moved("bee", "core-x"), unknown, "not a machine of this app");
+
+    // Stored by an older daemon: the machine that has the thread is the target.
+    assert.deepEqual(moved("local"), unknown);
+    for (const [key, machine] of [
+      ["cee/tb-new", "@cee"],
+      ["tb-new", "@ant"],
+    ]) {
+      core.mutateState((d) => {
+        d.sessions = { [key]: mkSessionView({ id: key }) };
+      });
+      assert.deepEqual(moved("local"), { machine, tabKey: key });
+    }
+
+    const from = (fromMachine, fromCoreId) =>
+      core.movedFrom({ id: "bee/tb-new", handoffBanner: { fromMachine, fromCoreId } });
+    assert.equal(from("local", "core-c"), "@cee");
+    assert.equal(from("local"), "another machine");
+    core.mutateState((d) => {
+      const handoffLineage = { toMachine: "local", toTabId: "tb-new" };
+      d.sessions = { "cee/tb-old": mkSessionView({ id: "cee/tb-old", machine: "cee", handoffLineage }) };
+    });
+    assert.equal(from("local"), "@cee");
+
+    // While it runs. `owner` is the machine whose daemon runs it.
+    const target = (owner, targetMachine, targetCoreId) =>
+      core.handoffTargetMention({ owner, targetMachine, targetCoreId });
+    assert.equal(target("cee", "local"), "@cee");
+    assert.equal(target(null, "local"), "@ant");
+    assert.equal(target("cee", "its-name", "core-a"), "@ant");
+    assert.equal(target("cee", "its-name"), "another machine", "an older daemon");
+    assert.equal(target(null, "bee"), "@bee");
+  } finally {
+    for (const [key, value] of saved) value === undefined ? host.shared.delete(key) : host.shared.set(key, value);
+    core.mutateState((d) => {
+      d.sessions = {};
+    });
+  }
+  console.log("PASS Part AF: machine names in handoffs");
+}
