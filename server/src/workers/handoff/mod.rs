@@ -721,19 +721,10 @@ impl HandoffManager {
         if tab_id.is_empty() {
             return Err(RpcErr::invalid_params("tabId is required"));
         }
-        let target_machine = params.target_machine.trim().to_string();
-        if target_machine.is_empty() {
+        if params.target_machine.trim().is_empty() {
             return Err(RpcErr::invalid_params("targetMachine is required"));
         }
         let src_machine = normalize_machine_arg(hub, params.src_machine.as_deref()).await;
-        if src_machine == target_machine
-            || (is_machine_local(hub, &src_machine).await
-                && is_machine_local(hub, &target_machine).await)
-        {
-            return Err(RpcErr::invalid_params(
-                "Source and destination machines must differ",
-            ));
-        }
         let src_key = machine_key(hub, None, &src_machine).await;
         let claim = self.claim_start(src_key, &tab_id)?;
         self.start_claimed(hub, params, src_machine, claim).await
@@ -747,7 +738,12 @@ impl HandoffManager {
         claim: StartClaim,
     ) -> Result<Value, RpcErr> {
         let tab_id = params.tab_id.trim().to_string();
-        let target_machine = params.target_machine.trim().to_string();
+        let target_machine = normalize_machine_arg(hub, Some(&params.target_machine)).await;
+        if src_machine == target_machine {
+            return Err(RpcErr::invalid_params(
+                "Source and destination machines must differ",
+            ));
+        }
 
         // Prevent concurrent active handoffs for the same source tab
         let bare_tab = normalize_tab_id(&tab_id);
@@ -4403,8 +4399,8 @@ async fn rollback_peer_or_local(
     Ok(())
 }
 
-/// How a transfer stores this machine. Every other name was a peer's, also when this machine has that
-/// name now.
+/// How a transfer stores this machine. An older daemon could store its name or Core id as a target.
+/// Another source name was always a peer's, also when this machine has that name now.
 const LOCAL_MACHINE: &str = "local";
 
 async fn normalize_machine_arg(hub: &Arc<Hub>, raw: Option<&str>) -> String {
@@ -4967,7 +4963,23 @@ async fn remove_target_copy(
             "{target} may have a copy of this thread, and the machines could not be read: {err}. Try again"
         ))
     })?;
-    let mut target_is_listed = false;
+    let ask = async |name: &str| {
+        let Err(err) = rollback_peer_or_local(hub, name, &tr.id).await else {
+            return Ok(());
+        };
+        if name != target && err.code == "peer_not_installed" {
+            return Ok(());
+        }
+        Err(refused(format!(
+            "An earlier handoff to {target} may have left a copy of this thread. Machines can have been renamed since, so {name} has to confirm that it has none, and that failed: {}. Bring {name} online and try again. If it is gone for good, remove {name} under Machines in Settings > System",
+            err.message
+        )))
+    };
+    // It could store this machine as a target by its name or Core id, and Core need not list it.
+    let mut target_is_listed = is_machine_local(hub, target).await;
+    if !source_is_local {
+        ask(LOCAL_MACHINE).await?;
+    }
     for machine in &machines {
         let (Some(id), Some(name)) = (text(machine, "id"), text(machine, "name")) else {
             continue;
@@ -4982,14 +4994,7 @@ async fn remove_target_copy(
         if is_source || (is_temporary && name != *target) {
             continue;
         }
-        if let Err(err) = rollback_peer_or_local(hub, &name, &tr.id).await
-            && (name == *target || err.code != "peer_not_installed")
-        {
-            return Err(refused(format!(
-                "An earlier handoff to {target} may have left a copy of this thread. Machines can have been renamed since, so {name} has to confirm that it has none, and that failed: {}. Bring {name} online and try again. If it is gone for good, remove {name} under Machines in Settings > System",
-                err.message
-            )));
-        }
+        ask(&name).await?;
     }
     Ok((!target_is_listed).then(|| {
         format!(
@@ -7597,6 +7602,31 @@ mod tests {
         let _ = hub.handoff.retry(&hub, "peer").await;
         assert!(!layout.exists(), "the source is restored");
         assert!(!row("peer").target_rollback_unconfirmed);
+
+        // The target can be this machine under its name, which Core need not list.
+        let copy = tmp.path().join("copy-here");
+        fs::create_dir_all(&copy).unwrap();
+        recovery(&hub, "here");
+        save_target_rollback(
+            &hub.paths.state_dir,
+            "here",
+            &TargetRollbackRecord {
+                handoff_dir: Some(copy.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        hub.store
+            .upsert_handoff_transfer(&HandoffTransferView {
+                target_machine: "me".into(),
+                target_rollback_unconfirmed: true,
+                ..failed_handoff("here", "tb", "ant")
+            })
+            .unwrap();
+        let layout = recovery(&source, "here");
+        let _ = hub.handoff.retry(&hub, "here").await;
+        assert!(!copy.exists(), "the copy on this machine is removed");
+        assert!(!layout.exists(), "and then the source is restored");
 
         // The same when the source is this machine, which Core can list too. Another machine that is
         // called bee now proves nothing.
