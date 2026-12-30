@@ -3668,7 +3668,27 @@ try {
         PATH: `${bBin}:${process.env.PATH || "/usr/bin:/bin"}`,
         RUST_LOG: "error",
       };
-      hoPeerCore = await startMockCore(bSock, { coreId: "ho-core-b", cwd: bWorkBase });
+      hoPeerCore = await startMockCore(bSock, {
+        coreId: "ho-core-b",
+        cwd: bWorkBase,
+        spaces: [
+          {
+            id: "sp-ho-b",
+            name: "work-b",
+            folder: bWorkBase,
+            tabs: [
+              {
+                id: "tb-ho-b",
+                name: "Busy",
+                root: { id: "pn-ho-b", type: "block", content: { terminal: "term-ho-b" } },
+              },
+            ],
+          },
+        ],
+        terminals: [
+          { address: "term-ho-b", cwd: bWorkBase, state: "live", agent: "claude", status: "working", turn: 1 },
+        ],
+      });
       await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: bEnv });
       await waitForFile(path.join(bState, "ws.json"));
       const bWsPath = path.join(bState, "ws.json");
@@ -3828,6 +3848,26 @@ try {
 
       const disSource = await hoClientA.handoffDismissBanner("tb-ho-a");
       assert.equal(disSource.changed, false, "E2E-26: dismiss on source tab without banner returns changed=false");
+
+      // 3) The app of A controls a handoff that B runs. The agent works, so the handoff waits.
+      const onB = { machine: "peer-ho-b" };
+      const statusOnB = async (id) => (await hoClientA.handoffStatus(id, onB)).transfer.status;
+      const byB = await hoClientB.handoffStart({
+        tab_id: "tb-ho-b",
+        target_machine: "only-b-knows",
+        wait_for_idle: true,
+      });
+      const id = byB.transfer.id;
+      assert.equal(await statusOnB(id), "queued_busy", "E2E-26: A sees that the handoff on B waits");
+      await hoClientA.handoffCancel(id, onB);
+      const cancelDl = Date.now() + 5000;
+      while ((await statusOnB(id)) !== "cancelled" && Date.now() < cancelDl) await sleep(50);
+      assert.equal(await statusOnB(id), "cancelled", "E2E-26: Cancel from A stops the handoff that B runs");
+      const again = await hoClientA.handoffRetry(id, onB);
+      assert.notEqual(again.transfer.id, id);
+      const retriedOnB = await hoClientB.handoffStatus(again.transfer.id);
+      assert.equal(retriedOnB.transfer.targetMachine, "only-b-knows", "E2E-26: B runs the retry");
+      await assert.rejects(hoClientA.handoffStatus(again.transfer.id), { code: "not_found" });
 
       console.log(
         "PASS E2E-26: 2-daemon SSH Session Handoff (preflight, Zero-Mutation git bundle, .env* opt-in, E2E cutover)"

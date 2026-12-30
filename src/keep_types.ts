@@ -434,6 +434,8 @@ export interface HandoffTransferView {
   srcTabId: string;
   srcSpaceId: string;
   srcMachine: string;
+  /** Set when the source is another machine than the daemon's own. Older daemons leave it out. */
+  srcCoreId?: string | null;
   targetMachine: string;
   targetTabId?: string | null;
   targetSpaceId?: string | null;

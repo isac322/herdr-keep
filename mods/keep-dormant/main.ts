@@ -709,7 +709,7 @@ export default class KeepDormant extends View {
                             size: "xs",
                             flush: true,
                             onClick: () => {
-                              void handoffCancel(activeHandoff.id);
+                              handoffCancel(activeHandoff.id).catch(() => {});
                             },
                           })
                         )
