@@ -681,7 +681,7 @@ export default class KeepDormant extends View {
                             size: "xs",
                             flush: true,
                             onClick: () => {
-                              void handoffRetry(activeHandoff.id);
+                              handoffRetry(activeHandoff.id).catch(() => {});
                             },
                           })
                         )

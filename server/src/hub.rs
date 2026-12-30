@@ -760,6 +760,93 @@ impl Hub {
             .find(|s| s.name == machine || s.core_id == machine)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn set_peer_sessions_for_test(
+        &self,
+        core_id: &str,
+        sessions: BTreeMap<String, SessionView>,
+    ) {
+        let mut peers = self.peers_state.write().await;
+        peers.entry(core_id.to_string()).or_default().snapshot =
+            Some(Arc::new(MachineStateSnapshot {
+                sessions,
+                ..Default::default()
+            }));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_peer_state_for_test(&self, core_id: &str, name: &str, state: &str) {
+        let mut names = self.alias_to_core.write().await;
+        names.retain(|_, id| id != core_id);
+        names.insert(name.into(), core_id.into());
+        self.core_to_alias
+            .write()
+            .await
+            .insert(core_id.into(), name.into());
+        let mut peers = self.peers_state.write().await;
+        peers.entry(core_id.to_string()).or_default().status = Some(PeerStatusInfo {
+            core_id: core_id.into(),
+            name: name.into(),
+            state: state.into(),
+            ..Default::default()
+        });
+    }
+
+    /// A connected peer whose requests `peer` answers.
+    #[cfg(test)]
+    pub(crate) async fn connect_peer_for_test(&self, core_id: &str, name: &str, peer: Arc<Hub>) {
+        let (req_tx, mut rx) = mpsc::channel::<PeerRpcRequest>(16);
+        let id = core_id.to_string();
+        tokio::spawn(async move {
+            let codec = codec_for(3).unwrap();
+            while let Some(req) = rx.recv().await {
+                let out = peer
+                    .execute_local_json(codec.as_ref(), id.clone(), req.req)
+                    .await;
+                let _ = req.reply.send(out);
+            }
+        });
+        self.peer_conns.lock().await.insert(
+            core_id.into(),
+            PeerConnection {
+                core_id: core_id.into(),
+                local_alias: name.into(),
+                target: name.into(),
+                via: false,
+                session: None,
+                generation: 1,
+                req_tx,
+                stop_tx: watch::channel(false).0,
+                retry_notify: Arc::new(Notify::new()),
+            },
+        );
+        self.set_peer_state_for_test(core_id, name, "connected")
+            .await;
+    }
+
+    pub(crate) async fn peer_core_id(&self, name: &str) -> Option<String> {
+        self.alias_to_core.read().await.get(name).cloned()
+    }
+
+    pub(crate) async fn peer_name(&self, core_id: &str) -> Option<String> {
+        self.core_to_alias.read().await.get(core_id).cloned()
+    }
+
+    /// A connected peer's session. The outer `None`: the copy held here is not known to be current.
+    pub(crate) async fn peer_session(
+        &self,
+        machine: &str,
+        tab_id: &str,
+    ) -> Option<Option<SessionView>> {
+        let core_id = self.peer_core_id(machine).await?;
+        let peers = self.peers_state.read().await;
+        let peer = peers.get(&core_id)?;
+        if peer.status.as_ref()?.state != "connected" {
+            return None;
+        }
+        Some(peer.snapshot.as_ref()?.sessions.get(tab_id).cloned())
+    }
+
     pub async fn peer_transport_info(
         &self,
         machine: &str,

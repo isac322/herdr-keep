@@ -5588,6 +5588,58 @@ impl Store {
         Ok(out)
     }
 
+    fn query_handoff_transfers(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<HandoffTransferView>, StoreError> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            if let Ok(tr) = serde_json::from_str(&raw?) {
+                out.push(tr);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_failed_handoff_transfers(&self) -> Result<Vec<HandoffTransferView>, StoreError> {
+        self.query_handoff_transfers(
+            "SELECT transfer_json FROM handoff_transfers WHERE status = 'failed'",
+            [],
+        )
+    }
+
+    /// The handoffs of source threads with the same tab id, on any machine, that were started after `tr`.
+    pub fn later_handoff_transfers(
+        &self,
+        tr: &HandoffTransferView,
+    ) -> Result<Vec<HandoffTransferView>, StoreError> {
+        self.query_handoff_transfers(
+            "SELECT transfer_json FROM handoff_transfers
+             WHERE src_tab_id = ?1
+               AND rowid > (SELECT rowid FROM handoff_transfers WHERE id = ?2)
+             ORDER BY rowid DESC",
+            params![tr.src_tab_id, tr.id],
+        )
+    }
+
+    /// Replaces a failed handoff. False when it is not failed any more.
+    pub fn update_failed_handoff_transfer(
+        &self,
+        tr: &HandoffTransferView,
+    ) -> Result<bool, StoreError> {
+        let json_str = serde_json::to_string(tr)?;
+        let changed = self.conn_lock().execute(
+            "UPDATE handoff_transfers SET status = ?2, updated_at_ms = ?3, transfer_json = ?4
+             WHERE id = ?1 AND status = 'failed'",
+            params![tr.id, tr.status, tr.updated_at_ms, json_str],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn list_handoff_transfers(&self) -> Result<Vec<HandoffTransferView>, StoreError> {
         let conn = self.conn_lock();
         let mut stmt = conn.prepare_cached(

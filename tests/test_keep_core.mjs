@@ -13489,3 +13489,37 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   }
   console.log("PASS Part AC: another local Core id");
 }
+
+// ---------------------------------------------------------------------------
+// Part AD: Retry of a handoff that the daemon refuses
+// ---------------------------------------------------------------------------
+{
+  const saved = { ws: host.wsMockActive, rpc: host.rpcHandler };
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method !== "session.handoff.retry") return {};
+    throw Object.assign(new Error("This thread has already moved to bee."), { code: "already_moved" });
+  };
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    core.startDaemonSync();
+    await waitUntil(() => core.isDaemonConnected(), { label: "connected" });
+    core.mutateState((d) => {
+      d.activeHandoffs = {
+        "ho-r": { id: "ho-r", srcTabId: "tb-r", srcMachine: "local", targetMachine: "bee", status: "failed" },
+      };
+    });
+    const before = host.notifications.length;
+    await assert.rejects(core.handoffRetry("ho-r"));
+    assert.equal(host.notifications.length, before + 1, "the refusal is shown");
+    assert.match(host.notifications.at(-1).body, /already moved to bee/);
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    core.mutateState((d) => {
+      d.activeHandoffs = {};
+    });
+    host.wsMockActive = saved.ws;
+    host.rpcHandler = saved.rpc;
+  }
+  console.log("PASS Part AD: a refused Retry");
+}

@@ -17345,9 +17345,19 @@ export async function handoffCancel(transferId: string): Promise<{ transfer: Han
 }
 
 export async function handoffRetry(transferId: string): Promise<{ transfer: HandoffTransferView }> {
-  const res = (await sendDaemonRpc((c) => c.handoffRetry(transferId))) as { transfer: HandoffTransferView };
-  if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer);
-  return res;
+  const target = getHandoffTransfer(transferId)?.targetMachine || "";
+  try {
+    const res = (await sendDaemonRpc((c) => c.handoffRetry(transferId))) as { transfer: HandoffTransferView };
+    if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer);
+    return res;
+  } catch (err: any) {
+    notify({
+      title: t("toast.handoffFailed", { target }),
+      body: String(err?.message || err),
+      level: "error",
+    } as Parameters<typeof notify>[0]);
+    throw err;
+  }
 }
 
 export async function handoffDismissBanner(tabId: string): Promise<any> {

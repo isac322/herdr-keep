@@ -3,7 +3,7 @@ pub mod git_bundle;
 pub mod preflight;
 pub mod stream;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,7 +28,9 @@ use crate::protocol::domain::{
     HandoffLineage, HandoffLogEntry, HandoffPreflightReport, HandoffTransferView, PeerStatusInfo,
     PrInfoRecord, SessionSnapshot, TargetSpec,
 };
-use crate::store::{MutationPolicy, PendingPrRow, Store, StoreMutationError, now_ms};
+use crate::store::{
+    ADOPTED_TAB_PREFIX, MutationPolicy, PendingPrRow, Store, StoreMutationError, now_ms,
+};
 use crate::workers::reconciler::{
     attach_tab_into_doc_or_recreate_space, build_keep_dormant_root, build_terminal_spawn_labels,
     cleanup_spawned_after_doc_update_err, collect_doc_terminal_ids, detect_terminal_agent_kind,
@@ -152,6 +154,34 @@ struct TransferRuntime {
 pub struct HandoffManager {
     runtimes: Mutex<HashMap<String, Arc<TransferRuntime>>>,
     unconfirmed_targets: std::sync::Mutex<HashMap<String, UnconfirmedTargetRecord>>,
+    /// Source threads (machine, tab) whose handoff is being started.
+    starting: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+}
+
+/// Held from the checks of a new handoff until its transfer is stored, so that two requests cannot
+/// both pass them.
+struct StartClaim {
+    starting: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+    thread: (String, String),
+}
+
+impl Drop for StartClaim {
+    fn drop(&mut self) {
+        self.starting.lock().unwrap().remove(&self.thread);
+    }
+}
+
+/// What became of the thread that a failed handoff left on its source machine.
+#[derive(Debug, PartialEq)]
+enum SourceThread {
+    /// The peer is not connected, so its state here can be old.
+    Unknown,
+    Here,
+    Archived,
+    Deleted,
+    Moved {
+        to: String,
+    },
 }
 
 impl HandoffManager {
@@ -164,6 +194,116 @@ impl HandoffManager {
         for tid in pending_ids {
             spawn_source_finalize_recovery(Arc::clone(&hub), tid);
         }
+        spawn_failure_watch(hub);
+    }
+
+    async fn source_thread(&self, hub: &Arc<Hub>, tr: &HandoffTransferView) -> SourceThread {
+        if let Some(done) = later_handoffs(hub, tr)
+            .await
+            .into_iter()
+            .find(|later| later.status == "completed")
+        {
+            return SourceThread::Moved {
+                to: done.target_machine,
+            };
+        }
+        let tab_id = normalize_tab_id(&tr.src_tab_id);
+        let (archived, lineage) = if is_machine_local(hub, &tr.src_machine).await {
+            match hub.store.get_session(&tab_id) {
+                Ok(Some((agg, _))) => (agg.is_archived(), agg.handoff_lineage().cloned()),
+                Ok(None) => return SourceThread::Deleted,
+                Err(_) => return SourceThread::Unknown,
+            }
+        } else {
+            match hub.peer_session(&tr.src_machine, &tab_id).await {
+                Some(Some(view)) => (view.shelf == "archived", view.handoff_lineage),
+                Some(None) => return SourceThread::Deleted,
+                None => return SourceThread::Unknown,
+            }
+        };
+        // A handoff that another daemon ran leaves no transfer here, but the source thread names its target.
+        if let Some(lineage) = lineage
+            && let Some(to) = lineage.to_machine
+            && lineage.moved_at_ms >= tr.started_at_ms
+            && (lineage.to_tab_id.is_none() || lineage.to_tab_id != tr.target_tab_id)
+        {
+            return SourceThread::Moved { to };
+        }
+        if archived {
+            SourceThread::Archived
+        } else {
+            SourceThread::Here
+        }
+    }
+
+    /// Ends the failed handoffs that Retry must not repeat: the thread has moved, is gone or archived,
+    /// or a later handoff took over. A failure of a thread that is still here stays, with its Retry.
+    async fn end_settled_failures(&self, hub: &Arc<Hub>) {
+        for mut tr in hub
+            .store
+            .list_failed_handoff_transfers()
+            .unwrap_or_default()
+        {
+            follow_machine_names(hub, &mut tr).await;
+            // Only Retry can finish the source, or find out whether the target has a copy.
+            if self.may_have_copy(hub, &tr) {
+                continue;
+            }
+            let reason = match self.source_thread(hub, &tr).await {
+                SourceThread::Moved { to } => format!("The thread has moved to {to}"),
+                SourceThread::Deleted => "The thread was deleted".into(),
+                SourceThread::Archived => "The thread was archived".into(),
+                _ if !later_handoffs(hub, &tr).await.is_empty() => {
+                    "A later handoff of the thread took over".into()
+                }
+                _ => continue,
+            };
+            self.end_failure(hub, tr, &reason).await;
+        }
+    }
+
+    /// Whether the target has a copy of the thread, or nobody knows. Its records must survive then.
+    fn may_have_copy(&self, hub: &Arc<Hub>, tr: &HandoffTransferView) -> bool {
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, &tr.id);
+        tr.pending_source_finalize.is_some()
+            || tr.target_rollback_unconfirmed
+            || self
+                .unconfirmed_targets
+                .lock()
+                .unwrap()
+                .contains_key(&tr.id)
+            || ["pending_source_finalize.json", "unconfirmed_target.json"]
+                .iter()
+                .any(|name| work_dir.join(name).is_file())
+    }
+
+    async fn end_failure(&self, hub: &Arc<Hub>, mut tr: HandoffTransferView, reason: &str) {
+        // Every client hides a cancelled transfer, also one that is older than this daemon.
+        tr.status = "cancelled".into();
+        tr.updated_at_ms = now_ms();
+        push_log(&mut tr, "info", reason);
+        if hub
+            .store
+            .update_failed_handoff_transfer(&tr)
+            .unwrap_or(false)
+        {
+            emit_transfer_event(hub, &tr).await;
+        }
+    }
+
+    /// `src_key` is the `machine_key` of the source.
+    fn claim_start(&self, src_key: String, tab_id: &str) -> Result<StartClaim, RpcErr> {
+        let thread = (src_key, normalize_tab_id(tab_id));
+        if !self.starting.lock().unwrap().insert(thread.clone()) {
+            return Err(RpcErr::new(
+                "handoff_in_progress",
+                format!("A handoff of tab {tab_id} is already starting"),
+            ));
+        }
+        Ok(StartClaim {
+            starting: Arc::clone(&self.starting),
+            thread,
+        })
     }
 
     pub(crate) fn reconcile_interrupted_transfers(&self, hub: &Arc<Hub>) -> Vec<String> {
@@ -581,15 +721,25 @@ impl HandoffManager {
         if tab_id.is_empty() {
             return Err(RpcErr::invalid_params("tabId is required"));
         }
-        let target_machine = params.target_machine.trim().to_string();
-        if target_machine.is_empty() {
+        if params.target_machine.trim().is_empty() {
             return Err(RpcErr::invalid_params("targetMachine is required"));
         }
         let src_machine = normalize_machine_arg(hub, params.src_machine.as_deref()).await;
-        if src_machine == target_machine
-            || (is_machine_local(hub, &src_machine).await
-                && is_machine_local(hub, &target_machine).await)
-        {
+        let src_key = machine_key(hub, None, &src_machine).await;
+        let claim = self.claim_start(src_key, &tab_id)?;
+        self.start_claimed(hub, params, src_machine, claim).await
+    }
+
+    async fn start_claimed(
+        &self,
+        hub: &Arc<Hub>,
+        params: StartParamsInput,
+        src_machine: String,
+        claim: StartClaim,
+    ) -> Result<Value, RpcErr> {
+        let tab_id = params.tab_id.trim().to_string();
+        let target_machine = normalize_machine_arg(hub, Some(&params.target_machine)).await;
+        if src_machine == target_machine {
             return Err(RpcErr::invalid_params(
                 "Source and destination machines must differ",
             ));
@@ -617,6 +767,60 @@ impl HandoffManager {
                     ex.id, tab_id
                 ),
             ));
+        }
+
+        // An earlier handoff can have left a copy of the thread on its target.
+        self.end_settled_failures(hub).await;
+        let src_key = machine_key(hub, None, &src_machine).await;
+        for mut failed in hub
+            .store
+            .list_failed_handoff_transfers()
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?
+        {
+            if normalize_tab_id(&failed.src_tab_id) != bare_tab {
+                continue;
+            }
+            if failed.src_core_id.is_none()
+                && failed.src_machine != LOCAL_MACHINE
+                && !is_machine_local(hub, &src_machine).await
+            {
+                let machine = hub
+                    .peer_name(&src_machine)
+                    .await
+                    .unwrap_or_else(|| src_machine.clone());
+                match learn_source(hub, &mut failed, &machine).await {
+                    Some(true) => store_machines(hub, &failed).await,
+                    Some(false) => continue,
+                    None if self.may_have_copy(hub, &failed) => {
+                        return Err(RpcErr::new(
+                            "target_rollback_unconfirmed",
+                            format!(
+                                "An earlier handoff may have left a copy of this thread on {}. {machine} has to be connected and show the thread to check that. Bring {machine} online and try again",
+                                failed.target_machine
+                            ),
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            if source_key(hub, &failed).await != src_key {
+                continue;
+            }
+            if source_unfinished(hub, &failed) {
+                return Err(RpcErr::new(
+                    "already_activated",
+                    format!(
+                        "This thread already runs on {}. Retry the last handoff to finish it here",
+                        failed.target_machine
+                    ),
+                ));
+            }
+            let moved = matches!(
+                self.source_thread(hub, &failed).await,
+                SourceThread::Moved { .. }
+            );
+            self.settle_unconfirmed_target(hub, &mut failed, moved)
+                .await?;
         }
 
         let transfer_id = format!("hoff_{}", &random_hex_id("")[..16]);
@@ -718,7 +922,9 @@ impl HandoffManager {
             src_tab_id: tab_id.clone(),
             src_space_id: space_id,
             src_machine: src_machine.clone(),
+            src_core_id: hub.peer_core_id(&src_machine).await,
             target_machine: target_machine.clone(),
+            target_core_id: hub.peer_core_id(&target_machine).await,
             target_tab_id: None,
             target_space_id: None,
             target_cwd: None,
@@ -765,23 +971,12 @@ impl HandoffManager {
             }],
         };
 
-        hub.store
-            .upsert_handoff_transfer(&view)
-            .map_err(|e| RpcErr::internal_error(format!("persist transfer: {}", e)))?;
-        emit_transfer_event(hub, &view).await;
-
         let rt = Arc::new(TransferRuntime {
             cancel_requested: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             src_machine,
             target_machine,
         });
-        {
-            let mut guard = self.runtimes.lock().await;
-            guard.insert(transfer_id.clone(), Arc::clone(&rt));
-        }
-
-        let hub_clone = Arc::clone(hub);
         let mgr_req = StartParams {
             mode: Some(mode),
             source_disposition: Some(source_disposition),
@@ -790,13 +985,25 @@ impl HandoffManager {
             include_gitignored,
             ..start_req
         };
-        let initial_view = view.clone();
-        tokio::spawn(async move {
-            hub_clone
-                .handoff
-                .execute_pipeline(hub_clone.clone(), initial_view, mgr_req, rt)
-                .await;
-        });
+        {
+            // Nobody may see the transfer without its worker: a cancel would find nothing to stop.
+            // So nothing waits between storing it and starting the worker.
+            let mut runtimes = self.runtimes.lock().await;
+            hub.store
+                .upsert_handoff_transfer(&view)
+                .map_err(|e| RpcErr::internal_error(format!("persist transfer: {}", e)))?;
+            runtimes.insert(transfer_id, Arc::clone(&rt));
+            let hub = Arc::clone(hub);
+            let view = view.clone();
+            tokio::spawn(async move {
+                emit_transfer_event(&hub, &view).await;
+                hub.handoff
+                    .execute_pipeline(Arc::clone(&hub), view, mgr_req, rt)
+                    .await;
+            });
+        }
+        drop(claim);
+        self.end_settled_failures(hub).await;
 
         Ok(json!({ "transfer": view }))
     }
@@ -848,52 +1055,37 @@ impl HandoffManager {
         }
     }
 
-    pub async fn retry(&self, hub: &Arc<Hub>, transfer_id: &str) -> Result<Value, RpcErr> {
-        let mut prev = hub
-            .store
-            .get_handoff_transfer(transfer_id)
-            .map_err(|e| RpcErr::internal_error(e.to_string()))?
-            .ok_or_else(|| {
-                RpcErr::not_found(format!("Unknown handoff transfer {}", transfer_id))
-            })?;
-
-        let work_dir = transfer_work_dir(&hub.paths.state_dir, transfer_id);
+    /// Removes the copy that a failed handoff may have left on its target, and restores the source
+    /// unless it has `moved`: its layout is newer then.
+    async fn settle_unconfirmed_target(
+        &self,
+        hub: &Arc<Hub>,
+        prev: &mut HandoffTransferView,
+        moved: bool,
+    ) -> Result<(), RpcErr> {
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, &prev.id);
         let unconfirmed_path = work_dir.join("unconfirmed_target.json");
-        let in_mem_unconfirmed = self
-            .unconfirmed_targets
-            .lock()
-            .unwrap()
-            .get(transfer_id)
-            .cloned();
         if unconfirmed_path.is_file()
             || prev.target_rollback_unconfirmed
-            || in_mem_unconfirmed.is_some()
+            || self
+                .unconfirmed_targets
+                .lock()
+                .unwrap()
+                .contains_key(&prev.id)
         {
-            let rec = if unconfirmed_path.is_file() {
-                let rec_bytes = fs::read(&unconfirmed_path).map_err(|e| {
-                    RpcErr::internal_error(format!("read unconfirmed_target.json: {}", e))
-                })?;
-                serde_json::from_slice::<UnconfirmedTargetRecord>(&rec_bytes).map_err(|e| {
-                    RpcErr::internal_error(format!("corrupt unconfirmed_target.json: {}", e))
-                })?
-            } else if let Some(mem_rec) = in_mem_unconfirmed {
-                mem_rec
-            } else {
-                UnconfirmedTargetRecord {
-                    transfer_id: transfer_id.to_string(),
-                    src_machine: prev.src_machine.clone(),
-                    target_machine: prev.target_machine.clone(),
-                }
-            };
-            if let Err(rb_err) = rollback_peer_or_local(hub, &rec.target_machine, transfer_id).await
-            {
-                return Err(RpcErr::new(
-                    "target_rollback_unconfirmed",
-                    format!(
-                        "Cannot retry {} while target rollback on {} is unconfirmed: {}",
-                        transfer_id, rec.target_machine, rb_err.message
-                    ),
-                ));
+            if let Some(left) = remove_target_copy(hub, prev).await? {
+                push_log(prev, "warn", &left);
+            }
+            // The record goes last, so that a source that cannot be restored now is not forgotten.
+            if !moved {
+                rollback_peer_or_local(hub, &prev.src_machine, &prev.id)
+                    .await
+                    .map_err(|e| {
+                        RpcErr::internal_error(format!(
+                            "Restoring source {} after target cleanup failed: {}",
+                            prev.src_machine, e.message
+                        ))
+                    })?;
             }
             if unconfirmed_path.exists() {
                 fs::remove_file(&unconfirmed_path).map_err(|e| {
@@ -904,31 +1096,52 @@ impl HandoffManager {
             if prev.target_tab_id.is_none() && aborted_pending.is_file() {
                 let _ = fs::remove_file(&aborted_pending);
             }
-            self.unconfirmed_targets.lock().unwrap().remove(transfer_id);
+            self.unconfirmed_targets.lock().unwrap().remove(&prev.id);
             if prev.target_rollback_unconfirmed {
                 prev.target_rollback_unconfirmed = false;
                 prev.updated_at_ms = now_ms();
                 hub.store
-                    .upsert_handoff_transfer(&prev)
+                    .upsert_handoff_transfer(prev)
                     .map_err(|e| RpcErr::internal_error(e.to_string()))?;
             }
-            rollback_peer_or_local(hub, &rec.src_machine, transfer_id)
-                .await
-                .map_err(|e| {
-                    RpcErr::internal_error(format!(
-                        "Restoring source {} after target cleanup failed: {}",
-                        rec.src_machine, e.message
-                    ))
-                })?;
+        }
+        Ok(())
+    }
+
+    pub async fn retry(&self, hub: &Arc<Hub>, transfer_id: &str) -> Result<Value, RpcErr> {
+        let mut prev = hub
+            .store
+            .get_handoff_transfer(transfer_id)
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?
+            .ok_or_else(|| {
+                RpcErr::not_found(format!("Unknown handoff transfer {}", transfer_id))
+            })?;
+
+        follow_machine_names(hub, &mut prev).await;
+        let claim = self.claim_start(source_key(hub, &prev).await, &prev.src_tab_id)?;
+        // The copy is there; only the source has to be finished.
+        if source_unfinished(hub, &prev) {
+            let updated = self.retry_pending_source_finalize(hub, transfer_id).await?;
+            return Ok(json!({ "transfer": updated }));
+        }
+        let moved_to = match self.source_thread(hub, &prev).await {
+            SourceThread::Moved { to } => Some(to),
+            _ => None,
+        };
+        self.settle_unconfirmed_target(hub, &mut prev, moved_to.is_some())
+            .await?;
+        if let Some(to) = moved_to {
+            self.end_failure(hub, prev, &format!("The thread has moved to {to}"))
+                .await;
+            return Err(RpcErr::new(
+                "already_moved",
+                format!(
+                    "This thread has already moved to {to}. Open it there, or resume it here and switch again"
+                ),
+            ));
         }
 
         if prev.target_tab_id.is_some() {
-            if prev.pending_source_finalize.is_some()
-                || work_dir.join("pending_source_finalize.json").is_file()
-            {
-                let updated = self.retry_pending_source_finalize(hub, transfer_id).await?;
-                return Ok(json!({ "transfer": updated }));
-            }
             return Err(RpcErr::new(
                 "already_activated",
                 format!(
@@ -957,12 +1170,12 @@ impl HandoffManager {
                 target_agent: Some(prev.target_agent.clone()),
                 ..Default::default()
             });
-        self.start(
+        self.start_claimed(
             hub,
             StartParamsInput {
                 tab_id: start_req.tab_id,
                 src_machine: start_req.src_machine,
-                target_machine: start_req.target_machine,
+                target_machine: prev.target_machine,
                 mode: start_req.mode,
                 source_disposition: start_req.source_disposition,
                 code_scope: start_req.code_scope,
@@ -972,6 +1185,8 @@ impl HandoffManager {
                 wait_for_idle: start_req.wait_for_idle,
                 clean_handoff: start_req.clean_handoff,
             },
+            prev.src_machine,
+            claim,
         )
         .await
     }
@@ -1104,7 +1319,7 @@ impl HandoffManager {
             ));
         }
 
-        let is_src_local = is_machine_local(hub, &rec.src_machine).await;
+        let is_src_local = is_machine_local(hub, &view.src_machine).await;
         let fin_res = if is_src_local {
             self.handle_peer_finalize_source(hub, transfer_id.to_string(), rec.payload.clone())
                 .await
@@ -1112,11 +1327,11 @@ impl HandoffManager {
                 .map_err(|e| e.message)
         } else {
             hub.call_peer_domain_request(
-                &rec.src_machine,
+                &view.src_machine,
                 DomainRequest::HandoffPeerFinalizeSource {
                     target: TargetSpec {
                         target_core: None,
-                        machine: Some(rec.src_machine.clone()),
+                        machine: Some(view.src_machine.clone()),
                     },
                     transfer_id: transfer_id.to_string(),
                     payload: rec.payload.clone(),
@@ -4102,6 +4317,7 @@ impl HandoffManager {
     }
 }
 
+#[derive(Default)]
 pub struct StartParamsInput {
     pub tab_id: String,
     pub src_machine: Option<String>,
@@ -4182,6 +4398,10 @@ async fn rollback_peer_or_local(
     }
     Ok(())
 }
+
+/// How a transfer stores this machine. An older daemon could store its name or Core id as a target.
+/// Another source name was always a peer's, also when this machine has that name now.
+const LOCAL_MACHINE: &str = "local";
 
 async fn normalize_machine_arg(hub: &Arc<Hub>, raw: Option<&str>) -> String {
     let trimmed = raw.map(str::trim).unwrap_or("");
@@ -4634,6 +4854,233 @@ fn spawn_source_finalize_recovery(hub: Arc<Hub>, transfer_id: String) {
                 .is_ok()
             {
                 break;
+            }
+        }
+    });
+}
+
+/// The target has the thread, and the source does not know it yet.
+fn source_unfinished(hub: &Hub, tr: &HandoffTransferView) -> bool {
+    tr.target_tab_id.is_some()
+        && (tr.pending_source_finalize.is_some()
+            || transfer_work_dir(&hub.paths.state_dir, &tr.id)
+                .join("pending_source_finalize.json")
+                .is_file())
+}
+
+/// Identifies a machine under every name it had: a peer by its Core, also when it was renamed.
+async fn machine_key(hub: &Arc<Hub>, core_id: Option<&str>, name: &str) -> String {
+    if is_machine_local(hub, name).await {
+        return "local".into();
+    }
+    match core_id {
+        Some(core_id) => core_id.into(),
+        None => hub.peer_core_id(name).await.unwrap_or_else(|| name.into()),
+    }
+}
+
+async fn source_key(hub: &Arc<Hub>, tr: &HandoffTransferView) -> String {
+    machine_key(hub, tr.src_core_id.as_deref(), &tr.src_machine).await
+}
+
+/// The handoffs of the same thread that were started after `tr`.
+async fn later_handoffs(hub: &Arc<Hub>, tr: &HandoffTransferView) -> Vec<HandoffTransferView> {
+    let key = source_key(hub, tr).await;
+    let mut later = Vec::new();
+    for other in hub.store.later_handoff_transfers(tr).unwrap_or_default() {
+        if source_key(hub, &other).await == key {
+            later.push(other);
+        }
+    }
+    later
+}
+
+/// An older daemon stored only the names of the machines, and a name can belong to another machine by
+/// now. So only a connected `machine` that shows the thread becomes the source. Tab ids are random,
+/// except those of adopted terminals, which every Core counts from the start: there the space has to
+/// match too. `None` when that cannot be told.
+async fn learn_source(hub: &Arc<Hub>, tr: &mut HandoffTransferView, machine: &str) -> Option<bool> {
+    let tab_id = normalize_tab_id(&tr.src_tab_id);
+    let thread = hub.peer_session(machine, &tab_id).await??;
+    if tab_id.starts_with(ADOPTED_TAB_PREFIX) && thread.space_id != tr.src_space_id {
+        return if machine == tr.src_machine {
+            None
+        } else {
+            Some(false)
+        };
+    }
+    tr.src_core_id = Some(hub.peer_core_id(machine).await?);
+    tr.src_machine = machine.into();
+    Some(true)
+}
+
+/// Removes the copy that a failed handoff may have left on its target. When the user removed the
+/// target from Core's machines, nothing here reaches a copy on it any more, so that is no failure:
+/// the answer says so for the log. An offline or renamed machine is still listed. Only done when the
+/// user wants a new handoff: a machine that is added again before that is still protected.
+async fn remove_target_copy(
+    hub: &Arc<Hub>,
+    tr: &HandoffTransferView,
+) -> Result<Option<String>, RpcErr> {
+    let target = &tr.target_machine;
+    let refused = |text: String| RpcErr::new("target_rollback_unconfirmed", text);
+    let text =
+        |machine: &Value, key: &str| machine.get(key).and_then(Value::as_str).map(str::to_string);
+    let target_is_local = target == LOCAL_MACHINE;
+    if target_is_local || tr.target_core_id.is_some() {
+        let Err(err) = rollback_peer_or_local(hub, target, &tr.id).await else {
+            return Ok(None);
+        };
+        // A machine that was set up again can have another id under its name.
+        let is_target = |machine: &Value| {
+            text(machine, "name").as_ref() == Some(target)
+                || text(machine, "id") == tr.target_core_id
+        };
+        return match hub.core_client.read_machines().await {
+            Ok(machines) if !target_is_local && !machines.iter().any(is_target) => {
+                Ok(Some(format!(
+                    "{target} was removed from the machines. A copy of the thread that it may have stays there"
+                )))
+            }
+            _ => Err(refused(format!(
+                "{target} may already have a copy of this thread, and removing it failed: {}. Bring {target} online and try again. If it is gone for good, remove {target} under Machines in Settings > System",
+                err.message
+            ))),
+        };
+    }
+    // An older daemon stored only the name of the target, which can be another machine by now. So
+    // every machine is asked. Only the target has something to undo, and the source, which must not
+    // be restored before that.
+    let source = &tr.src_machine;
+    let source_is_local = source == LOCAL_MACHINE;
+    if !source_is_local && tr.src_core_id.is_none() {
+        return Err(refused(format!(
+            "{target} may have a copy of this thread, but it is not certain that {source} is still the machine that the thread is on. Bring that machine online and switch the thread again from there"
+        )));
+    }
+    let machines = hub.core_client.read_machines().await.map_err(|err| {
+        refused(format!(
+            "{target} may have a copy of this thread, and the machines could not be read: {err}. Try again"
+        ))
+    })?;
+    let ask = async |name: &str| {
+        let Err(err) = rollback_peer_or_local(hub, name, &tr.id).await else {
+            return Ok(());
+        };
+        if name != target && err.code == "peer_not_installed" {
+            return Ok(());
+        }
+        Err(refused(format!(
+            "An earlier handoff to {target} may have left a copy of this thread. Machines can have been renamed since, so {name} has to confirm that it has none, and that failed: {}. Bring {name} online and try again. If it is gone for good, remove {name} under Machines in Settings > System",
+            err.message
+        )))
+    };
+    // It could store this machine as a target by its name or Core id, and Core need not list it.
+    let mut target_is_listed = is_machine_local(hub, target).await;
+    if !source_is_local {
+        ask(LOCAL_MACHINE).await?;
+    }
+    for machine in &machines {
+        let (Some(id), Some(name)) = (text(machine, "id"), text(machine, "name")) else {
+            continue;
+        };
+        target_is_listed |= name == *target;
+        let is_source = if source_is_local {
+            is_machine_local(hub, &id).await || is_machine_local(hub, &name).await
+        } else {
+            name == *source || tr.src_core_id.as_ref() == Some(&id)
+        };
+        let is_temporary = machine.get("temporary").and_then(Value::as_bool) == Some(true);
+        if is_source || (is_temporary && name != *target) {
+            continue;
+        }
+        ask(&name).await?;
+    }
+    Ok((!target_is_listed).then(|| {
+        format!(
+            "{target} is not one of the machines any more, and none of them has a copy of the thread. If {target} was removed, a copy stays there"
+        )
+    }))
+}
+
+/// Gives a failed handoff the current names of its machines, which its Retry reaches them by.
+async fn follow_machine_names(hub: &Arc<Hub>, tr: &mut HandoffTransferView) {
+    async fn follow(hub: &Hub, core_id: Option<&str>, name: &mut String) -> bool {
+        let Some(id) = core_id else {
+            return false;
+        };
+        match hub.peer_name(id).await {
+            Some(current) if current != *name => {
+                *name = current;
+                true
+            }
+            _ => false,
+        }
+    }
+    let src = if tr.src_core_id.is_none() && tr.src_machine != LOCAL_MACHINE {
+        let machine = tr.src_machine.clone();
+        learn_source(hub, tr, &machine).await == Some(true)
+    } else {
+        follow(hub, tr.src_core_id.as_deref(), &mut tr.src_machine).await
+    };
+    let target = follow(hub, tr.target_core_id.as_deref(), &mut tr.target_machine).await;
+    if src || target {
+        store_machines(hub, tr).await;
+    }
+}
+
+async fn store_machines(hub: &Arc<Hub>, tr: &HandoffTransferView) {
+    // The rest of the row can have changed meanwhile.
+    if let Ok(Some(mut stored)) = hub.store.get_handoff_transfer(&tr.id) {
+        stored.src_machine.clone_from(&tr.src_machine);
+        stored.src_core_id.clone_from(&tr.src_core_id);
+        stored.target_machine.clone_from(&tr.target_machine);
+        stored.target_core_id.clone_from(&tr.target_core_id);
+        if hub
+            .store
+            .update_failed_handoff_transfer(&stored)
+            .unwrap_or(false)
+        {
+            emit_transfer_event(hub, &stored).await;
+        }
+    }
+}
+
+/// A thread can move, be deleted or be archived long after its handoff failed, also on a peer.
+fn spawn_failure_watch(hub: Arc<Hub>) {
+    let mut events = hub.events.subscribe();
+    let mut shutdown = hub.subscribe_shutdown();
+    tokio::spawn(async move {
+        hub.handoff.end_settled_failures(&hub).await;
+        loop {
+            let event = tokio::select! {
+                _ = shutdown.changed() => break,
+                event = events.recv() => event,
+            };
+            let relevant = match event {
+                Ok(env) => match &env.event {
+                    DomainEvent::SessionUpserted { session, .. } => {
+                        session.shelf == "archived"
+                            || session
+                                .handoff_lineage
+                                .as_ref()
+                                .is_some_and(|l| l.to_machine.is_some())
+                    }
+                    DomainEvent::StatePatch { kind, .. } => {
+                        matches!(kind.as_str(), "upsert_session" | "remove_session")
+                    }
+                    // A peer that is connected again has a current state.
+                    DomainEvent::PeerStatusChanged(_)
+                    | DomainEvent::SessionRemoved { .. }
+                    | DomainEvent::StateSnapshot { .. }
+                    | DomainEvent::MachinesUpdated { .. } => true,
+                    _ => false,
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if relevant {
+                hub.handoff.end_settled_failures(&hub).await;
             }
         }
     });
@@ -5591,6 +6038,8 @@ mod tests {
         scripted_doc_set_errs: std::collections::VecDeque<String>,
         watch_capture_file: Option<PathBuf>,
         saw_capture_before_doc_set: bool,
+        /// `None`: the answer has no list.
+        machines: Option<Value>,
     }
 
     async fn spawn_handoff_mock_core(
@@ -5607,6 +6056,7 @@ mod tests {
             scripted_doc_set_errs: std::collections::VecDeque::new(),
             watch_capture_file,
             saw_capture_before_doc_set: false,
+            machines: None,
         }));
         let mut listener = crate::platform::LocalListener::bind(sock_path).unwrap();
         let st_outer = Arc::clone(&state);
@@ -5653,6 +6103,10 @@ mod tests {
                                     "hello" => {
                                         json!({ "core_id": "core-test", "core_name": "core-test" })
                                     }
+                                    "machine.list" => match g.machines.clone() {
+                                        Some(machines) => json!({ "machines": machines }),
+                                        None => json!({ "ok": true }),
+                                    },
                                     "doc.get" => {
                                         let v = g
                                             .scripted_get_docs
@@ -6328,7 +6782,7 @@ mod tests {
         // F7 duplicate-start guard: failed transfer that already persisted target_tab_id without pending file MUST reject retry
         let dup_tr = HandoffTransferView {
             id: "hoff_f7_dup".into(),
-            src_tab_id: "tb_f7_restart".into(),
+            src_tab_id: "tb_f7_dup".into(),
             src_machine: "local".into(),
             target_machine: "remote-b".into(),
             target_tab_id: Some("tb_dup_live".into()),
@@ -6643,6 +7097,793 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    fn failed_handoff(id: &str, tab: &str, machine: &str) -> HandoffTransferView {
+        HandoffTransferView {
+            id: id.into(),
+            src_tab_id: tab.into(),
+            src_machine: machine.into(),
+            target_machine: "bee".into(),
+            status: "failed".into(),
+            fail_reason: Some("ssh: No route to host".into()),
+            started_at_ms: 1_000,
+            updated_at_ms: 2_000,
+            ..Default::default()
+        }
+    }
+
+    fn moved_lineage(to: &str, to_tab: &str, moved_at_ms: i64) -> HandoffLineage {
+        HandoffLineage {
+            from_machine: "local".into(),
+            to_machine: Some(to.into()),
+            to_tab_id: Some(to_tab.into()),
+            method: "native".into(),
+            moved_at_ms,
+            ..Default::default()
+        }
+    }
+
+    fn seed_thread(hub: &Hub, tab: &str, lineage: Option<HandoffLineage>, archived: bool) {
+        let mut row = SessionAggregate::new_default(tab, 500).to_persisted_row();
+        row.handoff_lineage = lineage;
+        if archived {
+            row.shelf_state = "archived".into();
+        }
+        hub.store
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_handoff_ends_when_its_thread_is_settled_another_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        let store = &hub.store;
+        let status = |id: &str| store.get_handoff_transfer(id).unwrap().unwrap().status;
+        let add = |tr: HandoffTransferView| store.upsert_handoff_transfer(&tr).unwrap();
+        let recovering = |id: &str, tab: &str| HandoffTransferView {
+            target_rollback_unconfirmed: true,
+            ..failed_handoff(id, tab, "local")
+        };
+
+        seed_thread(&hub, "tb_here", None, false);
+        add(failed_handoff("here", "tb_here", "local"));
+        // It moved before this handoff started, and was taken up here again.
+        seed_thread(&hub, "tb_back", Some(moved_lineage("bee", "x", 900)), false);
+        add(failed_handoff("back", "tb_back", "local"));
+        // Its own target is live; Retry finishes the source.
+        seed_thread(
+            &hub,
+            "tb_own",
+            Some(moved_lineage("bee", "x", 3_000)),
+            false,
+        );
+        add(HandoffTransferView {
+            target_tab_id: Some("x".into()),
+            pending_source_finalize: Some(json!({})),
+            ..failed_handoff("own", "tb_own", "local")
+        });
+        seed_thread(&hub, "tb_arch_rec", None, true);
+        add(recovering("archived_recovering", "tb_arch_rec"));
+        add(failed_handoff("peer_unknown", "tb_peer", "aye"));
+        // A copy may be on the target, whatever became of the source.
+        seed_thread(
+            &hub,
+            "tb_moved_rec",
+            Some(moved_lineage("cee", "y", 3_000)),
+            false,
+        );
+        add(recovering("moved_recovering", "tb_moved_rec"));
+        add(recovering("deleted_recovering", "tb_deleted"));
+
+        seed_thread(
+            &hub,
+            "tb_moved",
+            Some(moved_lineage("cee", "y", 3_000)),
+            false,
+        );
+        add(failed_handoff("moved", "tb_moved", "local"));
+        add(failed_handoff("deleted", "tb_deleted", "local"));
+        seed_thread(&hub, "tb_arch", None, true);
+        add(failed_handoff("archived", "tb_arch", "local"));
+        // Rows of an older daemon: the retry of a failed handoff completed, or failed again.
+        seed_thread(&hub, "tb_retried", None, false);
+        add(failed_handoff("retried", "tb_retried", "local"));
+        add(HandoffTransferView {
+            status: "completed".into(),
+            ..failed_handoff("retry", "tb_retried", "local")
+        });
+        seed_thread(&hub, "tb_twice", None, false);
+        add(failed_handoff("first", "tb_twice", "local"));
+        add(failed_handoff("second", "tb_twice", "local"));
+        // The same tab id on another machine is another thread.
+        add(failed_handoff("other_machine", "tb_twice", "aye"));
+
+        hub.handoff.end_settled_failures(&hub).await;
+        for id in [
+            "here",
+            "back",
+            "own",
+            "archived_recovering",
+            "moved_recovering",
+            "deleted_recovering",
+            "peer_unknown",
+            "second",
+            "other_machine",
+        ] {
+            assert_eq!(status(id), "failed", "{id}");
+        }
+        for id in ["moved", "deleted", "archived", "retried", "first"] {
+            assert_eq!(status(id), "cancelled", "{id}");
+        }
+        assert!(
+            hub.store
+                .list_active_handoff_transfers()
+                .unwrap()
+                .iter()
+                .all(|tr| tr.id != "retried")
+        );
+    }
+
+    fn peer_thread(
+        tab: &str,
+        shelf: &str,
+        lineage: Option<HandoffLineage>,
+    ) -> BTreeMap<String, crate::protocol::domain::SessionView> {
+        let view = crate::protocol::domain::SessionView {
+            id: tab.into(),
+            shelf: shelf.into(),
+            handoff_lineage: lineage,
+            ..Default::default()
+        };
+        BTreeMap::from([(tab.to_string(), view)])
+    }
+
+    /// The copy of a peer's state stays while the peer is offline, and says nothing about now.
+    #[tokio::test]
+    async fn only_the_current_state_of_a_peer_ends_a_failed_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        let status = |id: &str| hub.store.get_handoff_transfer(id).unwrap().unwrap().status;
+        let moved = || Some(moved_lineage("cee", "y", 3_000));
+        for (n, views) in [
+            BTreeMap::new(),
+            peer_thread("tb", "archived", None),
+            peer_thread("tb", "active", moved()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (plain, unsure) = (format!("plain{n}"), format!("unsure{n}"));
+            let (peer, core) = (format!("bee{n}"), format!("core-b{n}"));
+            let work_dir = transfer_work_dir(&hub.paths.state_dir, &unsure);
+            fs::create_dir_all(&work_dir).unwrap();
+            fs::write(work_dir.join("unconfirmed_target.json"), "{}").unwrap();
+            hub.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    target_rollback_unconfirmed: true,
+                    ..failed_handoff(&unsure, "tb", &peer)
+                })
+                .unwrap();
+            hub.store
+                .upsert_handoff_transfer(&failed_handoff(&plain, "tb", &peer))
+                .unwrap();
+            hub.set_peer_sessions_for_test(&core, views).await;
+            for state in ["reconnecting", "unreachable"] {
+                hub.set_peer_state_for_test(&core, &peer, state).await;
+                hub.handoff.end_settled_failures(&hub).await;
+                assert_eq!(status(&plain), "failed", "{n} {state}");
+            }
+            hub.set_peer_state_for_test(&core, &peer, "connected").await;
+            hub.handoff.end_settled_failures(&hub).await;
+            assert_eq!(status(&plain), "cancelled", "{n}");
+            let kept = hub.store.get_handoff_transfer(&unsure).unwrap().unwrap();
+            assert_eq!(kept.status, "failed", "{n}");
+            assert!(kept.target_rollback_unconfirmed);
+            assert!(work_dir.join("unconfirmed_target.json").is_file());
+        }
+        // The thread is there: its failure stays open.
+        hub.store
+            .upsert_handoff_transfer(&failed_handoff("open", "tb", "dee"))
+            .unwrap();
+        hub.set_peer_sessions_for_test("core-d", peer_thread("tb", "active", None))
+            .await;
+        hub.set_peer_state_for_test("core-d", "dee", "connected")
+            .await;
+        hub.handoff.end_settled_failures(&hub).await;
+        assert_eq!(status("open"), "failed");
+    }
+
+    #[tokio::test]
+    async fn retry_removes_an_unconfirmed_copy_before_it_ends_the_handoff_of_a_moved_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        seed_thread(&hub, "tb", Some(moved_lineage("cee", "y", 3_000)), false);
+        let add = |id: &str, target: &str| {
+            hub.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    target_machine: target.into(),
+                    target_rollback_unconfirmed: true,
+                    ..failed_handoff(id, "tb", "local")
+                })
+                .unwrap();
+        };
+        let row = |id: &str| hub.store.get_handoff_transfer(id).unwrap().unwrap();
+
+        add("offline", "bee");
+        let err = hub.handoff.retry(&hub, "offline").await.unwrap_err();
+        assert_eq!(err.code, "target_rollback_unconfirmed");
+        assert_eq!(row("offline").status, "failed");
+        assert!(row("offline").target_rollback_unconfirmed);
+
+        // This daemon plays the target that answers.
+        add("answers", "local");
+        let err = hub.handoff.retry(&hub, "answers").await.unwrap_err();
+        assert_eq!(err.code, "already_moved");
+        assert_eq!(row("answers").status, "cancelled");
+        assert!(!row("answers").target_rollback_unconfirmed);
+    }
+
+    /// As an older daemon left it, when the source was renamed before this one ever saw its name.
+    #[tokio::test]
+    async fn a_source_renamed_before_the_upgrade_is_recognized_by_its_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        let threads = |spaces: &[(&str, &str)]| {
+            spaces
+                .iter()
+                .map(|(tab, space)| {
+                    let view = crate::protocol::domain::SessionView {
+                        id: (*tab).into(),
+                        space_id: (*space).into(),
+                        shelf: "active".into(),
+                        ..Default::default()
+                    };
+                    (tab.to_string(), view)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        for (core, name, spaces) in [
+            ("core-b", "bee2", [("tb1", "s-new"), ("adopt:tb:t3", "s-b")]),
+            ("core-d", "dee", [("tb-d", "s-d"), ("adopt:tb:t3", "s-d")]),
+        ] {
+            hub.set_peer_sessions_for_test(core, threads(&spaces)).await;
+            hub.set_peer_state_for_test(core, name, "connected").await;
+        }
+        let start = |tab: &str, src: Option<&str>| {
+            hub.handoff.start(
+                &hub,
+                StartParamsInput {
+                    tab_id: tab.into(),
+                    src_machine: src.map(str::to_string),
+                    target_machine: "cee".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let row = |id: &str| hub.store.get_handoff_transfer(id).unwrap().unwrap();
+        for (id, tab) in [("random", "tb1"), ("adopted", "adopt:tb:t3")] {
+            hub.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    src_space_id: "s-b".into(),
+                    target_tab_id: Some("x".into()),
+                    pending_source_finalize: Some(json!({})),
+                    ..failed_handoff(id, tab, "bee")
+                })
+                .unwrap();
+            // Other threads: one that is here, and one that only counts the same.
+            if id == "adopted" {
+                seed_thread(&hub, tab, None, false);
+                start(tab, None).await.expect("a thread of this machine");
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while !hub.handoff.runtimes.lock().await.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("cee is not connected");
+                let err = start(tab, Some("dee")).await.expect_err("no connection");
+                assert_ne!(err.code, "already_activated", "{}", err.message);
+                assert_eq!(row(id).src_core_id, None);
+                // The old name of the source proves nothing either.
+                hub.set_peer_state_for_test("core-d", "bee", "connected")
+                    .await;
+                let err = start(tab, Some("bee")).await.expect_err("not the source");
+                assert_eq!(err.code, "target_rollback_unconfirmed", "{}", err.message);
+                assert_eq!(row(id).src_core_id, None);
+                hub.set_peer_state_for_test("core-d", "dee", "connected")
+                    .await;
+            }
+            // Nothing is assumed about machines that cannot show their thread.
+            for (core, name) in [("core-b", "bee2"), ("core-d", "dee")] {
+                hub.set_peer_state_for_test(core, name, "unreachable").await;
+                let err = start(tab, Some(name)).await.expect_err("offline");
+                assert_eq!(err.code, "target_rollback_unconfirmed", "{id}");
+                let bring = format!("Bring {name} online");
+                assert!(err.message.contains(&bring), "{}", err.message);
+                assert_eq!(row(id).src_core_id, None, "{id}: {name}");
+                hub.set_peer_state_for_test(core, name, "connected").await;
+            }
+            let err = start(tab, Some("bee2")).await.expect_err("live copy");
+            assert_eq!(err.code, "already_activated", "{id}: {}", err.message);
+            // Retry can reach it now.
+            assert_eq!(row(id).src_machine, "bee2");
+            assert_eq!(row(id).src_core_id.as_deref(), Some("core-b"));
+            assert_eq!(row(id).status, "failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_on_a_removed_machine_does_not_block_a_new_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = build_dismiss_test_hub(tmp.path());
+        let core = spawn_handoff_mock_core(
+            &crate::platform::test_local_endpoint(tmp.path(), "dismiss-mock.sock"),
+            json!({ "spaces": [] }),
+            None,
+        )
+        .await;
+        seed_thread(&hub, "tb", None, false);
+        let row = |id: &str| hub.store.get_handoff_transfer(id).unwrap().unwrap();
+        let record =
+            |id: &str| transfer_work_dir(&hub.paths.state_dir, id).join("unconfirmed_target.json");
+        let add = |id: &str, target_core_id: Option<&str>| {
+            fs::create_dir_all(record(id).parent().unwrap()).unwrap();
+            fs::write(record(id), "{}").unwrap();
+            hub.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    target_core_id: target_core_id.map(str::to_string),
+                    target_rollback_unconfirmed: true,
+                    ..failed_handoff(id, "tb", "local")
+                })
+                .unwrap();
+        };
+        let start = || {
+            hub.handoff.start(
+                &hub,
+                StartParamsInput {
+                    tab_id: "tb".into(),
+                    target_machine: "cee".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let machine =
+            |id: &str, name: &str| json!([{ "id": id, "name": name, "state": "unreachable" }]);
+
+        add("f", Some("core-b"));
+        for (case, machines) in [
+            ("not loaded", None),
+            ("offline", Some(machine("core-b", "bee"))),
+            ("renamed", Some(machine("core-b", "bee2"))),
+            ("set up again", Some(machine("core-new", "bee"))),
+            (
+                "short-lived",
+                Some(json!([{ "id": "core-b", "name": "bee", "temporary": true }])),
+            ),
+        ] {
+            core.lock().unwrap().machines = machines;
+            for err in [
+                start().await.expect_err(case),
+                hub.handoff.retry(&hub, "f").await.expect_err(case),
+            ] {
+                assert_eq!(err.code, "target_rollback_unconfirmed", "{case}");
+                assert!(err.message.contains("Bring bee online"), "{}", err.message);
+                assert!(
+                    err.message
+                        .contains("remove bee under Machines in Settings > System")
+                );
+            }
+            assert_eq!(row("f").status, "failed", "{case}");
+            assert!(row("f").target_rollback_unconfirmed, "{case}");
+            assert!(record("f").is_file(), "{case}");
+        }
+
+        core.lock().unwrap().machines = Some(machine("core-c", "cee"));
+        hub.handoff.end_settled_failures(&hub).await;
+        assert!(record("f").is_file(), "it can still be added again");
+        let started = start().await.expect("bee was removed");
+        assert_eq!(row("f").status, "cancelled");
+        assert!(!row("f").target_rollback_unconfirmed);
+        assert!(!record("f").exists());
+
+        // Retry gets on as well.
+        let id = started["transfer"]["id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while row(id).status != "failed" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cee is not connected");
+        add("g", Some("core-b"));
+        let retried = hub.handoff.retry(&hub, "g").await.expect("removed");
+        assert_eq!(row("g").status, "cancelled");
+        let id = retried["transfer"]["id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while row(id).status != "failed" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cee is not connected");
+    }
+
+    /// An older daemon stored only the names, so every machine but the source has to confirm first.
+    #[tokio::test]
+    async fn a_source_is_restored_only_after_every_possible_target_confirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = build_dismiss_test_hub(tmp.path());
+        let core = spawn_handoff_mock_core(
+            &crate::platform::test_local_endpoint(tmp.path(), "dismiss-mock.sock"),
+            json!({ "spaces": [] }),
+            None,
+        )
+        .await;
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let source = make_handoff_test_hub(&dir_a);
+        let renamed = make_handoff_test_hub(&dir_b);
+        hub.connect_peer_for_test("core-a", "ant", Arc::clone(&source))
+            .await;
+        hub.connect_peer_for_test("core-b", "bee2", Arc::clone(&renamed))
+            .await;
+        hub.set_peer_state_for_test("core-z", "zed", "unreachable")
+            .await;
+        hub.set_peer_sessions_for_test("core-a", peer_thread("tb", "active", None))
+            .await;
+        let (ant, bee2, zed) = (
+            json!({ "id": "core-a", "name": "ant" }),
+            json!({ "id": "core-b", "name": "bee2" }),
+            json!({ "id": "core-z", "name": "zed" }),
+        );
+        let row = |id: &str| hub.store.get_handoff_transfer(id).unwrap().unwrap();
+        let recovery = |of: &Arc<Hub>, id: &str| {
+            let dir = transfer_work_dir(&of.paths.state_dir, id);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let add = |id: &str, src: &str| {
+            let copy = dir_b.path().join(format!("copy-{id}"));
+            fs::create_dir_all(&copy).unwrap();
+            recovery(&renamed, id);
+            save_target_rollback(
+                &renamed.paths.state_dir,
+                id,
+                &TargetRollbackRecord {
+                    handoff_dir: Some(copy.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            hub.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    target_rollback_unconfirmed: true,
+                    ..failed_handoff(id, "tb", src)
+                })
+                .unwrap();
+            copy
+        };
+
+        // Nobody knows which machine the source is, so it could be restored by mistake.
+        let layout = recovery(&source, "lost");
+        let copy = add("lost", "old");
+        core.lock().unwrap().machines = Some(json!([ant, bee2]));
+        let err = hub.handoff.retry(&hub, "lost").await.expect_err("unknown");
+        assert_eq!(err.code, "target_rollback_unconfirmed");
+        assert!(layout.exists() && copy.exists());
+        hub.store
+            .upsert_handoff_transfer(&HandoffTransferView {
+                status: "cancelled".into(),
+                ..row("lost")
+            })
+            .unwrap();
+
+        let layout = recovery(&source, "peer");
+        let copy = add("peer", "ant");
+        core.lock().unwrap().machines = Some(json!([ant, bee2, zed]));
+        let err = hub.handoff.retry(&hub, "peer").await.expect_err("zed");
+        assert_eq!(err.code, "target_rollback_unconfirmed");
+        assert!(err.message.contains("Bring zed online"), "{}", err.message);
+        assert!(layout.exists(), "the copy could still be on zed");
+        assert!(row("peer").target_rollback_unconfirmed);
+
+        // A source that cannot be restored now is not forgotten.
+        core.lock().unwrap().machines = Some(json!([ant, bee2]));
+        hub.set_peer_state_for_test("core-a", "ant", "unreachable")
+            .await;
+        let err = hub.handoff.retry(&hub, "peer").await.expect_err("ant");
+        assert!(err.message.contains("Restoring source"), "{}", err.message);
+        assert!(!copy.exists(), "bee2 is bee");
+        assert!(row("peer").target_rollback_unconfirmed);
+
+        hub.set_peer_state_for_test("core-a", "ant", "connected")
+            .await;
+        let _ = hub.handoff.retry(&hub, "peer").await;
+        assert!(!layout.exists(), "the source is restored");
+        assert!(!row("peer").target_rollback_unconfirmed);
+
+        // The target can be this machine under its name, which Core need not list.
+        let copy = tmp.path().join("copy-here");
+        fs::create_dir_all(&copy).unwrap();
+        recovery(&hub, "here");
+        save_target_rollback(
+            &hub.paths.state_dir,
+            "here",
+            &TargetRollbackRecord {
+                handoff_dir: Some(copy.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        hub.store
+            .upsert_handoff_transfer(&HandoffTransferView {
+                target_machine: "me".into(),
+                target_rollback_unconfirmed: true,
+                ..failed_handoff("here", "tb", "ant")
+            })
+            .unwrap();
+        let layout = recovery(&source, "here");
+        let _ = hub.handoff.retry(&hub, "here").await;
+        assert!(!copy.exists(), "the copy on this machine is removed");
+        assert!(!layout.exists(), "and then the source is restored");
+
+        // The same when the source is this machine, which Core can list too. Another machine that is
+        // called bee now proves nothing.
+        seed_thread(&hub, "tb", None, false);
+        let layout = recovery(&hub, "own");
+        add("own", "local");
+        let me = json!({ "id": hub.local_core_id().await, "name": "me" });
+        hub.set_peer_state_for_test("core-b", "bee", "connected")
+            .await;
+        let bee = json!({ "id": "core-b", "name": "bee" });
+        core.lock().unwrap().machines = Some(json!([me, bee, zed]));
+        let err = hub.handoff.retry(&hub, "own").await.expect_err("zed");
+        assert!(err.message.contains("Bring zed online"), "{}", err.message);
+        assert!(layout.exists());
+
+        // Nor when this machine has the old name of the target now.
+        let mut snapshot = (*hub.core_client.snapshot().await).clone();
+        snapshot.core_name = Some("me".into());
+        hub.core_client.set_snapshot_for_test(snapshot).await;
+        hub.store
+            .upsert_handoff_transfer(&HandoffTransferView {
+                target_machine: "me".into(),
+                ..row("own")
+            })
+            .unwrap();
+        let err = hub.handoff.retry(&hub, "own").await.expect_err("zed");
+        assert!(err.message.contains("Bring zed online"), "{}", err.message);
+        assert!(layout.exists());
+    }
+
+    #[tokio::test]
+    async fn a_renamed_machine_is_still_the_same_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        hub.set_peer_state_for_test("core-b", "bee", "connected")
+            .await;
+        let start = |src: &str| {
+            hub.handoff.start(
+                &hub,
+                StartParamsInput {
+                    tab_id: "tb".into(),
+                    src_machine: Some(src.into()),
+                    target_machine: "cee".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        hub.set_peer_sessions_for_test("core-b", peer_thread("tb", "active", None))
+            .await;
+        // As an older daemon stored it, without Core ids.
+        hub.store
+            .upsert_handoff_transfer(&HandoffTransferView {
+                target_tab_id: Some("x".into()),
+                pending_source_finalize: Some(json!({})),
+                ..failed_handoff("old", "tb", "bee")
+            })
+            .unwrap();
+        hub.handoff.end_settled_failures(&hub).await;
+
+        hub.set_peer_state_for_test("core-b", "bee2", "connected")
+            .await;
+        assert_eq!(
+            start("bee2").await.expect_err("live copy").code,
+            "already_activated"
+        );
+        let row = hub.store.get_handoff_transfer("old").unwrap().unwrap();
+        assert_eq!(row.src_machine, "bee2", "Retry reaches it by this name");
+
+        // Another machine that took the old name has other threads.
+        hub.set_peer_state_for_test("core-c", "bee", "connected")
+            .await;
+        assert_ne!(
+            start("bee").await.expect_err("no connection").code,
+            "already_activated"
+        );
+        // Its Core id names the same machine.
+        assert_eq!(
+            start("core-b").await.expect_err("core id").code,
+            "already_activated"
+        );
+        assert_eq!(hub.store.list_handoff_transfers().unwrap().len(), 1);
+    }
+
+    /// Whoever sees a transfer can cancel it, and it has a worker, also when its request is dropped.
+    #[tokio::test]
+    async fn a_stored_handoff_always_has_its_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        seed_thread(&hub, "tb", None, false);
+        let start = || {
+            hub.handoff.start(
+                &hub,
+                StartParamsInput {
+                    tab_id: "tb".into(),
+                    target_machine: "bee".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let mut events = hub.events.subscribe();
+        // The worker cannot be registered yet.
+        let runtimes = hub.handoff.runtimes.lock().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), start())
+                .await
+                .is_err()
+        );
+        assert!(events.try_recv().is_err(), "nobody sees it");
+        drop(runtimes);
+        assert!(hub.store.list_handoff_transfers().unwrap().is_empty());
+
+        let started = start().await.unwrap();
+        let id = started["transfer"]["id"].as_str().unwrap();
+        hub.handoff.cancel(&hub, id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !hub.handoff.runtimes.lock().await.is_empty()
+                || hub.store.get_handoff_transfer(id).unwrap().unwrap().status != "cancelled"
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker stops");
+    }
+
+    #[tokio::test]
+    async fn retry_never_copies_a_thread_that_has_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        let count = || hub.store.list_handoff_transfers().unwrap().len();
+        // As an old client asks, or a second click that comes after the first one's handoff is done.
+        for (id, tab, status, lineage) in [
+            ("by_retry", "tb_a", "failed", None),
+            ("ended", "tb_b", "cancelled", None),
+            (
+                "elsewhere",
+                "tb_c",
+                "failed",
+                Some(moved_lineage("cee", "y", 3_000)),
+            ),
+        ] {
+            let by_retry = lineage.is_none();
+            seed_thread(&hub, tab, lineage, false);
+            hub.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    status: status.into(),
+                    ..failed_handoff(id, tab, "local")
+                })
+                .unwrap();
+            if by_retry {
+                hub.store
+                    .upsert_handoff_transfer(&HandoffTransferView {
+                        status: "completed".into(),
+                        ..failed_handoff(&format!("{id}_done"), tab, "local")
+                    })
+                    .unwrap();
+            }
+            let before = count();
+            let mut events = hub.events.subscribe();
+            let err = hub.handoff.retry(&hub, id).await.expect_err(id);
+            assert_eq!(err.code, "already_moved", "{id}");
+            assert!(err.message.contains("already moved to"), "{}", err.message);
+            assert_eq!(count(), before, "{id}: no new handoff");
+            let row = hub.store.get_handoff_transfer(id).unwrap().unwrap();
+            assert_eq!(row.status, "cancelled");
+            // The window that still offers Retry learns it.
+            assert_eq!(events.try_recv().is_ok(), status == "failed", "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_handoff_takes_over_or_waits_for_the_failed_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        let start = |tab: &str| {
+            hub.handoff.start(
+                &hub,
+                StartParamsInput {
+                    tab_id: tab.into(),
+                    target_machine: "bee".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let status = |id: &str| hub.store.get_handoff_transfer(id).unwrap().unwrap().status;
+
+        seed_thread(&hub, "tb_a", None, false);
+        hub.store
+            .upsert_handoff_transfer(&failed_handoff("a", "tb_a", "local"))
+            .unwrap();
+        // Another click is between its checks and its stored handoff.
+        let claim = hub.handoff.claim_start("local".into(), "tb_a").unwrap();
+        let err = hub.handoff.retry(&hub, "a").await.expect_err("claimed");
+        assert_eq!(err.code, "handoff_in_progress");
+        assert_eq!(status("a"), "failed");
+        drop(claim);
+        hub.handoff.retry(&hub, "a").await.expect("retry");
+        assert_eq!(status("a"), "cancelled", "the retry took over");
+
+        // The thread already runs on the target; only its source is unfinished.
+        seed_thread(&hub, "tb_b", None, false);
+        hub.store
+            .upsert_handoff_transfer(&HandoffTransferView {
+                target_tab_id: Some("x".into()),
+                pending_source_finalize: Some(json!({})),
+                ..failed_handoff("b", "tb_b", "local")
+            })
+            .unwrap();
+        assert_eq!(
+            start("tb_b").await.expect_err("live").code,
+            "already_activated"
+        );
+        // Nobody knows whether the target has a copy, and it cannot be asked.
+        seed_thread(&hub, "tb_c", None, false);
+        hub.store
+            .upsert_handoff_transfer(&HandoffTransferView {
+                target_rollback_unconfirmed: true,
+                ..failed_handoff("c", "tb_c", "local")
+            })
+            .unwrap();
+        assert_eq!(
+            start("tb_c").await.expect_err("unconfirmed").code,
+            "target_rollback_unconfirmed"
+        );
+        assert_eq!(
+            (status("b"), status("c")),
+            ("failed".into(), "failed".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_the_thread_ends_its_failed_handoff_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        seed_thread(&hub, "tb_a", None, false);
+        hub.store
+            .upsert_handoff_transfer(&failed_handoff("a", "tb_a", "local"))
+            .unwrap();
+        let mut events = hub.events.subscribe();
+        hub.handoff.reconcile_startup(Arc::clone(&hub));
+        let guard = hub.tab_locks.lock("tb_a").await;
+        hub.coordinator
+            .delete_session_locked(&guard, "tb_a", false)
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let DomainEvent::HandoffUpdated { transfer, .. } =
+                    &events.recv().await.unwrap().event
+                {
+                    break transfer.status.clone();
+                }
+            }
+        })
+        .await
+        .expect("clients hear of it");
+        assert_eq!(ended, "cancelled");
     }
 
     #[tokio::test]
