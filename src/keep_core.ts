@@ -7737,6 +7737,31 @@ export function markTabSeen(tabId: string | null | undefined, seenTurn = 0): voi
   });
 }
 
+const IN_FRONT_REPORT_MS = 15 * 60_000;
+/** The last report of each thread to the connected daemon, by tab id. */
+const _inFrontReports = new Map<string, { terminals: string; at: number }>();
+
+/**
+ * Tells the daemon that the user has this thread in front, so that a shell in use does not settle as inactive. Reports
+ * at once, when a terminal is added, and then every 15 minutes. Returns when the next report is due.
+ */
+export function reportTabInFront(tabId: string): number {
+  // An older daemon does not know the request.
+  if (!_daemonClient?.isConnected() || !_daemonClient.capabilities.includes("session-in-front")) return Infinity;
+  const now = Date.now();
+  const terminals = panes()
+    .filter((p) => p.tab === tabId && p.terminal)
+    .map((p) => p.terminal)
+    .join();
+  const last = _inFrontReports.get(tabId);
+  if (last && last.terminals === terminals && now - last.at < IN_FRONT_REPORT_MS) return last.at + IN_FRONT_REPORT_MS;
+  for (const [id, report] of _inFrontReports) if (now - report.at >= IN_FRONT_REPORT_MS) _inFrontReports.delete(id);
+  _inFrontReports.set(tabId, { terminals, at: now });
+  const m = getTabMachine(tabId);
+  _daemonClient.sessionInFront(wireTabIdForMachine(tabId, m), resolveDaemonTarget(m)).catch(() => {});
+  return now + IN_FRONT_REPORT_MS;
+}
+
 export function checkPendingDaemonReconnect(): void {
   if (!_daemonSyncOwner || !_daemonClient) return;
   const req = shared("keep.daemonReconnectReq") as { ts?: number } | null | undefined;
@@ -7990,6 +8015,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
     if (st.status === "connected") {
       setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
       _syncRetries = 0;
+      _inFrontReports.clear();
       syncSnapshotFromDaemon(cx);
       scheduleOutboxReconcile();
     } else {

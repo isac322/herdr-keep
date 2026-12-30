@@ -851,6 +851,11 @@ pub enum DomainRequest {
         target: TargetSpec,
         tab_id: String,
     },
+    /// The user has the thread in front of an active window.
+    SessionInFront {
+        target: TargetSpec,
+        tab_id: String,
+    },
     SessionPreview {
         target: TargetSpec,
         tab_id: String,
@@ -1166,6 +1171,7 @@ impl DomainRequest {
             | Self::SessionDelete { target, .. }
             | Self::SessionUnload { target, .. }
             | Self::SessionAckDormantPane { target, .. }
+            | Self::SessionInFront { target, .. }
             | Self::SessionPreview { target, .. }
             | Self::SessionResume { target, .. }
             | Self::SessionHandoffCancel { target, .. }
@@ -1229,6 +1235,7 @@ impl DomainRequest {
             Self::SessionDelete { .. } => "session.delete",
             Self::SessionUnload { .. } => "session.unload",
             Self::SessionAckDormantPane { .. } => "session.ack_dormant_pane",
+            Self::SessionInFront { .. } => "session.in_front",
             Self::SessionPreview { .. } => "session.preview",
             Self::SessionResume { .. } => "session.resume",
             Self::ProjectUpsert { .. } => "project.upsert",
@@ -1312,6 +1319,7 @@ impl DomainRequest {
             | Self::SessionDelete { tab_id, .. }
             | Self::SessionUnload { tab_id, .. }
             | Self::SessionAckDormantPane { tab_id, .. }
+            | Self::SessionInFront { tab_id, .. }
             | Self::SessionHandoffDismissBanner { tab_id, .. }
             | Self::SessionResume { tab_id, .. } => {
                 let (effective_target, raw_tab) =
@@ -1451,6 +1459,7 @@ impl DomainRequest {
             | Self::SessionDelete { target, tab_id }
             | Self::SessionUnload { target, tab_id, .. }
             | Self::SessionAckDormantPane { target, tab_id }
+            | Self::SessionInFront { target, tab_id }
             | Self::SessionPreview { target, tab_id, .. } => {
                 *target = TargetSpec::default();
                 strip_tab(tab_id);

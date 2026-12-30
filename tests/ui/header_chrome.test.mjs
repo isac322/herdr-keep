@@ -1751,3 +1751,107 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     hdrView.close?.();
   });
 });
+
+describe("Thread in front", () => {
+  const MIN = 60_000;
+  const open = async (capabilities) => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { host } = drv;
+    const reports = [];
+    host.wsMockActive = true;
+    host.helloOverride = (msg) => ({
+      type: "welcome",
+      id: msg.id,
+      ok: true,
+      negotiated_schema: 3,
+      server_schema_range: { min: 3, max: 3 },
+      server_version: "0.22.0",
+      local_core_id: "local-1",
+      session: "default",
+      capabilities,
+    });
+    host.rpcHandler = async (method, params) => {
+      if (method === "session.in_front") reports.push(params);
+      return {};
+    };
+    const { view, cx } = drv.mountView("keep-header");
+    const render = async () => {
+      view.render(cx);
+      await drv.flushAsync();
+      await drv.flushAsync();
+    };
+    await drv.flushAsync();
+    await render();
+    return { drv, host, reports, render, view };
+  };
+
+  test("reports at once, for a new terminal, and then every 15 minutes", async () => {
+    const { drv, host, reports, render, view } = await open(["session-in-front"]);
+    try {
+      const tab = host.focused.tab;
+      assert.deepEqual(reports, [{ tab_id: tab }]);
+      let woken = 0;
+      const { notify } = view._scope;
+      view._scope.notify = (cx) => {
+        woken++;
+        notify(cx);
+      };
+      await drv.clock.advance(14 * MIN);
+      await render();
+      assert.equal(reports.length, 1, "Not before it is due");
+      woken = 0;
+      await drv.clock.advance(MIN);
+      assert.equal(woken, 1, "Its timer renders the header again");
+      await render();
+      assert.equal(reports.length, 2);
+      host.panes = [...host.panes, { ...host.panes.find((p) => p.tab === tab), pane: "p-new", terminal: "t-new" }];
+      await render();
+      assert.equal(reports.length, 3, "A split can add a shell");
+      host.window = { ...host.window, active: false };
+      await render();
+      await drv.clock.advance(60 * MIN);
+      await render();
+      assert.equal(reports.length, 3, "Nobody looks at an inactive window");
+      host.window = { ...host.window, active: true };
+      await render();
+      assert.equal(reports.length, 4);
+    } finally {
+      view.close();
+    }
+  });
+
+  test("reports a thread of another machine to its daemon", async () => {
+    const { host, reports, render, view } = await open(["session-in-front"]);
+    try {
+      host.spaces = [
+        ...host.spaces,
+        {
+          id: "sp-peer",
+          name: "peer",
+          folder: "/srv",
+          machine: "mbp",
+          active: true,
+          tabs: [{ id: "mbp/tb-r", name: "r", active: true }],
+        },
+      ];
+      host.focused = { space: "sp-peer", tab: "mbp/tb-r", pane: "p-r" };
+      await render();
+      assert.deepEqual(reports.at(-1), { machine: "mbp", tab_id: "tb-r" });
+    } finally {
+      view.close();
+    }
+  });
+
+  test("sends nothing to a daemon that does not know the request", async () => {
+    const { reports, render, view, drv } = await open([]);
+    try {
+      await drv.clock.advance(20 * MIN);
+      await render();
+      assert.deepEqual(reports, []);
+    } finally {
+      view.close();
+    }
+  });
+});

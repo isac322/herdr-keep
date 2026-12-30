@@ -215,6 +215,10 @@ impl WireCodec for V3Codec {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
             }),
+            "session.in_front" => Ok(DomainRequest::SessionInFront {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+            }),
             "session.preview" => Ok(DomainRequest::SessionPreview {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
@@ -623,6 +627,7 @@ impl WireCodec for V3Codec {
                 "session.delete",
                 "session.unload",
                 "session.ack_dormant_pane",
+                "session.in_front",
                 "session.preview",
                 "session.resume",
                 "project.upsert",
@@ -813,6 +818,9 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
             "session.unload".into(),
             json!({ "tab_id": tab_id, "force": force }),
         ),
+        DomainRequest::SessionInFront { tab_id, .. } => {
+            ("session.in_front".into(), json!({ "tab_id": tab_id }))
+        }
         DomainRequest::SessionAckDormantPane { tab_id, .. } => (
             "session.ack_dormant_pane".into(),
             json!({ "tab_id": tab_id }),

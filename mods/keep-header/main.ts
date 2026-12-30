@@ -111,6 +111,7 @@ import {
   resolveFocusedTab,
   sweepUiFlightHints,
   markTabSeen,
+  reportTabInFront,
   getDaemonStatus,
   getDaemonPeers,
   daemonPeersSignature,
@@ -178,6 +179,9 @@ export default class KeepHeader extends View {
   _asyncCx!: AsyncContext | null;
   _cancelFocusRetainTimer!: (() => void) | null;
   _cancelNoticeRecheck!: (() => void) | null;
+  _cancelInFrontTimer!: (() => void) | null;
+  /** When the thread in front has to be reported again; `Infinity` while none is. */
+  _inFrontDueAt!: number;
   _scope!: ViewScope | null;
   _snoozePress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _morePress!: ReturnType<typeof capturePopupTriggerPress> | null;
@@ -226,6 +230,8 @@ export default class KeepHeader extends View {
     this._cancelFocusRetainTimer = null;
     this._cancelNoticeRecheck?.();
     this._cancelNoticeRecheck = null;
+    this._cancelInFrontTimer?.();
+    this._cancelInFrontTimer = null;
     stopDaemonSync({ disconnect: true });
     this._tabScroll?.release();
     this._tabScroll = null;
@@ -243,6 +249,8 @@ export default class KeepHeader extends View {
     this._asyncCx = null;
     this._cancelFocusRetainTimer = null;
     this._cancelNoticeRecheck = null;
+    this._cancelInFrontTimer = null;
+    this._inFrontDueAt = Infinity;
     this._scope = createViewScope(this, cx, { modName: "keep-header", slot: "header" });
     this._snoozePress = null;
     this._morePress = null;
@@ -638,7 +646,8 @@ export default class KeepHeader extends View {
                 .join(";")
             : `rev:${stateRev}`,
         ].join("||");
-        if (syncSig !== this._lastSyncSig) {
+        // Without a timer any later render reports.
+        if (syncSig !== this._lastSyncSig || Date.now() >= this._inFrontDueAt) {
           this._lastSyncSig = syncSig;
           const noticeRecheckAt = syncSessionNotices();
           this._cancelNoticeRecheck?.();
@@ -683,6 +692,9 @@ export default class KeepHeader extends View {
             const prevOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
             const prevFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
             sweepUiFlightHints();
+            this._cancelInFrontTimer?.();
+            this._cancelInFrontTimer = null;
+            this._inFrontDueAt = Infinity;
             const currentTab = focused()?.tab;
             const homeOpenNow = isProjectHomeOpen(st);
             if (
@@ -693,6 +705,15 @@ export default class KeepHeader extends View {
               hostWindow()?.active !== false
             ) {
               markTabSeen(currentTab);
+              this._inFrontDueAt = reportTabInFront(currentTab);
+              if (this._inFrontDueAt !== Infinity) {
+                this._cancelInFrontTimer =
+                  this._scope?.after(
+                    Math.max(0, this._inFrontDueAt - Date.now()),
+                    () => this._scope?.notify?.(this._asyncCx),
+                    this._asyncCx
+                  ) ?? null;
+              }
             }
             const nextRev = readStateRev();
             const nextOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);

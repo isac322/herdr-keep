@@ -44,10 +44,10 @@ use crate::workers::git_pr::GitPrWorker;
 use crate::workers::handoff::{HandoffManager, StartParamsInput};
 use crate::workers::reconciler::{
     CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
-    delete_local_session_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
-    is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
-    resume_local_session_locked, session_describes_terminal, session_views_equal_ignoring_epoch,
-    unload_idle_session_locked, unload_local_session_locked,
+    delete_local_session_locked, evaluate_tab_live, has_shell_pane, is_home_folder,
+    is_managed_worktree_folder, is_scratch_folder, normalize_folder, normalize_tab_id,
+    restore_closed_tab_dormant_locked, resume_local_session_locked, session_describes_terminal,
+    session_views_equal_ignoring_epoch, unload_idle_session_locked, unload_local_session_locked,
 };
 use crate::workers::scheduler::{
     remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
@@ -2906,6 +2906,34 @@ impl Hub {
                 };
                 let seq = self.store.head_seq().unwrap_or(0);
                 Ok(json!({ "seq": seq, "session": view }))
+            }
+            // Agents report their own activity, but nothing reports the use of a shell. So only a thread with one
+            // stays out of Settled because of this.
+            DomainRequest::SessionInFront { tab_id, .. } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let tctx = self.transition_ctx_from_store(&[]);
+                let is_old = matches!(
+                    self.store.get_session(&tab_id),
+                    Ok(Some((sess, _))) if sess.idle_window_is_old(tctx.now_ms)
+                );
+                let renew = is_old
+                    && has_shell_pane(
+                        &*self.ensure_fresh_core_snapshot_for_tab(&tab_id).await,
+                        &tab_id,
+                    );
+                if renew {
+                    self.coordinator
+                        .apply_locked(
+                            &_tab_guard,
+                            &tab_id,
+                            MutationPolicy::ExistingOnly,
+                            &tctx,
+                            |_| Ok((None, SessionEvent::InFront)),
+                        )
+                        .await
+                        .map_err(map_mutation_err)?;
+                }
+                Ok(json!({ "renewed": renew }))
             }
             DomainRequest::SessionPreview { tab_id, tail, .. } => {
                 let limit = tail.unwrap_or(DORMANT_PREVIEW_LINE_CAP).clamp(1, 100);
@@ -10276,6 +10304,106 @@ mod tests {
         let term = st.terminals.get_mut("t-new").unwrap();
         term["program"] = Value::Null;
         term["foreground"] = json!({ "name": "make", "argv": ["make"], "pid": 951 });
+    }
+
+    /// Makes the thread old enough to settle as inactive.
+    fn age(hub: &Arc<Hub>, tab: &str) -> i64 {
+        let old = now_ms() - 8 * 86_400_000;
+        let mut row = session(hub, tab).to_persisted_row();
+        row.last_activity_at = old;
+        row.activated_at = row.activated_at.map(|_| old);
+        let aged = SessionAggregate::from_persisted_row(row);
+        hub.store.upsert_session(&aged).unwrap();
+        old
+    }
+
+    async fn settle_due(hub: &Arc<Hub>, home: &std::path::Path) {
+        let (coordinator, core) = (&hub.coordinator, &hub.core_client);
+        crate::workers::scheduler::evaluate_deadlines_with_ctx(coordinator, core, home, None).await;
+    }
+
+    async fn report_in_front(hub: &Arc<Hub>, tab: &str) -> bool {
+        let params = json!({ "tab_id": tab });
+        let codec = codec_for(3).unwrap();
+        let req = codec.decode_request("session.in_front", params).unwrap();
+        let reply = hub.execute_local_json(codec.as_ref(), "core-local".into(), req);
+        reply.await.unwrap()["renewed"] == true
+    }
+
+    #[tokio::test]
+    async fn a_shell_in_front_does_not_settle_as_inactive() {
+        for (tab, split, in_front, stays) in [
+            ("tb-shell", false, true, true),
+            ("tb-shell", false, false, false),
+            ("tb-awake", true, true, true),
+            // Only an agent: its turns tell whether it is in use.
+            ("tb-awake", false, true, false),
+        ] {
+            let case = format!("{tab}, split: {split}, in front: {in_front}");
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+            if split {
+                split_with_new_terminal(&mock, tab);
+            }
+            tick(&hub, &mut Default::default()).await;
+            let old = age(&hub, tab);
+            if in_front {
+                let before = session(&hub, tab);
+                assert_eq!(report_in_front(&hub, tab).await, stays, "{case}");
+                // The next report changes nothing.
+                let seq = hub.store.head_seq().unwrap();
+                assert!(!report_in_front(&hub, tab).await, "{case}");
+                assert_eq!(hub.store.head_seq().unwrap(), seq, "{case}");
+                let after = session(&hub, tab);
+                assert_eq!(after.last_activity_at(), old, "{case}");
+                assert_eq!(after.updated_at(), before.updated_at(), "{case}");
+            }
+            settle_due(&hub, tmp.path()).await;
+            assert_eq!(session(&hub, tab).is_settled(), !stays, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn being_in_front_changes_no_other_shelf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+        for tab in ["tb-pinned", "tb-settled", "tb-snoozed"] {
+            edit_terminal(&mock, tab, |t| to_shell(t, None));
+        }
+        hub.core_client.refresh_all().await.unwrap();
+        for tab in ["tb-pinned", "tb-settled", "tb-snoozed", "tb-asleep"] {
+            age(&hub, tab);
+            let before = session(&hub, tab);
+            assert!(!report_in_front(&hub, tab).await, "{tab}");
+            assert_eq!(session(&hub, tab).revision(), before.revision(), "{tab}");
+        }
+        assert!(!report_in_front(&hub, "tb-unknown").await);
+    }
+
+    /// The scheduler finds the thread due, and has to wait for the report that comes first.
+    #[tokio::test]
+    async fn a_report_that_comes_first_wins_against_the_settle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_mock, hub) = hub_with_running_agents(tmp.path()).await;
+        tick(&hub, &mut Default::default()).await;
+        age(&hub, "tb-shell");
+        let guard = hub.tab_locks.lock("tb-shell").await;
+        let settle = {
+            let (hub, home) = (Arc::clone(&hub), tmp.path().to_path_buf());
+            tokio::spawn(async move { settle_due(&hub, &home).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!settle.is_finished());
+        let ctx = hub.coordinator.transition_ctx(now_ms());
+        let policy = MutationPolicy::ExistingOnly;
+        let in_front = |_: Option<&SessionAggregate>| Ok((None, SessionEvent::InFront));
+        let applied = hub
+            .coordinator
+            .apply_locked(&guard, "tb-shell", policy, &ctx, in_front);
+        applied.await.unwrap();
+        drop(guard);
+        settle.await.unwrap();
+        assert!(!session(&hub, "tb-shell").is_settled());
     }
 
     #[tokio::test]
