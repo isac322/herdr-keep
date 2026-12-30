@@ -5675,6 +5675,10 @@ async fn run_ssh_peer_loop(
             .get("keeps_running_after_logout")
             .and_then(|v| v.as_bool());
         let peer_gh_auth = welcome.get("gh_authenticated").and_then(|v| v.as_bool());
+        let ends_retried_handoffs = welcome
+            .get("capabilities")
+            .and_then(|v| v.as_array())
+            .is_some_and(|caps| caps.iter().any(|cap| cap == "peer-handoffs"));
         {
             let mut pstate = hub.peers_state.write().await;
             if let Some(entry) = pstate.get_mut(&core_id)
@@ -5800,6 +5804,17 @@ async fn run_ssh_peer_loop(
                 }
                 Some(request) = req_rx.recv() => {
                     if request.reply.is_closed() {
+                        continue;
+                    }
+                    // An older daemon keeps the failure open after its Retry, and the next one copies the
+                    // thread again. Checked here, where it is certain which daemon gets the request.
+                    if !ends_retried_handoffs
+                        && matches!(request.req, DomainRequest::SessionHandoffRetry { .. })
+                    {
+                        let _ = request.reply.send(Err(RpcErr::new(
+                            "peer_version_incompatible",
+                            format!("Update herdr-keepd on {local_alias}, then retry"),
+                        )));
                         continue;
                     }
                     if pending.len() >= 128 {
@@ -11210,6 +11225,105 @@ cat "reply-$n"
         stop_tx.send(true).unwrap();
         worker.await.unwrap();
         (hub, published)
+    }
+
+    /// Its Retry leaves the failure open, so that a second one copies the thread again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_older_peer_gets_no_retry_of_a_handoff_until_it_is_updated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("peer.sh");
+        // The first connection has an older daemon and ends after one answer.
+        std::fs::write(
+            &script,
+            r#"cd "$(dirname "$0")" || exit 1
+caps=',"capabilities":["peer-handoffs"]'
+[ -e updated ] || caps=
+read -r hello
+echo '{"type":"peer_welcome","ok":true,"schema_range":{"min":3,"max":3}'"$caps"'}'
+read -r sync_request
+cat reply
+while read -r line; do
+  echo "$line" >> got
+  id=$(printf %s "$line" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+  echo '{"type":"res","id":"'"$id"'","ok":true,"result":{}}'
+  [ -e updated ] || { : > updated; exit; }
+done
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("reply"),
+            format!("{}\n", peer_full_read(1, &[])),
+        )
+        .unwrap();
+        let events = EventBus::new(256);
+        let hub = make_test_hub(
+            Arc::new(Store::open_in_memory().unwrap()),
+            CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock")),
+            events.clone(),
+            tmp.path(),
+        );
+        let mut rx = events.subscribe();
+        let (req_tx, req_rx) = mpsc::channel(4);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let retry = Arc::new(Notify::new());
+        let worker = tokio::spawn(run_ssh_peer_loop(
+            Arc::clone(&hub),
+            "peer-1".into(),
+            "mbp".into(),
+            format!("/bin/sh {}", script.display()),
+            true,
+            None,
+            1,
+            req_rx,
+            stop_rx,
+            Arc::clone(&retry),
+        ));
+        let ask = |id: &str, req: DomainRequest| {
+            exchange_peer_request(&req_tx, id.into(), req, Duration::from_secs(10))
+        };
+        let target = TargetSpec::default;
+        let retry_req = || DomainRequest::SessionHandoffRetry {
+            target: target(),
+            transfer_id: "h".into(),
+        };
+
+        let err = ask("r1", retry_req()).await.expect_err("an older daemon");
+        assert_eq!(err.code, "peer_version_incompatible");
+        assert_eq!(err.message, "Update herdr-keepd on mbp, then retry");
+        ask(
+            "c1",
+            DomainRequest::SessionHandoffCancel {
+                target: target(),
+                transfer_id: "h".into(),
+            },
+        )
+        .await
+        .expect("Cancel is safe");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let DomainEvent::PeerStatusChanged(status) = &rx.recv().await.unwrap().event
+                    && status.state == "reconnecting"
+                {
+                    retry.notify_one();
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the old daemon stops");
+        ask("r2", retry_req()).await.expect("the peer was updated");
+
+        let got = std::fs::read_to_string(tmp.path().join("got")).unwrap();
+        let methods: Vec<_> = got
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["method"].clone())
+            .collect();
+        assert_eq!(methods, ["session.handoff.cancel", "session.handoff.retry"]);
+        stop_tx.send(true).unwrap();
+        worker.await.unwrap();
     }
 
     /// `(seq, tab id, child status)` of each session event; the status is `None` for a removal.

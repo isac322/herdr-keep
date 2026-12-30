@@ -2332,7 +2332,11 @@ pub async fn reconcile_local_with_coordinator(
             .list_active_handoff_transfers()
             .unwrap_or_default()
             .into_iter()
-            .filter(|tr| matches!(tr.status.as_str(), "running" | "staged" | "activated"))
+            // The thread of a peer can have the same tab id as one of this machine.
+            .filter(|tr| {
+                tr.src_machine == "local"
+                    && matches!(tr.status.as_str(), "running" | "staged" | "activated")
+            })
             .map(|tr| normalize_tab_id(&tr.src_tab_id))
             .collect();
         let mut pending_enrich = Vec::new();
@@ -12979,6 +12983,71 @@ mod tests {
         assert!(!rstate.prior_agent_by_term.contains_key("t-race"));
         drop(st);
         drop(mock);
+    }
+
+    #[tokio::test]
+    async fn only_the_handoff_of_a_local_thread_holds_its_updates() {
+        const TAB: &str = "adopt:tb:t3";
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let events = EventBus::new(64);
+        let tab_locks = Arc::new(TabLockRegistry::new());
+        let git_pr = Arc::new(GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-test".to_string()),
+        ));
+        let folder = dir.path().to_string_lossy().into_owned();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp",
+                    "name": "Project",
+                    "folder": folder,
+                    "tabs": [{
+                        "id": TAB,
+                        "name": "Own",
+                        "root": { "id": "p", "type": "block", "content": { "terminal": "t3" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t3",
+                "program": { "key": "claude", "name": "claude", "shell": false, "agent": true },
+                "agent": "claude",
+                "status": "idle",
+                "cwd": folder,
+                "labels": {}
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+        for (src_machine, updated) in [("local", false), ("bee", true)] {
+            store
+                .upsert_handoff_transfer(&crate::protocol::domain::HandoffTransferView {
+                    id: "h".into(),
+                    src_tab_id: TAB.into(),
+                    src_machine: src_machine.into(),
+                    target_machine: "cee".into(),
+                    status: "running".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            reconcile_local_once(
+                &store,
+                &core_client,
+                &git_pr,
+                &events,
+                "core-test",
+                dir.path(),
+                false,
+                &tab_locks,
+                &mut ReconcileState::default(),
+            )
+            .await;
+            let seen = store.get_session(TAB).unwrap().is_some();
+            assert_eq!(seen, updated, "a handoff of the thread of {src_machine}");
+        }
     }
 
     #[tokio::test]

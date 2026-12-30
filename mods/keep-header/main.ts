@@ -1612,7 +1612,7 @@ export default class KeepHeader extends View {
                                 size: UI.iconBtn,
                                 color: c.accentText,
                                 onClick: () => {
-                                  void handoffCancel(activeHo.id);
+                                  handoffCancel(activeHo.id).catch(() => {});
                                 },
                               })
                             )

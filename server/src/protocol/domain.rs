@@ -1140,10 +1140,7 @@ impl DomainRequest {
             | Self::PeerRefresh
             | Self::ProjectSyncFavicon { .. }
             | Self::SessionHandoffPreflight { .. }
-            | Self::SessionHandoffStart { .. }
-            | Self::SessionHandoffCancel { .. }
-            | Self::SessionHandoffRetry { .. }
-            | Self::SessionHandoffStatus { .. } => None,
+            | Self::SessionHandoffStart { .. } => None,
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
             Self::UiInstances
             | Self::UiSnapshot { .. }
@@ -1171,6 +1168,9 @@ impl DomainRequest {
             | Self::SessionAckDormantPane { target, .. }
             | Self::SessionPreview { target, .. }
             | Self::SessionResume { target, .. }
+            | Self::SessionHandoffCancel { target, .. }
+            | Self::SessionHandoffRetry { target, .. }
+            | Self::SessionHandoffStatus { target, .. }
             | Self::SessionHandoffDismissBanner { target, .. }
             | Self::HandoffPeerProbe { target, .. }
             | Self::HandoffPeerCapture { target, .. }

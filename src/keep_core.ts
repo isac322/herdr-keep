@@ -17328,10 +17328,23 @@ function notifyHandoffEnd(tr: HandoffTransferView): void {
   }
 }
 
+function tabCoreId(tabId: string): string | null {
+  const machine = getTabMachine(tabId);
+  if (!machine) return getDaemonStatus().localCoreId;
+  return getDaemonPeers().find((peer) => peer.name === machine)?.core_id ?? null;
+}
+
 /** Tab ids repeat across machines, so the handoff of a peer's thread is not one of a local tab. */
 function handoffCanStartAt(tr: HandoffTransferView, tabId: string): boolean {
   const owner = tr.owner ?? null;
   const onOwner = !tr.srcMachine || tr.srcMachine === "local";
+  if (!onOwner) {
+    const coreId = tr.srcCoreId ? tabCoreId(tabId) : null;
+    if (coreId) return coreId === tr.srcCoreId;
+    // An older daemon does not tell the Core. Every Core counts adopted terminals from the start, so
+    // this could be the thread of another machine, and its Cancel would stop a handoff there.
+    if (owner !== null && normalizeTabId(tabId).startsWith("adopt:tb:")) return false;
+  }
   const slash = tabId.indexOf("/");
   if (slash > 0) {
     const machine = tabId.slice(0, slash);
@@ -17427,12 +17440,21 @@ export async function handoffStart(params: {
 }
 
 export async function handoffCancel(transferId: string): Promise<{ transfer: HandoffTransferView }> {
-  const owner = getHandoffTransfer(transferId)?.owner ?? null;
-  const res = (await sendDaemonRpc((c) => c.handoffCancel(transferId, resolveDaemonTarget(owner)))) as {
-    transfer: HandoffTransferView;
-  };
-  if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer, owner);
-  return res;
+  const { targetMachine: target = "", owner = null } = getHandoffTransfer(transferId) || {};
+  try {
+    const res = (await sendDaemonRpc((c) => c.handoffCancel(transferId, resolveDaemonTarget(owner)))) as {
+      transfer: HandoffTransferView;
+    };
+    if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer, owner);
+    return res;
+  } catch (err: any) {
+    notify({
+      title: t("toast.handoffCancelFailed", { target }),
+      body: String(err?.message || err),
+      level: "error",
+    } as Parameters<typeof notify>[0]);
+    throw err;
+  }
 }
 
 export async function handoffRetry(transferId: string): Promise<{ transfer: HandoffTransferView }> {

@@ -20,6 +20,15 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::Instrument;
 
+/// What this daemon tells every client and peer that it can do.
+const CAPABILITIES: [&str; 5] = [
+    "ssh-hub",
+    "peer-handoffs",
+    "fs-rpc",
+    "sqlite-wal",
+    "protocol-describe",
+];
+
 const WS_MAX_BATCH_FRAMES: usize = 4;
 const WS_INTER_BATCH_PACE: std::time::Duration = std::time::Duration::from_millis(60);
 const LOCAL_MAX_BATCH_FRAMES: usize = 32;
@@ -668,13 +677,7 @@ async fn negotiate_first_frame(
                         )
                     })?;
                     #[allow(unused_mut)]
-                    let mut caps = vec![
-                        "ssh-hub",
-                        "peer-handoffs",
-                        "fs-rpc",
-                        "sqlite-wal",
-                        "protocol-describe",
-                    ];
+                    let mut caps = CAPABILITIES.to_vec();
                     #[cfg(any(debug_assertions, feature = "ui-bridge"))]
                     if hub.ui_bridge.is_enabled() {
                         caps.push("ui-bridge");
@@ -750,6 +753,7 @@ async fn negotiate_first_frame(
                         "installed_agents": crate::workers::handoff::agents::probe_installed_agents_fast(),
                         "keeps_running_after_logout": crate::workers::handoff::check_keeps_running_after_logout(),
                         "gh_authenticated": crate::workers::handoff::agents::check_gh_authenticated_fast(),
+                        "capabilities": CAPABILITIES,
                     });
                     Ok((
                         codec,
