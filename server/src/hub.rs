@@ -760,6 +760,35 @@ impl Hub {
             .find(|s| s.name == machine || s.core_id == machine)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn set_peer_sessions_for_test(
+        &self,
+        core_id: &str,
+        sessions: BTreeMap<String, SessionView>,
+    ) {
+        let mut peers = self.peers_state.write().await;
+        peers.entry(core_id.to_string()).or_default().snapshot =
+            Some(Arc::new(MachineStateSnapshot {
+                sessions,
+                ..Default::default()
+            }));
+    }
+
+    /// A peer's session in the copy held here. The outer `None`: that peer's state is not loaded.
+    pub(crate) async fn peer_session(
+        &self,
+        machine: &str,
+        tab_id: &str,
+    ) -> Option<Option<SessionView>> {
+        let core_id = self.alias_to_core.read().await.get(machine).cloned();
+        let peers = self.peers_state.read().await;
+        let snapshot = peers
+            .get(core_id.as_deref().unwrap_or(machine))?
+            .snapshot
+            .as_ref()?;
+        Some(snapshot.sessions.get(tab_id).cloned())
+    }
+
     pub async fn peer_transport_info(
         &self,
         machine: &str,
