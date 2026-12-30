@@ -306,6 +306,10 @@ pub struct HandoffLineage {
     pub from_worktree: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_machine: Option<String>,
+    /// Names differ between machines, and change. Older daemons leave it out, and name the target as the
+    /// daemon that ran the handoff does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_core_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_tab_id: Option<String>,
     pub method: String,
@@ -320,6 +324,8 @@ pub struct HandoffBanner {
     pub tone: String,
     pub method: String,
     pub from_machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_core_id: Option<String>,
     pub to_machine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,

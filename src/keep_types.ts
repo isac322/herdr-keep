@@ -372,6 +372,8 @@ export interface HandoffLineage {
   fromTabId: string;
   fromWorktree: string;
   toMachine?: string | null;
+  /** Names differ between machines, and change. Older daemons leave it out: see `movedTo`. */
+  toCoreId?: string | null;
   toTabId?: string | null;
   method: string;
   movedAtMs: number;
@@ -381,6 +383,7 @@ export interface HandoffBanner {
   tone: "done" | "info" | string;
   method: string;
   fromMachine: string;
+  fromCoreId?: string | null;
   toMachine: string;
   fallbackReason?: string | null;
   dismissed: boolean;
@@ -437,6 +440,8 @@ export interface HandoffTransferView {
   /** Set when the source is another machine than the daemon's own. Older daemons leave it out. */
   srcCoreId?: string | null;
   targetMachine: string;
+  /** Set when the target is another machine than the daemon's own. Older daemons leave it out. */
+  targetCoreId?: string | null;
   targetTabId?: string | null;
   targetSpaceId?: string | null;
   targetCwd?: string | null;

@@ -17325,8 +17325,8 @@ function notifyHandoffEnd(tr: HandoffTransferView): void {
     if (focusTab && (focusTab === targetTab || focusTab === targetTabRaw) && hostWindow()?.active !== false) return;
     notify({
       title: isInfo
-        ? t("toast.handoffInfo", { target: tr.targetMachine })
-        : t("toast.handoffDone", { target: tr.targetMachine }),
+        ? t("toast.handoffInfo", { target: handoffTargetMention(tr) })
+        : t("toast.handoffDone", { target: handoffTargetMention(tr) }),
       body: `${tr.title} · ${tr.targetAgent || tr.agent}`,
       level: "info",
       action: targetTab ? { name: "tab.select", args: { id: targetTab } } : undefined,
@@ -17340,7 +17340,7 @@ function notifyHandoffEnd(tr: HandoffTransferView): void {
     } as unknown as Parameters<typeof notify>[0]);
   } else if (tr.status === "failed") {
     notify({
-      title: t("toast.handoffFailed", { target: tr.targetMachine }),
+      title: t("toast.handoffFailed", { target: handoffTargetMention(tr) }),
       body: tr.failReason || tr.title,
       level: "error",
       action: srcTab ? { name: "tab.select", args: { id: srcTab } } : undefined,
@@ -17352,6 +17352,51 @@ function notifyHandoffEnd(tr: HandoffTransferView): void {
       },
     } as unknown as Parameters<typeof notify>[0]);
   }
+}
+
+/** This app's name for a machine: null is this machine, undefined one that is not known here. */
+function machineOfCore(coreId: string | null | undefined): string | null | undefined {
+  if (!coreId) return undefined;
+  if (coreId === getDaemonStatus().localCoreId) return null;
+  return getDaemonPeers().find((peer) => peer.core_id === coreId)?.name;
+}
+
+const machineMention = (machine: string | null | undefined): string =>
+  machine === undefined ? t("handoff.otherMachine") : `@${machine ?? getLocalHostLabel()}`;
+
+/** Where a thread was moved to. `tabKey` is null when that machine is not known here. */
+export function movedTo(view: SessionView | null | undefined): { machine: string; tabKey: string | null } | null {
+  const { toMachine, toCoreId, toTabId } = view?.handoffLineage ?? {};
+  if (!toMachine) return null;
+  let machine = machineOfCore(toCoreId);
+  if (!toCoreId && toTabId) {
+    // An older daemon stored a name that only it may use. Ids of moved threads are random, so the thread tells.
+    const { sessions } = getState();
+    machine = [null, ...getDaemonPeers().map((peer) => peer.name)].find(
+      (name) => sessions[remoteScopedTabKey(name, toTabId)]
+    );
+  }
+  return {
+    machine: machineMention(machine),
+    tabKey: toTabId && machine !== undefined ? remoteScopedTabKey(machine, toTabId) : null,
+  };
+}
+
+/** The machine that a moved thread came from. */
+export function movedFrom(view: SessionView | null | undefined): string {
+  const coreId = view?.handoffBanner?.fromCoreId;
+  if (coreId || !view) return machineMention(machineOfCore(coreId));
+  const tabId = normalizeTabId(view.id);
+  const source = Object.values(getState().sessions).find((other) => other.handoffLineage?.toTabId === tabId);
+  return machineMention(source && (source.machine ?? null));
+}
+
+/** The target of a handoff that `tr.owner` runs, which names other machines in its own way. */
+export function handoffTargetMention(tr: HandoffTransferView): string {
+  const owner = tr.owner ?? null;
+  if (tr.targetMachine === "local") return machineMention(owner);
+  const machine = machineOfCore(tr.targetCoreId);
+  return machineMention(machine === undefined && owner === null ? tr.targetMachine : machine);
 }
 
 function tabCoreId(tabId: string): string | null {
@@ -17466,7 +17511,8 @@ export async function handoffStart(params: {
 }
 
 export async function handoffCancel(transferId: string): Promise<{ transfer: HandoffTransferView }> {
-  const { targetMachine: target = "", owner = null } = getHandoffTransfer(transferId) || {};
+  const tr = getHandoffTransfer(transferId);
+  const owner = tr?.owner ?? null;
   try {
     const res = (await sendDaemonRpc((c) => c.handoffCancel(transferId, resolveDaemonTarget(owner)))) as {
       transfer: HandoffTransferView;
@@ -17475,7 +17521,7 @@ export async function handoffCancel(transferId: string): Promise<{ transfer: Han
     return res;
   } catch (err: any) {
     notify({
-      title: t("toast.handoffCancelFailed", { target }),
+      title: t("toast.handoffCancelFailed", { target: tr ? handoffTargetMention(tr) : t("handoff.otherMachine") }),
       body: String(err?.message || err),
       level: "error",
     } as Parameters<typeof notify>[0]);
@@ -17484,7 +17530,8 @@ export async function handoffCancel(transferId: string): Promise<{ transfer: Han
 }
 
 export async function handoffRetry(transferId: string): Promise<{ transfer: HandoffTransferView }> {
-  const { targetMachine: target = "", owner = null } = getHandoffTransfer(transferId) || {};
+  const tr = getHandoffTransfer(transferId);
+  const owner = tr?.owner ?? null;
   try {
     const res = (await sendDaemonRpc((c) => c.handoffRetry(transferId, resolveDaemonTarget(owner)))) as {
       transfer: HandoffTransferView;
@@ -17493,7 +17540,7 @@ export async function handoffRetry(transferId: string): Promise<{ transfer: Hand
     return res;
   } catch (err: any) {
     notify({
-      title: t("toast.handoffFailed", { target }),
+      title: t("toast.handoffFailed", { target: tr ? handoffTargetMention(tr) : t("handoff.otherMachine") }),
       body: String(err?.message || err),
       level: "error",
     } as Parameters<typeof notify>[0]);

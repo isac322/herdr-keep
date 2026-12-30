@@ -24,7 +24,8 @@ import {
   resumeThread,
   unarchiveThread,
   selectThread,
-  resolveHandoffTabKey,
+  movedTo,
+  handoffTargetMention,
   getActiveHandoffForTab,
   getHandoffTransfer,
   handoffCancel,
@@ -400,10 +401,10 @@ export default class KeepDormant extends View {
               until: formatTimeClock(sess.snoozedUntil, s.timestampFormat),
             })
           : null;
-      const backup = sess?.handoffLineage?.toMachine ? sess.handoffLineage : null;
+      const backup = movedTo(sess);
       const narrow = this._paneW > 0 && this._paneW < 520;
       const statusLabel = backup
-        ? t("handoff.backupTitle", { target: backup.toMachine })
+        ? t("handoff.backupTitle", { target: backup.machine })
         : settled
           ? sess?.settledAt
             ? t("banner.settled", {
@@ -420,7 +421,7 @@ export default class KeepDormant extends View {
                 ? t("dormant.statusArchived")
                 : t("dormant.statusSleeping");
       const stripDetail = backup
-        ? t("handoff.backupSub", { machine: backup.toMachine, method: backup.method || "auto" })
+        ? t("handoff.backupSub", { machine: backup.machine, method: sess?.handoffLineage?.method || "auto" })
         : snoozed
           ? snoozedDetail
           : settled || woke || archived
@@ -610,8 +611,8 @@ export default class KeepDormant extends View {
                           activeHandoff.status === "queued_busy"
                             ? t("handoff.frozenQueuedBusy")
                             : isFailed
-                              ? t("toast.handoffFailed", { target: activeHandoff.targetMachine })
-                              : t("handoff.frozenBannerTitle", { target: activeHandoff.targetMachine }),
+                              ? t("toast.handoffFailed", { target: handoffTargetMention(activeHandoff) })
+                              : t("handoff.frozenBannerTitle", { target: handoffTargetMention(activeHandoff) }),
                           { size: UI.fsSub, weight: "semibold", color: isFailed ? c.error : c.fg, flex: false }
                         )
                       )
@@ -693,7 +694,7 @@ export default class KeepDormant extends View {
                             .child(
                               zedPill(c, {
                                 id: "dormant-commit-locked",
-                                label: t("handoff.commitLockedBadge", { target: activeHandoff.targetMachine }),
+                                label: t("handoff.commitLockedBadge", { target: handoffTargetMention(activeHandoff) }),
                                 tone: "accent",
                                 size: "xs",
                               })
@@ -931,19 +932,17 @@ export default class KeepDormant extends View {
                           onClick: () => triggerResume(false),
                         })
                       )
-                      .when(Boolean(backup?.toTabId), (el2) =>
+                      .when(Boolean(backup?.tabKey), (el2) =>
                         el2.child(
                           zedBtn(c, {
                             id: "dormant-open-target",
-                            label: t("handoff.openOnTargetBtn", { target: backup!.toMachine! }),
+                            label: t("handoff.openOnTargetBtn", { target: backup!.machine }),
                             icon: "arrow-up-right",
                             variant: "primary",
                             size: "xs",
                             flush: true,
                             onClick: () => {
-                              if (backup?.toTabId) {
-                                selectThread(resolveHandoffTabKey(backup.toMachine, backup.toTabId));
-                              }
+                              selectThread(backup!.tabKey!);
                             },
                           })
                         )

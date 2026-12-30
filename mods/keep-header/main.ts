@@ -75,6 +75,7 @@ import {
   openHandoffPopup,
   getActiveHandoffForTab,
   handoffCancel,
+  handoffTargetMention,
   zedIconBtn,
   zedBtn,
   zedInputBar,
@@ -1594,7 +1595,7 @@ export default class KeepHeader extends View {
                       const canCancel = !isFailed && activeHo.stageIdx < 3 && !activeHo.commitLocked;
                       const pct = Math.max(0, Math.min(100, Math.round(activeHo.stagePct || 0)));
                       const activeHandoffLabel = isFailed
-                        ? t("toast.handoffFailed", { target: activeHo.targetMachine })
+                        ? t("toast.handoffFailed", { target: handoffTargetMention(activeHo) })
                         : activeHo.commitLocked || activeHo.stageIdx >= 3
                           ? t("handoff.stage3")
                           : `${t("header.handoffInProgress")} ${pct}%`;
@@ -1608,7 +1609,7 @@ export default class KeepHeader extends View {
                           .gap(6)
                           .pl(8)
                           .pr(canCancel ? 0 : 8)
-                          .tooltip(t("handoff.frozenBannerTitle", { target: activeHo.targetMachine }))
+                          .tooltip(t("handoff.frozenBannerTitle", { target: handoffTargetMention(activeHo) }))
                           .child(
                             svg(I(isFailed ? "alert-circle" : "spinner"))
                               .size(UI.iconSm)

@@ -203,9 +203,12 @@ impl HandoffManager {
             .into_iter()
             .find(|later| later.status == "completed")
         {
-            return SourceThread::Moved {
-                to: done.target_machine,
+            let to = match done.target_core_id.as_deref() {
+                _ if is_machine_local(hub, &done.target_machine).await => "this machine".into(),
+                Some(core_id) => hub.peer_name(core_id).await.unwrap_or(done.target_machine),
+                None => done.target_machine,
             };
+            return SourceThread::Moved { to };
         }
         let tab_id = normalize_tab_id(&tr.src_tab_id);
         let (archived, lineage) = if is_machine_local(hub, &tr.src_machine).await {
@@ -223,10 +226,19 @@ impl HandoffManager {
         };
         // A handoff that another daemon ran leaves no transfer here, but the source thread names its target.
         if let Some(lineage) = lineage
-            && let Some(to) = lineage.to_machine
+            && lineage.to_machine.is_some()
             && lineage.moved_at_ms >= tr.started_at_ms
             && (lineage.to_tab_id.is_none() || lineage.to_tab_id != tr.target_tab_id)
         {
+            // The stored name can be the one that another machine has for it.
+            let to = match lineage.to_core_id {
+                Some(core_id) if core_id == hub.local_core_id().await => {
+                    Some("this machine".into())
+                }
+                Some(core_id) => hub.peer_name(&core_id).await,
+                None => None,
+            }
+            .unwrap_or_else(|| "another machine".into());
             return SourceThread::Moved { to };
         }
         if archived {
@@ -2044,6 +2056,7 @@ impl HandoffManager {
             from_tab_id: req.tab_id.clone(),
             from_worktree: capture.src_cwd.clone(),
             to_machine: None,
+            to_core_id: None,
             to_tab_id: None,
             method: view.method.clone(),
             moved_at_ms: now_ms(),
@@ -2052,6 +2065,7 @@ impl HandoffManager {
             tone: banner_tone,
             method: view.method.clone(),
             from_machine: src_machine.clone(),
+            from_core_id: machine_core_id(hub, &src_machine).await,
             to_machine: dst_machine.clone(),
             fallback_reason: view.fallback_reason.clone(),
             dismissed: false,
@@ -2168,6 +2182,7 @@ impl HandoffManager {
             "tabId": req.tab_id,
             "lineageId": (!capture.lineage_id.is_empty()).then_some(capture.lineage_id.as_str()),
             "targetMachine": dst_machine,
+            "targetCoreId": machine_core_id(hub, &dst_machine).await,
             "targetTabId": target_tab_id,
             "sourceDisposition": source_disp,
             "method": view.method,
@@ -3141,9 +3156,13 @@ impl HandoffManager {
         let handoff_lineage: Option<HandoffLineage> = payload
             .get("handoffLineage")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let handoff_banner: Option<HandoffBanner> = payload
+        let mut handoff_banner: Option<HandoffBanner> = payload
             .get("handoffBanner")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
+        if let Some(banner) = &mut handoff_banner {
+            banner.from_machine =
+                own_machine_name(hub, banner.from_core_id.as_deref(), &banner.from_machine).await;
+        }
 
         let target_tab_id = random_hex_id("tb");
         let new_space_id = random_hex_id("sp");
@@ -3418,11 +3437,19 @@ impl HandoffManager {
             .and_then(|v| v.as_str())
             .ok_or_else(|| RpcErr::invalid_params("tabId required"))?
             .to_string();
-        let target_machine = payload
-            .get("targetMachine")
+        let target_core_id = payload
+            .get("targetCoreId")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            .map(str::to_string);
+        let target_machine = own_machine_name(
+            hub,
+            target_core_id.as_deref(),
+            payload
+                .get("targetMachine")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        )
+        .await;
         let target_tab_id = payload
             .get("targetTabId")
             .and_then(|v| v.as_str())
@@ -3780,6 +3807,7 @@ impl HandoffManager {
                             from_tab_id: tab_id.clone(),
                             from_worktree: src_cwd.clone(),
                             to_machine: Some(target_machine.clone()),
+                            to_core_id: target_core_id.clone(),
                             to_tab_id: target_tab_id.clone(),
                             method: method.clone(),
                             moved_at_ms: now,
@@ -4878,6 +4906,22 @@ async fn machine_key(hub: &Arc<Hub>, core_id: Option<&str>, name: &str) -> Strin
     }
 }
 
+async fn machine_core_id(hub: &Arc<Hub>, name: &str) -> Option<String> {
+    if is_machine_local(hub, name).await {
+        return Some(hub.local_core_id().await);
+    }
+    hub.peer_core_id(name).await
+}
+
+/// This daemon's name for a machine that the daemon running the handoff calls `name`.
+async fn own_machine_name(hub: &Arc<Hub>, core_id: Option<&str>, name: &str) -> String {
+    let own = match core_id {
+        Some(core_id) => hub.peer_name(core_id).await,
+        None => None,
+    };
+    own.unwrap_or_else(|| name.into())
+}
+
 async fn source_key(hub: &Arc<Hub>, tr: &HandoffTransferView) -> String {
     machine_key(hub, tr.src_core_id.as_deref(), &tr.src_machine).await
 }
@@ -5654,6 +5698,7 @@ mod tests {
                             tone: "info".into(),
                             method: "handoff_md".into(),
                             from_machine: "mac".into(),
+                            from_core_id: None,
                             to_machine: "local".into(),
                             fallback_reason: Some("cross_agent:agy->claude".into()),
                             dismissed: false,
@@ -6617,7 +6662,8 @@ mod tests {
         .unwrap();
         let f8_payload = json!({
             "tabId": "tb_f8_src",
-            "targetMachine": "remote-b",
+            "targetMachine": "its-name-there",
+            "targetCoreId": "core-b",
             "targetTabId": "tb_f8_dst",
             "sourceDisposition": "settle_unload",
             "method": "native",
@@ -6625,6 +6671,8 @@ mod tests {
             "transcriptFile": "",
             "transcriptId": "sid-rich-123",
         });
+        hub.set_peer_state_for_test("core-b", "remote-b", "connected")
+            .await;
         // F7: finalize error propagates instead of silently returning Ok (so pending recovery stays active)
         {
             let mut st = mock_state.lock().unwrap();
@@ -6665,6 +6713,9 @@ mod tests {
             .unwrap();
         assert_eq!(fin2["alreadyFinalized"], true);
         let (stored_f8, _) = hub.store.get_session("tb_f8_src").unwrap().unwrap();
+        let lineage = stored_f8.handoff_lineage().unwrap();
+        assert_eq!(lineage.to_core_id.as_deref(), Some("core-b"));
+        assert_eq!(lineage.to_machine.as_deref(), Some("remote-b"), "own name");
         let stored_snap = stored_f8.snapshot().expect("snapshot preserved");
         assert_eq!(stored_snap.cwd, "/captured/rich/repo");
         assert_eq!(stored_snap.title, "Rich Captured Title");
@@ -7116,6 +7167,7 @@ mod tests {
         HandoffLineage {
             from_machine: "local".into(),
             to_machine: Some(to.into()),
+            to_core_id: None,
             to_tab_id: Some(to_tab.into()),
             method: "native".into(),
             moved_at_ms,
@@ -7929,6 +7981,34 @@ mod tests {
         }
     }
 
+    /// The daemon that ran the other handoff can have another name for its target.
+    #[tokio::test]
+    async fn a_moved_thread_is_told_by_the_name_that_this_machine_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        hub.set_peer_state_for_test("core-c", "cee", "connected")
+            .await;
+        let here = hub.local_core_id().await;
+        for (id, core_id, name) in [
+            ("known", Some("core-c"), "cee"),
+            ("back", Some(here.as_str()), "this machine"),
+            ("not_a_peer", Some("core-x"), "another machine"),
+            ("older_daemon", None, "another machine"),
+        ] {
+            let lineage = HandoffLineage {
+                to_core_id: core_id.map(str::to_string),
+                ..moved_lineage("sea", "y", 3_000)
+            };
+            seed_thread(&hub, id, Some(lineage), false);
+            hub.store
+                .upsert_handoff_transfer(&failed_handoff(id, id, "local"))
+                .unwrap();
+            let err = hub.handoff.retry(&hub, id).await.expect_err(id);
+            let told = format!("already moved to {name}.");
+            assert!(err.message.contains(&told), "{id}: {}", err.message);
+        }
+    }
+
     #[tokio::test]
     async fn a_new_handoff_takes_over_or_waits_for_the_failed_one() {
         let tmp = tempfile::tempdir().unwrap();
@@ -8076,6 +8156,7 @@ mod tests {
                 tone: "done".into(),
                 method: "native".into(),
                 from_machine: "mac-a".into(),
+                from_core_id: None,
                 to_machine: "local".into(),
                 fallback_reason: None,
                 dismissed: true,
@@ -8103,6 +8184,7 @@ mod tests {
                 tone: "info".into(),
                 method: "handoff_md".into(),
                 from_machine: "mac-a".into(),
+                from_core_id: None,
                 to_machine: "local".into(),
                 fallback_reason: Some("cross_agent:codex->claude".into()),
                 dismissed: false,
@@ -8236,13 +8318,24 @@ mod tests {
             "spaceName": "repo",
             "spaceFolder": repo_dir.to_string_lossy(),
             "branch": "keep/session-a",
+            "handoffBanner": { "tone": "done", "method": "native", "fromMachine": "local", "fromCoreId": "core-a", "toMachine": "x" },
             "trackedPrs": tracked
         });
+        hub.set_peer_state_for_test("core-a", "ant", "connected")
+            .await;
         let res = hub
             .handoff
             .handle_peer_activate(&hub, "hoff_adopt_race".into(), payload)
             .await
             .expect("handle_peer_activate should succeed");
+        let (moved, _) = hub
+            .store
+            .get_session(res["targetTabId"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let banner = moved.to_persisted_row().handoff_banner.unwrap();
+        assert_eq!(banner.from_machine, "ant", "own name for core-a");
+        assert_eq!(banner.from_core_id.as_deref(), Some("core-a"));
         assert_eq!(res["activated"], true);
         assert_eq!(res["terminal"], "term-new-1");
 
