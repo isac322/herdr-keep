@@ -785,7 +785,7 @@ impl HandoffManager {
                 continue;
             }
             if failed.src_core_id.is_none()
-                && !is_machine_local(hub, &failed.src_machine).await
+                && failed.src_machine != LOCAL_MACHINE
                 && !is_machine_local(hub, &src_machine).await
             {
                 let machine = hub
@@ -4403,6 +4403,10 @@ async fn rollback_peer_or_local(
     Ok(())
 }
 
+/// How a transfer stores this machine. Every other name was a peer's, also when this machine has that
+/// name now.
+const LOCAL_MACHINE: &str = "local";
+
 async fn normalize_machine_arg(hub: &Arc<Hub>, raw: Option<&str>) -> String {
     let trimmed = raw.map(str::trim).unwrap_or("");
     if trimmed.is_empty() || trimmed == "local" {
@@ -4897,16 +4901,17 @@ async fn later_handoffs(hub: &Arc<Hub>, tr: &HandoffTransferView) -> Vec<Handoff
 
 /// An older daemon stored only the names of the machines, and a name can belong to another machine by
 /// now. So only a connected `machine` that shows the thread becomes the source. Tab ids are random,
-/// except those of adopted terminals, which every Core counts from the start: there the name or the
-/// space has to match too. `None` when that cannot be told now.
+/// except those of adopted terminals, which every Core counts from the start: there the space has to
+/// match too. `None` when that cannot be told.
 async fn learn_source(hub: &Arc<Hub>, tr: &mut HandoffTransferView, machine: &str) -> Option<bool> {
     let tab_id = normalize_tab_id(&tr.src_tab_id);
     let thread = hub.peer_session(machine, &tab_id).await??;
-    if tab_id.starts_with(ADOPTED_TAB_PREFIX)
-        && machine != tr.src_machine
-        && thread.space_id != tr.src_space_id
-    {
-        return Some(false);
+    if tab_id.starts_with(ADOPTED_TAB_PREFIX) && thread.space_id != tr.src_space_id {
+        return if machine == tr.src_machine {
+            None
+        } else {
+            Some(false)
+        };
     }
     tr.src_core_id = Some(hub.peer_core_id(machine).await?);
     tr.src_machine = machine.into();
@@ -4925,7 +4930,7 @@ async fn remove_target_copy(
     let refused = |text: String| RpcErr::new("target_rollback_unconfirmed", text);
     let text =
         |machine: &Value, key: &str| machine.get(key).and_then(Value::as_str).map(str::to_string);
-    let target_is_local = is_machine_local(hub, target).await;
+    let target_is_local = target == LOCAL_MACHINE;
     if target_is_local || tr.target_core_id.is_some() {
         let Err(err) = rollback_peer_or_local(hub, target, &tr.id).await else {
             return Ok(None);
@@ -4951,7 +4956,7 @@ async fn remove_target_copy(
     // every machine is asked. Only the target has something to undo, and the source, which must not
     // be restored before that.
     let source = &tr.src_machine;
-    let source_is_local = is_machine_local(hub, source).await;
+    let source_is_local = source == LOCAL_MACHINE;
     if !source_is_local && tr.src_core_id.is_none() {
         return Err(refused(format!(
             "{target} may have a copy of this thread, but it is not certain that {source} is still the machine that the thread is on. Bring that machine online and switch the thread again from there"
@@ -5007,7 +5012,7 @@ async fn follow_machine_names(hub: &Arc<Hub>, tr: &mut HandoffTransferView) {
             _ => false,
         }
     }
-    let src = if tr.src_core_id.is_none() && !is_machine_local(hub, &tr.src_machine).await {
+    let src = if tr.src_core_id.is_none() && tr.src_machine != LOCAL_MACHINE {
         let machine = tr.src_machine.clone();
         learn_source(hub, tr, &machine).await == Some(true)
     } else {
@@ -7376,6 +7381,14 @@ mod tests {
                 let err = start(tab, Some("dee")).await.expect_err("no connection");
                 assert_ne!(err.code, "already_activated", "{}", err.message);
                 assert_eq!(row(id).src_core_id, None);
+                // The old name of the source proves nothing either.
+                hub.set_peer_state_for_test("core-d", "bee", "connected")
+                    .await;
+                let err = start(tab, Some("bee")).await.expect_err("not the source");
+                assert_eq!(err.code, "target_rollback_unconfirmed", "{}", err.message);
+                assert_eq!(row(id).src_core_id, None);
+                hub.set_peer_state_for_test("core-d", "dee", "connected")
+                    .await;
             }
             // Nothing is assumed about machines that cannot show their thread.
             for (core, name) in [("core-b", "bee2"), ("core-d", "dee")] {
@@ -7595,6 +7608,20 @@ mod tests {
             .await;
         let bee = json!({ "id": "core-b", "name": "bee" });
         core.lock().unwrap().machines = Some(json!([me, bee, zed]));
+        let err = hub.handoff.retry(&hub, "own").await.expect_err("zed");
+        assert!(err.message.contains("Bring zed online"), "{}", err.message);
+        assert!(layout.exists());
+
+        // Nor when this machine has the old name of the target now.
+        let mut snapshot = (*hub.core_client.snapshot().await).clone();
+        snapshot.core_name = Some("me".into());
+        hub.core_client.set_snapshot_for_test(snapshot).await;
+        hub.store
+            .upsert_handoff_transfer(&HandoffTransferView {
+                target_machine: "me".into(),
+                ..row("own")
+            })
+            .unwrap();
         let err = hub.handoff.retry(&hub, "own").await.expect_err("zed");
         assert!(err.message.contains("Bring zed online"), "{}", err.message);
         assert!(layout.exists());
