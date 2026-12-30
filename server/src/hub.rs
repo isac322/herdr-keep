@@ -10283,6 +10283,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_sleep_spares_a_terminal_that_core_cannot_tell_about() {
+        for (error, sleeps) in [("no terminal \"t-new\"", true), ("internal error", false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+            split_with_new_terminal(&mock, "tb-settled");
+            tick(&hub, &mut Default::default()).await;
+            mock.state
+                .lock()
+                .unwrap()
+                .terminals
+                .get_mut("t-new")
+                .unwrap()["get_error"] = json!(error);
+            let guard = hub.tab_locks.lock("tb-settled").await;
+            let (coordinator, core) = (&hub.coordinator, &hub.core_client);
+            let slept = unload_idle_session_locked(&guard, coordinator, core, "tb-settled").await;
+            assert_eq!(slept.unwrap().is_some(), sleeps, "{error}");
+            assert_eq!(killed(&mock).is_empty(), !sleeps, "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn automatic_sleep_spares_a_command_that_starts_meanwhile() {
         let tmp = tempfile::tempdir().unwrap();
         let (mock, hub) = hub_with_running_agents(tmp.path()).await;

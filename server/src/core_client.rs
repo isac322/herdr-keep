@@ -4014,9 +4014,13 @@ pub(crate) mod test_mock {
                                                     Some((target, replacement));
                                             }
                                         }
-                                        Ok(guard.terminals.get(addr).cloned().unwrap_or_else(
-                                            || json!({ "address": addr, "labels": {} }),
-                                        ))
+                                        match guard.terminals.get(addr) {
+                                            Some(t) if t["get_error"].is_string() => {
+                                                Err(json!({ "message": t["get_error"] }))
+                                            }
+                                            Some(t) => Ok(t.clone()),
+                                            None => Ok(json!({ "address": addr, "labels": {} })),
+                                        }
                                     }
                                     "terminal.read" => {
                                         let screen = params["terminal"]

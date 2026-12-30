@@ -42,11 +42,17 @@ pub fn runs_command(term: &CoreTerminal) -> bool {
         .is_some_and(|script| is_interpreter(program) && is_agent(script))
 }
 
-/// Asks Core again, because the snapshot can be a moment old. A terminal that Core does not know runs nothing.
+/// Asks Core again, because the snapshot can be a moment old. A terminal that Core does not know runs nothing, but one
+/// that it could not be asked about may run something.
 pub async fn any_runs_command_now(core_client: &CoreClient, terminals: &[String]) -> bool {
     for addr in terminals {
-        let Ok(detail) = core_client.get_terminal(addr).await else {
-            continue;
+        let detail = match core_client.get_terminal(addr).await {
+            Ok(detail) => detail,
+            Err(error) if error.contains("no terminal") => continue,
+            Err(error) => {
+                tracing::debug!(%error, terminal = %addr, "a terminal stays open: Core did not tell what runs in it");
+                return true;
+            }
         };
         let record = ["terminal", "record"]
             .iter()
