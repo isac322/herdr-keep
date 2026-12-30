@@ -179,6 +179,8 @@ struct SyncDeltaResp<'a> {
     events: &'a [EventLogEntry],
     machines: &'a [Value],
     sessions: BTreeMap<String, SessionView>,
+    /// Handoffs have no `seq`: like `sessions`, this replaces what the reader held.
+    active_handoffs: Vec<HandoffTransferView>,
 }
 
 #[derive(Serialize)]
@@ -1451,6 +1453,12 @@ impl Hub {
                                     events: &events,
                                     machines: &cs.machines,
                                     sessions,
+                                    active_handoffs: self
+                                        .store
+                                        .list_active_handoff_transfers()
+                                        .map_err(|e| {
+                                            RpcErr::new("internal_error", e.to_string())
+                                        })?,
                                 },
                             ))
                         }
@@ -4704,6 +4712,98 @@ async fn replace_remote_sessions(
     }
 }
 
+/// The states that `active_handoffs` lists.
+fn is_open_handoff(tr: &HandoffTransferView) -> bool {
+    matches!(
+        tr.status.as_str(),
+        "queued_busy" | "running" | "staged" | "activated" | "failed"
+    )
+}
+
+/// Caches a change of a handoff that the peer's daemon runs, and relays it.
+async fn emit_remote_handoff(
+    hub: &Hub,
+    generation: u64,
+    core_id: &str,
+    local_alias: &str,
+    transfer: HandoffTransferView,
+) {
+    let mut pstate = hub.peers_state.write().await;
+    let Some(entry) = pstate
+        .get_mut(core_id)
+        .filter(|entry| entry.generation <= generation)
+    else {
+        return;
+    };
+    if let Some(snap_arc) = entry.snapshot.as_mut() {
+        let handoffs = &mut Arc::make_mut(snap_arc).active_handoffs;
+        if let Some(i) = handoffs.iter().position(|held| held.id == transfer.id) {
+            if handoffs[i].updated_at_ms > transfer.updated_at_ms {
+                return;
+            }
+            handoffs.remove(i);
+        }
+        if is_open_handoff(&transfer) {
+            handoffs.insert(0, transfer.clone());
+        }
+    }
+    let _ = hub.events.send(DomainEvent::HandoffUpdated {
+        core_id: core_id.to_string(),
+        machine: Some(local_alias.to_string()),
+        transfer: Box::new(transfer),
+    });
+}
+
+/// Installs the handoffs of a peer's catch-up. The end of one that is missing was not received, so
+/// it is published as the peer's whole state.
+async fn replace_remote_handoffs(
+    hub: &Hub,
+    generation: u64,
+    core_id: &str,
+    local_alias: &str,
+    handoffs: Vec<HandoffTransferView>,
+) {
+    let mut pstate = hub.peers_state.write().await;
+    let Some(snap) = pstate
+        .get_mut(core_id)
+        .filter(|entry| entry.generation <= generation)
+        .and_then(|entry| entry.snapshot.as_mut())
+        .map(Arc::make_mut)
+    else {
+        return;
+    };
+    let previous = std::mem::replace(&mut snap.active_handoffs, handoffs);
+    let is_listed =
+        |id: &str| -> bool { snap.active_handoffs.iter().any(|listed| listed.id == id) };
+    if previous.iter().any(|held| !is_listed(&held.id)) {
+        let _ = hub.events.send(DomainEvent::StateSnapshot {
+            core_id: core_id.to_string(),
+            snapshot: Box::new(snap.clone()),
+        });
+        return;
+    }
+    for transfer in &snap.active_handoffs {
+        if !previous.contains(transfer) {
+            let _ = hub.events.send(DomainEvent::HandoffUpdated {
+                core_id: core_id.to_string(),
+                machine: Some(local_alias.to_string()),
+                transfer: Box::new(transfer.clone()),
+            });
+        }
+    }
+}
+
+/// Whether the copy of a peer lists handoffs. An older peer does not tell in its catch-up whether
+/// they have ended.
+async fn holds_remote_handoffs(hub: &Hub, core_id: &str) -> bool {
+    hub.peers_state
+        .read()
+        .await
+        .get(core_id)
+        .and_then(|entry| entry.snapshot.as_ref())
+        .is_some_and(|snap| !snap.active_handoffs.is_empty())
+}
+
 async fn emit_remote_session_removed(
     hub: &Hub,
     generation: u64,
@@ -5672,6 +5772,8 @@ async fn run_ssh_peer_loop(
             }
         }
         let mut buffered_events: Vec<BufferedPeerEvent> = Vec::new();
+        // The last change of each handoff during a sync. The answer can predate it.
+        let mut buffered_handoffs: Vec<HandoffTransferView> = Vec::new();
         let sync_timeout_sleep = tokio::time::sleep(PEER_SYNC_TIMEOUT);
         tokio::pin!(sync_timeout_sleep);
 
@@ -5723,6 +5825,7 @@ async fn run_ssh_peer_loop(
                     };
                     let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else { continue };
                     let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    let mut read_all = false;
                     if typ == "res" {
                         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
                         if id == active_sync_req_id {
@@ -5794,6 +5897,15 @@ async fn run_ssh_peer_loop(
                                         {
                                             replace_remote_sessions(&hub, generation, &core_id, &local_alias, sessions).await;
                                         }
+                                    if let Some(handoffs) = res
+                                        .get("active_handoffs")
+                                        .and_then(|h| serde_json::from_value(h.clone()).ok())
+                                    {
+                                        replace_remote_handoffs(&hub, generation, &core_id, &local_alias, handoffs).await;
+                                    } else {
+                                        // An older peer does not say whether the handoffs held here have ended.
+                                        read_all = holds_remote_handoffs(&hub, &core_id).await;
+                                    }
                                 } else if snap_opt.is_none() {
                                     tracing::warn!(peer = %core_id, "peer sync returned neither snapshot nor delta; reconnecting");
                                     history.note_cursor(last_seq);
@@ -5850,6 +5962,9 @@ async fn run_ssh_peer_loop(
                                             .await;
                                         }
                                     }
+                                }
+                                for transfer in buffered_handoffs.drain(..) {
+                                    emit_remote_handoff(&hub, generation, &core_id, &local_alias, transfer).await;
                                 }
                                 update_peer_status_guarded(
                                     &hub,
@@ -6079,7 +6194,23 @@ async fn run_ssh_peer_loop(
                                 machine: Some(local_alias.clone()),
                                 version: ver,
                             });
+                        } else if ev_name == "handoff.updated" {
+                            if let Some(transfer) = v
+                                .pointer("/data/transfer")
+                                .and_then(|t| serde_json::from_value::<HandoffTransferView>(t.clone()).ok())
+                            {
+                                if synced_initial {
+                                    emit_remote_handoff(&hub, generation, &core_id, &local_alias, transfer).await;
+                                } else {
+                                    buffered_handoffs.retain(|held| held.id != transfer.id);
+                                    buffered_handoffs.push(transfer);
+                                }
+                            }
                         } else if ev_name == "sync.reset_required" {
+                            read_all = true;
+                        }
+                    }
+                    if read_all {
                             synced_initial = false;
                             buffered_events.clear();
                             sync_req_seq = sync_req_seq.wrapping_add(1);
@@ -6098,7 +6229,6 @@ async fn run_ssh_peer_loop(
                             if out_tx.send(reset_line).await.is_err() {
                                 break;
                             }
-                        }
                     }
                 }
             }
@@ -11204,6 +11334,113 @@ cat "reply-$n"
         let peers = hub.peers_state.read().await;
         let cached = peers["peer-1"].snapshot.as_ref().unwrap();
         assert_eq!(cached.sessions, snapshot.sessions);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_a_peers_handoff_reaches_the_hubs_clients() {
+        let handoff = |id: &str, status: &str, updated_at_ms| HandoffTransferView {
+            id: id.into(),
+            src_tab_id: "tb".into(),
+            status: status.into(),
+            updated_at_ms,
+            ..Default::default()
+        };
+        let live = |transfer: HandoffTransferView| {
+            json!({
+                "type": "event", "event": "handoff.updated", "core_id": "peer-1",
+                "data": { "transfer": transfer },
+            })
+        };
+        let with = |mut answer: Value, handoffs: Value| {
+            let result = &mut answer["result"];
+            let target = if result.get("snapshot").is_some() {
+                &mut result["snapshot"]
+            } else {
+                result
+            };
+            target["active_handoffs"] = handoffs;
+            answer
+        };
+        let delta = || peer_delta(5, json!([]), &[]);
+        let (hub, published) = run_scripted_peer(&[
+            // It ended after the peer had built its answer, which the event overtook.
+            vec![
+                live(handoff("a", "completed", 9)),
+                with(
+                    peer_full_read(5, &[]),
+                    json!([handoff("a", "running", 5), handoff("b", "running", 5)]),
+                ),
+            ],
+            // One failed and one started while the link was down.
+            vec![with(
+                delta(),
+                json!([handoff("b", "failed", 6), handoff("c", "running", 7)]),
+            )],
+            vec![with(
+                delta(),
+                json!([handoff("b", "failed", 6), handoff("c", "running", 7)]),
+            )],
+            // One ended while the link was down.
+            vec![with(delta(), json!([handoff("b", "failed", 6)]))],
+            // An older change does not replace a newer one.
+            vec![
+                live(handoff("b", "running", 5)),
+                with(delta(), json!([handoff("b", "failed", 6)])),
+            ],
+        ])
+        .await;
+
+        let changes = |events: &[DomainEvent]| -> Vec<String> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    DomainEvent::HandoffUpdated {
+                        core_id,
+                        machine,
+                        transfer,
+                    } => {
+                        assert_eq!(
+                            (core_id.as_str(), machine.as_deref()),
+                            ("peer-1", Some("mbp"))
+                        );
+                        Some(format!("{} {}", transfer.id, transfer.status))
+                    }
+                    DomainEvent::StateSnapshot { snapshot, .. } => Some(
+                        snapshot
+                            .active_handoffs
+                            .iter()
+                            .fold("all:".into(), |all, tr| format!("{all} {}", tr.id)),
+                    ),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(changes(&published[0]), ["all: a b", "a completed"]);
+        assert_eq!(changes(&published[1]), ["b failed", "c running"]);
+        assert!(changes(&published[2]).is_empty());
+        assert_eq!(changes(&published[3]), ["all: b"]);
+        assert!(changes(&published[4]).is_empty());
+        let peers = hub.peers_state.read().await;
+        let cached = &peers["peer-1"].snapshot.as_ref().unwrap().active_handoffs;
+        assert_eq!(cached, &[handoff("b", "failed", 6)]);
+    }
+
+    /// Its catch-up does not mention handoffs, so the hub asks for the whole state.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_older_peers_handoffs_are_read_again_after_a_delta() {
+        let mut first = peer_full_read(5, &[]);
+        first["result"]["snapshot"]["active_handoffs"] = json!([HandoffTransferView {
+            id: "a".into(),
+            status: "running".into(),
+            ..Default::default()
+        }]);
+        let mut again = peer_full_read(5, &[]);
+        again["id"] = json!("sync-init-2");
+        let delta = || peer_delta(5, json!([]), &[]);
+        let (hub, _) = run_scripted_peer(&[vec![first], vec![delta(), again], vec![delta()]]).await;
+        assert!(!holds_remote_handoffs(&hub, "peer-1").await);
     }
 
     #[cfg(unix)]

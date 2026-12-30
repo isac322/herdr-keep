@@ -13523,3 +13523,191 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   }
   console.log("PASS Part AD: a refused Retry");
 }
+
+// ---------------------------------------------------------------------------
+// Part AE: the end of a handoff that this app missed
+// ---------------------------------------------------------------------------
+{
+  const saved = { ws: host.wsMockActive, rpc: host.rpcHandler, hello: host.helloOverride, spaces: host.spaces };
+  const savedPeers = host.shared.get("keep.daemonPeers");
+  const tr = (id, tab, status, updatedAtMs, more = {}) => ({
+    id,
+    srcTabId: tab,
+    srcMachine: "local",
+    targetMachine: "bee",
+    title: id,
+    agent: "claude",
+    status,
+    updatedAtMs,
+    ...more,
+  });
+  const shown = (tab) => core.getActiveHandoffForTab(tab)?.status ?? null;
+  let own = [];
+  let hubPeer = null; // The hub's list of the peer's handoffs; null when it has not loaded the peer.
+  let direct = null; // The peer's own answer; null when it is offline.
+  let ends = {};
+  let directGate = null;
+  let caps = [];
+  let reads = [];
+  const calls = [];
+  const machine = (core_id, alias, handoffs) => ({
+    core_id,
+    machine: alias,
+    head_seq: 5,
+    projects: {},
+    settings: {},
+    sessions: {},
+    // As the daemon does, an empty list is left out.
+    ...(handoffs.length ? { active_handoffs: handoffs } : {}),
+  });
+  host.spaces = [];
+  host.wsMockActive = true;
+  host.helloOverride = (msg) => ({
+    type: "welcome",
+    id: msg.id,
+    ok: true,
+    negotiated_schema: msg.client?.schema_version ?? 3,
+    server_schema_range: { min: 3, max: 3 },
+    server_version: "0.7.1",
+    local_core_id: "local-1",
+    session: "default",
+    capabilities: caps,
+  });
+  host.rpcHandler = async (method, params) => {
+    calls.push({ method, params });
+    const peers = [{ name: "mbp", core_id: "core-p", state: direct ? "connected" : "unreachable" }];
+    if (method === "peer.refresh") return { peers };
+    if (method === "session.handoff.status") return { transfer: ends[params.transfer_id] };
+    if (method === "session.handoff.cancel") return { transfer: tr(params.transfer_id, "tb-x", "cancelled", 99) };
+    if (method === "sync.since") {
+      return { mode: "delta", core_id: "local-1", head_seq: 5, events: [], machines: [], sessions: {} };
+    }
+    if (method !== "state.snapshot") return {};
+    if (params.machine) {
+      const answer = direct;
+      await directGate;
+      reads.push("mbp");
+      if (!answer) throw Object.assign(new Error("offline"), { code: "target_offline" });
+      return { local_core_id: "core-p", snapshot: machine("core-p", null, answer) };
+    }
+    reads.push("all");
+    const machines = { "local-1": machine("local-1", null, own) };
+    if (hubPeer) machines["core-p"] = machine("core-p", "mbp", hubPeer);
+    return { local_core_id: "local-1", machines, peers };
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 60));
+  const reconnect = async () => {
+    reads = [];
+    await core.reconnectDaemon();
+    await waitUntil(() => reads.includes("all"), { label: "read after a reconnect" });
+    await settle();
+  };
+  const event = async (transfer, peer = false) => {
+    host.pushWsEvent({
+      type: "event",
+      event: "handoff.updated",
+      core_id: peer ? "core-p" : "local-1",
+      data: { ...(peer ? { machine: "mbp" } : {}), transfer },
+    });
+    await settle();
+  };
+  const notices = () => host.notifications.filter((n) => n.keep?.handoffStatus).map((n) => n.keep.handoffStatus);
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    host.notifications.length = 0;
+    core.startDaemonSync();
+    await waitUntil(() => reads.includes("all"), { label: "first read" });
+    await settle();
+
+    // 1. Handoffs of the own daemon that end while the app is away.
+    await event(tr("done", "tb-1", "running", 10));
+    await event(tr("fail", "tb-2", "running", 10));
+    await event(tr("stop", "tb-3", "running", 10));
+    assert.deepEqual(["tb-1", "tb-2", "tb-3"].map(shown), ["running", "running", "running"]);
+    own = [tr("fail", "tb-2", "failed", 20, { failReason: "No route" })];
+    ends = { done: tr("done", "tb-1", "completed", 20), stop: tr("stop", "tb-3", "cancelled", 20) };
+    await reconnect();
+    assert.deepEqual(["tb-1", "tb-2", "tb-3"].map(shown), [null, "failed", null]);
+    assert.deepEqual(notices().sort(), ["handoff_done", "handoff_failed"]);
+    await reconnect();
+    assert.equal(notices().length, 2, "a second reconnect tells nothing again");
+    assert.equal(shown("tb-2"), "failed", "a failure keeps its Retry");
+    own = [];
+    await reconnect();
+    assert.equal(shown("tb-2"), null, "the failure was settled meanwhile");
+    assert.equal(notices().length, 2);
+
+    // 2. An older hub: only the peer itself knows its handoffs.
+    host.notifications.length = 0;
+    const running = tr("p", "tb-p", "running", 10);
+    hubPeer = [];
+    direct = [running];
+    await reconnect();
+    assert.equal(shown("mbp/tb-p"), "running", "started after the hub had read the peer");
+    host.spaces = [{ id: "sp", machine: null, tabs: [{ id: "tb-p" }] }];
+    assert.equal(shown("tb-p"), null, "not the local tab with the same id");
+    direct = null;
+    await reconnect();
+    assert.equal(shown("mbp/tb-p"), "running", "the hub's copy does not tell that it ended");
+    hubPeer = [running];
+    direct = [];
+    await reconnect();
+    assert.equal(shown("mbp/tb-p"), null, "the peer tells");
+    core.stopDaemonSync({ disconnect: true });
+    reads = [];
+    core.startDaemonSync();
+    await waitUntil(() => reads.includes("mbp"), { label: "the peer is asked also after a full read" });
+    await settle();
+    assert.equal(shown("mbp/tb-p"), null, "a new window does not trust the hub's copy");
+
+    // 3. An event that comes while the peer's answer is on its way.
+    hubPeer = [];
+    let open;
+    directGate = new Promise((r) => {
+      open = r;
+    });
+    direct = [tr("q", "tb-q", "running", 10)];
+    await reconnect();
+    await event(tr("q", "tb-q", "completed", 20), true);
+    await event(tr("new", "tb-n", "running", 20), true);
+    open();
+    directGate = null;
+    await settle();
+    assert.deepEqual([shown("mbp/tb-q"), shown("mbp/tb-n")], [null, "running"], "it is not undone");
+    await event(tr("new", "tb-n", "queued_busy", 15), true);
+    assert.equal(shown("mbp/tb-n"), "running", "an older change does not replace a newer one");
+
+    // 4. A hub that follows its peers.
+    caps = ["peer-handoffs"];
+    direct = null;
+    hubPeer = [tr("new", "tb-n", "running", 20)];
+    await reconnect();
+    assert.equal(shown("mbp/tb-n"), "running");
+    hubPeer = null;
+    await reconnect();
+    assert.equal(shown("mbp/tb-n"), "running", "the hub has not loaded the peer yet");
+    hubPeer = [];
+    await reconnect();
+    assert.equal(shown("mbp/tb-n"), null, "its copy tells, also while the peer is offline");
+    await event(tr("live", "tb-l", "running", 30), true);
+    assert.equal(shown("mbp/tb-l"), "running");
+    await core.handoffCancel("live");
+    assert.equal(calls.findLast((c) => c.method === "session.handoff.cancel").params.machine, "mbp");
+    await event(tr("live2", "tb-l", "running", 40), true);
+    await event(tr("live2", "tb-l", "completed", 50), true);
+    assert.equal(shown("mbp/tb-l"), null);
+    assert.deepEqual(notices(), [], "the app of the peer tells how its handoffs end");
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    core.mutateState((d) => {
+      d.activeHandoffs = {};
+    });
+    host.wsMockActive = saved.ws;
+    host.rpcHandler = saved.rpc;
+    host.helloOverride = saved.hello;
+    host.spaces = saved.spaces;
+    if (savedPeers === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", savedPeers);
+  }
+  console.log("PASS Part AE: the missed end of a handoff");
+}

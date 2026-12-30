@@ -668,7 +668,13 @@ async fn negotiate_first_frame(
                         )
                     })?;
                     #[allow(unused_mut)]
-                    let mut caps = vec!["ssh-hub", "fs-rpc", "sqlite-wal", "protocol-describe"];
+                    let mut caps = vec![
+                        "ssh-hub",
+                        "peer-handoffs",
+                        "fs-rpc",
+                        "sqlite-wal",
+                        "protocol-describe",
+                    ];
                     #[cfg(any(debug_assertions, feature = "ui-bridge"))]
                     if hub.ui_bridge.is_enabled() {
                         caps.push("ui-bridge");
