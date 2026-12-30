@@ -1198,6 +1198,19 @@ impl CoreClient {
         .await
     }
 
+    /// The machines that Core has now, with offline and short-lived ones. The snapshot does not tell
+    /// an empty list from one that is not loaded; this is an error then.
+    pub async fn read_machines(&self) -> Result<Vec<Value>, String> {
+        let (_, res) = self
+            .call_rpc_for_core(None, "machine.list", json!({}))
+            .await
+            .map_err(RpcCallError::into_message)?;
+        res.get("machines")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| "machine.list answered without machines".into())
+    }
+
     pub async fn refresh_machines(&self) -> Result<(Vec<Value>, bool), String> {
         let span = tracing::info_span!(
             "core_client.list_machines",

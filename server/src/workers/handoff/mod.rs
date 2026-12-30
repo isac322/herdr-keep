@@ -1052,13 +1052,20 @@ impl HandoffManager {
                 .contains_key(&prev.id)
         {
             if let Err(rb_err) = rollback_peer_or_local(hub, &prev.target_machine, &prev.id).await {
-                return Err(RpcErr::new(
-                    "target_rollback_unconfirmed",
-                    format!(
-                        "{0} may already have a copy of this thread, and removing it failed: {1}. Retry when {0} is reachable",
-                        prev.target_machine, rb_err.message
-                    ),
-                ));
+                if !target_removed(hub, prev).await {
+                    return Err(RpcErr::new(
+                        "target_rollback_unconfirmed",
+                        format!(
+                            "{0} may already have a copy of this thread, and removing it failed: {1}. Bring {0} online and try again. If it is gone for good, remove {0} under Machines in Settings > System",
+                            prev.target_machine, rb_err.message
+                        ),
+                    ));
+                }
+                let left = format!(
+                    "{} was removed from the machines. A copy of the thread that it may have stays there",
+                    prev.target_machine
+                );
+                push_log(prev, "warn", &left);
             }
             if unconfirmed_path.exists() {
                 fs::remove_file(&unconfirmed_path).map_err(|e| {
@@ -4875,6 +4882,25 @@ async fn later_handoffs(hub: &Arc<Hub>, tr: &HandoffTransferView) -> Vec<Handoff
     later
 }
 
+/// Whether the user removed the target from Core's machines, so that nothing here reaches a copy on it
+/// any more. An offline or renamed machine is still listed. Only asked when the user wants a new
+/// handoff: a machine that is removed and added again meanwhile is still protected.
+async fn target_removed(hub: &Arc<Hub>, tr: &HandoffTransferView) -> bool {
+    if is_machine_local(hub, &tr.target_machine).await {
+        return false;
+    }
+    let Ok(machines) = hub.core_client.read_machines().await else {
+        return false;
+    };
+    let is = |machine: &Value, key: &str, value: Option<&str>| {
+        value.is_some() && machine.get(key).and_then(Value::as_str) == value
+    };
+    // A machine that was set up again can have another id under its name.
+    !machines.iter().any(|m| {
+        is(m, "id", tr.target_core_id.as_deref()) || is(m, "name", Some(&tr.target_machine))
+    })
+}
+
 /// Gives a failed handoff the current names of its machines, which its Retry reaches them by. One of
 /// an older daemon has no Core ids yet.
 async fn follow_machine_names(hub: &Arc<Hub>, tr: &mut HandoffTransferView) {
@@ -4934,9 +4960,9 @@ fn spawn_failure_watch(hub: Arc<Hub>) {
                     DomainEvent::StatePatch { kind, .. } => {
                         matches!(kind.as_str(), "upsert_session" | "remove_session")
                     }
-                    // A peer that is connected again has a current state; a machine can have a new name.
-                    DomainEvent::PeerStatusChanged(peer) => peer.state == "connected",
-                    DomainEvent::SessionRemoved { .. }
+                    // A peer that is connected again has a current state. An offline one tells its Core.
+                    DomainEvent::PeerStatusChanged(_)
+                    | DomainEvent::SessionRemoved { .. }
                     | DomainEvent::StateSnapshot { .. }
                     | DomainEvent::MachinesUpdated { .. } => true,
                     _ => false,
@@ -5903,6 +5929,8 @@ mod tests {
         scripted_doc_set_errs: std::collections::VecDeque<String>,
         watch_capture_file: Option<PathBuf>,
         saw_capture_before_doc_set: bool,
+        /// `None`: the answer has no list.
+        machines: Option<Value>,
     }
 
     async fn spawn_handoff_mock_core(
@@ -5919,6 +5947,7 @@ mod tests {
             scripted_doc_set_errs: std::collections::VecDeque::new(),
             watch_capture_file,
             saw_capture_before_doc_set: false,
+            machines: None,
         }));
         let mut listener = crate::platform::LocalListener::bind(sock_path).unwrap();
         let st_outer = Arc::clone(&state);
@@ -5965,6 +5994,10 @@ mod tests {
                                     "hello" => {
                                         json!({ "core_id": "core-test", "core_name": "core-test" })
                                     }
+                                    "machine.list" => match g.machines.clone() {
+                                        Some(machines) => json!({ "machines": machines }),
+                                        None => json!({ "ok": true }),
+                                    },
                                     "doc.get" => {
                                         let v = g
                                             .scripted_get_docs
@@ -7181,6 +7214,122 @@ mod tests {
         assert_eq!(err.code, "already_moved");
         assert_eq!(row("answers").status, "cancelled");
         assert!(!row("answers").target_rollback_unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn a_copy_on_a_removed_machine_does_not_block_a_new_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = build_dismiss_test_hub(tmp.path());
+        let core = spawn_handoff_mock_core(
+            &crate::platform::test_local_endpoint(tmp.path(), "dismiss-mock.sock"),
+            json!({ "spaces": [] }),
+            None,
+        )
+        .await;
+        seed_thread(&hub, "tb", None, false);
+        let row = |id: &str| hub.store.get_handoff_transfer(id).unwrap().unwrap();
+        let record =
+            |id: &str| transfer_work_dir(&hub.paths.state_dir, id).join("unconfirmed_target.json");
+        let add = |id: &str, target_core_id: Option<&str>| {
+            fs::create_dir_all(record(id).parent().unwrap()).unwrap();
+            fs::write(record(id), "{}").unwrap();
+            hub.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    target_core_id: target_core_id.map(str::to_string),
+                    target_rollback_unconfirmed: true,
+                    ..failed_handoff(id, "tb", "local")
+                })
+                .unwrap();
+        };
+        let start = || {
+            hub.handoff.start(
+                &hub,
+                StartParamsInput {
+                    tab_id: "tb".into(),
+                    target_machine: "cee".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let machine =
+            |id: &str, name: &str| json!([{ "id": id, "name": name, "state": "unreachable" }]);
+
+        add("f", Some("core-b"));
+        for (case, machines) in [
+            ("not loaded", None),
+            ("offline", Some(machine("core-b", "bee"))),
+            ("renamed", Some(machine("core-b", "bee2"))),
+            ("set up again", Some(machine("core-new", "bee"))),
+            (
+                "short-lived",
+                Some(json!([{ "id": "core-b", "name": "bee", "temporary": true }])),
+            ),
+        ] {
+            core.lock().unwrap().machines = machines;
+            for err in [
+                start().await.expect_err(case),
+                hub.handoff.retry(&hub, "f").await.expect_err(case),
+            ] {
+                assert_eq!(err.code, "target_rollback_unconfirmed", "{case}");
+                assert!(err.message.contains("Bring bee online"), "{}", err.message);
+                assert!(
+                    err.message
+                        .contains("remove bee under Machines in Settings > System")
+                );
+            }
+            assert_eq!(row("f").status, "failed", "{case}");
+            assert!(row("f").target_rollback_unconfirmed, "{case}");
+            assert!(record("f").is_file(), "{case}");
+        }
+
+        core.lock().unwrap().machines = Some(machine("core-c", "cee"));
+        hub.handoff.end_settled_failures(&hub).await;
+        assert!(record("f").is_file(), "it can still be added again");
+        let started = start().await.expect("bee was removed");
+        assert_eq!(row("f").status, "cancelled");
+        assert!(!row("f").target_rollback_unconfirmed);
+        assert!(!record("f").exists());
+
+        // Retry gets on as well. An older daemon did not store the Core.
+        let id = started["transfer"]["id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while row(id).status != "failed" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cee is not connected");
+        add("g", None);
+        hub.handoff.retry(&hub, "g").await.expect("removed");
+        assert_eq!(row("g").status, "cancelled");
+    }
+
+    /// Its Core id tells a later rename from a removal.
+    #[tokio::test]
+    async fn a_failed_handoff_learns_the_core_of_a_machine_that_stays_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        seed_thread(&hub, "tb", None, false);
+        hub.store
+            .upsert_handoff_transfer(&failed_handoff("f", "tb", "local"))
+            .unwrap();
+        hub.handoff.reconcile_startup(Arc::clone(&hub));
+        tokio::task::yield_now().await;
+        hub.set_peer_state_for_test("core-b", "bee", "unreachable")
+            .await;
+        let status = hub.peer_status("bee").await.unwrap();
+        let _ = hub.events.send(DomainEvent::PeerStatusChanged(status));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let row = hub.store.get_handoff_transfer("f").unwrap().unwrap();
+                if row.target_core_id.as_deref() == Some("core-b") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the Core of bee");
     }
 
     #[tokio::test]
