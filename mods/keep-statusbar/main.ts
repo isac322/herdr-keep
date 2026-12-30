@@ -26,6 +26,7 @@ import {
   localHostTooltip,
   middleTruncate,
   getActiveHandoffForTab,
+  movedFrom,
   buildShortcutMap,
   capturePopupTriggerPress,
   HANDOFF_TRIGGER_ID,
@@ -215,8 +216,7 @@ export default class KeepStatusbar extends View {
           nBg = bannerModel.kind === "handoff_info" ? c.accentSurface : c.doneSurface;
           nFg = bannerModel.kind === "handoff_info" ? c.accentText : c.done;
           nIcon = bannerModel.kind === "handoff_info" ? "info" : "circle-check-filled";
-          const hbObj = bmSess?.handoffBanner as { fromMachine?: string } | null | undefined;
-          const fromHost = hbObj?.fromMachine || sp.machine || getLocalHostLabel();
+          const fromHost = movedFrom(lookupSessionView(st.sessions, tab.id));
           nText =
             bannerModel.kind === "handoff_info"
               ? t("banner.handoffInfoTitle", { from: fromHost })
