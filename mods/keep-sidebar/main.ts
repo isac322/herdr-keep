@@ -597,8 +597,8 @@ export default class KeepSidebar extends View {
   /** The search of this frame, and the result the arrow keys are on while the field has focus. */
   private _query = "";
   private _cursorTab: string | null = null;
-  /** Where the view of a list ended after its last reveal; past the last row, the list keeps that room. */
-  private _revealEnd: Record<string, number> = {};
+  /** The lists this frame lays out with more rows than room. */
+  private _scrolling: Record<string, { contentH: number; viewH: number; rows: number }> = {};
   private _cardTier: CardTier = "medium";
   _shelfBatchMs!: number;
   _shelfBatchUntil!: number;
@@ -967,55 +967,57 @@ export default class KeepSidebar extends View {
     if (this._cancelScrollEdgeTimers) this._cancelScrollEdgeTimers.length = 0;
   }
 
-  computeScrollEdge(handle: ScrollHandle | null | undefined, hasOverflow: boolean): { top: boolean; bottom: boolean } {
-    if (!hasOverflow) return { top: false, bottom: false };
-    const y = Number(handle?.offset?.()?.y) || 0;
-    const vh = Number(handle?.viewport_size?.()?.height) || 0;
-    const ch = Number(handle?.content_size?.()?.height) || 0;
-    if (ch > 0 && vh > 0) {
-      return { top: y > 1, bottom: y + vh < ch - 1 };
-    }
-    return { top: false, bottom: true };
+  /**
+   * Where a list stands in this frame. A handle still has the offset of the last layout, which the
+   * host cuts to the new end when it lays out this one.
+   */
+  private listOffset(container: string): number {
+    const list = this._scrolling[container];
+    if (!list) return 0;
+    const handle = container === "top" ? this.topScroll : this.shelfScrolls?.[container];
+    return Math.min(Math.max(0, Number(handle?.offset?.()?.y) || 0), list.contentH - list.viewH);
   }
 
-  readCurrentScrollEdges(scrollFlags: Record<string, boolean>): Record<string, { top: boolean; bottom: boolean }> {
-    const out: Record<string, { top: boolean; bottom: boolean }> = {
-      top: this.computeScrollEdge(this.topScroll, Boolean(scrollFlags.top)),
-    };
-    for (const key of BOTTOM_SHELF_KEYS) {
-      out[key] = this.computeScrollEdge(this.shelfScrolls?.[key], Boolean(scrollFlags[key]));
-    }
-    return out;
+  /** `listOffset`, or the place a pending reveal takes the list to. */
+  private targetOffset(container: string): number {
+    const list = this._scrolling[container];
+    return list && this._reveal?.container === container
+      ? Math.min(this._reveal.y, list.contentH - list.viewH)
+      : this.listOffset(container);
   }
 
-  scheduleScrollEdgeSync(cx: Context): void {
+  /** Which edges of each list hide rows, from the heights of this frame and not of the last layout. */
+  private readScrollEdges(): Record<string, { top: boolean; bottom: boolean }> {
+    const zoom = hostZoom();
+    return Object.fromEntries(
+      Object.entries(this._scrolling).map(([key, { contentH, viewH, rows }]) => {
+        const y = this.targetOffset(key);
+        // At a fractional zoom the host rounds each row by up to half a pixel.
+        const slack = 1 + (Number.isInteger(zoom) ? 0 : (rows * 0.5) / zoom);
+        return [key, { top: y > 1, bottom: contentH - viewH - y > slack }];
+      })
+    );
+  }
+
+  /** Whether a list scrolled, which repaints without a render, so far that the last frame no longer fits. */
+  private scrolledPastFrame(): boolean {
+    return (
+      this.pinnedAwayAt(this.targetOffset("top")) !== this._pinnedAway ||
+      this.rowWindowMoved() ||
+      Object.entries(this.readScrollEdges()).some(
+        ([key, edge]) =>
+          edge.top !== this._scrollEdgeState[key]?.top || edge.bottom !== this._scrollEdgeState[key]?.bottom
+      )
+    );
+  }
+
+  /** The offset moves only after the wheel event. */
+  private scheduleScrollEdgeSync(cx: Context): void {
     if (checking() || this._closed || !this._scope) return;
     this.cancelScrollEdgeTimers();
     const check = () => {
       if (checking() || this._closed) return;
-      let changed = false;
-      for (const k of ["top", ...BOTTOM_SHELF_KEYS]) {
-        const handle = k === "top" ? this.topScroll : this.shelfScrolls?.[k];
-        if (!handle || typeof handle.offset !== "function") continue;
-        const y = Number(handle.offset()?.y) || 0;
-        const vh = Number(handle.viewport_size?.()?.height) || 0;
-        const ch = Number(handle.content_size?.()?.height) || 0;
-        if (!(ch > 0 && vh > 0)) continue;
-        const hasOverflow = ch > vh + 1;
-        const nextTop = hasOverflow && y > 1;
-        const nextBottom = hasOverflow && y + vh < ch - 1;
-        const prev = this._scrollEdgeState[k] || { top: false, bottom: false };
-        if (prev.top !== nextTop || prev.bottom !== nextBottom) {
-          this._scrollEdgeState[k] = { top: nextTop, bottom: nextBottom };
-          changed = true;
-        }
-      }
-      if (
-        changed ||
-        this.pinnedAwayAt(Number(this.topScroll?.offset?.()?.y) || 0) !== this._pinnedAway ||
-        this.rowWindowMoved()
-      )
-        this._scope?.notify?.();
+      if (this.scrolledPastFrame()) this._scope?.notify?.();
     };
     for (const delay of [45, 160]) {
       const cancel = this._scope.after(delay, check, cx);
@@ -1068,10 +1070,12 @@ export default class KeepSidebar extends View {
       this.scrollList(container, 1, row.y, row.h);
       return true;
     }
-    const at = Number(handle.offset()?.y) || 0;
+    const at = this.listOffset(container);
+    const end = this._scrolling[container].contentH - viewH;
     const offsetBelow = (over: number) => {
       const top = revealOffset(row, rows, waiting, at + over, viewH - over, waiting.includes(row));
-      return top === null ? null : Math.max(0, top - over);
+      // At the end of the list the last row meets the bottom edge, and the first one shown may be cut.
+      return top === null ? null : Math.min(Math.max(0, top - over), end);
     };
     const over = container === "top" && this.pinnedAwayAt(at) ? PINNED_ROW_H : 0;
     let target = offsetBelow(over);
@@ -1081,7 +1085,6 @@ export default class KeepSidebar extends View {
       if (overThen !== over) target = offsetBelow(overThen);
     }
     if (target === null) return row.y >= at + over && row.y + row.h <= at + viewH;
-    this._revealEnd[container] = target + viewH;
     // As tall as the view: scrolling it into view puts its top at the top edge from either side.
     this.scrollList(container, 1, target, Number(handle.viewport_size?.()?.height) || viewH, true);
     return true;
@@ -1092,7 +1095,7 @@ export default class KeepSidebar extends View {
     const handle = container === "top" ? this.topScroll : this.shelfScrolls?.[container];
     // Herdr 0.1.17 cannot say where a list is scrolled to.
     if (contentH <= viewH + ROW_OVERSCAN || typeof handle?.offset !== "function") return () => true;
-    const at = Math.min(Math.max(0, Number(handle.offset()?.y) || 0), contentH - viewH);
+    const at = this.listOffset(container);
     this._drawnAt[container] = at;
     const reveal = this._reveal?.container === container ? this._reveal : null;
     return (y, h) =>
@@ -4228,18 +4231,22 @@ export default class KeepSidebar extends View {
       const botBoxH = fixedHeadersH + bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0);
       const hasExpandedShelf = bottomShelves.some((sh) => !sh.folded && sh.contentH > 0);
 
-      // Scroll-edge shadow state for top list and scrollable bottom shelves.
       const topViewportH = Math.max(0, availH - botBoxH);
-      const scrollFlags: Record<string, boolean> = {
-        top: topContentH > topViewportH,
-      };
-      for (const sh of bottomShelves) {
-        scrollFlags[sh.key] = !sh.collapsed && sh.needsScroll;
+      const topRows = [...topRowEntries, ...topFlow, ...topGroups.flatMap((g) => g.entries)];
+      this._scrolling = {};
+      if (topContentH > topViewportH) {
+        this._scrolling.top = {
+          contentH: topContentH,
+          viewH: topViewportH,
+          rows: topHdrEntries.length + topRows.length,
+        };
       }
-      this._scrollEdgeState = this.readCurrentScrollEdges(scrollFlags);
+      for (const sh of bottomShelves) {
+        if (sh.collapsed || !sh.needsScroll) continue;
+        this._scrolling[sh.key] = { contentH: sh.contentH, viewH: sh.allocH, rows: sh.rows.length + sh.extras.length };
+      }
 
       // Another thread or mode brings the open thread's row into view, once it has one.
-      const topRows = [...topRowEntries, ...topFlow, ...topGroups.flatMap((g) => g.entries)];
       const activeTopRow = q || !activeTabId ? null : topRows.find((r) => r.tabId === activeTabId);
       const activeShelf = bottomShelves.find((sh) => sh.rows.some((r) => r.drawn && isActiveRow(r.item)));
       const activeShelfRow = activeShelf?.rows.find((r) => isActiveRow(r.item));
@@ -4251,6 +4258,7 @@ export default class KeepSidebar extends View {
       if (this.viewH > 0 && activeTopRow) {
         // Rows that arrive, grow or lose room must not push the open thread out of view. What the
         // user scrolled away stays away, and nothing scrolls under the pointer.
+        // The last frame's row, so the last layout's offset.
         const at = Number(this.topScroll?.offset?.()?.y) || 0;
         const last = this._openRow;
         const wasShown = last !== null && last.y >= at && last.y + last.h <= at + last.viewH;
@@ -4276,16 +4284,23 @@ export default class KeepSidebar extends View {
       }
       if (this.viewH > 0 && (activeTopRow || activeShelfRow)) this._revealSig = revealSig;
       if (!activeTopRow) this._openRow = null;
-      // Child 1 of a scrolling list while `revealRow` scrolls to it.
-      const revealMark = (container: string): Element | null =>
-        this._reveal?.container === container
-          ? div().id("sb-reveal-mark").absolute().left(0).top(this._reveal.y).w(1).h(this._reveal.h)
-          : null;
-      const topTail = topContentH > topViewportH ? Math.max(0, (this._revealEnd.top || 0) - topContentH) : 0;
+      // Child 1 of a scrolling list while `revealRow` scrolls to it. It ends with the rows: past them
+      // it would make the list longer.
+      const revealMark = (container: string): Element | null => {
+        const list = this._scrolling[container];
+        if (!list || this._reveal?.container !== container) return null;
+        const y = this.targetOffset(container);
+        return div()
+          .id("sb-reveal-mark")
+          .absolute()
+          .left(0)
+          .top(y)
+          .w(1)
+          .h(Math.min(this._reveal.h, list.contentH - y));
+      };
 
-      this._pinnedAway = this.pinnedAwayAt(
-        this._reveal?.container === "top" ? this._reveal.y : Number(this.topScroll?.offset?.()?.y) || 0
-      );
+      this._scrollEdgeState = this.readScrollEdges();
+      this._pinnedAway = this.pinnedAwayAt(this.targetOffset("top"));
       if (!this._pinnedAway) this._pinnedRowHovered = false;
       // It has the columns of the cards below it: tile, title, status.
       const pinnedRow = this._pinnedAway
@@ -4453,7 +4468,7 @@ export default class KeepSidebar extends View {
         const topAreaBottom = topAreaTop + Math.max(0, availH - botBoxH);
         const geom = new Map<string, MotionGeom>();
         const topScrolls = topCursorY > topAreaBottom - topAreaTop;
-        const topScrollY = topScrolls ? liveScroll("top") : 0;
+        const topScrollY = this.listOffset("top");
         geom.set("top", {
           origin: topAreaTop - topScrollY,
           lo: topAreaTop,
@@ -4466,7 +4481,7 @@ export default class KeepSidebar extends View {
         let shelfY = topAreaBottom + botPadTop;
         for (const sh of bottomShelves) {
           const bodyTop = shelfY + sh.hdrH;
-          const scrollY = sh.needsScroll ? liveScroll(`shelf:${sh.key}`) : 0;
+          const scrollY = this.listOffset(sh.key);
           geom.set(`shelf:${sh.key}`, {
             origin: bodyTop - scrollY,
             lo: bodyTop,
@@ -4730,7 +4745,7 @@ export default class KeepSidebar extends View {
               })),
             ]);
         const mark = revealMark("top");
-        return mark ? [list.pb(topTail), mark] : [list.pb(topTail)];
+        return mark ? [list, mark] : [list];
       };
 
       const focusActiveTerminal = () => {
@@ -4785,7 +4800,8 @@ export default class KeepSidebar extends View {
               setShared("keep.sideW", nextW);
             }
             if (
-              Math.abs(nextH - (this.viewH || 0)) >= 8 ||
+              // Every pixel counts: the lists scroll and mark hidden rows by this height.
+              nextH !== this.viewH ||
               Math.abs(nextW - (this.viewW || 0)) >= 8 ||
               this.titleLinesAt(nextW) !== this.titleLinesAt(this.viewW) ||
               this.cardTierAt(nextW) !== this._cardTier
@@ -4806,7 +4822,7 @@ export default class KeepSidebar extends View {
             const drag = this._sashDrag;
             if (!drag) {
               // Dragging a scrollbar sends no wheel events.
-              if (ev.pressed_button === "left" && this.rowWindowMoved()) c2.notify();
+              if (ev.pressed_button === "left" && this.scrolledPastFrame()) c2.notify();
               return;
             }
             if (ev.pressed_button !== "left") {
@@ -4832,7 +4848,10 @@ export default class KeepSidebar extends View {
             }
           },
           onWindowMouseUp: (_ev, c2) => {
-            if (!this._sashDrag && !this._sashDragging) return;
+            if (!this._sashDrag && !this._sashDragging) {
+              if (this.scrolledPastFrame()) c2.notify();
+              return;
+            }
             if (this._dragPreviewRatio !== null) this._userDockRatio = this._dragPreviewRatio;
             this._dragPreviewRatio = null;
             this._sashDrag = null;
@@ -5108,14 +5127,7 @@ export default class KeepSidebar extends View {
                                     // A shut shelf holds its closing snapshot or nothing: not its rows.
                                     () => Boolean(this._closed) || !isOpen
                                   )
-                                    .pb(
-                                      !isOpen
-                                        ? 0
-                                        : Math.max(
-                                            0,
-                                            (sh.needsScroll ? this._revealEnd[sh.key] || 0 : 0) - sh.contentH
-                                          ) + (sh === lastShelf ? SHELF_END_PAD : 0)
-                                    )
+                                    .pb(isOpen && sh === lastShelf ? SHELF_END_PAD : 0)
                                     .opacity(isOpen ? 1 : 0)
                                     .transition("opacity", { duration: fadeMs, easing: "ease-out" })
                                     .child(

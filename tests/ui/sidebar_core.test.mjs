@@ -492,8 +492,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(target(open("r1")), 0, "Upwards to the top, when the row stays in view there");
       view.topScroll._mockOffset = { x: 0, y: 0 };
       await drv.clock.advance(60);
-      assert.equal(target(open("r11")), 511, "The last row leaves room under the list instead of cutting the first");
-      assert.equal(view._revealEnd.top - listH, 511);
+      assert.equal(target(open("r11")), 12 * 73 - listH, "The last row ends at the bottom edge");
       await drv.clock.advance(60);
 
       view.topScroll._mockOffset = { x: 0, y: 0 };
@@ -507,6 +506,126 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       await drv.clock.advance(60);
       view.topScroll._mockOffset = { x: 0, y: 365 };
       assert.notEqual(target(open("r8")), null, "A thread that waits itself is always revealed");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("A list ends at its last row: a reveal leaves no room there, and no line asks to scroll on", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const listH = 400;
+    const { view, cx, open } = mountList(drv, 12, listH + core.UI.barH + core.UI.statusH);
+    try {
+      const contentH = (rows) => rows * 73;
+      const archive = (ids) =>
+        core.mutateState((d) => {
+          for (const id of ids) {
+            d.sessions[id] = drv.patchSessionView(d.sessions[id], { shelf: "archived", archivedAt: drv.now() });
+          }
+        });
+      const edges = (tree) => ["top", "bottom"].map((e) => nodeProps(findById(tree, `sb-top-edge-${e}`).node).opacity);
+      // The host reports the sizes of the layout before the frame that is drawn.
+      view.topScroll._mockViewportSize = { width: 312, height: listH };
+      view.topScroll._mockContentSize = { width: 312, height: contentH(12) };
+      assert.deepEqual(edges(view.render(cx)), [0, 1]);
+
+      const tree = open("r11");
+      const mark = nodeProps(findById(tree, "sb-reveal-mark").node);
+      assert.equal(mark.top, contentH(12) - listH);
+      assert.equal(mark.top + mark.h, contentH(12), "The mark does not make the list longer");
+      assert.deepEqual(edges(tree), [1, 0], "The lines are those of the place the list goes to");
+      view.topScroll._mockOffset = { x: 0, y: contentH(12) - listH };
+      await drv.clock.advance(400);
+      assert.deepEqual(edges(view.render(cx)), [1, 0]);
+
+      // Rows leave: the first frame without them is already right, on the offset and sizes of the old layout.
+      archive(["r2", "r3", "r4"]);
+      const shorter = view.render(cx);
+      assert.deepEqual(edges(shorter), [1, 0]);
+      assert.equal(findById(shorter, "sb-reveal-mark").node, null, "The end of the shorter list shows the open row");
+      archive(["r5", "r6", "r7", "r8"]);
+      assert.deepEqual(edges(view.render(cx)), [0, 0], "The rest fits");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("Dragging the scrollbar to the end takes the line there away", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, cx } = mountList(drv, 12, 400 + core.UI.barH + core.UI.statusH);
+    try {
+      const line = (tree) => nodeProps(findById(tree, "sb-top-edge-bottom").node).opacity;
+      const tree = view.render(cx);
+      assert.equal(line(tree), 1);
+      let notified = 0;
+      const release = () =>
+        nodeHandler(findById(tree, "keep-sidebar-root").node, "window_mouseup_left")(
+          {},
+          { ...cx, notify: () => notified++ }
+        );
+      release();
+      assert.equal(notified, 0, "A click elsewhere draws nothing");
+      view.topScroll._mockOffset = { x: 0, y: 476 };
+      release();
+      assert.equal(notified, 1);
+      assert.equal(line(view.render(cx)), 0);
+    } finally {
+      view.close();
+    }
+  });
+
+  test("The list follows a window height that changes by a few pixels", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const fits = 5 * 73 + core.UI.barH + core.UI.statusH;
+    const { view, cx } = mountList(drv, 5, fits - 5);
+    try {
+      const line = (tree) => nodeProps(findById(tree, "sb-top-edge-bottom").node).opacity;
+      assert.equal(line(view.render(cx)), 1);
+      nodeHandler(findById(view.render(cx), "keep-sidebar-root").node, "size_change")({ width: 312, height: fits }, cx);
+      assert.equal(line(view.render(cx)), 0, "Every row fits now");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("A shelf ends at its last row after a reveal and after rows leave", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const ids = Array.from({ length: 14 }, (_, i) => `r${i}`);
+    const { view, cx, open } = mountList(drv, 14, 500);
+    try {
+      core.mutateState((d) => {
+        d.ui.collapsedSections = { settled: false };
+        ids.forEach((id, i) => {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], { shelf: "settled", settledAt: drv.now() - i * 1000 });
+        });
+      });
+      core.setUi({ expandedOlderSettled: true, settledVisibleCount: 50 });
+      open("r0");
+      await drv.clock.advance(400);
+      const pad = (tree) => nodeProps(findById(tree, "sb-shelf-content-settled").node).pb;
+      const line = (tree) => nodeProps(findById(tree, "sb-shelf-edge-bottom-settled").node).opacity;
+      const rest = pad(view.render(cx));
+      assert.equal(line(view.render(cx)), 1);
+      const tree = open("r13");
+      assert.equal(pad(tree), rest);
+      view.shelfScrolls.settled._mockOffset = { x: 0, y: view._reveal.y };
+      await drv.clock.advance(400);
+      core.mutateState((d) => {
+        for (const id of ["r1", "r2", "r3"]) {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], { shelf: "archived", archivedAt: drv.now() });
+        }
+      });
+      const shorter = view.render(cx);
+      assert.ok(view._motionGeom.get("shelf:settled").scrolls, "The shelf still scrolls");
+      assert.deepEqual([pad(shorter), line(shorter)], [rest, 0]);
     } finally {
       view.close();
     }
