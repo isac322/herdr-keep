@@ -28,7 +28,9 @@ pub fn runs_command(term: &CoreTerminal) -> bool {
         return false;
     }
     let args = term.fg_argv.get(1..).unwrap_or_default();
-    if is_shell_program(program) || term.program_is_shell == Some(true) {
+    // The flag can be that of the shell which the program in front was started from.
+    let is_flagged_shell = term.fg_argv.is_empty() && term.program_is_shell == Some(true);
+    if is_shell_program(program) || is_flagged_shell {
         return match shell_job(program, args) {
             ShellJob::Prompt => false,
             ShellJob::Command => true,
@@ -312,6 +314,13 @@ mod tests {
             assert!(!runs(argv), "{argv:?}");
         }
         let term = |record| runs_command(&parse_terminal(&record).unwrap());
+        // The shell flag tells nothing about another program in front.
+        let shell = json!({ "key": "shell", "name": "bash", "shell": true });
+        for (argv, is_command) in [(None, false), (Some("bash"), false), (Some("make"), true)] {
+            let argv: Vec<_> = argv.into_iter().collect();
+            let record = json!({ "address": "t1", "program": shell, "foreground": { "pid": 9, "argv": argv } });
+            assert_eq!(term(record), is_command, "{argv:?}");
+        }
         // An agent that Keep does not know, but that reports a status.
         let status = json!({ "app": "mine", "state": "idle" });
         let fg = json!({ "pid": 9, "name": "mine", "argv": ["mine"] });

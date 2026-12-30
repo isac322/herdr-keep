@@ -1115,7 +1115,7 @@ const EN = {
   "settings.lcKeepPrDesc": "Applies to the inactivity rule only.",
   "settings.lcSleepTitle": "Free memory of settled threads",
   "settings.lcSleepDesc":
-    "Stops the idle terminal and leaves a sleep card you can reopen. A command keeps the thread awake while it runs and for an hour after.",
+    "Stops the idle terminal and leaves a sleep card you can reopen. A command keeps the thread awake while it runs, and for an hour after if it ran for 5 seconds or more.",
   "settings.lcGraceTitle": "Wait before freeing",
   "settings.lcGraceDesc": "Shared by settled and snoozed threads.",
   "settings.lcSnzSleepTitle": "Free memory of snoozed threads",
@@ -2381,7 +2381,7 @@ const KO = {
   "settings.lcKeepPrDesc": "활동 없음 조건에만 적용됩니다.",
   "settings.lcSleepTitle": "정리된 스레드 메모리 비우기",
   "settings.lcSleepDesc":
-    "쉬는 터미널을 끄고, 다시 열 수 있는 절전 카드로 바꿉니다. 명령이 실행되는 동안과 끝난 뒤 한 시간은 절전하지 않습니다.",
+    "쉬는 터미널을 끄고, 다시 열 수 있는 절전 카드로 바꿉니다. 명령이 실행되는 동안에는 절전하지 않고, 5초 이상 실행된 명령은 끝난 뒤에도 한 시간 동안 절전하지 않습니다.",
   "settings.lcGraceTitle": "비우기 전 대기",
   "settings.lcGraceDesc": "정리된 스레드와 미룬 스레드가 함께 씁니다.",
   "settings.lcSnzSleepTitle": "미룬 스레드도 메모리 비우기",
