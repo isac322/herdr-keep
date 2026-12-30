@@ -774,19 +774,45 @@ impl Hub {
             }));
     }
 
-    /// A peer's session in the copy held here. The outer `None`: that peer's state is not loaded.
+    #[cfg(test)]
+    pub(crate) async fn set_peer_state_for_test(&self, core_id: &str, name: &str, state: &str) {
+        let mut names = self.alias_to_core.write().await;
+        names.retain(|_, id| id != core_id);
+        names.insert(name.into(), core_id.into());
+        self.core_to_alias
+            .write()
+            .await
+            .insert(core_id.into(), name.into());
+        let mut peers = self.peers_state.write().await;
+        peers.entry(core_id.to_string()).or_default().status = Some(PeerStatusInfo {
+            core_id: core_id.into(),
+            name: name.into(),
+            state: state.into(),
+            ..Default::default()
+        });
+    }
+
+    pub(crate) async fn peer_core_id(&self, name: &str) -> Option<String> {
+        self.alias_to_core.read().await.get(name).cloned()
+    }
+
+    pub(crate) async fn peer_name(&self, core_id: &str) -> Option<String> {
+        self.core_to_alias.read().await.get(core_id).cloned()
+    }
+
+    /// A connected peer's session. The outer `None`: the copy held here is not known to be current.
     pub(crate) async fn peer_session(
         &self,
         machine: &str,
         tab_id: &str,
     ) -> Option<Option<SessionView>> {
-        let core_id = self.alias_to_core.read().await.get(machine).cloned();
+        let core_id = self.peer_core_id(machine).await?;
         let peers = self.peers_state.read().await;
-        let snapshot = peers
-            .get(core_id.as_deref().unwrap_or(machine))?
-            .snapshot
-            .as_ref()?;
-        Some(snapshot.sessions.get(tab_id).cloned())
+        let peer = peers.get(&core_id)?;
+        if peer.status.as_ref()?.state != "connected" {
+            return None;
+        }
+        Some(peer.snapshot.as_ref()?.sessions.get(tab_id).cloned())
     }
 
     pub async fn peer_transport_info(

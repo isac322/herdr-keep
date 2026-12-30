@@ -390,7 +390,12 @@ pub struct HandoffTransferView {
     pub src_tab_id: String,
     pub src_space_id: String,
     pub src_machine: String,
+    /// The Core of a peer source. Its name can change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_core_id: Option<String>,
     pub target_machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_core_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_tab_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

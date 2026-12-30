@@ -5612,22 +5612,22 @@ impl Store {
         )
     }
 
-    /// The handoffs of the same source thread that were started after `tr`.
+    /// The handoffs of source threads with the same tab id, on any machine, that were started after `tr`.
     pub fn later_handoff_transfers(
         &self,
         tr: &HandoffTransferView,
     ) -> Result<Vec<HandoffTransferView>, StoreError> {
         self.query_handoff_transfers(
             "SELECT transfer_json FROM handoff_transfers
-             WHERE src_tab_id = ?1 AND src_machine = ?2
-               AND rowid > (SELECT rowid FROM handoff_transfers WHERE id = ?3)
+             WHERE src_tab_id = ?1
+               AND rowid > (SELECT rowid FROM handoff_transfers WHERE id = ?2)
              ORDER BY rowid DESC",
-            params![tr.src_tab_id, tr.src_machine, tr.id],
+            params![tr.src_tab_id, tr.id],
         )
     }
 
-    /// Stores the end of a failed handoff. False when it is not failed any more.
-    pub fn end_failed_handoff_transfer(
+    /// Replaces a failed handoff. False when it is not failed any more.
+    pub fn update_failed_handoff_transfer(
         &self,
         tr: &HandoffTransferView,
     ) -> Result<bool, StoreError> {
