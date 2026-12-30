@@ -792,6 +792,38 @@ impl Hub {
         });
     }
 
+    /// A connected peer whose requests `peer` answers.
+    #[cfg(test)]
+    pub(crate) async fn connect_peer_for_test(&self, core_id: &str, name: &str, peer: Arc<Hub>) {
+        let (req_tx, mut rx) = mpsc::channel::<PeerRpcRequest>(16);
+        let id = core_id.to_string();
+        tokio::spawn(async move {
+            let codec = codec_for(3).unwrap();
+            while let Some(req) = rx.recv().await {
+                let out = peer
+                    .execute_local_json(codec.as_ref(), id.clone(), req.req)
+                    .await;
+                let _ = req.reply.send(out);
+            }
+        });
+        self.peer_conns.lock().await.insert(
+            core_id.into(),
+            PeerConnection {
+                core_id: core_id.into(),
+                local_alias: name.into(),
+                target: name.into(),
+                via: false,
+                session: None,
+                generation: 1,
+                req_tx,
+                stop_tx: watch::channel(false).0,
+                retry_notify: Arc::new(Notify::new()),
+            },
+        );
+        self.set_peer_state_for_test(core_id, name, "connected")
+            .await;
+    }
+
     pub(crate) async fn peer_core_id(&self, name: &str) -> Option<String> {
         self.alias_to_core.read().await.get(name).cloned()
     }
