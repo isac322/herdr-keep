@@ -631,6 +631,49 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
+  test("Herdr 0.1.17, which has no scroll offset, is asked for the open row itself", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, findById } = drv;
+    const { view, open } = mountList(drv, 12, 400 + core.UI.barH + core.UI.statusH);
+    try {
+      view.topScroll.offset = undefined;
+      const mark = nodeProps(findById(open("r11"), "sb-reveal-mark").node);
+      assert.deepEqual([mark.top, mark.h], [11 * 73, 73]);
+    } finally {
+      view.close();
+    }
+  });
+
+  test("Threads behind Show more do not hide the line of a zoomed shelf", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core, host, findById } = drv;
+    const { view, cx, open } = mountList(drv, 200, 500);
+    try {
+      core.mutateState((d) => {
+        d.ui.collapsedSections = { settled: false };
+        for (let i = 0; i < 200; i++) {
+          d.sessions[`r${i}`] = drv.patchSessionView(d.sessions[`r${i}`], {
+            shelf: "settled",
+            settledAt: drv.now() - i * 1000,
+          });
+        }
+      });
+      host.settings.zoom = 1.25;
+      open("r0");
+      const { contentH, viewH } = view._scrolling.settled;
+      const lineAt = (y) => {
+        view.shelfScrolls.settled._mockOffset = { x: 0, y };
+        return nodeProps(findById(view.render(cx), "sb-shelf-edge-bottom-settled").node).opacity;
+      };
+      assert.equal(lineAt(contentH - viewH - 40), 1);
+      assert.equal(lineAt(contentH - viewH), 0);
+    } finally {
+      view.close();
+    }
+  });
+
   test("The open thread stays in view when the layout changes, but not when the user scrolled it away", async () => {
     const drv = createUiDriver({ virtualClock: true });
     activeDrv = drv;

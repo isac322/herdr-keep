@@ -4243,7 +4243,8 @@ export default class KeepSidebar extends View {
       }
       for (const sh of bottomShelves) {
         if (sh.collapsed || !sh.needsScroll) continue;
-        this._scrolling[sh.key] = { contentH: sh.contentH, viewH: sh.allocH, rows: sh.rows.length + sh.extras.length };
+        const rows = sh.rows.filter((r) => r.drawn).length + sh.extras.length;
+        this._scrolling[sh.key] = { contentH: sh.contentH, viewH: sh.allocH, rows };
       }
 
       // Another thread or mode brings the open thread's row into view, once it has one.
@@ -4289,7 +4290,7 @@ export default class KeepSidebar extends View {
       const revealMark = (container: string): Element | null => {
         const list = this._scrolling[container];
         if (!list || this._reveal?.container !== container) return null;
-        const y = this.targetOffset(container);
+        const y = Math.min(this._reveal.y, list.contentH);
         return div()
           .id("sb-reveal-mark")
           .absolute()
