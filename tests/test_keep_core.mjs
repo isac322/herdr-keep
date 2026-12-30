@@ -13697,6 +13697,40 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await event(tr("live2", "tb-l", "completed", 50), true);
     assert.equal(shown("mbp/tb-l"), null);
     assert.deepEqual(notices(), [], "the app of the peer tells how its handoffs end");
+
+    // 5. The peer hands off a thread of a third machine, and every machine has a thread with that id.
+    const peers = [
+      { name: "mbp", core_id: "core-p", state: "connected" },
+      { name: "nas", core_id: "core-n", state: "connected" },
+    ];
+    host.shared.set("keep.daemonPeers", peers);
+    const everywhere = (id) => [id, `mbp/${id}`, `nas/${id}`].map(shown);
+    const pulled = async (id, srcMachine, srcCoreId) => {
+      host.spaces = [{ id: "sp", machine: null, tabs: [{ id }] }];
+      await event(tr(`pull-${id}-${srcCoreId}`, id, "running", 60, { srcMachine, srcCoreId }), true);
+      const seen = everywhere(id);
+      await event(tr(`pull-${id}-${srcCoreId}`, id, "cancelled", 70, { srcMachine, srcCoreId }), true);
+      return seen;
+    };
+    const t3 = "adopt:tb:t3";
+    assert.deepEqual(await pulled(t3, "its-name-there", "core-n"), [null, null, "running"]);
+    assert.deepEqual(await pulled(t3, "its-name-there", "local-1"), ["running", null, null]);
+    assert.deepEqual(await pulled(t3, "its-name-there", "core-unknown"), [null, null, null]);
+    assert.deepEqual(await pulled(t3, "nas"), [null, null, null], "an older daemon does not tell whose it is");
+    assert.equal((await pulled("tb-random", "nas"))[2], "running", "other ids are unique");
+
+    // 6. The daemon that runs it cannot be asked.
+    await event(tr("far", "tb-far", "running", 80), true);
+    const answer = host.rpcHandler;
+    host.rpcHandler = async (method, params) => {
+      if (method !== "session.handoff.cancel") return answer(method, params);
+      throw Object.assign(new Error("Remote peer 'mbp' is unreachable"), { code: "target_offline" });
+    };
+    const told = host.notifications.length;
+    await assert.rejects(core.handoffCancel("far"));
+    assert.match(host.notifications.at(-1).body, /unreachable/);
+    assert.equal(host.notifications.length, told + 1);
+    assert.equal(shown("mbp/tb-far"), "running", "it goes on");
   } finally {
     core.stopDaemonSync({ disconnect: true });
     core.mutateState((d) => {

@@ -747,31 +747,30 @@ impl HandoffManager {
 
         // Prevent concurrent active handoffs for the same source tab
         let bare_tab = normalize_tab_id(&tab_id);
-        let existing_active = hub
+        let src_key = machine_key(hub, None, &src_machine).await;
+        for running in hub
             .store
             .list_active_handoff_transfers()
             .unwrap_or_default()
-            .into_iter()
-            .find(|t| {
-                normalize_tab_id(&t.src_tab_id) == bare_tab
-                    && matches!(
-                        t.status.as_str(),
-                        "queued_busy" | "running" | "staged" | "activated"
-                    )
-            });
-        if let Some(ex) = existing_active {
-            return Err(RpcErr::new(
-                "handoff_in_progress",
-                format!(
-                    "Handoff {} is already in progress for tab {}",
-                    ex.id, tab_id
-                ),
-            ));
+        {
+            if matches!(
+                running.status.as_str(),
+                "queued_busy" | "running" | "staged" | "activated"
+            ) && normalize_tab_id(&running.src_tab_id) == bare_tab
+                && source_key(hub, &running).await == src_key
+            {
+                return Err(RpcErr::new(
+                    "handoff_in_progress",
+                    format!(
+                        "Handoff {} is already in progress for tab {}",
+                        running.id, tab_id
+                    ),
+                ));
+            }
         }
 
         // An earlier handoff can have left a copy of the thread on its target.
         self.end_settled_failures(hub).await;
-        let src_key = machine_key(hub, None, &src_machine).await;
         for mut failed in hub
             .store
             .list_failed_handoff_transfers()
@@ -7708,6 +7707,139 @@ mod tests {
             "already_activated"
         );
         assert_eq!(hub.store.list_handoff_transfers().unwrap().len(), 1);
+    }
+
+    /// Every Core counts the ids of adopted terminals from the start.
+    #[tokio::test]
+    async fn a_running_handoff_blocks_only_its_own_thread() {
+        const TAB: &str = "adopt:tb:t3";
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        seed_thread(&hub, TAB, None, false);
+        hub.set_peer_state_for_test("core-b", "bee", "connected")
+            .await;
+        hub.set_peer_state_for_test("core-d", "dee", "connected")
+            .await;
+        let start = |src: Option<&str>| {
+            hub.handoff.start(
+                &hub,
+                StartParamsInput {
+                    tab_id: TAB.into(),
+                    src_machine: src.map(str::to_string),
+                    target_machine: "cee".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let run = |src: &str, core_id: Option<&str>| {
+            hub.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    status: "running".into(),
+                    src_core_id: core_id.map(str::to_string),
+                    ..failed_handoff("run", TAB, src)
+                })
+                .unwrap();
+        };
+        run("bee", Some("core-b"));
+        let err = start(Some("dee")).await.expect_err("no connection");
+        assert_ne!(err.code, "handoff_in_progress", "{}", err.message);
+        hub.set_peer_state_for_test("core-b", "bee2", "connected")
+            .await;
+        for name in ["bee2", "core-b"] {
+            let err = start(Some(name)).await.expect_err("runs already");
+            assert_eq!(err.code, "handoff_in_progress", "{name}: {}", err.message);
+        }
+        start(None).await.expect("a thread of this machine");
+
+        run("local", None);
+        let err = start(None).await.expect_err("runs already");
+        assert_eq!(err.code, "handoff_in_progress", "{}", err.message);
+    }
+
+    /// The app sends Cancel and Retry of a peer's handoff to its own daemon, with the peer as target.
+    #[tokio::test]
+    async fn the_controls_of_a_handoff_reach_the_daemon_that_runs_it() {
+        let (dir, peer_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let hub = make_handoff_test_hub(&dir);
+        let peer = make_handoff_test_hub(&peer_dir);
+        hub.connect_peer_for_test("core-b", "bee", Arc::clone(&peer))
+            .await;
+        seed_thread(&peer, "tb", None, false);
+        // Only the peer knows the machine that it hands the thread to.
+        peer.set_peer_state_for_test("core-c", "cee", "unreachable")
+            .await;
+        for of in [&hub, &peer] {
+            of.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    status: "queued_busy".into(),
+                    target_machine: "cee".into(),
+                    ..failed_handoff("same", "tb", "local")
+                })
+                .unwrap();
+        }
+        let ask = |method: &'static str, id: &str, target: Value| {
+            let mut params = json!({ "transfer_id": id });
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(target.as_object().unwrap().clone());
+            let hub = Arc::clone(&hub);
+            async move {
+                let codec = crate::protocol::codec_for(3).unwrap();
+                let req = codec.decode_request(method, params).unwrap();
+                let ctx = crate::hub::ConnContext {
+                    conn_id: 1,
+                    client_kind: "herdr-app".into(),
+                    is_peer: false,
+                    is_local_socket: false,
+                };
+                match hub
+                    .handle_local_request_with_ctx(codec.as_ref(), req, &ctx)
+                    .await?
+                {
+                    crate::protocol::RpcResult::Json(value) => Ok::<Value, RpcErr>(value),
+                    _ => panic!("{method}: not JSON"),
+                }
+            }
+        };
+        let bee = || json!({ "machine": "bee" });
+        let status =
+            |of: &Arc<Hub>, id: &str| of.store.get_handoff_transfer(id).unwrap().unwrap().status;
+
+        // Nothing happens here when the peer cannot be asked.
+        hub.set_peer_state_for_test("core-b", "bee", "unreachable")
+            .await;
+        for target in [bee(), json!({ "machine": "nobody" })] {
+            for method in ["session.handoff.cancel", "session.handoff.retry"] {
+                let err = ask(method, "same", target.clone()).await.expect_err(method);
+                assert_ne!(err.code, "not_found", "{method}: {}", err.message);
+            }
+        }
+        assert_eq!(status(&hub, "same"), "queued_busy");
+        assert_eq!(status(&peer, "same"), "queued_busy");
+        hub.set_peer_state_for_test("core-b", "bee", "connected")
+            .await;
+
+        ask("session.handoff.cancel", "same", bee()).await.unwrap();
+        assert_eq!(status(&peer, "same"), "cancelled");
+        assert_eq!(status(&hub, "same"), "queued_busy", "another handoff");
+        let told = ask("session.handoff.status", "same", bee()).await.unwrap();
+        assert_eq!(told["transfer"]["status"], "cancelled");
+
+        let retried = ask("session.handoff.retry", "same", bee()).await.unwrap();
+        let id = retried["transfer"]["id"].as_str().unwrap();
+        let row = peer.store.get_handoff_transfer(id).unwrap().unwrap();
+        assert_eq!(row.target_core_id.as_deref(), Some("core-c"));
+        assert!(hub.store.get_handoff_transfer(id).unwrap().is_none());
+
+        // Without a target, as older apps ask, or with this Core as target, it is a handoff of this daemon.
+        let told = ask("session.handoff.status", "same", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(told["transfer"]["status"], "queued_busy");
+        let here = json!({ "target_core": hub.local_core_id().await });
+        ask("session.handoff.cancel", "same", here).await.unwrap();
+        assert_eq!(status(&hub, "same"), "cancelled");
     }
 
     /// Whoever sees a transfer can cancel it, and it has a worker, also when its request is dropped.
