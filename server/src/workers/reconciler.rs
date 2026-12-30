@@ -34,6 +34,7 @@ use crate::store::{
 use crate::tab_locks::TabLockGuard;
 #[cfg(test)]
 use crate::tab_locks::TabLockRegistry;
+use crate::workers::commands::{any_runs_command_now, runs_command};
 use crate::workers::fs_api::detect_project_favicon;
 use crate::workers::git_cmd::{GitError, run_git_async};
 use crate::workers::git_pr::GitPrWorker;
@@ -210,6 +211,15 @@ pub fn normalize_pane_status(pane: Option<&CorePane>, term: Option<&CoreTerminal
         "completed" | "done" => "completed".into(),
         _ => "idle".into(),
     }
+}
+
+/// See [`runs_command`].
+pub(crate) fn pane_runs_command(
+    pane: &CorePane,
+    terminals: &BTreeMap<String, CoreTerminal>,
+) -> bool {
+    let t = pane.terminal.as_ref().and_then(|a| terminals.get(a));
+    t.is_some_and(runs_command)
 }
 
 pub(crate) fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> bool {
@@ -2598,7 +2608,7 @@ pub async fn reconcile_local_with_coordinator(
                         .await
                     {
                         LostTab::Sleep => {
-                            match unload_tab(&_tab_guard, coordinator, core_client, &tab.id, false, true)
+                            match unload_tab(&_tab_guard, coordinator, core_client, &tab.id, Unload::LostAgent)
                                 .await
                             {
                                 Ok(Some(applied)) => {
@@ -5399,28 +5409,47 @@ pub async fn unload_local_session_locked(
     tab_id: &str,
     force_allow_active: bool,
 ) -> Result<Option<AppliedSession>, String> {
-    unload_tab(
-        guard,
-        coordinator,
-        core_client,
-        tab_id,
-        force_allow_active,
-        false,
-    )
-    .await
+    let why = if force_allow_active {
+        Unload::Forced
+    } else {
+        Unload::Asked
+    };
+    unload_tab(guard, coordinator, core_client, tab_id, why).await
 }
 
-/// The tab lock does not hold back the user, who can type or split a pane at any time. So without
-/// `force_allow_active` only the terminals that were judged are killed, and with `only_untouched`
-/// their shells are checked again once the tab shows the Resume card instead of them.
+/// Puts a thread to sleep that the user did not ask to: also a command in one of its panes keeps it awake.
+pub async fn unload_idle_session_locked(
+    guard: &TabLockGuard,
+    coordinator: &SessionCoordinator,
+    core_client: &CoreClient,
+    tab_id: &str,
+) -> Result<Option<AppliedSession>, String> {
+    unload_tab(guard, coordinator, core_client, tab_id, Unload::Idle).await
+}
+
+/// Why a tab goes to sleep, which decides what may still run in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unload {
+    Forced,
+    /// The user asked for it: only a busy agent refuses.
+    Asked,
+    /// Nobody asked: a running command refuses too.
+    Idle,
+    /// Core lost its agent: every shell must be untouched.
+    LostAgent,
+}
+
+/// The tab lock does not hold back the user, who can type or split a pane at any time. So unless it is
+/// `Forced` only the terminals that were judged are killed, and if the user did not ask for it they are
+/// checked again once the tab shows the Resume card instead of them.
 async fn unload_tab(
     guard: &TabLockGuard,
     coordinator: &SessionCoordinator,
     core_client: &CoreClient,
     tab_id: &str,
-    force_allow_active: bool,
-    only_untouched: bool,
+    why: Unload,
 ) -> Result<Option<AppliedSession>, String> {
+    let force_allow_active = why == Unload::Forced;
     debug_assert_eq!(guard.tab_id(), tab_id);
     let store = coordinator.store();
     let span = tracing::info_span!("worker.reconciler.unload_session", tab_id = %tab_id);
@@ -5452,6 +5481,16 @@ async fn unload_tab(
             return Ok(None);
         }
         if !force_allow_active && term_panes.iter().any(|p| is_pane_busy(p, &snap.terminals)) {
+            return Ok(None);
+        }
+        let addrs: Vec<String> = term_panes
+            .iter()
+            .filter_map(|p| p.terminal.clone())
+            .collect();
+        if why == Unload::Idle
+            && (coordinator.commands().keeps_output(tab_id, now_ms())
+                || any_runs_command_now(core_client, &addrs).await)
+        {
             return Ok(None);
         }
 
@@ -6166,9 +6205,9 @@ async fn unload_tab(
         let init_space_id = space_obj.map(|s| s.id.clone()).unwrap_or_default();
         let tctx = coordinator.transition_ctx(now);
 
-        let mut in_use = false;
-        if only_untouched {
-            for addr in term_panes.iter().filter_map(|p| p.terminal.as_ref()) {
+        let mut in_use = why == Unload::Idle && any_runs_command_now(core_client, &addrs).await;
+        if why == Unload::LostAgent {
+            for addr in &addrs {
                 let finished = snap
                     .terminals
                     .get(addr)

@@ -17,6 +17,7 @@ use crate::domain::terminal_tree::{
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, SessionView};
 use crate::store::{CachedTables, MutationPolicy, Store, WorktreeQuarantineRow, now_ms};
 use crate::tab_locks::TabLockRegistry;
+use crate::workers::commands::any_runs_command_now;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::git_pr::PUSH_REFLOG_MAX_AGE_MS;
@@ -27,8 +28,8 @@ use crate::workers::pending_prs::{
 use crate::workers::reconciler::{
     CompoundResumeSpec, ORPHAN_CLEANUP_BATCH_LIMIT, OrphanFlushOutcome, ReconcileState,
     delete_local_session_locked, flush_deferred_orphan_cleanups_batch, is_pane_busy,
-    reconcile_local_with_coordinator, resume_local_session_locked,
-    session_views_equal_ignoring_epoch, unload_local_session_locked,
+    pane_runs_command, reconcile_local_with_coordinator, resume_local_session_locked,
+    session_views_equal_ignoring_epoch, unload_idle_session_locked, unload_local_session_locked,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -662,12 +663,12 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
     remove_worktree_dir(&main_repo, &top_path).await
 }
 
-/// Whether the tab's own terminal is busy or has live children, wherever those run.
+/// Whether the tab's own terminal is busy, runs a command or has live children, wherever those run.
 fn is_tab_active(snap: &CoreSnapshot, tab_id: &str) -> bool {
-    snap.panes
-        .iter()
-        .any(|p| p.tab == tab_id && is_pane_busy(p, &snap.terminals))
-        || has_live_descendants_in_snapshot(snap, tab_id)
+    snap.panes.iter().any(|p| {
+        p.tab == tab_id
+            && (is_pane_busy(p, &snap.terminals) || pane_runs_command(p, &snap.terminals))
+    }) || has_live_descendants_in_snapshot(snap, tab_id)
 }
 
 async fn verify_worktree_unused_now(
@@ -1230,7 +1231,9 @@ pub async fn run_storage_cleanup(
                 continue;
             };
             let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
-            let has_busy_pane = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
+            let has_busy_pane = tab_panes
+                .iter()
+                .any(|p| is_pane_busy(p, &snap.terminals) || pane_runs_command(p, &snap.terminals));
             if has_busy_pane || meta.is_pinned() || descendant_tabs.live.contains(&tab.id) {
                 kept += 1;
                 continue;
@@ -1368,6 +1371,8 @@ pub async fn run_storage_cleanup(
             if !(cur_meta.is_settled() || cur_meta.is_archived())
                 || settled_again
                 || is_tab_active(&live, &due.id)
+                || coordinator.commands().keeps_output(&due.id, now_ms())
+                || any_runs_command_now(core_client, &due.terminals).await
             {
                 kept += 1;
                 continue;
@@ -1646,6 +1651,14 @@ async fn evaluate_deadlines_inner(
 
         let settle_checks = coordinator.settle_checks();
         let mut checked_tabs = BTreeSet::new();
+        let commands = coordinator.commands();
+        let command_tabs: HashSet<&str> = snap
+            .panes
+            .iter()
+            .filter(|p| pane_runs_command(p, &snap.terminals))
+            .map(|p| p.tab.as_str())
+            .collect();
+        let mut awake_tabs = HashSet::new();
         let mut next_deadline: Option<i64> = None;
         let mut push_dl = |ts: i64| {
             if next_deadline.map(|cur| ts < cur).unwrap_or(true) {
@@ -1661,7 +1674,12 @@ async fn evaluate_deadlines_inner(
                 let Some(m) = tables.sessions.get(&tab.id).cloned() else {
                     continue;
                 };
-                let rt = runtimes.get(&tab.id).cloned().unwrap_or_default();
+                let mut rt = runtimes.get(&tab.id).cloned().unwrap_or_default();
+                if rt.has_term_pane {
+                    awake_tabs.insert(tab.id.as_str());
+                    let running = command_tabs.contains(tab.id.as_str());
+                    rt.commands = commands.observe(&tab.id, running, now);
+                }
                 let is_busy = rt.has_busy_pane || rt.children.has_active;
                 let pending = pending_prs.get(&tab.id);
                 let pr_settle_reason = if policy.auto_settle_on_merge && !is_busy {
@@ -1697,7 +1715,8 @@ async fn evaluate_deadlines_inner(
                 // Re-read runtime and recompute idle-days eligibility under the tab lock:
                 // the pre-lock snapshot can predate an intervening wake/unsettle/activity update,
                 // a push the reconciler recorded, or a PR the poller saw reopen.
-                let cur_rt = forest.read().await.live_runtime_for_tab(&tab.id);
+                let mut cur_rt = forest.read().await.live_runtime_for_tab(&tab.id);
+                cur_rt.commands = rt.commands;
                 let cur_is_busy = cur_rt.has_busy_pane || cur_rt.children.has_active;
                 let has_child_failure = cur_rt.has_pending_child_failure;
                 let locked_days_due = if !cur_is_busy && !has_child_failure {
@@ -1859,12 +1878,11 @@ async fn evaluate_deadlines_inner(
                 // 4. Headless idle unload
                 match cur_m.unload_eligibility(&cur_rt, &policy, now) {
                     UnloadEligibility::Due => {
-                        if let Ok(Some(applied)) = unload_local_session_locked(
+                        if let Ok(Some(applied)) = unload_idle_session_locked(
                             &tab_guard,
                             coordinator,
                             core_client,
                             &tab.id,
-                            false,
                         )
                         .await
                         {
@@ -1882,6 +1900,7 @@ async fn evaluate_deadlines_inner(
             }
         }
         settle_checks.retain(&checked_tabs);
+        commands.retain(&awake_tabs);
 
         if woken_count > 0 || unloaded_count > 0 || store.write_epoch() != start_write_epoch {
             let next_live_views = coordinator
@@ -3156,6 +3175,169 @@ mod tests {
                 "live",
                 "{kind}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_waits_for_a_running_command() {
+        for action in ["delete_thread", "archive_thread", "worktree_only"] {
+            // Also one that Keep has not heard of yet. Without a worktree nothing else asks Core again.
+            for known in [true, false] {
+                let case = format!("{action}, known: {known}");
+                let fx = shared_worktree_fixture(
+                    [Some(3), Some(3)],
+                    json!({
+                        "worktreeCleanup": after_one_day("never"),
+                        "settledThreadCleanupAction": action
+                    }),
+                )
+                .await;
+                let set_foreground = |argv: Value| {
+                    let mut st = fx.mock.state.lock().unwrap();
+                    let name = argv[0].clone();
+                    st.terminals.insert(
+                        "t-cmd".into(),
+                        json!({
+                            "address": "t-cmd", "state": "live", "status": null, "pid": 7,
+                            "cwd": fx.worktree.to_string_lossy(),
+                            "foreground": { "pid": 9, "name": name, "argv": argv }
+                        }),
+                    );
+                };
+                fx.mock.state.lock().unwrap().doc["spaces"][0]["tabs"][0]["root"]["content"] =
+                    json!({ "terminal": "t-cmd" });
+                set_foreground(if known {
+                    json!(["make"])
+                } else {
+                    json!(["bash"])
+                });
+                fx.core_client.refresh_all().await.unwrap();
+                set_foreground(json!(["make"]));
+                if !known {
+                    fs::remove_dir_all(&fx.worktree).unwrap();
+                }
+
+                fx.cleanup().await;
+                assert!(fx.has("tb-a"), "{case}");
+                let (meta, _) = fx.store.get_session("tb-a").unwrap().unwrap();
+                assert!(!meta.is_archived(), "{case}");
+                assert_eq!(fx.worktree.exists(), known, "{case}");
+                let state = fx.mock.state.lock().unwrap().terminals["t-cmd"]["state"].clone();
+                assert_eq!(state, "live", "{case}");
+
+                // Its output stays for a while after it ended.
+                let commands = fx.coordinator.commands();
+                let hour = 3_600_000;
+                set_foreground(json!(["bash"]));
+                fx.core_client.refresh_all().await.unwrap();
+                commands.observe("tb-a", true, now_ms() - 10_000);
+                commands.observe("tb-a", false, now_ms());
+                fx.cleanup().await;
+                assert!(fx.has("tb-a"), "{case}");
+                commands.retain(&HashSet::new());
+                commands.observe("tb-a", true, now_ms() - hour - 10_000);
+                commands.observe("tb-a", false, now_ms() - hour);
+                fx.cleanup().await;
+                assert!(!fx.worktree.exists(), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_thread_with_a_command_settles_and_sleeps_after_it_ended() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = json!({ "unloadGraceSeconds": 1, "sidebarAutoSettleAfterDays": 1 });
+        store
+            .update_settings_patch(settings.as_object().unwrap())
+            .unwrap();
+        let shell = |argv: Value| {
+            json!({
+                "address": "t-1", "state": "live", "status": null, "pid": 7, "cwd": "/tmp",
+                "foreground": { "pid": 9, "name": argv[0], "argv": argv }
+            })
+        };
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp", "tabs": [{
+                "id": "tb-1", "name": "demo",
+                "root": { "id": "p-1", "type": "block", "content": { "terminal": "t-1" } }
+            }] }] }),
+            vec![shell(json!(["make"]))],
+        );
+        let coordinator = make_coord(Arc::clone(&store), None);
+        let old = now_ms() - 2 * 86_400_000;
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(seed_row("tb-1", old)))
+            .unwrap();
+        let evaluate = async || {
+            core_client.refresh_all().await.unwrap();
+            evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
+            store.get_session("tb-1").unwrap().unwrap().0
+        };
+        for _ in 0..2 {
+            let sess = evaluate().await;
+            assert!(sess.is_settled() && !sess.is_dormant());
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+        }
+        mock.state
+            .lock()
+            .unwrap()
+            .terminals
+            .insert("t-1".into(), shell(json!(["bash"])));
+        assert!(
+            !evaluate().await.is_dormant(),
+            "the grace period starts now"
+        );
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        assert!(evaluate().await.is_dormant());
+    }
+
+    #[test]
+    fn unload_waits_for_the_output_of_a_command() {
+        use crate::domain::session::{CommandHold, LiveRuntime};
+        let mut row = seed_row("tb-1", 1_000);
+        row.shelf_state = "settled".into();
+        row.settled_at = Some(1_000);
+        let sess = SessionAggregate::from_persisted_row(row);
+        let policy = SessionAutomationPolicy {
+            working_hysteresis_ms: 0,
+            auto_settle_on_merge: false,
+            auto_settle_days: None,
+            keep_open_prs: false,
+            unload_settled: true,
+            unload_snoozed: false,
+            unload_grace_ms: 10_000,
+            auto_resume_on_unsettle: false,
+        };
+        for (commands, due) in [
+            (CommandHold::default(), Some(11_000)),
+            (CommandHold::Running, None),
+            (
+                CommandHold::Ended {
+                    at: 50_000,
+                    output_until: 0,
+                },
+                Some(60_000),
+            ),
+            (
+                CommandHold::Ended {
+                    at: 50_000,
+                    output_until: 90_000,
+                },
+                Some(90_000),
+            ),
+        ] {
+            let rt = LiveRuntime {
+                has_term_pane: true,
+                commands,
+                ..Default::default()
+            };
+            let expected = due.map_or(
+                UnloadEligibility::Ineligible,
+                UnloadEligibility::DeferredUntil,
+            );
+            assert_eq!(sess.unload_eligibility(&rt, &policy, 1_000), expected);
         }
     }
 

@@ -47,7 +47,7 @@ use crate::workers::reconciler::{
     delete_local_session_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
     is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
     resume_local_session_locked, session_describes_terminal, session_views_equal_ignoring_epoch,
-    unload_local_session_locked,
+    unload_idle_session_locked, unload_local_session_locked,
 };
 use crate::workers::scheduler::{
     remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
@@ -2242,12 +2242,11 @@ impl Hub {
                     .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 if should_unload
-                    && let Ok(Some(unload_applied)) = unload_local_session_locked(
+                    && let Ok(Some(unload_applied)) = unload_idle_session_locked(
                         &_tab_guard,
                         &self.coordinator,
                         &self.core_client,
                         &tab_id,
-                        false,
                     )
                     .await
                 {
@@ -10252,6 +10251,58 @@ mod tests {
         };
         act_before_the_commit(&mock, sleep, |m| split_with_new_terminal(m, "tb-settled")).await;
         assert_eq!(killed(&mock), Vec::<String>::new());
+        let root = doc_tab(&mock, "tb-settled")["root"].to_string();
+        assert!(root.contains("t-tb-settled") && root.contains("t-new"));
+    }
+
+    fn run_in_split(mock: &Mock, tab: &str) {
+        split_with_new_terminal(mock, tab);
+        let mut st = mock.state.lock().unwrap();
+        let term = st.terminals.get_mut("t-new").unwrap();
+        term["program"] = Value::Null;
+        term["foreground"] = json!({ "name": "make", "argv": ["make"], "pid": 951 });
+    }
+
+    #[tokio::test]
+    async fn only_sleep_that_the_user_asked_for_ends_a_command() {
+        for asked in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+            run_in_split(&mock, "tb-settled");
+            tick(&hub, &mut Default::default()).await;
+            let guard = hub.tab_locks.lock("tb-settled").await;
+            let (coordinator, core) = (&hub.coordinator, &hub.core_client);
+            let slept = if asked {
+                unload_local_session_locked(&guard, coordinator, core, "tb-settled", false).await
+            } else {
+                unload_idle_session_locked(&guard, coordinator, core, "tb-settled").await
+            };
+            assert_eq!(slept.unwrap().is_some(), asked);
+            assert_eq!(killed(&mock).contains(&"t-new".to_string()), asked);
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_sleep_spares_a_command_that_starts_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+        split_with_new_terminal(&mock, "tb-settled");
+        tick(&hub, &mut Default::default()).await;
+        let guard = hub.tab_locks.lock("tb-settled").await;
+        let sleep = async {
+            let (coordinator, core) = (&hub.coordinator, &hub.core_client);
+            let slept = unload_idle_session_locked(&guard, coordinator, core, "tb-settled").await;
+            assert!(slept.unwrap().is_none());
+        };
+        act_before_the_commit(&mock, sleep, |mock| {
+            let mut st = mock.state.lock().unwrap();
+            let term = st.terminals.get_mut("t-new").unwrap();
+            term["program"] = Value::Null;
+            term["foreground"] = json!({ "name": "make", "argv": ["make"], "pid": 951 });
+        })
+        .await;
+        assert_eq!(killed(&mock), Vec::<String>::new());
+        assert!(!session(&hub, "tb-settled").is_dormant());
         let root = doc_tab(&mock, "tb-settled")["root"].to_string();
         assert!(root.contains("t-tb-settled") && root.contains("t-new"));
     }

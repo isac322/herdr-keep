@@ -2470,16 +2470,22 @@ pub fn is_shell_program(raw: &str) -> bool {
         .trim_start_matches('-')
         .to_ascii_lowercase();
     matches!(
-        leaf.as_str(),
+        leaf.strip_suffix(".exe").unwrap_or(&leaf),
         "zsh"
             | "bash"
             | "sh"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "mksh"
+            | "csh"
+            | "tcsh"
+            | "xonsh"
+            | "elvish"
             | "fish"
             | "pwsh"
             | "powershell"
-            | "powershell.exe"
             | "cmd"
-            | "cmd.exe"
             | "nu"
             | "shell"
             | "login"

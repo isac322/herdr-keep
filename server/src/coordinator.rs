@@ -13,6 +13,7 @@ use crate::store::{
     StoreMutationError, now_ms,
 };
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
+use crate::workers::commands::CommandWatch;
 use crate::workers::pending_prs::SettleChecks;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -62,6 +63,7 @@ pub struct SessionCoordinator {
     forest: Arc<RwLock<LiveTerminalForest>>,
     events: Option<EventBus>,
     settle_checks: Arc<SettleChecks>,
+    commands: Arc<CommandWatch>,
 }
 
 impl SessionCoordinator {
@@ -80,6 +82,7 @@ impl SessionCoordinator {
             forest,
             events,
             settle_checks: Arc::default(),
+            commands: Arc::default(),
         }
     }
 
@@ -104,6 +107,10 @@ impl SessionCoordinator {
 
     pub fn settle_checks(&self) -> &SettleChecks {
         &self.settle_checks
+    }
+
+    pub fn commands(&self) -> &CommandWatch {
+        &self.commands
     }
 
     pub fn tab_locks(&self) -> &Arc<TabLockRegistry> {
