@@ -458,6 +458,8 @@ export interface HandoffTransferView {
   updatedAtMs: number;
   failReason?: string | null;
   logs: HandoffLogEntry[];
+  /** Set by the client: the peer whose daemon runs it, or null for the own daemon. */
+  owner?: string | null;
 }
 
 export type SessionHandoffMode = "auto" | "native_only" | "handoff_only" | "offline_summary";

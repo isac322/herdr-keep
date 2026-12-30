@@ -5279,6 +5279,7 @@ async function requestResultSnapshot(machine: string | null, reconnect = false):
   if (reconnect && !hasActiveModTimerEntries()) return;
   const client = reconnect ? ensureRpcClient() : _daemonClient;
   if (!client || (!reconnect && !client.isConnected())) return;
+  const readAt = _handoffClock;
   try {
     // An all-machines snapshot has cached peer data. Ask the owner of the mutation.
     const res = await client.request(
@@ -5291,7 +5292,7 @@ async function requestResultSnapshot(machine: string | null, reconnect = false):
     if (typeof coreId !== "string" || !coreId) return;
     const lastSeq = _lastSeqByCore.get(coreId);
     if (lastSeq != null && res.snapshot.head_seq < lastSeq) return;
-    applySingleMachineSnapshot(coreId, res.snapshot, awaiting);
+    applySingleMachineSnapshot(coreId, res.snapshot, awaiting, readAt);
   } catch {
     // A later snapshot or reconnect can still resolve the unknown result.
   }
@@ -6967,7 +6968,7 @@ function applySessionRemovedEvent(ev: Record<string, any>): void {
   reconcileSentUnknown(mAlias, { kind: "session", key: tabKey });
 }
 
-function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined): void {
+function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined, readAt: number): void {
   if (!snapRes || typeof snapRes !== "object") return;
   if (Array.isArray(snapRes.peers)) {
     publishDaemonPeers(snapRes.peers);
@@ -7131,17 +7132,14 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
     if (mergedMachines) d.machines = mergedMachines;
     if (mergedCleanup) d.cleanup = { ...d.cleanup, ...mergedCleanup };
     d.cleanupByMachine = { ...(d.cleanupByMachine || {}), ...mergedCleanupByMachine };
-    const nextHandoffs: Record<string, HandoffTransferView> = {};
-    for (const mSnap of Object.values(machinesMap)) {
-      if (Array.isArray((mSnap as any)?.active_handoffs)) {
-        for (const tr of (mSnap as any).active_handoffs) {
-          if (tr?.id) nextHandoffs[tr.id] = tr;
-        }
-      }
-    }
-    d.activeHandoffs = nextHandoffs;
   });
   retainFocusForUnloadedTransitions(prevUnloadedMap, mergedSessions);
+  for (const [cid, mSnap] of Object.entries(machinesMap)) {
+    if (!mSnap || typeof mSnap !== "object") continue;
+    const owner = cid === localCoreId ? null : (mSnap.machine ?? null);
+    applyListedHandoffs(owner, mSnap.active_handoffs, owner === null || hubFollowsPeerHandoffs(), readAt);
+  }
+  if (Array.isArray(snapRes.peers)) dropHandoffsOfRemovedPeers(snapRes.peers);
 
   const hasLocalEntry = Boolean(
     (localCoreId && machinesMap[localCoreId]) || Object.values(machinesMap).some((m) => m && m.machine == null)
@@ -7174,17 +7172,75 @@ function isNewerCleanup(next: any, held: any): boolean {
   return !(Number(held?.lastRun?.finishedAt) > (Number(next.lastRun?.finishedAt) || 0));
 }
 
-function mergeActiveHandoffs(d: KeepState, transfers: unknown): void {
-  if (!Array.isArray(transfers)) return;
-  const next = { ...(d.activeHandoffs || {}) };
-  for (const tr of transfers) {
-    if (tr?.id && !(next[tr.id]?.updatedAtMs > tr.updatedAtMs)) next[tr.id] = tr;
-  }
-  d.activeHandoffs = next;
+/** Counts the changes of handoffs that events and replies bring. */
+let _handoffClock = 0;
+const _handoffChangedAt = new Map<string, number>();
+
+/** An older hub reads the handoffs of a peer once, and does not learn how they end. */
+function hubFollowsPeerHandoffs(): boolean {
+  return Boolean(_daemonClient?.capabilities.includes("peer-handoffs"));
 }
 
-/** The hub does not relay a peer's cleanup results and handoffs, so its copy of them can be old. */
+const isRunningHandoff = (tr: HandoffTransferView): boolean =>
+  !["completed", "failed", "cancelled"].includes(tr.status);
+
+/**
+ * Applies the open handoffs that `owner`'s daemon runs. With `complete`, one that is missing has ended;
+ * a snapshot leaves an empty list out. A change after `readAt`, when the list was requested, stays.
+ */
+function applyListedHandoffs(
+  owner: string | null,
+  listed: unknown,
+  complete: boolean,
+  readAt: number = _handoffClock
+): void {
+  const incoming = new Map<string, HandoffTransferView>();
+  for (const tr of Array.isArray(listed) ? listed : []) if (tr?.id) incoming.set(tr.id, tr);
+  const held = rawDomainState().activeHandoffs || {};
+  const next: Record<string, HandoffTransferView> = {};
+  const ended: HandoffTransferView[] = [];
+  for (const [id, tr] of Object.entries(held)) {
+    const changedSince = (_handoffChangedAt.get(id) ?? 0) > readAt;
+    if ((tr.owner ?? null) !== owner || changedSince || !complete || incoming.has(id)) next[id] = tr;
+    else if (isRunningHandoff(tr)) ended.push(tr);
+  }
+  for (const [id, tr] of incoming) {
+    const prev = held[id];
+    if ((_handoffChangedAt.get(id) ?? 0) > readAt || (prev && prev.updatedAtMs > tr.updatedAtMs)) continue;
+    next[id] = { ...tr, owner };
+    if (prev && isRunningHandoff(prev) && tr.status === "failed") ended.push(tr);
+  }
+  if (Object.keys(held).length === 0 && incoming.size === 0) return;
+  mutateState((d) => {
+    d.activeHandoffs = next;
+  });
+  // The app that started a handoff tells how it ended.
+  if (owner !== null) return;
+  for (const tr of ended) {
+    if (tr.status === "failed") notifyHandoffEnd(tr);
+    else noticeMissedHandoffEnd(tr.id).catch(() => {});
+  }
+}
+
+/** The list does not tell whether a handoff that is missing was completed or cancelled. */
+async function noticeMissedHandoffEnd(id: string): Promise<void> {
+  const res = (await sendDaemonRpc((c) => c.handoffStatus(id))) as { transfer?: HandoffTransferView } | null;
+  if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer);
+}
+
+function dropHandoffsOfRemovedPeers(peers: any[]): void {
+  const names = new Set(peers.map((p) => p?.name));
+  const held = rawDomainState().activeHandoffs || {};
+  const kept = Object.entries(held).filter(([, tr]) => tr.owner == null || names.has(tr.owner));
+  if (kept.length === Object.keys(held).length) return;
+  mutateState((d) => {
+    d.activeHandoffs = Object.fromEntries(kept);
+  });
+}
+
+/** The hub does not relay a peer's cleanup results, and an older one not its handoffs: its copy can be old. */
 async function readUnrelayedPeerState(client: KeepClient, machine: string): Promise<void> {
+  const readAt = _handoffClock;
   const res = (await client.getSnapshot({ machine })) as Record<string, any> | null;
   const snapshot = res?.snapshot;
   if (client !== _daemonClient || !snapshot) return;
@@ -7194,8 +7250,14 @@ async function readUnrelayedPeerState(client: KeepClient, machine: string): Prom
     if (isNewerCleanup(snapshot.cleanup, held)) {
       d.cleanupByMachine = { ...d.cleanupByMachine, [mk]: { ...held, ...snapshot.cleanup } };
     }
-    mergeActiveHandoffs(d, snapshot.active_handoffs);
   });
+  applyListedHandoffs(machine, snapshot.active_handoffs, true, readAt);
+}
+
+function readUnrelayedPeerStates(client: KeepClient, peers: unknown): void {
+  for (const peer of Array.isArray(peers) ? peers : []) {
+    if (peer?.name && peer.state === "connected") readUnrelayedPeerState(client, peer.name).catch(() => {});
+  }
 }
 
 /**
@@ -7227,7 +7289,9 @@ function applyHubPeerSnapshot(coreId: string, mSnap: Record<string, any>): void 
 function applySingleMachineSnapshot(
   coreId: string,
   mSnap: Record<string, any> | null | undefined,
-  awaiting?: ReadonlySet<string>
+  awaiting?: ReadonlySet<string>,
+  /** Set when the machine itself answered: `_handoffClock` at the request. */
+  ownerReadAt?: number
 ): void {
   if (!mSnap || typeof mSnap !== "object") return;
   const localCoreId = _daemonClient?.statusInfo?.localCoreId || null;
@@ -7302,9 +7366,10 @@ function applySingleMachineSnapshot(
       };
       if (isLocal) d.cleanup = { ...d.cleanup, ...mSnap.cleanup };
     }
-    mergeActiveHandoffs(d, mSnap.active_handoffs);
   });
   retainFocusForUnloadedTransitions(prevUnloadedMap, updatedHostSessions);
+  const complete = isLocal || ownerReadAt !== undefined || hubFollowsPeerHandoffs();
+  applyListedHandoffs(mAlias, mSnap.active_handoffs, complete, ownerReadAt);
 
   if (mSnap.settings && !settingsPacketPredatesAck(mAlias, mSnap.head_seq, history)) {
     const snapFleet = isLocal
@@ -7459,7 +7524,7 @@ function applyBufferedSyncEvents(cx: KeepCx | Record<string, any> | null): boole
         continue;
       }
       if (ev.event === "handoff.updated" && ev.data?.transfer?.id) {
-        applyHandoffUpdatedEvent(ev.data.transfer);
+        applyHandoffUpdatedEvent(ev.data.transfer, resolveEventHost(ev).mAlias);
         continue;
       }
       if (ev.event !== "state.patch" && ev.event !== "session.upserted" && ev.event !== "session.removed") {
@@ -7593,30 +7658,34 @@ async function syncSnapshotFromDaemon(
         // The delta covers this machine only. The hub has the last state of every peer, also of one that
         // came back, or left, while this client was away.
         const client = _daemonClient;
+        const readAt = _handoffClock;
         const hub = (await client.getSnapshot(null).catch(() => null)) as Record<string, any> | null;
         if (hub?.machines) {
           withStateBatch(() => {
             for (const [cid, ms] of Object.entries(hub.machines as Record<string, any>)) {
-              if (cid !== localCid && ms?.machine && ms.sessions) applyHubPeerSnapshot(cid, ms);
+              // The delta has no handoffs.
+              if (cid === localCid) applyListedHandoffs(null, ms?.active_handoffs, true, readAt);
+              else if (ms?.machine && ms.sessions) applyHubPeerSnapshot(cid, ms);
             }
           }, cx);
-          for (const peer of Array.isArray(hub.peers) ? hub.peers : []) {
-            if (peer?.name && peer.state === "connected") readUnrelayedPeerState(client, peer.name).catch(() => {});
-          }
+          readUnrelayedPeerStates(client, hub.peers);
         } else incomplete = true;
         refreshDaemonPeers().catch(() => {});
       } else {
+        const readAt = _handoffClock;
         const snapRes = (await _daemonClient.getSnapshot(null)) as Record<string, any> | null;
         releaseSettingsAcks(acksBeforeSync, null);
-        applyServerFullSnapshot(snapRes);
+        applyServerFullSnapshot(snapRes, readAt);
         _syncedMachines.add("local");
+        if (!hubFollowsPeerHandoffs()) readUnrelayedPeerStates(_daemonClient, snapRes?.peers);
       }
 
       if (!applyBufferedSyncEvents(cx) && _daemonClient?.isConnected()) {
         // One more read closes the gap. Events are held back again, since they can be newer than its answer.
         _syncBuffering = true;
+        const resyncAt = _handoffClock;
         const resyncSnap = (await _daemonClient.getSnapshot(null).catch(() => null)) as Record<string, any> | null;
-        if (resyncSnap) applyServerFullSnapshot(resyncSnap);
+        if (resyncSnap) applyServerFullSnapshot(resyncSnap, resyncAt);
         else incomplete = true;
         if (!applyBufferedSyncEvents(cx)) _pendingForceFullResync = true;
       }
@@ -8037,7 +8106,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
         d.machines = ev.data.machines;
       });
     } else if (ev.event === "handoff.updated" && ev.data?.transfer?.id) {
-      applyHandoffUpdatedEvent(ev.data.transfer);
+      applyHandoffUpdatedEvent(ev.data.transfer, resolveEventHost(ev).mAlias);
     } else if (ev.event === "cleanup.status" && ev.data?.cleanup) {
       mutateState((d) => {
         const evMachine = ev.data?.machine ?? ev.machine ?? null;
@@ -17205,16 +17274,20 @@ export async function createNewThread({
 
 const _handoffNotifiedIds = new Set<string>();
 
-function applyHandoffUpdatedEvent(tr: HandoffTransferView): void {
+function applyHandoffUpdatedEvent(tr: HandoffTransferView, owner: string | null = null): void {
   if (!tr?.id) return;
   const prev = rawDomainState().activeHandoffs?.[tr.id] || null;
+  if (prev && prev.updatedAtMs > tr.updatedAtMs) return;
+  _handoffChangedAt.set(tr.id, ++_handoffClock);
   mutateState((d) => {
-    d.activeHandoffs = { ...(d.activeHandoffs || {}), [tr.id]: tr };
+    d.activeHandoffs = { ...(d.activeHandoffs || {}), [tr.id]: { ...tr, owner } };
   });
+  // The app that started a handoff tells how it ended.
+  if (owner === null && (!prev || isRunningHandoff(prev))) notifyHandoffEnd(tr);
+}
 
-  const terminalStatus = tr.status === "completed" || tr.status === "failed";
-  const wasActive = !prev || !["completed", "failed", "cancelled"].includes(prev.status);
-  if (!terminalStatus || !wasActive || _handoffNotifiedIds.has(tr.id) || checking()) return;
+function notifyHandoffEnd(tr: HandoffTransferView): void {
+  if ((tr.status !== "completed" && tr.status !== "failed") || _handoffNotifiedIds.has(tr.id) || checking()) return;
   _handoffNotifiedIds.add(tr.id);
 
   const focusTab = typeof focused === "function" ? focused()?.tab : null;
@@ -17255,6 +17328,20 @@ function applyHandoffUpdatedEvent(tr: HandoffTransferView): void {
   }
 }
 
+/** Tab ids repeat across machines, so the handoff of a peer's thread is not one of a local tab. */
+function handoffCanStartAt(tr: HandoffTransferView, tabId: string): boolean {
+  const owner = tr.owner ?? null;
+  const onOwner = !tr.srcMachine || tr.srcMachine === "local";
+  const slash = tabId.indexOf("/");
+  if (slash > 0) {
+    const machine = tabId.slice(0, slash);
+    // A peer names other machines, and this one, in its own way.
+    return onOwner ? machine === owner : owner === null ? machine === tr.srcMachine : machine !== owner;
+  }
+  const isRemote = onOwner ? owner !== null : owner === null;
+  return !isRemote || !spaces().some((sp) => !sp.machine && sp.tabs?.some((tab) => tab.id === tabId));
+}
+
 export function getActiveHandoffForTab(
   tabId: string | null | undefined,
   stArg: KeepState | null = null
@@ -17267,6 +17354,7 @@ export function getActiveHandoffForTab(
   for (const tr of Object.values(map)) {
     if (!tr) continue;
     if (normalizeTabId(tr.srcTabId) !== bare && tr.srcTabId !== tabId) continue;
+    if (!handoffCanStartAt(tr, String(tabId))) continue;
     if (!["queued_busy", "running", "staged", "activated", "failed"].includes(tr.status)) continue;
     if (!latest || (tr.updatedAtMs || 0) >= (latest.updatedAtMs || 0)) latest = tr;
   }
@@ -17339,16 +17427,21 @@ export async function handoffStart(params: {
 }
 
 export async function handoffCancel(transferId: string): Promise<{ transfer: HandoffTransferView }> {
-  const res = (await sendDaemonRpc((c) => c.handoffCancel(transferId))) as { transfer: HandoffTransferView };
-  if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer);
+  const owner = getHandoffTransfer(transferId)?.owner ?? null;
+  const res = (await sendDaemonRpc((c) => c.handoffCancel(transferId, resolveDaemonTarget(owner)))) as {
+    transfer: HandoffTransferView;
+  };
+  if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer, owner);
   return res;
 }
 
 export async function handoffRetry(transferId: string): Promise<{ transfer: HandoffTransferView }> {
-  const target = getHandoffTransfer(transferId)?.targetMachine || "";
+  const { targetMachine: target = "", owner = null } = getHandoffTransfer(transferId) || {};
   try {
-    const res = (await sendDaemonRpc((c) => c.handoffRetry(transferId))) as { transfer: HandoffTransferView };
-    if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer);
+    const res = (await sendDaemonRpc((c) => c.handoffRetry(transferId, resolveDaemonTarget(owner)))) as {
+      transfer: HandoffTransferView;
+    };
+    if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer, owner);
     return res;
   } catch (err: any) {
     notify({
