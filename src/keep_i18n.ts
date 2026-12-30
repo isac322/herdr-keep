@@ -1109,7 +1109,8 @@ const EN = {
   "settings.lcWakeDesc":
     "‘Never’ waits for the scheduled time. ‘On new alert’ returns to Active as soon as a new approval request, question, or error appears.",
   "settings.lcSettleDaysTitle": "Settle when inactive",
-  "settings.lcSettleDaysDesc": "Moves the thread to Settled after this long without activity. Nothing is deleted.",
+  "settings.lcSettleDaysDesc":
+    "Moves the thread to Settled after this long without agent activity. A thread with a shell is also in use while you have it in front. Nothing is deleted.",
   "settings.lcSettlePrTitle": "Settle when PRs end",
   "settings.lcSettlePrDesc":
     "When every PR this thread opened is merged or closed, the thread is settled once it is idle.",
@@ -2378,7 +2379,8 @@ const KO = {
   "settings.lcWakeDesc":
     "‘안 함’이면 예약 시간까지 기다립니다. ‘새 알림 시’면 새 승인 요청·질문·오류가 생긴 순간 활성으로 돌아옵니다.",
   "settings.lcSettleDaysTitle": "활동 없으면 정리",
-  "settings.lcSettleDaysDesc": "이 기간 동안 활동이 없으면 ‘정리됨’으로 옮깁니다. 지우지는 않습니다.",
+  "settings.lcSettleDaysDesc":
+    "이 기간 동안 에이전트 활동이 없으면 ‘정리됨’으로 옮깁니다. 셸이 있는 스레드는 화면 앞에 열어 둔 동안에도 사용 중으로 봅니다. 지우지는 않습니다.",
   "settings.lcSettlePrTitle": "PR이 끝나면 정리",
   "settings.lcSettlePrDesc": "이 스레드에서 올린 PR이 모두 병합되거나 닫히면 스레드가 쉴 때 정리합니다.",
   "settings.lcKeepPrTitle": "열린 PR이 있으면 정리 안 함",

@@ -21,9 +21,10 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::Instrument;
 
 /// What this daemon tells every client and peer that it can do.
-const CAPABILITIES: [&str; 5] = [
+const CAPABILITIES: [&str; 6] = [
     "ssh-hub",
     "peer-handoffs",
+    "session-in-front",
     "fs-rpc",
     "sqlite-wal",
     "protocol-describe",
