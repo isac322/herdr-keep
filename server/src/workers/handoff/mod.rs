@@ -28,7 +28,9 @@ use crate::protocol::domain::{
     HandoffLineage, HandoffLogEntry, HandoffPreflightReport, HandoffTransferView, PeerStatusInfo,
     PrInfoRecord, SessionSnapshot, TargetSpec,
 };
-use crate::store::{MutationPolicy, PendingPrRow, Store, StoreMutationError, now_ms};
+use crate::store::{
+    ADOPTED_TAB_PREFIX, MutationPolicy, PendingPrRow, Store, StoreMutationError, now_ms,
+};
 use crate::workers::reconciler::{
     attach_tab_into_doc_or_recreate_space, build_keep_dormant_root, build_terminal_spawn_labels,
     cleanup_spawned_after_doc_update_err, collect_doc_terminal_ids, detect_terminal_agent_kind,
@@ -779,9 +781,11 @@ impl HandoffManager {
             .list_failed_handoff_transfers()
             .map_err(|e| RpcErr::internal_error(e.to_string()))?
         {
-            if normalize_tab_id(&failed.src_tab_id) != bare_tab
-                || source_key(hub, &failed).await != src_key
-            {
+            if normalize_tab_id(&failed.src_tab_id) != bare_tab {
+                continue;
+            }
+            recognize_source(hub, &mut failed, &src_machine).await;
+            if source_key(hub, &failed).await != src_key {
                 continue;
             }
             if source_unfinished(hub, &failed) {
@@ -1051,20 +1055,7 @@ impl HandoffManager {
                 .unwrap()
                 .contains_key(&prev.id)
         {
-            if let Err(rb_err) = rollback_peer_or_local(hub, &prev.target_machine, &prev.id).await {
-                if !target_removed(hub, prev).await {
-                    return Err(RpcErr::new(
-                        "target_rollback_unconfirmed",
-                        format!(
-                            "{0} may already have a copy of this thread, and removing it failed: {1}. Bring {0} online and try again. If it is gone for good, remove {0} under Machines in Settings > System",
-                            prev.target_machine, rb_err.message
-                        ),
-                    ));
-                }
-                let left = format!(
-                    "{} was removed from the machines. A copy of the thread that it may have stays there",
-                    prev.target_machine
-                );
+            if let Some(left) = remove_target_copy(hub, prev, moved).await? {
                 push_log(prev, "warn", &left);
             }
             if unconfirmed_path.exists() {
@@ -4882,23 +4873,97 @@ async fn later_handoffs(hub: &Arc<Hub>, tr: &HandoffTransferView) -> Vec<Handoff
     later
 }
 
-/// Whether the user removed the target from Core's machines, so that nothing here reaches a copy on it
-/// any more. An offline or renamed machine is still listed. Only asked when the user wants a new
-/// handoff: a machine that is removed and added again meanwhile is still protected.
-async fn target_removed(hub: &Arc<Hub>, tr: &HandoffTransferView) -> bool {
-    if is_machine_local(hub, &tr.target_machine).await {
-        return false;
+/// An older daemon stored only the name of a source. When no machine has that name any more, the
+/// machine of a thread with the same tab id is that source under its new name. Tab ids are random,
+/// except those of adopted terminals, which every Core counts from the start: their space tells.
+async fn recognize_source(hub: &Arc<Hub>, tr: &mut HandoffTransferView, machine: &str) {
+    if tr.src_core_id.is_some()
+        || is_machine_local(hub, &tr.src_machine).await
+        || hub.peer_core_id(&tr.src_machine).await.is_some()
+    {
+        return;
     }
-    let Ok(machines) = hub.core_client.read_machines().await else {
-        return false;
+    let Some(core_id) = hub.peer_core_id(machine).await else {
+        return;
     };
-    let is = |machine: &Value, key: &str, value: Option<&str>| {
-        value.is_some() && machine.get(key).and_then(Value::as_str) == value
+    let tab_id = normalize_tab_id(&tr.src_tab_id);
+    if tab_id.starts_with(ADOPTED_TAB_PREFIX)
+        && !tr.src_space_id.is_empty()
+        && let Some(Some(thread)) = hub.peer_session(machine, &tab_id).await
+        && thread.space_id != tr.src_space_id
+    {
+        return;
+    }
+    tr.src_core_id = Some(core_id);
+    tr.src_machine = machine.into();
+    store_machines(hub, tr).await;
+}
+
+/// Removes the copy that a failed handoff may have left on its target. When the user removed the
+/// target from Core's machines, nothing here reaches a copy on it any more, so that is no failure:
+/// the answer says so for the log. An offline or renamed machine is still listed. Only done when the
+/// user wants a new handoff: a machine that is added again before that is still protected.
+async fn remove_target_copy(
+    hub: &Arc<Hub>,
+    tr: &HandoffTransferView,
+    moved: bool,
+) -> Result<Option<String>, RpcErr> {
+    let target = &tr.target_machine;
+    let Err(err) = rollback_peer_or_local(hub, target, &tr.id).await else {
+        return Ok(None);
+    };
+    let refused = |text: String| RpcErr::new("target_rollback_unconfirmed", text);
+    let text = |machine: &Value, key: &str| {
+        machine
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default()
     };
     // A machine that was set up again can have another id under its name.
-    !machines.iter().any(|m| {
-        is(m, "id", tr.target_core_id.as_deref()) || is(m, "name", Some(&tr.target_machine))
-    })
+    let is_target = |machine: &Value| {
+        text(machine, "name") == *target
+            || tr
+                .target_core_id
+                .as_ref()
+                .is_some_and(|id| text(machine, "id") == *id)
+    };
+    let machines = match hub.core_client.read_machines().await {
+        Ok(machines) if !is_machine_local(hub, target).await && !machines.iter().any(is_target) => {
+            machines
+        }
+        _ => {
+            return Err(refused(format!(
+                "{target} may already have a copy of this thread, and removing it failed: {}. Bring {target} online and try again. If it is gone for good, remove {target} under Machines in Settings > System",
+                err.message
+            )));
+        }
+    };
+    if tr.target_core_id.is_some() {
+        return Ok(Some(format!(
+            "{target} was removed from the machines. A copy of the thread that it may have stays there"
+        )));
+    }
+    // An older daemon stored only the name, so the target can also have a new one. Only the target
+    // has anything to undo for this handoff, and the source, whose layout is newer once it moved.
+    for machine in &machines {
+        let name = text(machine, "name");
+        let is_temporary = machine.get("temporary").and_then(Value::as_bool) == Some(true);
+        if is_temporary || (moved && name == tr.src_machine) {
+            continue;
+        }
+        if let Err(err) = rollback_peer_or_local(hub, &name, &tr.id).await
+            && err.code != "peer_not_installed"
+        {
+            return Err(refused(format!(
+                "{target} may have a copy of this thread, but no machine has that name now. {name} may be {target} under a new name, and it could not be asked: {}. Bring {name} online and try again. If it is gone for good, remove {name} under Machines in Settings > System",
+                err.message
+            )));
+        }
+    }
+    Ok(Some(format!(
+        "{target} is not one of the machines any more, and none of them has a copy of the thread. If {target} was removed, a copy stays there"
+    )))
 }
 
 /// Gives a failed handoff the current names of its machines, which its Retry reaches them by. One of
@@ -4919,10 +4984,14 @@ async fn follow_machine_names(hub: &Arc<Hub>, tr: &mut HandoffTransferView) {
     }
     let src = follow(hub, &mut tr.src_core_id, &mut tr.src_machine).await;
     let target = follow(hub, &mut tr.target_core_id, &mut tr.target_machine).await;
+    if src || target {
+        store_machines(hub, tr).await;
+    }
+}
+
+async fn store_machines(hub: &Arc<Hub>, tr: &HandoffTransferView) {
     // The rest of the row can have changed meanwhile.
-    if (src || target)
-        && let Ok(Some(mut stored)) = hub.store.get_handoff_transfer(&tr.id)
-    {
+    if let Ok(Some(mut stored)) = hub.store.get_handoff_transfer(&tr.id) {
         stored.src_machine.clone_from(&tr.src_machine);
         stored.src_core_id.clone_from(&tr.src_core_id);
         stored.target_machine.clone_from(&tr.target_machine);
@@ -7216,6 +7285,77 @@ mod tests {
         assert!(!row("answers").target_rollback_unconfirmed);
     }
 
+    /// As an older daemon left it, when the source was renamed before this one ever saw its name.
+    #[tokio::test]
+    async fn a_source_renamed_before_the_upgrade_is_recognized_by_its_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        let threads = |spaces: &[(&str, &str)]| {
+            spaces
+                .iter()
+                .map(|(tab, space)| {
+                    let view = crate::protocol::domain::SessionView {
+                        id: (*tab).into(),
+                        space_id: (*space).into(),
+                        shelf: "active".into(),
+                        ..Default::default()
+                    };
+                    (tab.to_string(), view)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        for (core, name, spaces) in [
+            ("core-b", "bee2", [("tb1", "s-new"), ("adopt:tb:t3", "s-b")]),
+            ("core-d", "dee", [("tb-d", "s-d"), ("adopt:tb:t3", "s-d")]),
+        ] {
+            hub.set_peer_sessions_for_test(core, threads(&spaces)).await;
+            hub.set_peer_state_for_test(core, name, "connected").await;
+        }
+        let start = |tab: &str, src: Option<&str>| {
+            hub.handoff.start(
+                &hub,
+                StartParamsInput {
+                    tab_id: tab.into(),
+                    src_machine: src.map(str::to_string),
+                    target_machine: "cee".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let row = |id: &str| hub.store.get_handoff_transfer(id).unwrap().unwrap();
+        for (id, tab) in [("random", "tb1"), ("adopted", "adopt:tb:t3")] {
+            hub.store
+                .upsert_handoff_transfer(&HandoffTransferView {
+                    src_space_id: "s-b".into(),
+                    target_tab_id: Some("x".into()),
+                    pending_source_finalize: Some(json!({})),
+                    ..failed_handoff(id, tab, "bee")
+                })
+                .unwrap();
+            // Other threads: one that is here, and one that only counts the same.
+            if id == "adopted" {
+                seed_thread(&hub, tab, None, false);
+                start(tab, None).await.expect("a thread of this machine");
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while !hub.handoff.runtimes.lock().await.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("cee is not connected");
+                let err = start(tab, Some("dee")).await.expect_err("no connection");
+                assert_ne!(err.code, "already_activated", "{}", err.message);
+                assert_eq!(row(id).src_core_id, None);
+            }
+            let err = start(tab, Some("bee2")).await.expect_err("live copy");
+            assert_eq!(err.code, "already_activated", "{id}: {}", err.message);
+            // Retry can reach it now.
+            assert_eq!(row(id).src_machine, "bee2");
+            assert_eq!(row(id).src_core_id.as_deref(), Some("core-b"));
+            assert_eq!(row(id).status, "failed");
+        }
+    }
+
     #[tokio::test]
     async fn a_copy_on_a_removed_machine_does_not_block_a_new_handoff() {
         let tmp = tempfile::tempdir().unwrap();
@@ -7290,7 +7430,7 @@ mod tests {
         assert!(!row("f").target_rollback_unconfirmed);
         assert!(!record("f").exists());
 
-        // Retry gets on as well. An older daemon did not store the Core.
+        // Retry gets on as well.
         let id = started["transfer"]["id"].as_str().unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while row(id).status != "failed" {
@@ -7299,9 +7439,40 @@ mod tests {
         })
         .await
         .expect("cee is not connected");
-        add("g", None);
-        hub.handoff.retry(&hub, "g").await.expect("removed");
+        add("g", Some("core-b"));
+        let retried = hub.handoff.retry(&hub, "g").await.expect("removed");
         assert_eq!(row("g").status, "cancelled");
+        let id = retried["transfer"]["id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while row(id).status != "failed" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cee is not connected");
+
+        // An older daemon stored no Core: cee can be bee under a new name.
+        add("h", None);
+        let err = start().await.expect_err("cee cannot be asked");
+        assert_eq!(err.code, "target_rollback_unconfirmed");
+        assert!(err.message.contains("Bring cee online"), "{}", err.message);
+        assert!(record("h").is_file());
+        // This daemon plays the renamed machine, which has the copy.
+        let copy = tmp.path().join("copy");
+        fs::create_dir_all(&copy).unwrap();
+        save_target_rollback(
+            &hub.paths.state_dir,
+            "h",
+            &TargetRollbackRecord {
+                handoff_dir: Some(copy.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.lock().unwrap().machines = Some(machine("core-b", "local"));
+        start().await.expect("every machine was asked");
+        assert!(!copy.exists(), "the copy is removed");
+        assert_eq!(row("h").status, "cancelled");
     }
 
     /// Its Core id tells a later rename from a removal.
