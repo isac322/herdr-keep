@@ -9931,6 +9931,114 @@ mod tests {
         }
     }
 
+    /// Runs `sleep` up to its document commit, lets `user` act there, and finishes it.
+    async fn act_before_the_commit(
+        mock: &Mock,
+        sleep: impl Future<Output = ()>,
+        user: impl FnOnce(&Mock),
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        mock.state.lock().unwrap().gate_next_doc_get = Some((entered_tx, release_rx));
+        tokio::join!(sleep, async {
+            entered_rx.await.unwrap();
+            user(mock);
+            release_tx.send(()).unwrap();
+        });
+    }
+
+    fn doc_tab(mock: &Mock, tab: &str) -> Value {
+        let st = mock.state.lock().unwrap();
+        let tabs = st.doc["spaces"].as_array().unwrap().iter();
+        tabs.flat_map(|s| s["tabs"].as_array().unwrap())
+            .find(|t| t["id"] == tab)
+            .unwrap()
+            .clone()
+    }
+
+    fn split_with_new_terminal(mock: &Mock, tab: &str) {
+        let mut st = mock.state.lock().unwrap();
+        let mut term = st.terminals["t-tb-shell"].clone();
+        term["address"] = json!("t-new");
+        term["pid"] = json!(950);
+        term["foreground"]["pid"] = json!(950);
+        st.terminals.insert("t-new".into(), term);
+        st.screens.insert("t-new".into(), "[me@pc repo]$ ".into());
+        let spaces = st.doc["spaces"].as_array_mut().unwrap().iter_mut();
+        let tab = spaces
+            .flat_map(|s| s["tabs"].as_array_mut().unwrap())
+            .find(|t| t["id"] == tab)
+            .unwrap();
+        tab["root"] = json!({ "id": "split", "type": "split", "direction": "right", "children": [
+            tab["root"], { "id": "p-new", "type": "block", "content": { "terminal": "t-new" } }
+        ] });
+        st.doc_version += 1;
+    }
+
+    fn killed(mock: &Mock) -> Vec<String> {
+        let st = mock.state.lock().unwrap();
+        let kills = st.calls.iter().filter(|(m, _)| m == "terminal.kill");
+        kills
+            .map(|(_, p)| p["terminal"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn lost_tab_stays_open_when_the_user_acts_while_it_goes_to_sleep() {
+        for action in ["runs a command", "ran a command", "splits"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+            let mut state = Default::default();
+            tick(&hub, &mut state).await;
+            edit_terminal(&mock, "tb-awake", |t| to_shell(t, Some(900)));
+            hub.core_client.refresh_all().await.unwrap();
+            let user = |mock: &Mock| match action {
+                "runs a command" => edit_terminal(mock, "tb-awake", |t| {
+                    t["foreground"] = json!({ "name": "sleep", "argv": ["sleep"], "pid": 901 });
+                }),
+                "ran a command" => {
+                    let screen = "[me@pc repo]$ ls\nsub\n[me@pc repo]$ ";
+                    let mut st = mock.state.lock().unwrap();
+                    st.screens.insert("t-tb-awake".into(), screen.into());
+                }
+                _ => split_with_new_terminal(mock, "tb-awake"),
+            };
+            let sleep = async {
+                reconcile(&hub, &mut state).await;
+            };
+            act_before_the_commit(&mock, sleep, user).await;
+            assert_eq!(killed(&mock), Vec::<String>::new(), "{action}");
+            assert!(!session(&hub, "tb-awake").is_dormant(), "{action}");
+            let root = doc_tab(&mock, "tb-awake")["root"].to_string();
+            assert!(root.contains("t-tb-awake"), "{action}: {root}");
+            assert_eq!(root.contains("t-new"), action == "splits", "{action}");
+
+            // It stays open, also with a split that was not used yet, and keeps the conversation.
+            tick(&hub, &mut state).await;
+            let sess = session(&hub, "tb-awake");
+            assert!(!sess.is_dormant(), "{action}");
+            assert_eq!(sess.transcript_id(), Some("sid-tb-awake"), "{action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_sleep_never_kills_a_terminal_that_was_added_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, hub) = hub_with_running_agents(tmp.path()).await;
+        tick(&hub, &mut Default::default()).await;
+        let guard = hub.tab_locks.lock("tb-settled").await;
+        let sleep = async {
+            let (coordinator, core) = (&hub.coordinator, &hub.core_client);
+            let slept =
+                unload_local_session_locked(&guard, coordinator, core, "tb-settled", false).await;
+            assert!(slept.unwrap().is_none());
+        };
+        act_before_the_commit(&mock, sleep, |m| split_with_new_terminal(m, "tb-settled")).await;
+        assert_eq!(killed(&mock), Vec::<String>::new());
+        let root = doc_tab(&mock, "tb-settled")["root"].to_string();
+        assert!(root.contains("t-tb-settled") && root.contains("t-new"));
+    }
+
     #[tokio::test]
     async fn terminals_without_a_recorded_process_are_judged_by_their_reports() {
         // Labels of an older version. The daemon starts after the agent ended.

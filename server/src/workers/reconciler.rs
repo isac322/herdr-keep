@@ -2598,7 +2598,7 @@ pub async fn reconcile_local_with_coordinator(
                         .await
                     {
                         LostTab::Sleep => {
-                            match unload_local_session_locked(&_tab_guard, coordinator, core_client, &tab.id, true)
+                            match unload_tab(&_tab_guard, coordinator, core_client, &tab.id, false, true)
                                 .await
                             {
                                 Ok(Some(applied)) => {
@@ -2607,7 +2607,14 @@ pub async fn reconcile_local_with_coordinator(
                                     state.last_live_views.insert(tab.id.clone(), applied.view);
                                     cur_sessions.insert(tab.id.clone(), applied.aggregate);
                                 }
-                                Ok(None) => {}
+                                // The user did something in the tab meanwhile.
+                                Ok(None) => {
+                                    for addr in lost.keys() {
+                                        if let Some(entry) = state.lost_shells.get_mut(addr) {
+                                            entry.used = true;
+                                        }
+                                    }
+                                }
                                 Err(error) => {
                                     tracing::warn!(%error, tab = %tab.id, title = %sess.title(), "could not put a thread to sleep");
                                 }
@@ -5392,6 +5399,28 @@ pub async fn unload_local_session_locked(
     tab_id: &str,
     force_allow_active: bool,
 ) -> Result<Option<AppliedSession>, String> {
+    unload_tab(
+        guard,
+        coordinator,
+        core_client,
+        tab_id,
+        force_allow_active,
+        false,
+    )
+    .await
+}
+
+/// The tab lock does not hold back the user, who can type or split a pane at any time. So without
+/// `force_allow_active` only the terminals that were judged are killed, and with `only_untouched`
+/// their shells are checked again once the tab shows the Resume card instead of them.
+async fn unload_tab(
+    guard: &TabLockGuard,
+    coordinator: &SessionCoordinator,
+    core_client: &CoreClient,
+    tab_id: &str,
+    force_allow_active: bool,
+    only_untouched: bool,
+) -> Result<Option<AppliedSession>, String> {
     debug_assert_eq!(guard.tab_id(), tab_id);
     let store = coordinator.store();
     let span = tracing::info_span!("worker.reconciler.unload_session", tab_id = %tab_id);
@@ -6092,6 +6121,9 @@ pub async fn unload_local_session_locked(
                         }
                         for t in doc_tids {
                             if !captured_tids.contains(&t) {
+                                if !force_allow_active {
+                                    return Ok((None::<Value>, false));
+                                }
                                 captured_tids.push(t);
                             }
                         }
@@ -6134,6 +6166,19 @@ pub async fn unload_local_session_locked(
         let init_space_id = space_obj.map(|s| s.id.clone()).unwrap_or_default();
         let tctx = coordinator.transition_ctx(now);
 
+        let mut in_use = false;
+        if only_untouched {
+            for addr in term_panes.iter().filter_map(|p| p.terminal.as_ref()) {
+                let finished = snap
+                    .terminals
+                    .get(addr)
+                    .is_some_and(|t| t.term_state == "finished");
+                if !finished && shell_use(core_client, addr).await != ShellUse::Untouched {
+                    in_use = true;
+                    break;
+                }
+            }
+        }
         let tx_res = coordinator
             .apply_locked(
                 guard,
@@ -6141,9 +6186,10 @@ pub async fn unload_local_session_locked(
                 MutationPolicy::UpsertIfNotDeleted,
                 &tctx,
                 |opt| {
-                    if opt.is_none()
-                        && (has_live_children
-                            || (!force_allow_active && live_summary.has_busy_pane))
+                    if in_use
+                        || opt.is_none()
+                            && (has_live_children
+                                || (!force_allow_active && live_summary.has_busy_pane))
                     {
                         return Err(DomainError::SessionBusy);
                     }
